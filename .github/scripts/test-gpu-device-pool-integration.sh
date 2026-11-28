@@ -588,6 +588,16 @@ EOF
     die "self-test accepted excessive fragmentation growth"
   fi
 
+  printf '%s\n' '[gguf] Backend unloaded' >"$fixture/unload-compiled.log"
+  printf '%s\n' '[llama-pack] shut down native llama.cpp backend pack' >"$fixture/unload-pack.log"
+  printf '%s\n' '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' >"$fixture/unload-none.log"
+  (( "$(count_gguf_unload_markers "$fixture/unload-compiled.log")" == 1 )) \
+    || die "self-test did not count the compiled GGUF unload line"
+  (( "$(count_gguf_unload_markers "$fixture/unload-pack.log")" == 1 )) \
+    || die "self-test did not count the llama.cpp pack shutdown line"
+  (( "$(count_gguf_unload_markers "$fixture/unload-none.log")" == 0 )) \
+    || die "self-test counted an unload line in a log without one"
+
   cat >"$fixture/ort-stopped-metrics.txt" <<'EOF'
 kapsl_device_memory_pooled_bytes{device="0"} 4294967296
 kapsl_device_memory_external_bytes{device="0"} 2000
@@ -721,6 +731,36 @@ wait_for_log_count() {
     local count
     count="$(count_log_marker "$runtime_log" "$marker")"
     if (( count >= minimum )); then
+      return 0
+    fi
+    runtime_is_alive || return 1
+    sleep 1
+  done
+  return 1
+}
+
+# The compiled GGUF route logs "[gguf] Backend unloaded" when it unloads; the
+# signed llama.cpp pack logs "[llama-pack] shut down native llama.cpp backend
+# pack" instead. Either line proves the backend reported its unload.
+gguf_unload_markers=(
+  "[gguf] Backend unloaded"
+  "[llama-pack] shut down native llama.cpp backend pack"
+)
+
+count_gguf_unload_markers() {
+  local log_file="$1"
+  local marker total=0 count
+  for marker in "${gguf_unload_markers[@]}"; do
+    count="$(count_log_marker "$log_file" "$marker")"
+    total=$((total + count))
+  done
+  printf '%s\n' "$total"
+}
+
+wait_for_gguf_unload_log() {
+  local deadline=$((SECONDS + load_timeout_seconds))
+  while (( SECONDS < deadline )); do
+    if (( "$(count_gguf_unload_markers "$runtime_log")" >= 1 )); then
       return 0
     fi
     runtime_is_alive || return 1
@@ -1209,7 +1249,7 @@ main() {
   api_post "/api/models/$gguf_model_id/stop" >"$output_dir/stop-response.json"
   wait_for_model_status "$gguf_model_id" inactive || die "GGUF model did not stop"
   wait_for_model_status "$onnx_model_id" active || die "ORT model stopped during GGUF unload"
-  wait_for_log_count "[gguf] Backend unloaded" 1 || die "GGUF backend did not report unload"
+  wait_for_gguf_unload_log || die "GGUF backend did not report unload"
 
   wait_for_stopped_pool_snapshot \
     "$initial_external" "$initial_allocated" "$initial_live" "$initial_free" \
