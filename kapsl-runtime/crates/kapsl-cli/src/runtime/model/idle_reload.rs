@@ -29,8 +29,10 @@ pub(crate) enum IdleReloadError {
 }
 
 impl IdleReloadError {
-    /// Memory that is in use is either a denial by Kapsl's memory authority,
-    /// or a managed vLLM planner that could not allocate on its device (see
+    /// Memory that is in use is a denial by Kapsl's memory authority, a CUDA
+    /// device pool that could not be sized or allocated
+    /// ([`DevicePoolError::CapacityRefused`]), or a managed vLLM planner that could not
+    /// allocate on its device (see
     /// `ManagedVllmPlannerFailure::device_memory_unavailable`). Every other
     /// load error is a plain failure.
     pub(crate) fn from_load_error(
@@ -38,6 +40,9 @@ impl IdleReloadError {
         error: &(dyn std::error::Error + 'static),
     ) -> Self {
         if error.downcast_ref::<MemoryAdmissionFailure>().is_some()
+            || error
+                .downcast_ref::<DevicePoolError>()
+                .is_some_and(DevicePoolError::is_capacity_refusal)
             || is_managed_vllm_device_memory_unavailable(error)
         {
             Self::MemoryUnavailable {
@@ -523,6 +528,31 @@ mod tests {
             IdleReloadError::from_load_error(MODEL_ID, other.as_ref()),
             IdleReloadError::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn a_device_pool_sizing_refusal_becomes_the_memory_in_use_error() {
+        let refusal: DynError = Box::new(DevicePoolError::capacity_refused(
+            "automatic CUDA pool sizing failed on device 0: planned external memory (759835488) leaves no safe pool capacity in the 446850663-byte budget",
+        ));
+        let error = IdleReloadError::from_load_error(MODEL_ID, refusal.as_ref());
+        assert!(
+            matches!(error, IdleReloadError::MemoryUnavailable { .. }),
+            "{error}"
+        );
+        assert_eq!(error.retry_after_seconds(), Some(IDLE_RELOAD_RETRY_SECONDS));
+        assert!(error.to_string().contains("no safe pool capacity"));
+    }
+
+    #[test]
+    fn an_internal_device_pool_fault_stays_a_plain_failure() {
+        let fault: DynError = Box::new(DevicePoolError::from(
+            "CUDA device 0 has no runtime memory authority".to_string(),
+        ));
+        let error = IdleReloadError::from_load_error(MODEL_ID, fault.as_ref());
+        assert!(matches!(error, IdleReloadError::Failed { .. }), "{error}");
+        assert_eq!(error.retry_after_seconds(), None);
+        assert!(error.to_string().contains("no runtime memory authority"));
     }
 
     #[test]
