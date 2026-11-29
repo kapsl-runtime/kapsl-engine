@@ -492,7 +492,9 @@ kapsl_sglang_adapter.launch`, the module behind `kapsl-sglang-serve`), which
 refuses to start SGLang unless the adapter will govern it. The participant's
 identity reaches the adapter as one JSON document in
 `KAPSL_KV_PARTICIPANT_CONFIG`. The path requires a Linux `gpu-device-pool`
-build, one CUDA device, and one scheduler rank.
+build, one CUDA device, and one scheduler rank. Each SGLang model runs exactly
+one replica: the autoscaler never adds a second one, whatever the scaling
+policy says, and logs a warning once when a policy asks for more.
 
 Optional package-level settings live under `metadata.serving.sglang`; an
 unknown key is an error:

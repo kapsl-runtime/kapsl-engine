@@ -179,7 +179,7 @@ impl RuntimeResources {
     pub(crate) fn ensure_device_pools(
         &self,
         bootstrap: &DeviceMemoryBootstrapPlan,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         self.memory.ensure_cuda_pools(bootstrap)
     }
 

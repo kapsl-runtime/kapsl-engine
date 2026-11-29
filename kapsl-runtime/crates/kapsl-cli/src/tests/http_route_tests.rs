@@ -1219,6 +1219,68 @@ async fn a_planner_out_of_memory_idle_reload_is_503_with_retry_after_also_when_c
     assert!(models.reloads_on_request(7), "a later request tries again");
 }
 
+/// The failure seen on a GPU that another process had filled: the CUDA pool
+/// sizing refused the reload, and the route answered 500 without Retry-After.
+#[tokio::test]
+async fn a_pool_sizing_refusal_of_an_idle_reload_is_503_with_retry_after_also_when_cached() {
+    let load_error: DynError = Box::new(DevicePoolError::capacity_refused(
+        "automatic CUDA pool sizing failed on device 0: planned external memory (759835488) leaves no safe pool capacity in the 446850663-byte budget",
+    ));
+    let (models, inference, loads) = counted_idle_unloaded_model(Err(
+        IdleReloadError::from_load_error(7, load_error.as_ref()),
+    ));
+    let routes = build_openai_routes(OpenAiRoutesConfig {
+        models: models.clone(),
+        inference: inference.clone(),
+    });
+
+    // The first request runs the reload; the second gets its cached failure.
+    for attempt in 1..=2 {
+        let response = warp::test::request()
+            .method("POST")
+            .path("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#)
+            .reply(&routes)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attempt {attempt}"
+        );
+        assert_eq!(response.headers()["retry-after"], "10", "attempt {attempt}");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains("no safe pool capacity"), "{message}");
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_internal_device_pool_fault_of_an_idle_reload_stays_500_without_retry_after() {
+    let load_error: DynError = Box::new(DevicePoolError::from(
+        "CUDA device 0 has no runtime memory authority".to_string(),
+    ));
+    let (models, inference) = idle_unloaded_model(Err(IdleReloadError::from_load_error(
+        7,
+        load_error.as_ref(),
+    )));
+    let routes = build_openai_routes(OpenAiRoutesConfig { models, inference });
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#)
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response.headers().get("retry-after").is_none());
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("no runtime memory authority"), "{message}");
+}
+
 #[tokio::test]
 async fn other_planner_failures_of_an_idle_reload_stay_500_without_retry_after() {
     let load_error = managed_vllm_planner_load_error_for_tests(
