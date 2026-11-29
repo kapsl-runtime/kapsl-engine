@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "release_tag": "v0.3.0",
+  "run_id": 46147230707,
+  "candidate": {
+    "artifact": "runtime-cuda-linux-x86_64",
+    "digest": "sha256:fdff5aca0e769c25b4a39105aa1d2d5e1c5daa546307b635185ef388d67debb3"
+  },
+  "reason": "The stable GPU gate failed for this candidate and it was qualified manually instead. The automated GCP L4 job could not get a runner (ZONE_RESOURCE_POOL_EXHAUSTED, STOCKOUT), so the exact CUDA artifact of this run was put through the gate by hand on an RTX 3090, and four checks failed. (1) TensorRT 10 cannot build an engine for some ONNX models whose input shapes change and answers 500: a real, known limitation shipped as such (the CUDA 12 pack is the workaround; TensorRT is only used when a package declares it). (2) An idle-unloaded model whose reload is refused for lack of pool capacity answers 500 instead of 503 with Retry-After on one path: real and minor, fix in PR #299 (not in this release). (3) The gate script waits for a GGUF unload log line the llama.cpp pack does not print: a test defect, fixed in develop by #298. (4) The mixed-backend KV check required the pool to return to zero allocated bytes instead of its idle baseline: a test defect, fixed in develop by #300. The other stages passed (identity, signatures and tamper refusal, ONNX CUDA vs CPU, llama.cpp pack vs compiled, idle reload). The evidence issue has the details.",
+  "manual_qualification": {
+    "performed_on": "2026-11-28",
+    "hardware": "1x NVIDIA GeForce RTX 3090 24 GB, driver 595.71.05, Ubuntu 24.04.3 container, image nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6 (Vast.ai host 47210269, Alberta CA)",
+    "evidence": "https://github.com/kapsl-runtime/kapsl-engine/issues/301"
+  }
+}
