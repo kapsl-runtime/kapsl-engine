@@ -582,5 +582,133 @@ class CleanupTests(unittest.TestCase):
         )
 
 
+class ZoneFallbackTests(ProvisionTests):
+    """A zone with no L4 capacity moves on to the next zone."""
+
+    HOME = "projects/kapsl-gpu-ci/regions/us-central1/subnetworks/kapsl-gpu-runners"
+    EU = "projects/kapsl-gpu-ci/regions/europe-west1/subnetworks/kapsl-gpu-runners"
+    STOCKOUT = (
+        "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n"
+        "code: ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS\n(state:STOCKOUT)"
+    )
+
+    def stub(self, outcomes: dict[str, str]):
+        """A fake `run`: per zone, 'ok' creates, anything else raises with that gcloud text."""
+        calls: list[str] = []
+
+        def run(command, capture_output=False):
+            zone = next(part.split("=", 1)[1] for part in command if part.startswith("--zone="))
+            calls.append(zone)
+            outcome = outcomes.get(zone, "ok")
+            if outcome != "ok":
+                raise subprocess.CalledProcessError(1, command, output="", stderr=outcome)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        return run, calls
+
+    def test_zone_list_is_ordered_deduplicated_and_validated(self) -> None:
+        self.assertEqual(
+            runner.parse_zone_list("us-central1-b", "us-central1-b, us-central1-c,europe-west1-b"),
+            ["us-central1-b", "us-central1-c", "europe-west1-b"],
+        )
+        with self.assertRaises(runner.ConfigurationError):
+            runner.parse_zone_list("us-central1-a --quiet")
+        with self.assertRaises(runner.ConfigurationError):
+            runner.parse_zone_list(" , ")
+
+    def test_stockout_moves_to_the_next_zone_and_reports_the_chosen_one(self) -> None:
+        run, calls = self.stub({"us-central1-a": self.STOCKOUT, "us-central1-b": self.STOCKOUT})
+        deleted: list[tuple[str, str, str]] = []
+        zone, subnet, attempts = runner.provision_first_available(
+            self.config(),
+            ["us-central1-a", "us-central1-b", "us-central1-c"],
+            {"us-central1": self.HOME},
+            run=run,
+            delete=lambda *args: deleted.append(args),
+        )
+        self.assertEqual((zone, subnet), ("us-central1-c", self.HOME))
+        self.assertEqual(calls, ["us-central1-a", "us-central1-b", "us-central1-c"])
+        self.assertEqual([outcome for _, outcome in attempts], ["no capacity", "no capacity", "created"])
+        self.assertEqual([d[1] for d in deleted], ["us-central1-a", "us-central1-b"])
+
+    def test_a_quota_or_permission_error_does_not_try_other_zones(self) -> None:
+        run, calls = self.stub({"us-central1-a": "ERROR: QUOTA_EXCEEDED: Quota 'NVIDIA_L4_GPUS' exceeded."})
+        with self.assertRaises(subprocess.CalledProcessError):
+            runner.provision_first_available(
+                self.config(), ["us-central1-a", "us-central1-b"], {"us-central1": self.HOME}, run=run
+            )
+        self.assertEqual(calls, ["us-central1-a"])
+
+    def test_every_zone_exhausted_raises_with_each_outcome(self) -> None:
+        run, _ = self.stub({"us-central1-a": self.STOCKOUT, "us-central1-b": self.STOCKOUT})
+        with self.assertRaisesRegex(RuntimeError, "us-central1-a: no capacity; us-central1-b: no capacity"):
+            runner.provision_first_available(
+                self.config(), ["us-central1-a", "us-central1-b"], {}, run=run, delete=lambda *a: None
+            )
+
+    def test_with_private_subnets_a_zone_in_a_region_without_one_is_skipped(self) -> None:
+        run, calls = self.stub({"us-central1-a": self.STOCKOUT})
+        with self.assertRaisesRegex(RuntimeError, "europe-west1-b: skipped: no subnet configured for region europe-west1"):
+            runner.provision_first_available(
+                self.config(), ["us-central1-a", "europe-west1-b"], {"us-central1": self.HOME},
+                run=run, delete=lambda *a: None,
+            )
+        self.assertEqual(calls, ["us-central1-a"], "never falls back to the default network on its own")
+
+    def test_a_region_with_its_own_subnet_is_used_with_that_subnet(self) -> None:
+        run, calls = self.stub({"us-central1-a": self.STOCKOUT})
+        seen: list[list[str]] = []
+        inner = run
+
+        def run_capture(command, capture_output=False):
+            seen.append(list(command))
+            return inner(command, capture_output=capture_output)
+
+        zone, subnet, _ = runner.provision_first_available(
+            self.config(), ["us-central1-a", "europe-west1-b"],
+            {"us-central1": self.HOME, "europe-west1": self.EU},
+            run=run_capture, delete=lambda *a: None,
+        )
+        self.assertEqual((zone, subnet), ("europe-west1-b", self.EU))
+        self.assertIn(f"--subnet={self.EU}", seen[-1])
+        self.assertIn("--zone=europe-west1-b", seen[-1])
+
+    def test_no_subnets_configured_uses_the_default_network_in_every_zone(self) -> None:
+        run, _ = self.stub({})
+        seen: list[list[str]] = []
+        zone, subnet, _ = runner.provision_first_available(
+            self.config(), ["us-central1-c"], {},
+            run=lambda c, capture_output=False: (seen.append(list(c)), run(c))[1],
+        )
+        self.assertEqual((zone, subnet), ("us-central1-c", None))
+        self.assertIn("--network=default", seen[0])
+
+    def test_subnet_map_must_match_its_region(self) -> None:
+        self.assertEqual(
+            runner.build_subnet_map(self.HOME, json.dumps({"europe-west1": self.EU})),
+            {"us-central1": self.HOME, "europe-west1": self.EU},
+        )
+        with self.assertRaises(runner.ConfigurationError):
+            runner.build_subnet_map("", json.dumps({"us-central1": self.EU}))
+        with self.assertRaises(runner.ConfigurationError):
+            runner.build_subnet_map("", "not json")
+
+    def test_provision_any_dry_run_lists_a_command_per_zone(self) -> None:
+        argv = [
+            "provision-any", "--project", "kapsl-gpu-ci", "--zones", "us-central1-b,us-central1-c,europe-west1-b",
+            "--subnet", self.HOME, "--instance-name", "kapsl-vllm-123-1", "--image",
+            "projects/deeplearning-platform-release/global/images/common-cu129-ubuntu-2404-nvidia-580-v20260801",
+            "--repository", "kapsl-runtime/kapsl-engine", "--run-id", "123", "--run-attempt", "1",
+            "--expires-at", str(int(time.time()) + 18_000), "--provisioning-model", "STANDARD",
+            "--startup-script", str(self.startup), "--jit-config", str(self.jit), "--dry-run",
+        ]
+        with mock.patch("sys.stdout") as out:
+            self.assertEqual(runner.main(argv), 0)
+        plan = json.loads("".join(call.args[0] for call in out.write.call_args_list).strip())
+        self.assertEqual([entry["zone"] for entry in plan], ["us-central1-b", "us-central1-c", "europe-west1-b"])
+        self.assertIn("skipped", plan[2])
+        self.assertIn("--machine-type=g2-standard-12", plan[0]["command"])
+
+
 if __name__ == "__main__":
     unittest.main()
