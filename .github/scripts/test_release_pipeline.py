@@ -127,13 +127,13 @@ class PublishedSdkTests(TestCase):
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.3.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.2")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.3.8")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llama-cpp-sys-2"], "0.1.146-kapsl.2")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
         for name, wrong in (("kapsl-hal", "0.3.1"), ("kapsl-communication", "0.4.0"), ("kapsl-engine-api", "0.4.0"),
-                            ("kapsl-kv-abi", "0.6.0"), ("kapsl-llm", "0.3.7"),
+                            ("kapsl-kv-abi", "0.6.1"), ("kapsl-llm", "0.3.7"),
                             ("kapsl-llama-cpp-2", "0.1.146-kapsl.1")):
             packages = self.packages()
             next(p for p in packages if p["name"] == name)["version"] = wrong
@@ -336,6 +336,7 @@ class BuildPlanTests(TestCase):
         }, self.manifest, self.lock)
         self.assertIn("beta", version)
         self.assertEqual(matrix["include"][-1]["component"], "ort-cpu")
+        self.assertIn("sglang", [item["component"] for item in matrix["include"]])
         self.assertFalse(any("onnx" in item["component"] for item in matrix["include"]))
 
     def test_cache_warming_is_main_only_and_produces_no_vllm_or_ort_release_parts(self):
@@ -390,6 +391,8 @@ class AssemblyTests(TestCase):
 
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
+        # A stable build has no SGLang pack (betas only), so its three files
+        # (archive, checksum, manifest) are not part of the set.
         self.assertEqual(len(list(self.output.iterdir())), 11)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
