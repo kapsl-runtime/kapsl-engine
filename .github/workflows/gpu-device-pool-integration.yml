@@ -89,11 +89,16 @@ jobs:
     outputs:
       instance_name: ${{ steps.identity.outputs.instance_name }}
       runner_id: ${{ steps.jit.outputs.runner_id }}
+      zone: ${{ steps.create.outputs.zone }}
       runner_label: ${{ steps.identity.outputs.runner_label }}
       runner_name: ${{ steps.identity.outputs.runner_name }}
     env:
       GCP_GPU_PROJECT_ID: ${{ vars.GCP_GPU_PROJECT_ID }}
       GCP_GPU_ZONE: ${{ vars.GCP_GPU_ZONE }}
+      # Optional fallbacks tried in order after GCP_GPU_ZONE when a zone has no capacity (STOCKOUT).
+      GCP_GPU_ZONES: ${{ vars.GCP_GPU_ZONES }}
+      # Optional JSON {"region": "projects/P/regions/R/subnetworks/N"}; GCP_GPU_SUBNET covers its own region.
+      GCP_GPU_SUBNET_MAP: ${{ vars.GCP_GPU_SUBNET_MAP }}
       GCP_GPU_RUNNER_IMAGE: ${{ vars.GCP_GPU_RUNNER_IMAGE }}
       GCP_GPU_SUBNET: ${{ vars.GCP_GPU_SUBNET }}
       GCP_GPU_EXTERNAL_IP: ${{ vars.GCP_GPU_EXTERNAL_IP }}
@@ -163,9 +168,13 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          gcloud compute zones describe "$GCP_GPU_ZONE" \
-            --project "$GCP_GPU_PROJECT_ID" \
-            --format='value(name)' | grep -Fx "$GCP_GPU_ZONE"
+          IFS=',' read -ra zone_list <<< "${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}"
+          for zone in "${zone_list[@]}"; do
+            [[ -n "$zone" ]] || continue
+            gcloud compute zones describe "$zone" \
+              --project "$GCP_GPU_PROJECT_ID" \
+              --format='value(name)' | grep -Fx "$zone"
+          done
           image_ref=${GCP_GPU_RUNNER_IMAGE#https://www.googleapis.com/compute/v1/}
           if [[ ! "$image_ref" =~ ^projects/([a-z][a-z0-9-]{4,28}[a-z0-9])/global/images/([a-z][a-z0-9-]{0,61}[a-z0-9])$ ]]; then
             echo "GCP_GPU_RUNNER_IMAGE must identify one immutable GCE image." >&2
@@ -210,6 +219,7 @@ jobs:
           echo "runner_id=$(jq -er .runner_id "$result_file")" >> "$GITHUB_OUTPUT"
 
       - name: Create ephemeral GCE L4 runner
+        id: create
         shell: bash
         env:
           PROVISIONING_MODEL: STANDARD
@@ -217,7 +227,6 @@ jobs:
           set -Eeuo pipefail
           runner_arguments=(
             --project "$GCP_GPU_PROJECT_ID" \
-            --zone "$GCP_GPU_ZONE" \
             --instance-name "${{ steps.identity.outputs.instance_name }}" \
             --image "$GCP_GPU_RUNNER_IMAGE" \
             --repository "$GITHUB_REPOSITORY" \
@@ -227,20 +236,31 @@ jobs:
             --provisioning-model "$PROVISIONING_MODEL" \
             --startup-script "$RUNNER_TEMP/kapsl-gpu-runner-startup.sh" \
             --jit-config "$RUNNER_TEMP/kapsl-gpu-jit-config" \
-            --subnet "${GCP_GPU_SUBNET:-}" \
             --external-ip "${GCP_GPU_EXTERNAL_IP:-true}"
           )
-          python3 .github/scripts/gcp_ephemeral_gpu_runner.py provision \
-            "${runner_arguments[@]}"
+          # Zones are tried in order and only a capacity error (STOCKOUT) moves
+          # on; with private subnets configured a zone in a region without one
+          # is skipped rather than dropped onto the default network.
+          result=$(python3 .github/scripts/gcp_ephemeral_gpu_runner.py provision-any \
+            "${runner_arguments[@]}" \
+            --zones "${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}" \
+            --subnet "${GCP_GPU_SUBNET:-}" \
+            --subnet-map "${GCP_GPU_SUBNET_MAP:-}")
+          zone=$(jq -er .zone <<<"$result")
+          subnet=$(jq -r .subnet <<<"$result")
+          echo "zone=$zone" >> "$GITHUB_OUTPUT"
+          echo "The L4 runner was created in $zone."
           instance_contract="$RUNNER_TEMP/kapsl-gpu-instance-contract.json"
           gcloud compute instances describe \
             "${{ steps.identity.outputs.instance_name }}" \
             --project "$GCP_GPU_PROJECT_ID" \
-            --zone "$GCP_GPU_ZONE" \
+            --zone "$zone" \
             --format=json > "$instance_contract"
           python3 .github/scripts/gcp_ephemeral_gpu_runner.py verify \
             --input "$instance_contract" \
-            "${runner_arguments[@]}"
+            "${runner_arguments[@]}" \
+            --zone "$zone" \
+            --subnet "$subnet"
 
       - name: Wait for the exact JIT runner to become online
         shell: bash
@@ -260,15 +280,23 @@ jobs:
         if: failure() && steps.identity.outputs.instance_name != ''
         shell: bash
         run: |
-          gcloud compute instances get-serial-port-output \
-            "${{ steps.identity.outputs.instance_name }}" \
-            --project "$GCP_GPU_PROJECT_ID" \
-            --zone "$GCP_GPU_ZONE" \
-            > "$RUNNER_TEMP/kapsl-gpu-runner-serial.log" 2>&1 || true
-          python3 .github/scripts/gcp_ephemeral_gpu_runner.py delete \
-            --project "$GCP_GPU_PROJECT_ID" \
-            --zone "$GCP_GPU_ZONE" \
-            --instance-name "${{ steps.identity.outputs.instance_name }}"
+          # The zone is known once the VM was created; before that, sweep every
+          # candidate zone (delete is idempotent and checks the exact name).
+          zones="${{ steps.create.outputs.zone }}"
+          [[ -n "$zones" ]] || zones="${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}"
+          IFS=',' read -ra zone_list <<< "$zones"
+          for zone in "${zone_list[@]}"; do
+            [[ -n "$zone" ]] || continue
+            gcloud compute instances get-serial-port-output \
+              "${{ steps.identity.outputs.instance_name }}" \
+              --project "$GCP_GPU_PROJECT_ID" \
+              --zone "$zone" \
+              >> "$RUNNER_TEMP/kapsl-gpu-runner-serial.log" 2>&1 || true
+            python3 .github/scripts/gcp_ephemeral_gpu_runner.py delete \
+              --project "$GCP_GPU_PROJECT_ID" \
+              --zone "$zone" \
+              --instance-name "${{ steps.identity.outputs.instance_name }}"
+          done
 
       - name: Remove an unused JIT registration after provisioning failure
         if: failure() && steps.jit.outputs.runner_id != ''
@@ -320,6 +348,8 @@ jobs:
     env:
       GCP_GPU_PROJECT_ID: ${{ vars.GCP_GPU_PROJECT_ID }}
       GCP_GPU_ZONE: ${{ vars.GCP_GPU_ZONE }}
+      GCP_GPU_ZONES: ${{ vars.GCP_GPU_ZONES }}
+      CREATED_ZONE: ${{ needs.prepare-vllm-gcp-runner.outputs.zone }}
       GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
       GCP_GPU_PROVISIONER_SERVICE_ACCOUNT: ${{ vars.GCP_GPU_PROVISIONER_SERVICE_ACCOUNT }}
     steps:
@@ -339,10 +369,15 @@ jobs:
           INSTANCE_NAME: ${{ needs.prepare-vllm-gcp-runner.outputs.instance_name }}
         run: |
           if [[ -n "$INSTANCE_NAME" ]]; then
-            gcloud compute instances get-serial-port-output "$INSTANCE_NAME" \
-              --project "$GCP_GPU_PROJECT_ID" \
-              --zone "$GCP_GPU_ZONE" \
-              > "$RUNNER_TEMP/kapsl-gpu-runner-serial.log" 2>&1 || true
+            zones="${CREATED_ZONE:-${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}}"
+            IFS=',' read -ra zone_list <<< "$zones"
+            for zone in "${zone_list[@]}"; do
+              [[ -n "$zone" ]] || continue
+              gcloud compute instances get-serial-port-output "$INSTANCE_NAME" \
+                --project "$GCP_GPU_PROJECT_ID" \
+                --zone "$zone" \
+                >> "$RUNNER_TEMP/kapsl-gpu-runner-serial.log" 2>&1 || true
+            done
           fi
 
       - name: Delete the exact GCE runner instance
@@ -352,10 +387,15 @@ jobs:
         run: |
           set -Eeuo pipefail
           if [[ -n "$INSTANCE_NAME" ]]; then
-            python3 .github/scripts/gcp_ephemeral_gpu_runner.py delete \
-              --project "$GCP_GPU_PROJECT_ID" \
-              --zone "$GCP_GPU_ZONE" \
-              --instance-name "$INSTANCE_NAME"
+            zones="${CREATED_ZONE:-${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}}"
+            IFS=',' read -ra zone_list <<< "$zones"
+            for zone in "${zone_list[@]}"; do
+              [[ -n "$zone" ]] || continue
+              python3 .github/scripts/gcp_ephemeral_gpu_runner.py delete \
+                --project "$GCP_GPU_PROJECT_ID" \
+                --zone "$zone" \
+                --instance-name "$INSTANCE_NAME"
+            done
           fi
 
       - name: Mint runner-cleanup token
