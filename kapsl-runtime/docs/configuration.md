@@ -184,7 +184,7 @@ using the GPU, the request fails and the model stays stopped:
 | Interface | Response |
 |-----------|----------|
 | OpenAI-compatible routes | HTTP 503 with `Retry-After: 10` and an error message that names the model and the memory that was denied |
-| `/api/models/{id}/infer` and `/infer/stream` | HTTP 503 with `"reason": "idle_reload_memory_unavailable"` and `"retry_after_seconds": 10` |
+| `/api/models/{id}/infer` and `/infer/stream` | HTTP 503 with `Retry-After: 10` and a body with `"reason": "idle_reload_memory_unavailable"` and `"retry_after_seconds": 10` |
 | gRPC, MCP, socket, TCP, shared memory | An error carrying the same message |
 
 After a failed reload Kapsl waits 10 seconds before it tries again; requests
