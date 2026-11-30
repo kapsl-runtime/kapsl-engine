@@ -1136,6 +1136,8 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
     ];
     for response in responses {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The header matches the OpenAI routes; the body keeps its field.
+        assert_eq!(response.headers()["retry-after"], "10");
         let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
         assert_eq!(body["reason"], "idle_reload_memory_unavailable");
         assert_eq!(body["retry_after_seconds"], 10);
@@ -1154,6 +1156,7 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
         .reply(&infer)
         .await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert!(unknown.headers().get("retry-after").is_none());
 }
 
 /// The failure seen on a GPU shared with training: the managed vLLM planner
