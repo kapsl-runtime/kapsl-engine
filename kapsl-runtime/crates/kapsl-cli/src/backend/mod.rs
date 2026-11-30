@@ -6,6 +6,8 @@ mod bundle;
 mod llama_cpp;
 mod manager;
 mod native;
+#[cfg(test)]
+pub(crate) use native::status_engine_error;
 mod onnx;
 pub(crate) mod request_profile;
 mod selection;
