@@ -73,7 +73,10 @@ class MixedBackendMemoryTests(unittest.TestCase):
 
     def test_completed_request_kv_may_disappear_but_pool_must_fully_coalesce(self):
         released = probe.validate_released_mixed_memory(
-            self.released_fixture(), llama_model_id=7, active_devices={"0"}
+            self.released_fixture(),
+            llama_model_id=7,
+            active_devices={"0"},
+            baseline_allocated={"0": 0},
         )
         self.assertEqual(released["llama_residual_kv_bytes"], {})
         self.assertEqual(released["general_pool_allocated_bytes"], {"0": 0})
@@ -82,6 +85,7 @@ class MixedBackendMemoryTests(unittest.TestCase):
                 self.released_fixture(residual_kv=1),
                 llama_model_id=7,
                 active_devices={"0"},
+                baseline_allocated={"0": 0},
             )
 
     def test_released_pool_rejects_fragmentation_or_a_live_range(self):
@@ -94,7 +98,89 @@ class MixedBackendMemoryTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "fully reusable range"):
             probe.validate_released_mixed_memory(
-                fragmented, llama_model_id=7, active_devices={"0"}
+                fragmented,
+                llama_model_id=7,
+                active_devices={"0"},
+                baseline_allocated={"0": 0},
+            )
+
+    # Numbers from the v0.3.0 qualification run: `metrics-initial.txt` (idle, model
+    # loaded, no request yet) shows the llama.cpp pack's shared-KV block table as
+    # `owner="gguf:1:0:block-table"` 49152 bytes, persistent weights external (0),
+    # and no kv-cache owner. The mixed run's post-release sample was
+    # allocated=49152 free=1669283840 ranges=1 largest=1669283840 fragmentation=0.
+    BLOCK_TABLE_BYTES = 49152
+
+    def idle_fixture(self, kv_usage: int | None = None) -> str:
+        rows = [
+            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:block-table"} 1',
+            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1',
+            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:block-table"} 49152',
+            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0',
+            'kapsl_gpu_device_pool_allocated_bytes{device="0"} 49152',
+        ]
+        if kv_usage is not None:
+            rows.append(
+                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} '
+                f"{kv_usage}"
+            )
+        return "\n".join(rows)
+
+    def released_with_block_table(self, allocated: int = 49152) -> str:
+        return "\n".join(
+            [
+                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1',
+                f'kapsl_gpu_device_pool_allocated_bytes{{device="0"}} {allocated}',
+                'kapsl_gpu_device_pool_free_bytes{device="0"} 1669283840',
+                'kapsl_gpu_device_pool_free_ranges{device="0"} 1',
+                'kapsl_gpu_device_pool_largest_free_range_bytes{device="0"} 1669283840',
+                'kapsl_gpu_device_pool_fragmentation_ratio{device="0"} 0',
+            ]
+        )
+
+    def test_idle_baseline_keeps_the_persistent_block_table(self):
+        baseline = probe.idle_pool_baseline(self.idle_fixture(), llama_model_id=1)
+        self.assertEqual(baseline, {"0": self.BLOCK_TABLE_BYTES})
+
+    def test_idle_baseline_rejects_request_kv_before_any_request_or_an_unknown_model(self):
+        with self.assertRaisesRegex(ValueError, "before any request"):
+            probe.idle_pool_baseline(self.idle_fixture(kv_usage=4096), llama_model_id=1)
+        with self.assertRaisesRegex(ValueError, "no matching samples"):
+            probe.idle_pool_baseline(self.idle_fixture(), llama_model_id=2)
+
+    def test_request_kv_returning_to_the_idle_baseline_passes_where_zero_failed(self):
+        baseline = probe.idle_pool_baseline(self.idle_fixture(), llama_model_id=1)
+        released = probe.validate_released_mixed_memory(
+            self.released_with_block_table(),
+            llama_model_id=1,
+            active_devices={"0"},
+            baseline_allocated=baseline,
+        )
+        self.assertEqual(released["general_pool_allocated_bytes"], {"0": 49152})
+        self.assertEqual(released["idle_baseline_allocated_bytes"], {"0": 49152})
+        # The old zero baseline rejects the same sample, as it did on the box.
+        with self.assertRaisesRegex(ValueError, "idle baseline"):
+            probe.validate_released_mixed_memory(
+                self.released_with_block_table(),
+                llama_model_id=1,
+                active_devices={"0"},
+                baseline_allocated={"0": 0},
+            )
+
+    def test_bytes_above_the_idle_baseline_after_release_still_fail(self):
+        with self.assertRaisesRegex(ValueError, "idle baseline"):
+            probe.validate_released_mixed_memory(
+                self.released_with_block_table(allocated=49152 + 4096),
+                llama_model_id=1,
+                active_devices={"0"},
+                baseline_allocated={"0": self.BLOCK_TABLE_BYTES},
+            )
+        with self.assertRaisesRegex(ValueError, "no idle allocated-bytes baseline"):
+            probe.validate_released_mixed_memory(
+                self.released_with_block_table(),
+                llama_model_id=1,
+                active_devices={"0"},
+                baseline_allocated={},
             )
 
     def test_primary_model_id_is_strict_and_unambiguous(self):

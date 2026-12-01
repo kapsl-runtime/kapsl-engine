@@ -1015,6 +1015,60 @@ impl fmt::Display for MemoryAdmissionFailure {
 
 impl std::error::Error for MemoryAdmissionFailure {}
 
+/// Why a model load could not get the CUDA device pool it needs.
+///
+/// `CapacityRefused` means the device's memory is held by something else
+/// (another process, or other models' weights): automatic sizing found no safe
+/// capacity, an idle pool could not grow, or the backing allocation failed. A
+/// retry may succeed later. `Internal` is every other failure (a missing
+/// device authority, a retired-arena conflict) and is not worth retrying.
+#[derive(Debug)]
+pub(crate) enum DevicePoolError {
+    CapacityRefused(String),
+    Internal(String),
+}
+
+impl DevicePoolError {
+    #[cfg(any(feature = "gpu-device-pool", test))]
+    pub(crate) fn capacity_refused(message: impl Into<String>) -> Self {
+        Self::CapacityRefused(message.into())
+    }
+
+    pub(crate) fn is_capacity_refusal(&self) -> bool {
+        matches!(self, Self::CapacityRefused(_))
+    }
+}
+
+impl From<String> for DevicePoolError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl From<&str> for DevicePoolError {
+    fn from(message: &str) -> Self {
+        Self::Internal(message.to_string())
+    }
+}
+
+impl From<DevicePoolError> for String {
+    fn from(error: DevicePoolError) -> Self {
+        error.to_string()
+    }
+}
+
+impl std::fmt::Display for DevicePoolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityRefused(message) | Self::Internal(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for DevicePoolError {}
+
 #[cfg(any(feature = "gpu-device-pool", test))]
 pub(crate) fn classify_external_allocation(allocation_id: &str) -> MemoryAllocationClass {
     let lowered = allocation_id.to_ascii_lowercase();
@@ -2827,7 +2881,7 @@ impl MemoryAuthority {
     pub(crate) fn ensure_cuda_pools(
         &self,
         bootstrap: &DeviceMemoryBootstrapPlan,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         if let Some(manager) = self.cuda.as_ref() {
             manager.ensure_pools_for_plan(bootstrap)?;
         }
