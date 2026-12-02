@@ -194,4 +194,10 @@ impl RuntimeResources {
     pub(crate) fn refresh_device_pool_metrics(&self) {
         self.memory.refresh_cuda_pool_metrics();
     }
+
+    pub(crate) fn refresh_managed_vllm_metrics(&self) {
+        if let Some(deployment) = self.managed_vllm() {
+            deployment.refresh_kv_gauges();
+        }
+    }
 }
