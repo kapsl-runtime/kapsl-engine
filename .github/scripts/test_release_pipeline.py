@@ -509,6 +509,15 @@ class WorkflowTests(TestCase):
         self.assertNotIn("EXPECTED_RUST_SDK_VERSION", gpu)
         self.assertIn("hashFiles('engine/kapsl-runtime/Cargo.lock')", gpu)
 
+    def test_tensorrt_qualification_does_not_serialize_kernel_launches(self):
+        # The job sets CUDA_LAUNCH_BLOCKING=1 for the vLLM gates. TensorRT's first engine build times many
+        # kernels, and with serialized launches it is several times slower and can pass the step's load limit.
+        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
+        self.assertIn('CUDA_LAUNCH_BLOCKING: "1"', gpu)
+        tensorrt = step(gpu, "Qualify the exact signed ORT TensorRT 10 pack")
+        self.assertIn("unset CUDA_LAUNCH_BLOCKING", tensorrt)
+        self.assertLess(tensorrt.index("unset CUDA_LAUNCH_BLOCKING"), tensorrt.index("KAPSL_GPU_INTEGRATION=1"))
+
     def test_all_expensive_stable_builds_wait_for_authentication(self):
         source = workflow("release-runtime-installers")
         for name in ("build-runtime-installers", "build-cuda-runtime", "stable-release-cpu-conformance"):

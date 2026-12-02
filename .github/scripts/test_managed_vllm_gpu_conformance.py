@@ -182,6 +182,56 @@ class ManagedVllmGpuConformanceTests(unittest.TestCase):
             with self.assertRaisesRegex(probe.ConformanceError, "startup warmup"):
                 probe._validate_vmm_logs(runtime_log, root / "state")
 
+    NOT_ROUTABLE = (
+        "one-shot completion failed with HTTP 500: "
+        "b'{\"error\":{\"code\":null,\"message\":\"Backend error: managed vLLM replica "
+        "is not routable (state=Starting, generation=2, kv_readiness_epoch=1, "
+        "published_kv_readiness_epoch=0)\"}}'"
+    )
+
+    def test_a_restarted_replica_is_retried_only_while_it_is_starting(self):
+        completion = {"id": "cmpl-1"}
+        with mock.patch.object(probe.time, "sleep"), mock.patch.object(
+            probe,
+            "_require_completion",
+            side_effect=[
+                probe.ConformanceError(self.NOT_ROUTABLE),
+                probe.ConformanceError(self.NOT_ROUTABLE),
+                completion,
+            ],
+        ) as call:
+            self.assertIs(
+                probe._require_completion_once_routable("http://r/v1", "m", timeout=60),
+                completion,
+            )
+            self.assertEqual(call.call_count, 3)
+
+    def test_any_other_failure_after_a_restart_fails_at_once(self):
+        for message in (
+            "one-shot completion failed with HTTP 400: b'{\"error\":\"bad\"}'",
+            "one-shot completion failed with HTTP 500: b'{\"error\":\"boom\"}'",
+            "completion usage does not match the prompt",
+        ):
+            with mock.patch.object(probe.time, "sleep"), mock.patch.object(
+                probe,
+                "_require_completion",
+                side_effect=probe.ConformanceError(message),
+            ) as call:
+                with self.assertRaises(probe.ConformanceError):
+                    probe._require_completion_once_routable(
+                        "http://r/v1", "m", timeout=60
+                    )
+                self.assertEqual(call.call_count, 1, message)
+
+    def test_a_replica_that_never_becomes_routable_fails_at_the_deadline(self):
+        with mock.patch.object(probe.time, "sleep"), mock.patch.object(
+            probe,
+            "_require_completion",
+            side_effect=probe.ConformanceError(self.NOT_ROUTABLE),
+        ):
+            with self.assertRaisesRegex(probe.ConformanceError, "not routable"):
+                probe._require_completion_once_routable("http://r/v1", "m", timeout=0)
+
     def test_runtime_cannot_redirect_log_evidence_outside_state_root(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
