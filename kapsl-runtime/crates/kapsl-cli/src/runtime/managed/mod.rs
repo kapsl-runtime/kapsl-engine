@@ -333,6 +333,41 @@ impl ManagedVllmDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
+    /// Bring the KV gauges of every live replica up to what the coordinator
+    /// holds now.
+    ///
+    /// A replica's gauges are otherwise refreshed only when something asks it
+    /// for its metrics, which for a managed replica is the autoscaler's pass
+    /// every ten seconds. A pool that grows and shrinks again between two
+    /// passes never shows as grown, and one that has grown can still read as
+    /// shrunk for most of that interval. Scraping refreshes them, so what a
+    /// scrape reports is what the coordinator reports.
+    pub(crate) fn refresh_kv_gauges(&self) {
+        let Ok(coordinator) = self.coordinator() else {
+            return;
+        };
+        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
+            .runtimes
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let rows = runtimes.iter().filter_map(|runtime| {
+            let telemetry = runtime.process.telemetry.as_deref()?;
+            Some((
+                runtime.participant_id.as_str(),
+                *runtime.participant_retired.lock(),
+                telemetry,
+            ))
+        });
+        refresh_kv_gauges_of(rows, |participant_id| {
+            coordinator
+                .managed_vllm_kv_snapshot(participant_id)
+                .unwrap_or_default()
+        });
+    }
+
     pub(crate) fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
         let runtimes = self
             .runtimes
@@ -2969,6 +3004,22 @@ struct ManagedVllmReservationMetricState {
     reserved_at: Option<std::time::Instant>,
 }
 
+/// Refresh each replica's KV gauges from its coordinator snapshot. A replica
+/// already retired keeps the zeros `mark_released` wrote, so a scrape does not
+/// bring it back. A scrape that read "not retired" just before a shutdown can
+/// still write once after the zeros, as the autoscaler's `metrics()` path can;
+/// the next scrape reads the empty snapshot and zeroes it again.
+fn refresh_kv_gauges_of<'a>(
+    replicas: impl IntoIterator<Item = (&'a str, bool, &'a ManagedVllmTelemetry)>,
+    snapshot_of: impl Fn(&str) -> Vec<ManagedVllmKvDeviceSnapshot>,
+) {
+    for (participant_id, retired, telemetry) in replicas {
+        if !retired {
+            telemetry.refresh_live(&snapshot_of(participant_id));
+        }
+    }
+}
+
 struct ManagedVllmTelemetry {
     metrics: kapsl_monitor::metrics::KapslMetrics,
     model: String,
@@ -5592,6 +5643,87 @@ mod tests {
         assert!(!linux_proc_stat_is_live_group_member(zombie, 77).unwrap());
         assert!(!linux_proc_stat_is_live_group_member(other_group, 77).unwrap());
         assert!(parse_linux_proc_stat("malformed").is_err());
+    }
+
+    fn kv_snapshot(backing_bytes: u64) -> ManagedVllmKvDeviceSnapshot {
+        ManagedVllmKvDeviceSnapshot {
+            device_id: 0,
+            total_blocks: 320,
+            allocated_blocks: backing_bytes / 196_608,
+            backing_bytes,
+            participant_active: true,
+            ..Default::default()
+        }
+    }
+
+    fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
+        metrics
+            .managed_vllm
+            .kv_backing_bytes
+            .with_label_values(&["m", "0", "0"])
+            .get()
+    }
+
+    #[test]
+    fn a_scrape_shows_a_resize_without_waiting_for_the_autoscaler() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // The coordinator completes a growth. Nothing asks the replica for its
+        // metrics, so the gauge still shows the old size.
+        let coordinator = std::cell::Cell::new(31_457_280_u64);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // A scrape brings it up to date, and brings the shrink in as well.
+        let live = [("p0", false, &*telemetry)];
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 31_457_280);
+        coordinator.set(18_874_368);
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+    }
+
+    #[test]
+    fn a_scrape_leaves_a_released_replica_at_zero() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        telemetry.mark_released();
+        assert_eq!(backing_gauge(&metrics), 0);
+
+        // Even a coordinator that still reports the old size cannot bring a
+        // retired replica back.
+        refresh_kv_gauges_of([("p0", true, &*telemetry)], |_| {
+            vec![kv_snapshot(18_874_368)]
+        });
+        assert_eq!(backing_gauge(&metrics), 0);
+    }
+
+    #[test]
+    fn a_scrape_asks_the_coordinator_about_each_replica_by_its_own_participant() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let first = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        let second = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 1, &[0], 1);
+        refresh_kv_gauges_of([("p0", false, &*first), ("p1", false, &*second)], |id| {
+            vec![kv_snapshot(if id == "p0" {
+                31_457_280
+            } else {
+                18_874_368
+            })]
+        });
+        let gauge = |replica: &str| {
+            metrics
+                .managed_vllm
+                .kv_backing_bytes
+                .with_label_values(&["m", replica, "0"])
+                .get()
+        };
+        assert_eq!((gauge("0"), gauge("1")), (31_457_280, 18_874_368));
     }
 
     fn settings_from_metadata(metadata: &str) -> Result<ManagedVllmSettings, String> {
