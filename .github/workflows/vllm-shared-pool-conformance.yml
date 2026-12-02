@@ -1609,6 +1609,10 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # The job-level CUDA_LAUNCH_BLOCKING=1 serializes every kernel launch. TensorRT times many kernels
+          # during its first engine build, so with it set that build is several times slower and can run past
+          # the load limit below. The vLLM gates keep it; this step does not need it.
+          unset CUDA_LAUNCH_BLOCKING
           KAPSL_GPU_INTEGRATION=1 \
           KAPSL_GPU_TEST_BINARY="$CANDIDATE_RUNTIME_BINARY" \
           KAPSL_GPU_TEST_BUNDLE="$ORT_TENSORRT_BUNDLE" \
