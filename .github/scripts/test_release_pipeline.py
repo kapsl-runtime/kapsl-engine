@@ -324,7 +324,7 @@ class BuildPlanTests(TestCase):
         version, matrix = build.plan(self.values, self.manifest, self.lock)
         self.assertEqual(version, "0.2.7")
         self.assertEqual([item["component"] for item in matrix["include"]],
-                         ["engine", "llama-cpu", "llama-cuda12", "vllm"])
+                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang"])
         targets = [item["target"] for item in matrix["include"] if item["target"]]
         self.assertEqual(len(targets), len(set(targets)))
 
@@ -391,9 +391,9 @@ class AssemblyTests(TestCase):
 
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
-        # A stable build has no SGLang pack (betas only), so its three files
-        # (archive, checksum, manifest) are not part of the set.
-        self.assertEqual(len(list(self.output.iterdir())), 11)
+        # The engine archive and checksum, plus archive, checksum and manifest
+        # for each of the four stable packs (llama CPU and CUDA, vLLM, SGLang).
+        self.assertEqual(len(list(self.output.iterdir())), 14)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
     def test_missing_component_fails_without_moving_existing_outputs(self):
@@ -517,6 +517,28 @@ class WorkflowTests(TestCase):
         tensorrt = step(gpu, "Qualify the exact signed ORT TensorRT 10 pack")
         self.assertIn("unset CUDA_LAUNCH_BLOCKING", tensorrt)
         self.assertLess(tensorrt.index("unset CUDA_LAUNCH_BLOCKING"), tensorrt.index("KAPSL_GPU_INTEGRATION=1"))
+
+    def test_stable_gate_qualifies_the_candidates_own_sglang_pack(self):
+        # Stable ships the SGLang pack (release_build_inputs.py), so the gate must
+        # serve it from the exact candidate before anything is published.
+        self.assertIn("sglang", [item["component"] for item in build.components(True)])
+        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
+        name = "Qualify the exact signed managed-SGLang pack"
+        sglang = step(gpu, name)
+        self.assertIn("engine/.github/scripts/certify-managed-sglang-pack.sh", sglang)
+        for binding in ('KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY"',
+                        'KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR"',
+                        'KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR"',
+                        'KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack"'):
+            self.assertIn(binding, sglang)
+        self.assertLess(gpu.index("Verify the immutable ORT bridge candidate"), gpu.index(name))
+        self.assertLess(gpu.index(name), gpu.index("Remove signed pack qualification scratch"))
+        script = (ROOT / ".github/scripts/certify-managed-sglang-pack.sh").read_text()
+        launch = script.index('setsid "$binary" run')
+        # Nothing but the candidate's pack may serve, and launches are not serialized.
+        for line in ("unset KAPSL_SGLANG_PYTHON KAPSL_SGLANG_BUNDLE", "unset CUDA_LAUNCH_BLOCKING"):
+            self.assertLess(script.index(line), launch)
+        self.assertIn("--offline", script[launch:launch + 200])
 
     def test_all_expensive_stable_builds_wait_for_authentication(self):
         source = workflow("release-runtime-installers")
@@ -934,7 +956,7 @@ class ConformanceEvidenceTests(TestCase):
 
     def test_paths_use_the_initialized_container_directory_and_keep_an_allowlist(self):
         self.assertEqual(self.patterns, ["${{ env.OUTPUT_DIR }}/" + suffix for suffix in (
-            "*.json", "*.log", "*.txt", "*.sha256", "wheels/*.whl", "ort-bridge/**",
+            "*.json", "*.log", "*.txt", "*.sha256", "wheels/*.whl", "ort-bridge/**", "sglang-pack/**",
         )])
         self.assertNotIn("runner.temp", self.upload)
         self.assertIn("if: always() && env.OUTPUT_DIR != ''", self.upload)
@@ -942,7 +964,9 @@ class ConformanceEvidenceTests(TestCase):
         initializer = self.gpu.index("Initialize isolated artifact paths")
         self.assertLess(initializer, self.gpu.index("Verify GPU passthrough"))
         self.assertLess(initializer, self.gpu.index("Install declared build dependencies"))
-        self.assertIn("if: always()", step(self.gpu, "Remove signed ORT qualification scratch"))
+        scratch = step(self.gpu, "Remove signed pack qualification scratch")
+        self.assertIn("if: always()", scratch)
+        self.assertIn('"$sglang_work"', scratch)
         cleanup = job(workflow("gpu-device-pool-integration"), "cleanup-vllm-gcp-runner")
         self.assertIn("always()", cleanup)
 
@@ -978,7 +1002,8 @@ class ConformanceEvidenceTests(TestCase):
             # must still retain its context, rather than failing with no files.
             self.assertEqual(uploaded_files(), {context})
             evidence = ["cargo-metadata.json", "runtime.log", "inputs.sha256",
-                        "wheels/connector.whl", "ort-bridge/cuda12/report.json"]
+                        "wheels/connector.whl", "ort-bridge/cuda12/report.json",
+                        "sglang-pack/qualification.json"]
             for relative in evidence + ["signing.pem", ".env", "runtime.so", "private/credentials.json"]:
                 path = output / relative
                 path.parent.mkdir(parents=True, exist_ok=True)

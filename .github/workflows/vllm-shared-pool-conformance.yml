@@ -1630,14 +1630,32 @@ jobs:
           KAPSL_GPU_TEST_OUTPUT_DIR="$ORT_BRIDGE_EVIDENCE_DIR/tensorrt10" \
             engine/.github/scripts/test-gpu-device-pool-integration.sh
 
-      - name: Remove signed ORT qualification scratch
+      - name: Qualify the exact signed managed-SGLang pack
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # The candidate runtime installs the sglang/cu130 pack from its own offline bundle, serves the
+          # conformance model through it, and compares greedy outputs with plain SGLang from that same
+          # installed environment. The script unsets CUDA_LAUNCH_BLOCKING: serialized launches make
+          # SGLang's CUDA-graph capture several times slower, and users do not run with it.
+          KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY" \
+          KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR" \
+          KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR" \
+          KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack" \
+          KAPSL_SGLANG_QUAL_WORK_DIR="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          KAPSL_SGLANG_QUAL_PORT=19097 \
+          KAPSL_SGLANG_QUAL_BASELINE_PORT=19098 \
+            engine/.github/scripts/certify-managed-sglang-pack.sh
+
+      - name: Remove signed pack qualification scratch
         if: always()
         shell: bash
         run: |
           candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           candidate_root="$RUNNER_TEMP/kapsl-release-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bridge_work="$RUNNER_TEMP/kapsl-ort-bridge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work"
+          sglang_work="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work"
 
       - name: Upload conformance evidence
         if: always() && env.OUTPUT_DIR != ''
@@ -1651,4 +1669,5 @@ jobs:
             ${{ env.OUTPUT_DIR }}/*.sha256
             ${{ env.OUTPUT_DIR }}/wheels/*.whl
             ${{ env.OUTPUT_DIR }}/ort-bridge/**
+            ${{ env.OUTPUT_DIR }}/sglang-pack/**
           if-no-files-found: error
