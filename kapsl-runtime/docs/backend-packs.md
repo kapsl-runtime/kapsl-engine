@@ -33,9 +33,13 @@ vllm/cu130-flash-attn
 
 The managed vLLM and SGLang packs use external execution: each carries a
 Python environment that Kapsl launches as a supervised child process. SGLang is
-installed only for a package that names `sglang` as its serving backend. The
-SGLang pack is published on the beta channel only, until a stable release has
-qualified it through the release GPU gate.
+installed only for a package that names `sglang` as its serving backend. Stable
+and beta releases both publish the SGLang pack. Before a stable release is
+published, the release GPU gate installs that exact pack from the release
+candidate's offline bundle and serves a model through it. Its greedy outputs
+must match plain SGLang run from the same environment. It must also complete
+concurrent and over-capacity load without a restart, and give the device memory
+back when stopped.
 
 An ONNX model resolves exactly one execution provider after provider policy and
 declared fallbacks are resolved. The CPU pack contains and activates no CUDA
