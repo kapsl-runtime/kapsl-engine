@@ -3,6 +3,15 @@
 use super::*;
 
 mod bridge;
+mod server;
+mod sglang;
+
+use self::server::managed_kv_participant_config;
+pub(crate) use self::server::{ManagedServerDeployment, PreparedManagedServerDeployment};
+pub(crate) use self::sglang::{
+    certified_managed_sglang_source, create_managed_sglang_engine, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+};
 
 use self::bridge::{
     map_ureq_body_error, ManagedVllmBridgeError, ManagedVllmBridgeTelemetry, ManagedVllmByteStream,
@@ -322,6 +331,41 @@ impl ManagedVllmDeployment {
         let model_runtimes = runtimes.entry(model_id).or_default();
         model_runtimes.retain(|candidate| candidate.strong_count() > 0);
         model_runtimes.push(Arc::downgrade(runtime));
+    }
+
+    /// Bring the KV gauges of every live replica up to what the coordinator
+    /// holds now.
+    ///
+    /// A replica's gauges are otherwise refreshed only when something asks it
+    /// for its metrics, which for a managed replica is the autoscaler's pass
+    /// every ten seconds. A pool that grows and shrinks again between two
+    /// passes never shows as grown, and one that has grown can still read as
+    /// shrunk for most of that interval. Scraping refreshes them, so what a
+    /// scrape reports is what the coordinator reports.
+    pub(crate) fn refresh_kv_gauges(&self) {
+        let Ok(coordinator) = self.coordinator() else {
+            return;
+        };
+        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
+            .runtimes
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let rows = runtimes.iter().filter_map(|runtime| {
+            let telemetry = runtime.process.telemetry.as_deref()?;
+            Some((
+                runtime.participant_id.as_str(),
+                *runtime.participant_retired.lock(),
+                telemetry,
+            ))
+        });
+        refresh_kv_gauges_of(rows, |participant_id| {
+            coordinator
+                .managed_vllm_kv_snapshot(participant_id)
+                .unwrap_or_default()
+        });
     }
 
     pub(crate) fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
@@ -2960,6 +3004,22 @@ struct ManagedVllmReservationMetricState {
     reserved_at: Option<std::time::Instant>,
 }
 
+/// Refresh each replica's KV gauges from its coordinator snapshot. A replica
+/// already retired keeps the zeros `mark_released` wrote, so a scrape does not
+/// bring it back. A scrape that read "not retired" just before a shutdown can
+/// still write once after the zeros, as the autoscaler's `metrics()` path can;
+/// the next scrape reads the empty snapshot and zeroes it again.
+fn refresh_kv_gauges_of<'a>(
+    replicas: impl IntoIterator<Item = (&'a str, bool, &'a ManagedVllmTelemetry)>,
+    snapshot_of: impl Fn(&str) -> Vec<ManagedVllmKvDeviceSnapshot>,
+) {
+    for (participant_id, retired, telemetry) in replicas {
+        if !retired {
+            telemetry.refresh_live(&snapshot_of(participant_id));
+        }
+    }
+}
+
 struct ManagedVllmTelemetry {
     metrics: kapsl_monitor::metrics::KapslMetrics,
     model: String,
@@ -5355,30 +5415,24 @@ fn build_kv_transfer_config(
     if vmm_conformance && !live_resize {
         return Err("managed vLLM VMM conformance requires live resize".to_string());
     }
-    let memory_domains = device_ids
-        .iter()
-        .map(|device_id| serde_json::json!({"kind": "cuda", "device_id": device_id}))
-        .collect::<Vec<_>>();
-    let rank_device_map = device_ids
-        .iter()
-        .enumerate()
-        .map(|(rank, device_id)| (rank.to_string(), serde_json::json!(device_id)))
-        .collect::<serde_json::Map<_, _>>();
-    let mut extra = serde_json::json!({
-        "kapsl_control_endpoint": control_endpoint,
-        "kapsl_participant_id": participant_id,
-        "kapsl_model_fingerprint": model_fingerprint,
-        "kapsl_kv_mode": "shared_pool",
-        "kapsl_memory_domains": memory_domains,
-        "kapsl_rank_device_map": rank_device_map,
-        "kapsl_lease_ttl_ms": lease_ttl_ms,
-        "kapsl_live_resize": live_resize,
-        "kapsl_vmm_conformance": vmm_conformance,
-    });
-    if let Some(grant) = provisioning_grant {
-        extra["kapsl_provisioning_grant"] = serde_json::to_value(grant)
-            .map_err(|error| format!("serialize managed vLLM provisioning grant: {error}"))?;
-    }
+    // The connector reads the same participant configuration document every
+    // adapter does; vLLM carries it as the connector's extra config.
+    let mut extra = managed_kv_participant_config(
+        control_endpoint,
+        participant_id,
+        model_fingerprint,
+        kapsl_kv_abi::KvParticipantMode::SharedPool,
+        device_ids,
+        lease_ttl_ms,
+    )?;
+    extra.live_resize = live_resize;
+    extra.vmm_conformance = vmm_conformance;
+    extra.provisioning_grant = provisioning_grant.cloned();
+    extra
+        .validate()
+        .map_err(|error| format!("managed vLLM participant config: {error}"))?;
+    let extra = serde_json::to_value(&extra)
+        .map_err(|error| format!("serialize managed vLLM participant config: {error}"))?;
     serde_json::to_string(&serde_json::json!({
         "kv_connector": "KapslConnectorV1",
         "kv_role": "kv_both",
@@ -5589,6 +5643,87 @@ mod tests {
         assert!(!linux_proc_stat_is_live_group_member(zombie, 77).unwrap());
         assert!(!linux_proc_stat_is_live_group_member(other_group, 77).unwrap());
         assert!(parse_linux_proc_stat("malformed").is_err());
+    }
+
+    fn kv_snapshot(backing_bytes: u64) -> ManagedVllmKvDeviceSnapshot {
+        ManagedVllmKvDeviceSnapshot {
+            device_id: 0,
+            total_blocks: 320,
+            allocated_blocks: backing_bytes / 196_608,
+            backing_bytes,
+            participant_active: true,
+            ..Default::default()
+        }
+    }
+
+    fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
+        metrics
+            .managed_vllm
+            .kv_backing_bytes
+            .with_label_values(&["m", "0", "0"])
+            .get()
+    }
+
+    #[test]
+    fn a_scrape_shows_a_resize_without_waiting_for_the_autoscaler() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // The coordinator completes a growth. Nothing asks the replica for its
+        // metrics, so the gauge still shows the old size.
+        let coordinator = std::cell::Cell::new(31_457_280_u64);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // A scrape brings it up to date, and brings the shrink in as well.
+        let live = [("p0", false, &*telemetry)];
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 31_457_280);
+        coordinator.set(18_874_368);
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+    }
+
+    #[test]
+    fn a_scrape_leaves_a_released_replica_at_zero() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        telemetry.mark_released();
+        assert_eq!(backing_gauge(&metrics), 0);
+
+        // Even a coordinator that still reports the old size cannot bring a
+        // retired replica back.
+        refresh_kv_gauges_of([("p0", true, &*telemetry)], |_| {
+            vec![kv_snapshot(18_874_368)]
+        });
+        assert_eq!(backing_gauge(&metrics), 0);
+    }
+
+    #[test]
+    fn a_scrape_asks_the_coordinator_about_each_replica_by_its_own_participant() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let first = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        let second = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 1, &[0], 1);
+        refresh_kv_gauges_of([("p0", false, &*first), ("p1", false, &*second)], |id| {
+            vec![kv_snapshot(if id == "p0" {
+                31_457_280
+            } else {
+                18_874_368
+            })]
+        });
+        let gauge = |replica: &str| {
+            metrics
+                .managed_vllm
+                .kv_backing_bytes
+                .with_label_values(&["m", replica, "0"])
+                .get()
+        };
+        assert_eq!((gauge("0"), gauge("1")), (31_457_280, 18_874_368));
     }
 
     fn settings_from_metadata(metadata: &str) -> Result<ManagedVllmSettings, String> {
