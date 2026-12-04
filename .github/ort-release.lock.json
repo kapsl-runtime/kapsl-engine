@@ -1,26 +1,26 @@
 {
   "backend": "onnx",
   "catalog": {
-    "name": "kapsl-ort-packs-v0.2.0-kapsl-v0.2.10-linux-x86_64.release.json",
-    "sha256": "77730495c6ef388b64a4dc0e91ed022cba455cac3c4f9baf71454aab1a51e709",
-    "signature": "ed25519:u+2LdEbgkzUVrCljah+Aab38sYmLdO6htZdklow+85F6wAicaKGA+OGPtm35Zu1zFtcU3c97Znik9C1/9DBwBQ==",
+    "name": "kapsl-ort-packs-v0.2.2-kapsl-v0.3.1-linux-x86_64.release.json",
+    "sha256": "c0cae6c5d5ebf6ff1588cbcff23847bc3fdf9db038665268d35ed6e5f9f6bf67",
+    "signature": "ed25519:a5yLTxVjNfzyTpOJzylBpmQI0g6Ih6+cS7P8gsYeYdeC1PeiA1KDtGPkhJaI5KygWaKCJERyHGn69BdyGAyQCw==",
     "signature_asset": {
-      "name": "kapsl-ort-packs-v0.2.0-kapsl-v0.2.10-linux-x86_64.release.json.sig",
-      "sha256": "d0a397d441abf3c04601d65bf2c86db12e745e15052c4ba7ca090c628d1d9a8c",
+      "name": "kapsl-ort-packs-v0.2.2-kapsl-v0.3.1-linux-x86_64.release.json.sig",
+      "sha256": "ce567203401cd6b4fd0fd8ecf33f90eef78a90e2ed2d44bdcf5cf401d607fce3",
       "size": 97
     },
-    "size": 6790
+    "size": 6755
   },
-  "compatible_kapsl": "=0.2.10",
-  "pack_version": "0.2.0",
+  "compatible_kapsl": "=0.3.1",
+  "pack_version": "0.2.2",
   "platform": "linux-x86_64",
   "profiles": [
     "cpu",
     "cuda12",
     "tensorrt10"
   ],
-  "release_tag": "kapsl-ort-packs-v0.2.0-kapsl-v0.2.10",
+  "release_tag": "kapsl-ort-packs-v0.2.2-kapsl-v0.3.1",
   "repository": "kapsl-runtime/kapsl-integrations",
   "schema_version": 1,
-  "source_commit": "3ec64f84489046c44892ab9c0ea5b46b3c7d6811"
+  "source_commit": "083aa8b00dbffeffe235df9fc491af19abf1ed29"
 }

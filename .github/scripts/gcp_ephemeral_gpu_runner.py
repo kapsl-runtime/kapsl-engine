@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -53,6 +53,16 @@ _SUBNET_RE = re.compile(
     r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SUBNET_REGION_RE = re.compile(r"/?regions/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)/subnetworks/")
+
+# gcloud reports an exhausted zone as ZONE_RESOURCE_POOL_EXHAUSTED (state STOCKOUT);
+# older API versions say "does not have enough resources available".  Quota
+# errors are different (QUOTA_EXCEEDED) and must NOT move on to another zone.
+CAPACITY_ERROR_MARKERS = (
+    "ZONE_RESOURCE_POOL_EXHAUSTED",
+    "STOCKOUT",
+    "does not have enough resources available",
+)
 
 
 class ConfigurationError(ValueError):
@@ -418,6 +428,101 @@ def delete_instance(project: str, zone: str, instance_name: str) -> bool:
     return True
 
 
+def is_capacity_error(text: str) -> bool:
+    return any(marker in text for marker in CAPACITY_ERROR_MARKERS)
+
+
+def zone_region(zone: str) -> str:
+    _require_match("zone", zone, _ZONE_RE)
+    return zone.rsplit("-", 1)[0]
+
+
+def parse_zone_list(*values: str) -> list[str]:
+    """Ordered, de-duplicated zones from comma-separated lists (primary first)."""
+    zones: list[str] = []
+    for value in values:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            _require_match("zone", item, _ZONE_RE)
+            if item not in zones:
+                zones.append(item)
+    if not zones:
+        raise ConfigurationError("at least one zone is required")
+    return zones
+
+
+def subnet_region(subnet: str) -> str:
+    _require_match("subnet", subnet, _SUBNET_RE)
+    match = _SUBNET_REGION_RE.search(subnet)
+    if match is None:  # pragma: no cover - _SUBNET_RE guarantees a region
+        raise ConfigurationError("subnet has no region")
+    return match.group(1)
+
+
+def build_subnet_map(home_subnet: str, extra_json: str) -> dict[str, str]:
+    """Region -> subnet. Empty means the default network (the documented option)."""
+    subnets: dict[str, str] = {}
+    if extra_json.strip():
+        try:
+            document = json.loads(extra_json)
+        except json.JSONDecodeError as error:
+            raise ConfigurationError(f"subnet map is not valid JSON: {error}") from error
+        if not isinstance(document, dict):
+            raise ConfigurationError("subnet map must be a JSON object of region to subnet")
+        for region, subnet in document.items():
+            if not isinstance(subnet, str) or subnet_region(subnet) != region:
+                raise ConfigurationError(f"subnet for region {region} is not in that region")
+            subnets[region] = subnet
+    if home_subnet:
+        subnets[subnet_region(home_subnet)] = home_subnet
+    return subnets
+
+
+def provision_first_available(
+    base: ProvisionConfig,
+    zones: Sequence[str],
+    subnets: dict[str, str],
+    *,
+    run: Any = None,
+    delete: Any = None,
+) -> tuple[str, str | None, list[tuple[str, str]]]:
+    """Create the runner in the first zone that has capacity.
+
+    Only a capacity error (STOCKOUT) moves on to the next zone; any other error
+    (quota, permission, bad configuration) stops at once.  When private subnets
+    are configured, a zone in a region without one is skipped: the fallback never
+    drops to the default network on its own.  Returns (zone, subnet, attempts).
+    """
+    run = run or run_command
+    delete = delete or delete_instance
+    attempts: list[tuple[str, str]] = []
+    for zone in zones:
+        region = zone_region(zone)
+        subnet = subnets.get(region)
+        if subnets and subnet is None:
+            attempts.append((zone, f"skipped: no subnet configured for region {region}"))
+            continue
+        command = build_create_command(replace(base, zone=zone, subnet=subnet))
+        try:
+            run(command, capture_output=True)
+        except subprocess.CalledProcessError as error:
+            text = f"{error.stderr or ''}{error.stdout or ''}"
+            sys.stderr.write(text)  # keep gcloud's own message in the job log
+            if not is_capacity_error(text):
+                raise
+            attempts.append((zone, "no capacity"))
+            delete(base.project, zone, base.instance_name)  # idempotent; nothing should exist
+            continue
+        attempts.append((zone, "created"))
+        return zone, subnet, attempts
+    raise RuntimeError(
+        "no zone had capacity for " + base.machine_type + ": "
+        + "; ".join(f"{zone}: {outcome}" for zone, outcome in attempts)
+    )
+
+
 def _zone_basename(value: Any) -> str:
     return _resource_basename(value, "zone")
 
@@ -666,6 +771,25 @@ def build_parser() -> argparse.ArgumentParser:
     provision.add_argument("--max-run-seconds", type=int, default=DEFAULT_MAX_RUN_SECONDS)
     provision.add_argument("--dry-run", action="store_true")
 
+    provision_any = subparsers.add_parser(
+        "provision-any",
+        help="create one exact GCE instance in the first listed zone that has capacity",
+    )
+    for flag in (
+        "--project", "--instance-name", "--image", "--repository", "--run-id",
+        "--run-attempt", "--expires-at", "--provisioning-model", "--startup-script",
+        "--jit-config",
+    ):
+        provision_any.add_argument(flag, required=True)
+    provision_any.add_argument("--zones", required=True, help="comma-separated, primary first")
+    provision_any.add_argument("--subnet", default="", help="the private subnet of the primary region")
+    provision_any.add_argument("--subnet-map", default="", help='JSON {"region": "projects/.../subnetworks/name"}')
+    provision_any.add_argument("--external-ip", default="true")
+    provision_any.add_argument("--machine-type", default=DEFAULT_MACHINE_TYPE)
+    provision_any.add_argument("--boot-disk-gb", type=int, default=DEFAULT_BOOT_DISK_GB)
+    provision_any.add_argument("--max-run-seconds", type=int, default=DEFAULT_MAX_RUN_SECONDS)
+    provision_any.add_argument("--dry-run", action="store_true")
+
     verify = subparsers.add_parser("verify", help="verify the created VM contract")
     verify.add_argument("--input", type=Path, required=True)
     verify.add_argument("--project", required=True)
@@ -721,6 +845,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(command))
             else:
                 run_command(command)
+        elif args.command == "provision-any":
+            zones = parse_zone_list(args.zones)
+            subnets = build_subnet_map(args.subnet, args.subnet_map)
+            base = _provision_config_from_args(
+                argparse.Namespace(**{**vars(args), "zone": zones[0], "subnet": subnets.get(zone_region(zones[0]), "")})
+            )
+            if args.dry_run:
+                plan = []
+                for zone in zones:
+                    subnet = subnets.get(zone_region(zone))
+                    if subnets and subnet is None:
+                        plan.append({"zone": zone, "skipped": "no subnet for region"})
+                    else:
+                        plan.append({"zone": zone, "command": build_create_command(replace(base, zone=zone, subnet=subnet))})
+                print(json.dumps(plan))
+            else:
+                zone, subnet, attempts = provision_first_available(base, zones, subnets)
+                for tried, outcome in attempts:
+                    print(f"zone {tried}: {outcome}", file=sys.stderr)
+                print(json.dumps({"zone": zone, "subnet": subnet or ""}))
         elif args.command == "verify":
             document = json.loads(args.input.read_text(encoding="utf-8"))
             verify_instance_contract(document, _provision_config_from_args(args))

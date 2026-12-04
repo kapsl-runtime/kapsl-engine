@@ -233,6 +233,31 @@ install_vllm_backend_pack() {
     rm -rf "$bootstrap_root"
 }
 
+# On Linux, confirm the installed binary's shared libraries resolve; a missing
+# one (typically libgomp.so.1) would otherwise fail at first run.
+check_runtime_libs() {
+    [ "$(uname -s)" = "Linux" ] || return 0
+    missing=""
+    if command -v ldd >/dev/null 2>&1; then
+        missing="$(LD_LIBRARY_PATH="${INSTALL_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            ldd "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null | awk '/not found/ { print $1 }')"
+    elif command -v ldconfig >/dev/null 2>&1 \
+        && grep -aFq 'libgomp.so.1' "${INSTALL_DIR}/${BIN_NAME}" \
+        && ! ldconfig -p 2>/dev/null | grep -Fq 'libgomp.so.1'; then
+        missing="libgomp.so.1"
+    fi
+    [ -n "$missing" ] || return 0
+
+    echo "Kapsl was installed to ${INSTALL_DIR}/${BIN_NAME} but cannot run: missing $(echo "$missing" | tr '\n' ' ')" >&2
+    case "$missing" in
+        *libgomp*)
+            echo "Kapsl needs libgomp1: run sudo apt-get install -y libgomp1" >&2
+            echo "On Fedora/RHEL: run sudo dnf install -y libgomp" >&2
+            ;;
+    esac
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -331,6 +356,8 @@ case "$ACCELERATOR" in
         fi
         ;;
 esac
+
+check_runtime_libs
 
 echo "Installed to ${INSTALL_DIR}/${BIN_NAME}"
 
