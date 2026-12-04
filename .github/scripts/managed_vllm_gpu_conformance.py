@@ -667,6 +667,32 @@ def _wait_until(
     raise ConformanceError(f"timed out waiting for {description}{detail}")
 
 
+def _is_not_routable(error: ConformanceError) -> bool:
+    text = str(error)
+    return "HTTP 500" in text and "replica is not routable" in text
+
+
+def _require_completion_once_routable(
+    completion_url: str, model: str, *, timeout: float
+) -> dict[str, Any]:
+    """A completion from a restarted replica, retrying only while it starts.
+
+    The coordinator holds the new generation's grant as soon as it registers,
+    so the memory gauges look restarted while the replica still answers 500
+    "not routable". Any other failure, or a completion that is wrong, fails at
+    once.
+    """
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return _require_completion(completion_url, model)
+        except ConformanceError as error:
+            if not _is_not_routable(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(1.0)
+
+
 def _bridge_counter(metrics_url: str, name: str) -> int:
     metrics = parse_prometheus(_get_text(metrics_url))
     samples = [
@@ -1052,7 +1078,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     validate_memory_snapshot(
         restarted_snapshot, elastic=True, exact_initial_grant=True
     )
-    post_restart = _require_completion(completion_url, args.model)
+    post_restart = _require_completion_once_routable(
+        completion_url, args.model, timeout=args.restart_timeout
+    )
     final = collect_memory_snapshot(args.metrics_url, args.model)
     if any(final.quarantine_bytes):
         raise ConformanceError("clean supervised crash/restart left quarantine bytes")

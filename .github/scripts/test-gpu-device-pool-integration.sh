@@ -266,6 +266,75 @@ require_active_owner() {
   (( guaranteed <= max && usage <= max && allocatable <= max - usage ))
 }
 
+# ONNX memory contract, by signed profile. cuda12's execution provider allocates through the governed
+# device allocator, so its weights are pool-owned: the ONNX owner must hold live pool bytes. TensorRT
+# allocates its engine and weights itself, outside the pool, so for tensorrt10 the same governance is
+# checked where those bytes are accounted: charged to the device as external bytes, counted by
+# admission, and reserved in the memory ledger. The pool-owned checks stay exactly as they were for
+# every other profile.
+onnx_memory_contract() {
+  if [[ "${KAPSL_GPU_TEST_ORT_PROFILE:-}" == "tensorrt10" ]]; then
+    echo external-ledger
+  else
+    echo pool-owned
+  fi
+}
+
+# One labelled value of the unified memory ledger (kapsl_memory_authority_bytes).
+ledger_metric_from_file() {
+  local file="$1" domain="$2" class="$3" model="$4" replica="$5" state="$6"
+  awk -v domain="domain=\"$domain\"" -v class="class=\"$class\"" -v model="model=\"$model\"" \
+    -v replica="replica=\"$replica\"" -v state="state=\"$state\"" '
+    $1 ~ /^kapsl_memory_authority_bytes[{]/ && index($1, domain) && index($1, class) \
+      && index($1, model) && index($1, replica) && index($1, state) { print $2; exit }
+  ' "$file"
+}
+
+# Admission counts external bytes: the budget still on offer is the runtime budget less the pool
+# backing and less every external byte charged to the device
+# (kapsl_device_memory_available_bytes = kapsl_device_memory_budget_bytes
+#  - kapsl_device_memory_pooled_bytes - kapsl_device_memory_external_bytes).
+assert_admission_counts_external() {
+  local file="$1"
+  local external pooled budget available tolerance="${KAPSL_GPU_TEST_ADMISSION_TOLERANCE_BYTES:-268435456}"
+  external="$(metric_from_file kapsl_device_memory_external_bytes "$file")"
+  pooled="$(metric_from_file kapsl_device_memory_pooled_bytes "$file")"
+  budget="$(metric_from_file kapsl_device_memory_budget_bytes "$file")"
+  available="$(metric_from_file kapsl_device_memory_available_bytes "$file")"
+  [[ "$external" =~ ^[0-9]+$ ]] || return 1
+  [[ "$pooled" =~ ^[0-9]+$ ]] || return 1
+  [[ "$budget" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$available" =~ ^[0-9]+$ ]] || return 1
+  # never offer bytes that are already charged, and do not hide more than the tolerance
+  (( available + pooled + external <= budget )) \
+    && (( available + pooled + external + tolerance >= budget ))
+}
+
+# tensorrt10: the ONNX model's external bytes are charged in the ledger and counted by admission.
+require_onnx_external_ledger() {
+  local file="$1"
+  local external observed reserved
+  external="$(metric_from_file kapsl_device_memory_external_bytes "$file")"
+  [[ "$external" =~ ^[1-9][0-9]*$ ]] || return 1
+  assert_admission_counts_external "$file" || return 1
+  # the ledger observes at least the external bytes on this device ...
+  observed="$(ledger_metric_from_file "$file" "cuda:$logical_device_id" all all all observed)"
+  [[ "$observed" =~ ^[0-9]+$ ]] && (( observed >= external )) || return 1
+  # ... and holds a positive reservation for the ONNX model's weights, under an admitted owner
+  reserved="$(ledger_metric_from_file "$file" "cuda:$logical_device_id" persistent-weights "$onnx_model_id" 0 reserved)"
+  [[ "$reserved" =~ ^[1-9][0-9]*$ ]] || return 1
+  require_admitted_owner "$file" "$onnx_allocation_owner"
+}
+
+# The ONNX side of the memory contract for the signed profile under test.
+require_onnx_memory_governed() {
+  local file="$1"
+  case "$(onnx_memory_contract)" in
+    external-ledger) require_onnx_external_ledger "$file" ;;
+    *) require_active_owner "$file" "$onnx_allocation_owner" ;;
+  esac
+}
+
 require_admitted_owner() {
   local file="$1"
   local owner="$2"
@@ -297,7 +366,7 @@ require_owner_prefix_absent() {
 
 require_idle_workload_owners() {
   local file="$1"
-  require_active_owner "$file" "$onnx_allocation_owner" \
+  require_onnx_memory_governed "$file" \
     && require_admitted_owner "$file" "$gguf_admission_owner" \
     && require_owner_absent "$file" "$gguf_kv_owner"
 }
@@ -331,7 +400,7 @@ stopped_pool_snapshot_matches() {
     && (( live <= initial_live )) \
     && (( free >= initial_free )) \
     && assert_pool_snapshot_consistent "$candidate" "$backing_bytes" \
-    && require_active_owner "$candidate" "$onnx_allocation_owner" \
+    && require_onnx_memory_governed "$candidate" \
     && require_owner_prefix_absent "$candidate" "$gguf_owner_prefix"
 }
 
@@ -540,6 +609,70 @@ EOF
     die "self-test treated a live GGUF owner as absent"
   fi
 
+  # The ONNX memory contract by profile. This fixture holds the figures a signed TensorRT 10 pack
+  # produced on a real GPU: no pool-owned ONNX bytes, external bytes charged and counted by admission.
+  cat >"$fixture/tensorrt-metrics.txt" <<'EOF'
+kapsl_device_memory_budget_bytes{device="0"} 22440339047
+kapsl_device_memory_pooled_bytes{device="0"} 1698693120
+kapsl_device_memory_external_bytes{device="0"} 4859101184
+kapsl_device_memory_available_bytes{device="0"} 15882544743
+kapsl_memory_authority_bytes{class="all",domain="cuda:0",model="all",replica="all",state="observed"} 5201018880
+kapsl_memory_authority_bytes{class="all",domain="cuda:0",model="all",replica="all",state="reserved"} 1118482038
+kapsl_memory_authority_bytes{class="persistent-weights",domain="cuda:0",model="0",replica="0",state="reserved"} 27897974
+kapsl_memory_authority_bytes{class="persistent-weights",domain="cuda:0",model="1",replica="0",state="reserved"} 391886080
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="onnx:0:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="onnx:0:0:persistent-weights"} 424673280
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="onnx:0:0:persistent-weights"} 1698693120
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="onnx:0:0:persistent-weights"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="onnx:0:0:persistent-weights"} 1273987072
+EOF
+  # cuda12 (the default contract) still requires pool-owned ONNX bytes: TensorRT-shaped metrics fail it
+  [[ "$(onnx_memory_contract)" == "pool-owned" ]] \
+    || die "self-test: the default ONNX memory contract is not pool-owned"
+  if require_onnx_memory_governed "$fixture/tensorrt-metrics.txt"; then
+    die "self-test: the pool-owned contract accepted an ONNX owner without live pool bytes"
+  fi
+  require_onnx_memory_governed "$fixture/metrics.txt" \
+    || die "self-test: the pool-owned contract rejected a live ONNX owner"
+  (
+    export KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10
+    [[ "$(onnx_memory_contract)" == "external-ledger" ]] \
+      || die "self-test: tensorrt10 does not use the external-ledger contract"
+    require_onnx_memory_governed "$fixture/tensorrt-metrics.txt" \
+      || die "self-test rejected TensorRT bytes that are charged, counted by admission and in the ledger"
+    # the contract is not a pass-through: each leg must be able to fail
+    sed 's/kapsl_device_memory_external_bytes{device="0"} 4859101184/kapsl_device_memory_external_bytes{device="0"} 0/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-no-external.txt"
+    if require_onnx_memory_governed "$fixture/trt-no-external.txt"; then
+      die "self-test accepted a TensorRT model with no external bytes charged"
+    fi
+    sed 's/kapsl_device_memory_available_bytes{device="0"} 15882544743/kapsl_device_memory_available_bytes{device="0"} 20741645927/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-admission-blind.txt"
+    if require_onnx_memory_governed "$fixture/trt-admission-blind.txt"; then
+      die "self-test accepted admission that does not count the external bytes"
+    fi
+    sed 's/kapsl_device_memory_available_bytes{device="0"} 15882544743/kapsl_device_memory_available_bytes{device="0"} 9000000000/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-admission-hides.txt"
+    if require_onnx_memory_governed "$fixture/trt-admission-hides.txt"; then
+      die "self-test accepted admission that hides more than the charged bytes"
+    fi
+    sed 's/state="observed"} 5201018880/state="observed"} 1000000000/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-ledger-blind.txt"
+    if require_onnx_memory_governed "$fixture/trt-ledger-blind.txt"; then
+      die "self-test accepted a ledger that observes less than the external bytes"
+    fi
+    sed 's/model="0",replica="0",state="reserved"} 27897974/model="0",replica="0",state="reserved"} 0/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-no-reservation.txt"
+    if require_onnx_memory_governed "$fixture/trt-no-reservation.txt"; then
+      die "self-test accepted an ONNX model with no ledger reservation"
+    fi
+    sed 's/owner_admitted{device="0",owner="onnx:0:0:persistent-weights"} 1/owner_admitted{device="0",owner="onnx:0:0:persistent-weights"} 0/' \
+      "$fixture/tensorrt-metrics.txt" >"$fixture/trt-not-admitted.txt"
+    if require_onnx_memory_governed "$fixture/trt-not-admitted.txt"; then
+      die "self-test accepted an ONNX owner that is not admitted"
+    fi
+  ) || exit 1
+
   cat >"$fixture/stopped-metrics.txt" <<'EOF'
 kapsl_device_memory_pooled_bytes{device="0"} 4294967296
 kapsl_device_memory_external_bytes{device="0"} 0
@@ -587,6 +720,16 @@ EOF
   if assert_fragmentation_not_worse 0.25 0.30 0.01; then
     die "self-test accepted excessive fragmentation growth"
   fi
+
+  printf '%s\n' '[gguf] Backend unloaded' >"$fixture/unload-compiled.log"
+  printf '%s\n' '[llama-pack] shut down native llama.cpp backend pack' >"$fixture/unload-pack.log"
+  printf '%s\n' '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' >"$fixture/unload-none.log"
+  (( "$(count_gguf_unload_markers "$fixture/unload-compiled.log")" == 1 )) \
+    || die "self-test did not count the compiled GGUF unload line"
+  (( "$(count_gguf_unload_markers "$fixture/unload-pack.log")" == 1 )) \
+    || die "self-test did not count the llama.cpp pack shutdown line"
+  (( "$(count_gguf_unload_markers "$fixture/unload-none.log")" == 0 )) \
+    || die "self-test counted an unload line in a log without one"
 
   cat >"$fixture/ort-stopped-metrics.txt" <<'EOF'
 kapsl_device_memory_pooled_bytes{device="0"} 4294967296
@@ -721,6 +864,36 @@ wait_for_log_count() {
     local count
     count="$(count_log_marker "$runtime_log" "$marker")"
     if (( count >= minimum )); then
+      return 0
+    fi
+    runtime_is_alive || return 1
+    sleep 1
+  done
+  return 1
+}
+
+# The compiled GGUF route logs "[gguf] Backend unloaded" when it unloads; the
+# signed llama.cpp pack logs "[llama-pack] shut down native llama.cpp backend
+# pack" instead. Either line proves the backend reported its unload.
+gguf_unload_markers=(
+  "[gguf] Backend unloaded"
+  "[llama-pack] shut down native llama.cpp backend pack"
+)
+
+count_gguf_unload_markers() {
+  local log_file="$1"
+  local marker total=0 count
+  for marker in "${gguf_unload_markers[@]}"; do
+    count="$(count_log_marker "$log_file" "$marker")"
+    total=$((total + count))
+  done
+  printf '%s\n' "$total"
+}
+
+wait_for_gguf_unload_log() {
+  local deadline=$((SECONDS + load_timeout_seconds))
+  while (( SECONDS < deadline )); do
+    if (( "$(count_gguf_unload_markers "$runtime_log")" >= 1 )); then
       return 0
     fi
     runtime_is_alive || return 1
@@ -1190,8 +1363,8 @@ main() {
   [[ "$initial_external" =~ ^[1-9][0-9]*$ ]] || die "GGUF weights did not produce positive external-memory accounting: $initial_external"
   assert_pool_snapshot_consistent "$output_dir/metrics-initial.txt" "$initial_pool" \
     || die "initial live allocator snapshot is missing or inconsistent"
-  require_active_owner "$output_dir/metrics-initial.txt" "$onnx_allocation_owner" \
-    || die "ONNX has no positive live allocation/admission in the shared pool"
+  require_onnx_memory_governed "$output_dir/metrics-initial.txt" \
+    || die "ONNX memory is not governed ($(onnx_memory_contract)): no live shared-pool allocation (cuda12) or no external bytes charged in the ledger and counted by admission (tensorrt10)"
   require_admitted_owner "$output_dir/metrics-initial.txt" "$gguf_admission_owner" \
     || die "GGUF model/replica admission owner is missing or invalid"
   require_owner_absent "$output_dir/metrics-initial.txt" "$gguf_kv_owner" \
@@ -1209,7 +1382,7 @@ main() {
   api_post "/api/models/$gguf_model_id/stop" >"$output_dir/stop-response.json"
   wait_for_model_status "$gguf_model_id" inactive || die "GGUF model did not stop"
   wait_for_model_status "$onnx_model_id" active || die "ORT model stopped during GGUF unload"
-  wait_for_log_count "[gguf] Backend unloaded" 1 || die "GGUF backend did not report unload"
+  wait_for_gguf_unload_log || die "GGUF backend did not report unload"
 
   wait_for_stopped_pool_snapshot \
     "$initial_external" "$initial_allocated" "$initial_live" "$initial_free" \
@@ -1287,6 +1460,14 @@ main() {
   ort_stopped_live="$(metric_from_file kapsl_gpu_device_pool_live_allocations "$output_dir/metrics-ort-stopped.txt")"
   ort_stopped_free="$(metric_from_file kapsl_gpu_device_pool_free_bytes "$output_dir/metrics-ort-stopped.txt")"
   ort_stopped_external="$(metric_from_file kapsl_device_memory_external_bytes "$output_dir/metrics-ort-stopped.txt")"
+  if [[ "$(onnx_memory_contract)" == "external-ledger" ]]; then
+    # TensorRT's bytes are external, so unloading ORT must hand them back to admission: external
+    # bytes fall and admission still accounts for exactly what remains
+    (( ort_stopped_external < initial_external )) \
+      || die "ORT unload did not release its external bytes: $initial_external -> $ort_stopped_external"
+    assert_admission_counts_external "$output_dir/metrics-ort-stopped.txt" \
+      || die "admission does not account for the external bytes left after the ORT unload"
+  fi
   ort_stopped_gguf_usage="$(owner_metric_from_file kapsl_gpu_device_pool_owner_usage_bytes "$gguf_kv_owner" "$output_dir/metrics-ort-stopped.txt")"
   ort_stopped_gguf_usage="${ort_stopped_gguf_usage:-0}"
   api_get /api/models >"$output_dir/models-ort-stopped.json"

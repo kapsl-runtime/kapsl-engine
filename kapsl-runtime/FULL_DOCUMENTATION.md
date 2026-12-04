@@ -111,6 +111,11 @@ Key run flags:
 - `--topology` and `--tp-degree` for parallel topology hints.
 - `--state-dir <PATH>`: root directory for runtime state (rag-data, extensions, extensions-config, auth-store.json). Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH` when set.
 - `--shm-size-mb <MIB>` (default `256`): size of the shared memory segment when using `shm` or `hybrid` transport. Also read from `KAPSL_SHM_SIZE_MB`.
+- `--idle-unload-seconds <SECONDS>` (default off): stop a model after it has served no inference requests for this long, freeing its memory for other work on the same GPU. The model stays registered as inactive. Also read from `KAPSL_IDLE_UNLOAD_SECONDS`; `0` turns it off. See [Idle model unloading](docs/configuration.md#idle-model-unloading).
+- `--idle-unload-model <MODEL_ID>=<SECONDS>` (repeatable): idle timeout for one model, overriding `--idle-unload-seconds`; `0` keeps that model loaded. Also read from `KAPSL_MODEL_IDLE_UNLOAD_SECONDS` as comma-separated entries.
+- `--idle-reload` (default off): load a model that was stopped for being idle again when the next request for it arrives. If its memory is in use, for example by a training job, the request fails with HTTP 503 and can be retried. Also read from `KAPSL_IDLE_RELOAD`.
+- `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
+- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
 ONNX runtime tuning flags:
 
@@ -630,7 +635,7 @@ Primary runtime env vars:
 - `KAPSL_PROVIDER_POLICY` (`fastest` or `manifest`)
 - `KAPSL_LLM_ISOLATE_PROCESS`
 - `KAPSL_LLM_ALLOW_SCHEDULER_MICROBATCH`: allow the scheduler to micro-batch LLM requests.
-- `KAPSL_LOG_SENSITIVE_IDS` (set truthy to disable request/session redaction)
+- `KAPSL_LOG_SENSITIVE_IDS` (set truthy to disable request-ID redaction; session IDs are never logged)
 - `KAPSL_RAG_STORAGE_ROOT`
 - `KAPSL_EXTENSIONS_ROOT`
 - `KAPSL_EXT_CONFIG_ROOT`

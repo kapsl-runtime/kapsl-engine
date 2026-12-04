@@ -3,6 +3,15 @@
 use super::*;
 
 mod bridge;
+mod server;
+mod sglang;
+
+use self::server::managed_kv_participant_config;
+pub(crate) use self::server::{ManagedServerDeployment, PreparedManagedServerDeployment};
+pub(crate) use self::sglang::{
+    certified_managed_sglang_source, create_managed_sglang_engine, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+};
 
 use self::bridge::{
     map_ureq_body_error, ManagedVllmBridgeError, ManagedVllmBridgeTelemetry, ManagedVllmByteStream,
@@ -25,7 +34,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{ExitStatus, Stdio};
 
 pub(crate) const MANAGED_VLLM_ADAPTER_ID: &str = "kapsl-vllm-connector";
-pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.0";
+pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.3";
 pub(crate) const MANAGED_VLLM_BACKEND_VERSION: &str = "0.26.1rc1.dev1130+g2ec6f0d71";
 pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";
 pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";
@@ -41,9 +50,26 @@ const MANAGED_VLLM_MEMORY_MODE_ENV: &str = "KAPSL_VLLM_MEMORY_MODE";
 const MANAGED_VLLM_VMM_CONFORMANCE_ENV: &str = "KAPSL_VLLM_VMM_CONFORMANCE";
 const MANAGED_VLLM_CHAT_MARKER: &str = "__kapsl_managed_vllm_chat_v1";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+/// Compiled launches also run `torch.compile` and capture CUDA graphs: about
+/// 25 seconds per 1.5B model on an RTX 3090 with a cold compile cache, more
+/// for larger models. An authored `startup_timeout_seconds` still wins.
+const DEFAULT_COMPILED_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+/// CUDA graph memory charged per decoder layer on every device of a compiled
+/// launch. Pinned vLLM, with the capture sizes it picks when Kapsl launches
+/// it (51 sizes up to 512 tokens, full and piecewise graphs), took 0.40 GiB
+/// for a 24-layer 0.5B model and 0.48 GiB for two 28-layer 1.5B models on an
+/// RTX 3090: about 17.5 MiB per layer. The charge keeps a third on top.
+const CUDA_GRAPH_BYTES_PER_LAYER: usize = 24 * 1024 * 1024;
+const CUDA_GRAPH_MIN_BYTES: usize = 512 * 1024 * 1024;
+/// Charge used when config.json does not say how many layers the model has.
+const CUDA_GRAPH_UNKNOWN_DEPTH_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(2);
+/// Pause after a growth check that unmet KV demand triggered. A connector
+/// repeats a waiting reservation every 20 ms; this keeps the supervisor from
+/// re-evaluating at that rate while the growth it started is being applied.
+const KV_DEMAND_SUPERVISION_GAP: Duration = Duration::from_millis(100);
 const SUPERVISOR_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RESTARTS: u32 = 5;
 const MAX_CONSECUTIVE_HEALTH_FAILURES: u8 = 15;
@@ -128,12 +154,16 @@ pub(crate) fn certified_vllm_elastic_profile() -> String {
 
 pub(crate) struct ManagedVllmDeployment {
     python: PathBuf,
+    connector_capabilities: ManagedVllmConnectorCapabilities,
     control_endpoint: String,
     runtime_root: PathBuf,
     lease_ttl_ms: u64,
     runtimes: parking_lot::Mutex<HashMap<u32, Vec<std::sync::Weak<ManagedVllmRuntime>>>>,
     #[cfg(unix)]
     coordinator: parking_lot::RwLock<Option<Arc<ExternalKvCoordinator>>>,
+    /// Where a refused KV growth is reported, so the reclaim task can free
+    /// memory for it. Unset in tests and before startup wires it.
+    kv_growth_demand: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
 }
 
 /// Deployment plus the KV-control settings derived during preparation.
@@ -179,22 +209,29 @@ impl ManagedVllmDeployment {
         };
         let shared_pool_profiles = vec![certified_vllm_profile(), certified_vllm_elastic_profile()];
 
-        let python = discover_certified_vllm_python()?;
+        let (python, connector_capabilities) = discover_certified_vllm_python()?;
         log::info!(
-            "Managed vLLM bundle: {} (vLLM {}, connector {}, profiles [{}, {}])",
+            "Managed vLLM bundle: {} (vLLM {}, connector {}, profiles [{}, {}], live-resize scheduling: {})",
             python.display(),
             MANAGED_VLLM_BACKEND_VERSION,
             MANAGED_VLLM_ADAPTER_VERSION,
             MANAGED_VLLM_PROFILE_ID,
             MANAGED_VLLM_ELASTIC_PROFILE_ID,
+            if connector_capabilities.live_resize_async_scheduling {
+                "vLLM default (async)"
+            } else {
+                "--no-async-scheduling"
+            },
         );
 
         let deployment = Arc::new(Self {
             python,
+            connector_capabilities,
             control_endpoint: format!("unix://{}", socket_path.display()),
             runtime_root,
             lease_ttl_ms,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             #[cfg(unix)]
             coordinator: parking_lot::RwLock::new(None),
         });
@@ -300,6 +337,41 @@ impl ManagedVllmDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
+    /// Bring the KV gauges of every live replica up to what the coordinator
+    /// holds now.
+    ///
+    /// A replica's gauges are otherwise refreshed only when something asks it
+    /// for its metrics, which for a managed replica is the autoscaler's pass
+    /// every ten seconds. A pool that grows and shrinks again between two
+    /// passes never shows as grown, and one that has grown can still read as
+    /// shrunk for most of that interval. Scraping refreshes them, so what a
+    /// scrape reports is what the coordinator reports.
+    pub(crate) fn refresh_kv_gauges(&self) {
+        let Ok(coordinator) = self.coordinator() else {
+            return;
+        };
+        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
+            .runtimes
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let rows = runtimes.iter().filter_map(|runtime| {
+            let telemetry = runtime.process.telemetry.as_deref()?;
+            Some((
+                runtime.participant_id.as_str(),
+                *runtime.participant_retired.lock(),
+                telemetry,
+            ))
+        });
+        refresh_kv_gauges_of(rows, |participant_id| {
+            coordinator
+                .managed_vllm_kv_snapshot(participant_id)
+                .unwrap_or_default()
+        });
+    }
+
     pub(crate) fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
         let runtimes = self
             .runtimes
@@ -331,6 +403,138 @@ impl ManagedVllmDeployment {
                         })
                     })
             })
+    }
+
+    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedVllmRuntime>> {
+        let runtimes = self.runtimes.lock();
+        runtimes
+            .iter()
+            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
+            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(std::sync::Weak::upgrade))
+            .collect()
+    }
+
+    /// The ledger owner that each live replica's KV pool is charged to, as
+    /// `(model ID, replica ID, owner)`. KV of a managed server is charged to
+    /// its participant, not to the model, so reclaim needs this to see what
+    /// unloading a model frees.
+    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(None)
+            .into_iter()
+            .filter_map(|runtime| {
+                let owner = coordinator
+                    .managed_participant_owner(&runtime.participant_id)
+                    .ok()??;
+                Some((runtime.model_id, runtime.replica_id, owner))
+            })
+            .collect()
+    }
+
+    /// KV pools of this model's replicas that can be trimmed to their floor
+    /// right now, by replica ID. A pool qualifies while its participant
+    /// holds no sequence: only then is the tail known to be free.
+    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(Some(model_id))
+            .into_iter()
+            .filter(|runtime| {
+                runtime.process.spec.settings.live_resize.is_some()
+                    && !*runtime.participant_retired.lock()
+            })
+            .filter_map(|runtime| {
+                let resize = coordinator
+                    .managed_vllm_resize_snapshot(&runtime.participant_id)
+                    .ok()??;
+                let devices = coordinator
+                    .managed_vllm_kv_snapshot(&runtime.participant_id)
+                    .ok()?;
+                let candidate = kv_trim_candidate(&runtime.participant_id, &resize, &devices)?;
+                Some((runtime.replica_id, candidate))
+            })
+            .collect()
+    }
+
+    /// Shrink one replica's KV pool to `target_block_count` and wait until the
+    /// pages are unmapped and their charge is released. Returns the block
+    /// count reached. Fails when a sequence started in the meantime: a trim
+    /// goes to the floor, so it is never asked to drain a busy tail, even
+    /// from a connector that could.
+    pub(crate) async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let coordinator = self.coordinator()?;
+        let request_coordinator = coordinator.clone();
+        let participant = participant_id.to_string();
+        let generation = tokio::task::spawn_blocking(move || {
+            request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
+        })
+        .await
+        .map_err(|error| format!("KV trim task failed: {error}"))??;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = coordinator
+                .managed_vllm_resize_snapshot(participant_id)?
+                .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
+            if let Some(failure) = snapshot.failure {
+                return Err(format!("KV trim generation {generation} failed: {failure}"));
+            }
+            if snapshot.pending_generation != Some(generation) {
+                return Ok(snapshot.current_block_count);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "KV trim generation {generation} did not finish within {}s",
+                    timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    pub(crate) fn install_kv_growth_demand(
+        &self,
+        sender: tokio::sync::mpsc::Sender<KvGrowthDemand>,
+    ) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    /// A replica's pool could not grow by `blocks` because the GPU had no
+    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
+    /// full channel drops the report, and the supervisor repeats it on its
+    /// next attempt while the demand lasts.
+    fn report_kv_growth_refused(
+        &self,
+        participant_id: &str,
+        devices: &[ManagedVllmKvDeviceSnapshot],
+        blocks: u64,
+    ) {
+        let Some(sender) = self.kv_growth_demand.lock().clone() else {
+            return;
+        };
+        let Some(runtime) = self
+            .live_runtimes(None)
+            .into_iter()
+            .find(|runtime| runtime.participant_id == participant_id)
+        else {
+            return;
+        };
+        let bytes = kv_block_bytes(devices, blocks);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = sender.try_send(KvGrowthDemand {
+            model_id: runtime.model_id,
+            bytes,
+        });
     }
 
     /// Stop all managed replicas for a logical model at the lifecycle
@@ -389,6 +593,60 @@ impl ManagedVllmDeployment {
     }
 }
 
+/// Bytes that `blocks` KV blocks take on each device of a pool.
+fn kv_block_bytes(
+    devices: &[ManagedVllmKvDeviceSnapshot],
+    blocks: u64,
+) -> Vec<(crate::runtime::memory::MemoryDomain, usize)> {
+    devices
+        .iter()
+        .filter(|device| device.allocated_blocks > 0)
+        .map(|device| {
+            let bytes = u128::from(device.backing_bytes) * u128::from(blocks)
+                / u128::from(device.allocated_blocks);
+            (
+                crate::runtime::memory::MemoryDomain::Cuda {
+                    device_id: device.device_id as usize,
+                },
+                usize::try_from(bytes).unwrap_or(usize::MAX),
+            )
+        })
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect()
+}
+
+/// Whether a pool can be trimmed now, and to what. The target is the floor
+/// rounded up to the resize alignment, as the coordinator requires.
+fn kv_trim_candidate(
+    participant_id: &str,
+    resize: &ManagedVllmKvResizeSnapshot,
+    devices: &[ManagedVllmKvDeviceSnapshot],
+) -> Option<KvTrimCandidate> {
+    if resize.pending_generation.is_some() || resize.failure.is_some() || devices.is_empty() {
+        return None;
+    }
+    if devices.iter().any(|device| {
+        device.active_sequences != 0 || !device.participant_active || device.allocated_blocks == 0
+    }) {
+        return None;
+    }
+    let alignment = resize.resize_alignment_blocks.max(1);
+    let target = resize
+        .minimum_block_count
+        .div_ceil(alignment)
+        .checked_mul(alignment)?;
+    if target >= resize.current_block_count {
+        return None;
+    }
+    let bytes = kv_block_bytes(devices, resize.current_block_count - target);
+    (!bytes.is_empty()).then(|| KvTrimCandidate {
+        participant_id: participant_id.to_string(),
+        current_block_count: resize.current_block_count,
+        target_block_count: target,
+        bytes,
+    })
+}
+
 fn managed_vllm_runtime_root(state_dir: Option<&Path>) -> PathBuf {
     match state_dir {
         Some(state_dir) => state_dir
@@ -428,7 +686,25 @@ struct ManagedVllmEnvironment {
     no_async_scheduling_flag: bool,
 }
 
-fn discover_certified_vllm_python() -> Result<PathBuf, String> {
+/// What the installed connector declares about itself beyond the exact
+/// versions in [`ManagedVllmEnvironment`]. The default is a connector that
+/// declares nothing, and Kapsl then launches vLLM as it always has.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ManagedVllmConnectorCapabilities {
+    /// The connector acknowledges a KV tail retirement only after every model
+    /// batch scheduled before it has run, so live resize is safe while vLLM's
+    /// async scheduling keeps two batches in flight. Without this the
+    /// connector accepts live resize only with one batch at a time, and vLLM
+    /// must be started with `--no-async-scheduling`.
+    live_resize_async_scheduling: bool,
+    /// The connector drains a shrinking pool's tail while requests still use
+    /// part of it, and gives the tail back if Kapsl cancels the shrink. Kapsl
+    /// may then shrink while the participant holds leases. Without this a
+    /// shrink is requested only while the participant holds none.
+    live_resize_drains_tail: bool,
+}
+
+fn discover_certified_vllm_python() -> Result<(PathBuf, ManagedVllmConnectorCapabilities), String> {
     let explicit_python = std::env::var_os(MANAGED_VLLM_PYTHON_ENV).map(PathBuf::from);
     let candidates = if let Some(python) = explicit_python.as_ref() {
         vec![python.clone()]
@@ -439,7 +715,7 @@ fn discover_certified_vllm_python() -> Result<PathBuf, String> {
     let mut failures = Vec::new();
     for candidate in candidates {
         match validate_certified_vllm_python(&candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(capabilities) => return Ok((candidate, capabilities)),
             Err(error) => failures.push(format!("{}: {error}", candidate.display())),
         }
     }
@@ -551,13 +827,16 @@ fn managed_vllm_cache_python_candidate() -> Option<PathBuf> {
     })
 }
 
-fn validate_certified_vllm_python(python: &Path) -> Result<(), String> {
+fn validate_certified_vllm_python(
+    python: &Path,
+) -> Result<ManagedVllmConnectorCapabilities, String> {
     const PROBE: &str = r#"
 import argparse
 import importlib.metadata as md
 import json
 import platform
 import torch
+import kapsl_vllm_connector
 from kapsl_vllm_connector import ADAPTER_PROFILE_ID, ADAPTER_VERSION, ELASTIC_ADAPTER_PROFILE_ID
 from kapsl_vllm_connector.contract import ABI_VERSION
 from kapsl_vllm_connector.planning import PLANNER_SCHEMA_VERSION, planner_json_schema
@@ -603,6 +882,12 @@ print(json.dumps({
     "exact_cache_memory_flag": exact_cache_memory_flag,
     "exact_cache_memory_guard_compatible": exact_cache_memory_guard_compatible,
     "no_async_scheduling_flag": no_async_scheduling_flag,
+    "live_resize_async_scheduling": getattr(
+        kapsl_vllm_connector, "LIVE_RESIZE_ASYNC_SCHEDULING", False
+    ) is True,
+    "live_resize_drains_tail": getattr(
+        kapsl_vllm_connector, "LIVE_RESIZE_DRAINS_TAIL", False
+    ) is True,
 }, sort_keys=True))
 "#;
     let output = Command::new(python)
@@ -619,6 +904,16 @@ print(json.dumps({
     }
     let stdout = String::from_utf8(output.stdout)
         .map_err(|error| format!("environment probe emitted non-UTF-8 output: {error}"))?;
+    parse_certified_vllm_environment(&stdout)
+}
+
+/// Check the probe's report against the certified environment and return what
+/// the connector declared. Every version and flag must match exactly. The
+/// capabilities are the connector's own statement, so they are read, not
+/// compared: a connector that does not declare one is run without it.
+fn parse_certified_vllm_environment(
+    stdout: &str,
+) -> Result<ManagedVllmConnectorCapabilities, String> {
     let mut value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("environment probe emitted invalid JSON: {error}"))?;
     let schema_const = value
@@ -634,10 +929,24 @@ print(json.dumps({
             "connector planner schema mismatch: module={schema_version} schema={schema_const}"
         ));
     }
-    value
+    let report = value
         .as_object_mut()
-        .expect("the environment probe was validated as a JSON object")
-        .remove("planner_schema_const");
+        .expect("the environment probe was validated as a JSON object");
+    report.remove("planner_schema_const");
+    let capabilities = ManagedVllmConnectorCapabilities {
+        live_resize_async_scheduling: report
+            .remove("live_resize_async_scheduling")
+            .and_then(|declared| declared.as_bool())
+            .ok_or_else(|| {
+                "environment probe omitted the live-resize scheduling capability".to_string()
+            })?,
+        live_resize_drains_tail: report
+            .remove("live_resize_drains_tail")
+            .and_then(|declared| declared.as_bool())
+            .ok_or_else(|| {
+                "environment probe omitted the live-resize tail-drain capability".to_string()
+            })?,
+    };
     let actual: ManagedVllmEnvironment = serde_json::from_value(value)
         .map_err(|error| format!("environment probe emitted invalid fields: {error}"))?;
     let expected = ManagedVllmEnvironment {
@@ -664,7 +973,7 @@ print(json.dumps({
             "binary environment mismatch: {actual:?} != {expected:?}"
         ));
     }
-    Ok(())
+    Ok(capabilities)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -703,6 +1012,13 @@ struct ManagedVllmSettings {
     legacy_top_level_fraction_authored: bool,
     max_model_len: usize,
     startup_timeout: Duration,
+    /// Launch vLLM with `--enforce-eager`, which turns off `torch.compile`
+    /// and CUDA graphs. Off by default: small models decode two to three
+    /// times faster compiled. Compiled launches start slower and hold CUDA
+    /// graph memory, which admission charges per layer (see
+    /// `managed_vllm_cuda_graph_bytes`). `metadata.serving.vllm.enforce_eager:
+    /// true` opts back in.
+    enforce_eager: bool,
 }
 
 const MANAGED_VLLM_PLANNER_SCHEMA_VERSION: u64 = 1;
@@ -720,6 +1036,7 @@ struct ManagedVllmPlannerInvocation {
     resolved_target_concurrency: usize,
     policy: ManagedVllmKvCachePolicy,
     live_resize: Option<ManagedVllmLiveResizeSettings>,
+    connector_capabilities: ManagedVllmConnectorCapabilities,
     timeout: Duration,
     cuda_visible_devices: String,
     output_path: PathBuf,
@@ -878,7 +1195,8 @@ impl ManagedVllmSettings {
             live_resize: None,
             legacy_top_level_fraction_authored: false,
             max_model_len: 1024,
-            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            startup_timeout: DEFAULT_COMPILED_STARTUP_TIMEOUT,
+            enforce_eager: false,
         };
         let Some(vllm) = manifest
             .metadata
@@ -932,6 +1250,15 @@ impl ManagedVllmSettings {
             return Err(
                 "metadata.serving.vllm.max_model_len must be a positive integer".to_string(),
             );
+        }
+
+        if let Some(raw) = value("enforce_eager") {
+            settings.enforce_eager = raw.as_bool().ok_or_else(|| {
+                "metadata.serving.vllm.enforce_eager must be a boolean".to_string()
+            })?;
+            if settings.enforce_eager {
+                settings.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
+            }
         }
 
         if let Some(raw) = value("startup_timeout_seconds") {
@@ -1005,6 +1332,12 @@ impl ManagedVllmSettings {
 
 pub(crate) fn validate_managed_vllm_launch_policy(manifest: &Manifest) -> Result<(), String> {
     ManagedVllmSettings::from_manifest(manifest)?.validate_launch_policy()
+}
+
+/// Whether the manifest's managed vLLM launch captures CUDA graphs, which
+/// admission must charge before the child starts.
+pub(crate) fn managed_vllm_uses_cuda_graphs(manifest: &Manifest) -> Result<bool, String> {
+    Ok(!ManagedVllmSettings::from_manifest(manifest)?.enforce_eager)
 }
 
 fn parse_gpu_memory_utilization(raw: &serde_yaml::Value, path: &str) -> Result<f64, String> {
@@ -1966,10 +2299,274 @@ fn write_canonical_json(value: &serde_json::Value, output: &mut String) -> Resul
     Ok(())
 }
 
+/// Whether a live-resize replica runs with vLLM's default scheduling, which
+/// is async scheduling with two model batches in flight. Kapsl leaves it on
+/// only for a connector that declares it fences a KV tail retirement on those
+/// batches. For any other connector the replica gets `--no-async-scheduling`.
+///
+/// The planner and the server launch both follow this one answer: the
+/// scheduling mode is part of the cache geometry vLLM resolves.
+fn live_resize_keeps_async_scheduling(
+    live_resize: Option<&ManagedVllmLiveResizeSettings>,
+    capabilities: ManagedVllmConnectorCapabilities,
+) -> bool {
+    live_resize.is_some() && capabilities.live_resize_async_scheduling
+}
+
+fn managed_vllm_planner_live_resize_arguments(
+    invocation: &ManagedVllmPlannerInvocation,
+) -> &'static [&'static str] {
+    if invocation.live_resize.is_none() {
+        &[]
+    } else if live_resize_keeps_async_scheduling(
+        invocation.live_resize.as_ref(),
+        invocation.connector_capabilities,
+    ) {
+        &["--live-resize", "--live-resize-async-scheduling"]
+    } else {
+        &["--live-resize"]
+    }
+}
+
+/// How much of the end of one planner run's log is searched for its error
+/// document. The document is a single line; teardown may log after it.
+const MANAGED_VLLM_PLANNER_ERROR_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Longest planner explanation copied into the load error.
+const MANAGED_VLLM_PLANNER_ERROR_MESSAGE_CHARS: usize = 1024;
+
+/// Text PyTorch and the CUDA runtime put in the exception for a failed device
+/// allocation: `torch.OutOfMemoryError` from the caching allocator, and
+/// `cudaErrorMemoryAllocation` raised through a CUDA call.
+const CUDA_OUT_OF_MEMORY_SIGNATURES: [&str; 2] =
+    ["CUDA out of memory", "CUDA error: out of memory"];
+
+/// The fail-closed document the connector planner prints as one stderr line
+/// before it exits 2 (`planner_error_json_schema()` in
+/// `kapsl_vllm_connector.planning`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedVllmPlannerErrorDocument {
+    schema_version: u64,
+    status: String,
+    supported: bool,
+    error: ManagedVllmPlannerErrorBody,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedVllmPlannerErrorBody {
+    kind: String,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManagedVllmPlannerErrorKind {
+    /// The pinned runtime could not supply cache geometry: vLLM missing or
+    /// without the planning APIs, no model directory, malformed cache specs,
+    /// or any exception the executor-backed provider raised.
+    RuntimeGeometryUnavailable,
+    /// Arguments, sizing policy, or plan arithmetic were rejected.
+    PlanningFailed,
+}
+
+impl ManagedVllmPlannerErrorKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RuntimeGeometryUnavailable => "runtime_geometry_unavailable",
+            Self::PlanningFailed => "planning_failed",
+        }
+    }
+}
+
+/// A planner run that exited unsuccessfully after reporting why in its error
+/// document.
+#[derive(Debug)]
+pub(crate) struct ManagedVllmPlannerFailure {
+    exit: String,
+    kind: ManagedVllmPlannerErrorKind,
+    message: String,
+    log_path: PathBuf,
+}
+
+impl ManagedVllmPlannerFailure {
+    /// The error document of this run, from the end of its log output. The
+    /// last line that is a valid document wins; anything else (no document,
+    /// malformed JSON, another schema, an unknown kind) gives `None`.
+    pub(crate) fn from_log(
+        exit: impl std::fmt::Display,
+        log_path: &Path,
+        log_tail: &str,
+    ) -> Option<Self> {
+        log_tail.lines().rev().find_map(|line| {
+            let line = line.trim();
+            if !line.starts_with('{') {
+                return None;
+            }
+            let document: ManagedVllmPlannerErrorDocument = serde_json::from_str(line).ok()?;
+            if document.schema_version != MANAGED_VLLM_PLANNER_SCHEMA_VERSION
+                || document.status != "error"
+                || document.supported
+            {
+                return None;
+            }
+            let kind = match document.error.kind.as_str() {
+                "runtime_geometry_unavailable" => {
+                    ManagedVllmPlannerErrorKind::RuntimeGeometryUnavailable
+                }
+                "planning_failed" => ManagedVllmPlannerErrorKind::PlanningFailed,
+                _ => return None,
+            };
+            let message = document.error.message.trim();
+            if message.is_empty() {
+                return None;
+            }
+            Some(Self {
+                exit: exit.to_string(),
+                kind,
+                message: message.to_string(),
+                log_path: log_path.to_path_buf(),
+            })
+        })
+    }
+
+    /// Whether the planner failed only because its devices lacked the free
+    /// memory to load the model at that moment, for example while a training
+    /// job held it. The same load can then succeed later, so callers may
+    /// answer "retry later" instead of reporting a broken model.
+    ///
+    /// The rule: the run's error document has kind
+    /// `runtime_geometry_unavailable` *and* its message carries a CUDA
+    /// out-of-memory signature from PyTorch or the CUDA runtime.
+    /// - `runtime_geometry_unavailable` alone is not enough: the planner also
+    ///   uses it for a missing vLLM or model directory, malformed cache specs,
+    ///   and every other exception of the geometry provider.
+    /// - `planning_failed` never qualifies: it rejects arguments, sizing
+    ///   policy, or plan arithmetic, which fail the same way on every retry.
+    /// - The document does not name the exception type, so the signature is
+    ///   matched in the planner's own message, never in free-form log lines.
+    ///
+    /// A model too large for an empty device fails the same way. An idle
+    /// reload repeats a placement that held the model before, so there the
+    /// condition is the transient one.
+    pub(crate) fn device_memory_unavailable(&self) -> bool {
+        self.kind == ManagedVllmPlannerErrorKind::RuntimeGeometryUnavailable
+            && CUDA_OUT_OF_MEMORY_SIGNATURES
+                .iter()
+                .any(|signature| self.message.contains(signature))
+    }
+}
+
+impl std::fmt::Display for ManagedVllmPlannerFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self
+            .message
+            .char_indices()
+            .nth(MANAGED_VLLM_PLANNER_ERROR_MESSAGE_CHARS)
+        {
+            Some((end, _)) => format!("{}…", &self.message[..end]),
+            None => self.message.clone(),
+        };
+        write!(
+            formatter,
+            "managed vLLM geometry planner exited with {}: {message} (planner error {}; log: {})",
+            self.exit,
+            self.kind.as_str(),
+            self.log_path.display()
+        )
+    }
+}
+
+impl std::error::Error for ManagedVllmPlannerFailure {}
+
+impl From<ManagedVllmPlannerFailure> for EngineError {
+    fn from(failure: ManagedVllmPlannerFailure) -> Self {
+        EngineError::Backend {
+            message: failure.to_string(),
+            source: Some(Box::new(failure)),
+        }
+    }
+}
+
+/// Whether a load error, or any error in its source chain, is a managed vLLM
+/// planner failure caused by device memory that is in use (see
+/// [`ManagedVllmPlannerFailure::device_memory_unavailable`]).
+pub(crate) fn is_managed_vllm_device_memory_unavailable(
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<ManagedVllmPlannerFailure>()
+            .is_some_and(ManagedVllmPlannerFailure::device_memory_unavailable)
+    })
+}
+
+/// The load error a managed vLLM load returns when its planner reports
+/// `kind` and `message`, wrapped the way the load transaction wraps it.
+#[cfg(test)]
+pub(crate) fn managed_vllm_planner_load_error_for_tests(kind: &str, message: &str) -> DynError {
+    let document = serde_json::json!({
+        "error": {"kind": kind, "message": message},
+        "schema_version": MANAGED_VLLM_PLANNER_SCHEMA_VERSION,
+        "status": "error",
+        "supported": false,
+    });
+    let failure = ManagedVllmPlannerFailure::from_log(
+        "exit status: 2",
+        Path::new("/tmp/kapsl-vllm-1/model-0-replica-0/kv-planner.log"),
+        &document.to_string(),
+    )
+    .expect("a valid planner error document");
+    Box::new(BackendLoadFailure::new(
+        "Failed to load model 7 on device 0",
+        EngineError::from(failure),
+    ))
+}
+
+/// Why a planner run produced no plan.
+#[derive(Debug)]
+enum ManagedVllmPlannerError {
+    /// The planner exited after reporting its own failure.
+    Reported(ManagedVllmPlannerFailure),
+    /// Spawning, supervising, or validating the planner failed.
+    Other(String),
+}
+
+impl From<String> for ManagedVllmPlannerError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<ManagedVllmPlannerError> for EngineError {
+    fn from(error: ManagedVllmPlannerError) -> Self {
+        match error {
+            ManagedVllmPlannerError::Reported(failure) => failure.into(),
+            ManagedVllmPlannerError::Other(message) => EngineError::backend(message),
+        }
+    }
+}
+
+/// The part of the planner log written after `run_start`, at most its last
+/// [`MANAGED_VLLM_PLANNER_ERROR_TAIL_BYTES`].
+fn managed_vllm_planner_log_tail(log_path: &Path, run_start: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(log_path).ok()?;
+    let end = file.metadata().ok()?.len();
+    let start = run_start.max(end.saturating_sub(MANAGED_VLLM_PLANNER_ERROR_TAIL_BYTES));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(end.saturating_sub(start))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn run_managed_vllm_planner(
     python: &Path,
     invocation: &ManagedVllmPlannerInvocation,
-) -> Result<ManagedVllmExactPlanTemplate, String> {
+) -> Result<ManagedVllmExactPlanTemplate, ManagedVllmPlannerError> {
     let expected_policy = planner_policy_for_invocation(
         &invocation.policy,
         invocation.resolved_target_concurrency,
@@ -1996,6 +2593,11 @@ fn run_managed_vllm_planner(
                 invocation.log_path.display()
             )
         })?;
+    // The log is appended across runs; only this run's lines count.
+    let log_start = log_file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let mut command = Command::new(python);
     command
         .arg("-m")
@@ -2046,9 +2648,7 @@ fn run_managed_vllm_planner(
     if let Some(maximum_concurrency) = expected_policy.maximum_concurrency {
         command.args(["--maximum-concurrency", &maximum_concurrency.to_string()]);
     }
-    if invocation.live_resize.is_some() {
-        command.arg("--live-resize");
-    }
+    command.args(managed_vllm_planner_live_resize_arguments(invocation));
     if expected_policy.strict_concurrency {
         command.arg("--strict-concurrency");
     }
@@ -2076,19 +2676,28 @@ fn run_managed_vllm_planner(
                     "managed vLLM geometry planner exceeded {}s; log: {}",
                     invocation.timeout.as_secs(),
                     invocation.log_path.display()
-                ));
+                )
+                .into());
             }
             Err(error) => {
                 stop_managed_vllm_planner(&mut child);
-                return Err(format!("inspect managed vLLM geometry planner: {error}"));
+                return Err(format!("inspect managed vLLM geometry planner: {error}").into());
             }
         }
     };
     if !status.success() {
-        return Err(format!(
-            "managed vLLM geometry planner exited with {status}; log: {}",
-            invocation.log_path.display()
-        ));
+        let reported =
+            managed_vllm_planner_log_tail(&invocation.log_path, log_start).and_then(|tail| {
+                ManagedVllmPlannerFailure::from_log(status, &invocation.log_path, &tail)
+            });
+        return Err(match reported {
+            Some(failure) => ManagedVllmPlannerError::Reported(failure),
+            None => format!(
+                "managed vLLM geometry planner exited with {status}; log: {}",
+                invocation.log_path.display()
+            )
+            .into(),
+        });
     }
     #[cfg(unix)]
     {
@@ -2100,7 +2709,8 @@ fn run_managed_vllm_planner(
             stop_managed_vllm_planner(&mut child);
             return Err(
                 "managed vLLM planner parent exited but its process group remained alive; refusing to start the serving generation"
-                    .to_string(),
+                    .to_string()
+                    .into(),
             );
         }
     }
@@ -2598,6 +3208,22 @@ struct ManagedVllmReservationMetricState {
     reserved_at: Option<std::time::Instant>,
 }
 
+/// Refresh each replica's KV gauges from its coordinator snapshot. A replica
+/// already retired keeps the zeros `mark_released` wrote, so a scrape does not
+/// bring it back. A scrape that read "not retired" just before a shutdown can
+/// still write once after the zeros, as the autoscaler's `metrics()` path can;
+/// the next scrape reads the empty snapshot and zeroes it again.
+fn refresh_kv_gauges_of<'a>(
+    replicas: impl IntoIterator<Item = (&'a str, bool, &'a ManagedVllmTelemetry)>,
+    snapshot_of: impl Fn(&str) -> Vec<ManagedVllmKvDeviceSnapshot>,
+) {
+    for (participant_id, retired, telemetry) in replicas {
+        if !retired {
+            telemetry.refresh_live(&snapshot_of(participant_id));
+        }
+    }
+}
+
 struct ManagedVllmTelemetry {
     metrics: kapsl_monitor::metrics::KapslMetrics,
     model: String,
@@ -2855,6 +3481,7 @@ struct ManagedVllmProcessSpec {
     port: u16,
     log_path: PathBuf,
     settings: ManagedVllmSettings,
+    connector_capabilities: ManagedVllmConnectorCapabilities,
     tensor_parallel_size: usize,
     cuda_visible_devices: String,
     planner_invocation: Option<ManagedVllmPlannerInvocation>,
@@ -2950,7 +3577,6 @@ impl ManagedVllmProcess {
                 "--max-model-len",
                 &self.spec.settings.max_model_len.to_string(),
             ])
-            .arg("--enforce-eager")
             .arg("--enable-prefix-caching")
             .args(["--kv-transfer-config", &launch.kv_transfer_config])
             .env("CUDA_VISIBLE_DEVICES", &self.spec.cuda_visible_devices)
@@ -2973,10 +3599,19 @@ impl ManagedVllmProcess {
                     ]);
             }
         }
-        if self.spec.settings.live_resize.is_some() {
-            // Pinned vLLM enables overlapping async batches by default. Safe
-            // tail unmapping is certified only after the sole in-flight model
-            // batch has settled on every worker.
+        if self.spec.settings.enforce_eager {
+            command.arg("--enforce-eager");
+        }
+        if self.spec.settings.live_resize.is_some()
+            && !live_resize_keeps_async_scheduling(
+                self.spec.settings.live_resize.as_ref(),
+                self.spec.connector_capabilities,
+            )
+        {
+            // Pinned vLLM overlaps two model batches by default. A KV tail
+            // may be unmapped only when no batch scheduled earlier can still
+            // write it. A connector that does not declare that it waits for
+            // those batches is safe only with one batch in flight.
             command.arg("--no-async-scheduling");
         }
         if self.spec.tensor_parallel_size > 1 {
@@ -3044,7 +3679,7 @@ impl ManagedVllmProcess {
                     "managed vLLM planner task failed before completion: {error}"
                 ))
             })
-            .and_then(|result| result.map_err(EngineError::backend));
+            .and_then(|result| result.map_err(EngineError::from));
             let mut template = match planned {
                 Ok(template) => template,
                 Err(error) => {
@@ -3790,10 +4425,43 @@ fn start_managed_vllm_supervisor(
     tokio::spawn(async move {
         let mut consecutive_health_failures = 0u8;
         let mut low_kv_utilization_since = None;
+        let mut next_tick = tokio::time::Instant::now() + SUPERVISOR_INTERVAL;
+        let mut regular_tick_ran = false;
         loop {
-            tokio::time::sleep(SUPERVISOR_INTERVAL).await;
+            // A regular tick is due one interval after the previous one
+            // finished. Demand wake-ups in between leave that deadline alone,
+            // so a pool that keeps refusing a request cannot starve the
+            // health probe.
+            if regular_tick_ran {
+                next_tick = tokio::time::Instant::now() + SUPERVISOR_INTERVAL;
+            }
+            let demand = wait_for_supervision_tick(&process, &deployment, next_tick).await;
+            regular_tick_ran = !demand;
             if process.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            if demand {
+                // A request is waiting for KV capacity the pool can still
+                // grow into. Grow now; liveness stays with the regular tick,
+                // which also reports whatever this attempt could not do.
+                if matches!(deployment.participant_is_active(&participant_id), Ok(true)) {
+                    if let Err(error) = supervise_managed_vllm_live_resize(
+                        &process,
+                        &deployment,
+                        &participant_id,
+                        &mut low_kv_utilization_since,
+                    )
+                    .await
+                    {
+                        log::debug!(
+                            "[vllm-supervisor] demand-driven KV growth for model {} deferred to the next tick: {}",
+                            process.spec.served_model_name,
+                            error,
+                        );
+                    }
+                }
+                tokio::time::sleep(KV_DEMAND_SUPERVISION_GAP).await;
+                continue;
             }
 
             let exited = matches!(process.try_wait(), Ok(Some(_)) | Err(_));
@@ -3952,6 +4620,31 @@ fn start_managed_vllm_supervisor(
     });
 }
 
+/// Sleeps until the supervision tick due at `next_tick`. Returns `true` when
+/// unmet KV demand on a live-resize deployment ended the wait early. A tick
+/// that is already due wins over pending demand.
+async fn wait_for_supervision_tick(
+    process: &ManagedVllmProcess,
+    deployment: &ManagedVllmDeployment,
+    next_tick: tokio::time::Instant,
+) -> bool {
+    let coordinator = process
+        .spec
+        .settings
+        .live_resize
+        .as_ref()
+        .and_then(|_| deployment.coordinator().ok());
+    let Some(coordinator) = coordinator else {
+        tokio::time::sleep_until(next_tick).await;
+        return false;
+    };
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(next_tick) => false,
+        _ = coordinator.wait_for_unmet_kv_demand() => true,
+    }
+}
+
 async fn supervise_managed_vllm_live_resize(
     process: &Arc<ManagedVllmProcess>,
     deployment: &Arc<ManagedVllmDeployment>,
@@ -3970,6 +4663,29 @@ async fn supervise_managed_vllm_live_resize(
     }
     if resize.pending_generation.is_some() {
         *low_utilization_since = None;
+        if resize.pending_shrink_cancellable && resize.unmet_demand_blocks != 0 {
+            // A shrink caps leases at its target while its tail drains, and a
+            // reservation was just turned away for it. Give the tail back;
+            // the reservation's next attempt either fits or asks for growth.
+            let cancel_coordinator = coordinator.clone();
+            let participant_base = participant_base.to_string();
+            let cancelled = tokio::task::spawn_blocking(move || {
+                cancel_coordinator.cancel_managed_vllm_shrink(
+                    &participant_base,
+                    "a reservation needs the capacity it was retiring",
+                )
+            })
+            .await
+            .map_err(|error| format!("live KV shrink cancellation task failed: {error}"))??;
+            if let Some(generation) = cancelled {
+                log::info!(
+                    "[vllm-supervisor] cancelled draining live KV shrink model={} generation={} unmet_demand_blocks={}",
+                    process.spec.served_model_name,
+                    generation,
+                    resize.unmet_demand_blocks,
+                );
+            }
+        }
         return Ok(());
     }
     let devices = coordinator.managed_vllm_kv_snapshot(participant_base)?;
@@ -4003,13 +4719,21 @@ async fn supervise_managed_vllm_live_resize(
             .ok_or_else(|| "live KV resize target overflowed".to_string())
     };
 
-    let target = if utilization_percent >= policy.grow_utilization_percent as u64
+    // A reservation the pool turned away is demand that leased utilization
+    // does not show: two requests can fill 70% of a small pool and leave no
+    // room for a third. Grow for it without waiting for the threshold.
+    let target = if (utilization_percent >= policy.grow_utilization_percent as u64
+        || resize.unmet_demand_blocks != 0)
         && resize.current_block_count < resize.maximum_block_count
     {
         *low_utilization_since = None;
         Some(
-            aligned_up(resize.current_block_count.saturating_add(step))?
-                .min(resize.maximum_block_count),
+            aligned_up(
+                resize
+                    .current_block_count
+                    .saturating_add(step.max(resize.unmet_demand_blocks)),
+            )?
+            .min(resize.maximum_block_count),
         )
     } else if utilization_percent <= policy.shrink_utilization_percent as u64 {
         let since = low_utilization_since.get_or_insert_with(Instant::now);
@@ -4017,7 +4741,10 @@ async fn supervise_managed_vllm_live_resize(
         if since.elapsed() >= policy.shrink_idle && resize.current_block_count > floor {
             let raw = resize.current_block_count.saturating_sub(step).max(floor);
             let aligned = raw / resize.resize_alignment_blocks * resize.resize_alignment_blocks;
-            *low_utilization_since = None;
+            // The idle timer is cleared once the shrink is admitted. A shrink
+            // that is not admitted (a connector that cannot drain its tail
+            // while a sequence runs, or leases that do not fit the target) is
+            // retried every tick.
             Some(aligned.max(floor))
         } else {
             None
@@ -4027,18 +4754,33 @@ async fn supervise_managed_vllm_live_resize(
         None
     };
     let Some(target) = target.filter(|target| *target != resize.current_block_count) else {
+        if target.is_some() {
+            // Alignment left nothing to release; start a fresh idle window.
+            *low_utilization_since = None;
+        }
         return Ok(());
     };
     let resize_coordinator = coordinator.clone();
-    let participant_base = participant_base.to_string();
+    let resize_participant = participant_base.to_string();
+    let drain_tail = process.spec.connector_capabilities.live_resize_drains_tail;
     let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&participant_base, target)
+        resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
     })
     .await
     .map_err(|error| format!("live KV resize task failed: {error}"))?;
     let generation = match requested {
-        Ok(generation) => generation,
+        Ok(generation) => {
+            *low_utilization_since = None;
+            generation
+        }
         Err(error) if error.contains("resize was not admitted") => {
+            if target > resize.current_block_count {
+                deployment.report_kv_growth_refused(
+                    participant_base,
+                    &devices,
+                    target - resize.current_block_count,
+                );
+            }
             log::debug!(
                 "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
                 process.spec.served_model_name,
@@ -4050,17 +4792,20 @@ async fn supervise_managed_vllm_live_resize(
         Err(error) => return Err(error),
     };
     log::info!(
-        "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={}",
+        "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={} unmet_demand_blocks={}",
         process.spec.served_model_name,
         generation,
         target,
         utilization_percent,
+        resize.unmet_demand_blocks,
     );
     Ok(())
 }
 
 struct ManagedVllmRuntime {
     process: Arc<ManagedVllmProcess>,
+    model_id: u32,
+    replica_id: u32,
     participant_id: String,
     participant_retired: parking_lot::Mutex<bool>,
 }
@@ -4108,6 +4853,8 @@ pub(crate) struct ManagedVllmEngine {
     runtime: Arc<ManagedVllmRuntime>,
     served_model_name: String,
     memory_report: MemoryReport,
+    /// Per-device CUDA graph bytes in `memory_report`; `None` when eager.
+    cuda_graph_charge: Option<usize>,
     loaded: AtomicBool,
     requests: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
@@ -4215,6 +4962,7 @@ impl ManagedVllmEngine {
                     resolved_target_concurrency,
                     policy: settings.kv_cache_policy.clone(),
                     live_resize: settings.live_resize.clone(),
+                    connector_capabilities: deployment.connector_capabilities,
                     timeout: settings.startup_timeout,
                     cuda_visible_devices: cuda_visible_devices.clone(),
                     output_path: model_root_log.join("kv-plan.json"),
@@ -4238,6 +4986,7 @@ impl ManagedVllmEngine {
                 port,
                 log_path,
                 settings,
+                connector_capabilities: deployment.connector_capabilities,
                 tensor_parallel_size,
                 cuda_visible_devices,
                 planner_invocation,
@@ -4245,12 +4994,21 @@ impl ManagedVllmEngine {
             launch,
             Some(telemetry),
         ));
-        let memory_report =
-            managed_vllm_memory_report(&model_root, &device_ids, model_id, replica_id)?;
+        let cuda_graphs = !process.spec.settings.enforce_eager;
+        let memory_report = managed_vllm_memory_report(
+            &model_root,
+            &device_ids,
+            model_id,
+            replica_id,
+            cuda_graphs,
+        )?;
+        let cuda_graph_charge = cuda_graphs.then(|| managed_vllm_cuda_graph_bytes(&model_root));
         deployment.register_participant_readiness_fence(&participant_id, &process)?;
 
         let runtime = Arc::new(ManagedVllmRuntime {
             process: process.clone(),
+            model_id,
+            replica_id,
             participant_id,
             participant_retired: parking_lot::Mutex::new(false),
         });
@@ -4262,6 +5020,7 @@ impl ManagedVllmEngine {
             runtime,
             served_model_name: manifest.project_name.clone(),
             memory_report,
+            cuda_graph_charge,
             loaded: AtomicBool::new(false),
             requests: Arc::new(AtomicU64::new(0)),
             errors: Arc::new(AtomicU64::new(0)),
@@ -4272,6 +5031,47 @@ impl ManagedVllmEngine {
     fn shutdown_managed_backend(&self) {
         self.loaded.store(false, Ordering::Release);
         self.runtime.shutdown(&self.deployment);
+    }
+
+    /// Compare the per-device CUDA graph charge with what vLLM logged for
+    /// this launch. Admission keeps the charge either way: the logged figure
+    /// is a free-memory difference that other processes on the device can
+    /// distort, so it is only reported, and a larger one is a warning that
+    /// `CUDA_GRAPH_BYTES_PER_LAYER` is too low for this model.
+    fn report_cuda_graph_charge(&self, charged: usize, log_start: u64) {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let log_path = &self.process.spec.log_path;
+        let mut text = String::new();
+        let read = std::fs::File::open(log_path).and_then(|mut file| {
+            file.seek(SeekFrom::Start(log_start))?;
+            // Startup output only; a lossy decode keeps one bad byte from
+            // hiding the line.
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            text = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(())
+        });
+        let mib = |bytes: usize| bytes / (1024 * 1024);
+        match read.ok().and_then(|()| logged_cuda_graph_bytes(&text)) {
+            Some(logged) if logged > charged => log::warn!(
+                "managed vLLM model {} logged {} MiB of CUDA graph memory per device, above the {} MiB admission charged; the device budget may be overcommitted by the difference",
+                self.served_model_name,
+                mib(logged),
+                mib(charged)
+            ),
+            Some(logged) => log::info!(
+                "managed vLLM model {} logged {} MiB of CUDA graph memory per device; admission charged {} MiB",
+                self.served_model_name,
+                mib(logged),
+                mib(charged)
+            ),
+            None => log::info!(
+                "managed vLLM model {} is compiled; admission charged {} MiB of CUDA graph memory per device (vLLM logged no capture figure)",
+                self.served_model_name,
+                mib(charged)
+            ),
+        }
     }
 
     fn request_payload(
@@ -4441,6 +5241,10 @@ impl Engine for ManagedVllmEngine {
         self.process
             .prepare_exact_launch(&self.deployment, &self.runtime.participant_id)
             .await?;
+        // The log is appended across restarts; only this launch's lines count.
+        let log_start = std::fs::metadata(&self.process.spec.log_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
         if let Err(error) = self.process.spawn_child() {
             self.shutdown_managed_backend();
             return Err(error);
@@ -4454,6 +5258,9 @@ impl Engine for ManagedVllmEngine {
             return Err(error);
         }
         self.loaded.store(true, Ordering::Release);
+        if let Some(charged) = self.cuda_graph_charge {
+            self.report_cuda_graph_charge(charged, log_start);
+        }
         start_managed_vllm_supervisor(
             self.process.clone(),
             self.deployment.clone(),
@@ -4848,30 +5655,24 @@ fn build_kv_transfer_config(
     if vmm_conformance && !live_resize {
         return Err("managed vLLM VMM conformance requires live resize".to_string());
     }
-    let memory_domains = device_ids
-        .iter()
-        .map(|device_id| serde_json::json!({"kind": "cuda", "device_id": device_id}))
-        .collect::<Vec<_>>();
-    let rank_device_map = device_ids
-        .iter()
-        .enumerate()
-        .map(|(rank, device_id)| (rank.to_string(), serde_json::json!(device_id)))
-        .collect::<serde_json::Map<_, _>>();
-    let mut extra = serde_json::json!({
-        "kapsl_control_endpoint": control_endpoint,
-        "kapsl_participant_id": participant_id,
-        "kapsl_model_fingerprint": model_fingerprint,
-        "kapsl_kv_mode": "shared_pool",
-        "kapsl_memory_domains": memory_domains,
-        "kapsl_rank_device_map": rank_device_map,
-        "kapsl_lease_ttl_ms": lease_ttl_ms,
-        "kapsl_live_resize": live_resize,
-        "kapsl_vmm_conformance": vmm_conformance,
-    });
-    if let Some(grant) = provisioning_grant {
-        extra["kapsl_provisioning_grant"] = serde_json::to_value(grant)
-            .map_err(|error| format!("serialize managed vLLM provisioning grant: {error}"))?;
-    }
+    // The connector reads the same participant configuration document every
+    // adapter does; vLLM carries it as the connector's extra config.
+    let mut extra = managed_kv_participant_config(
+        control_endpoint,
+        participant_id,
+        model_fingerprint,
+        kapsl_kv_abi::KvParticipantMode::SharedPool,
+        device_ids,
+        lease_ttl_ms,
+    )?;
+    extra.live_resize = live_resize;
+    extra.vmm_conformance = vmm_conformance;
+    extra.provisioning_grant = provisioning_grant.cloned();
+    extra
+        .validate()
+        .map_err(|error| format!("managed vLLM participant config: {error}"))?;
+    let extra = serde_json::to_value(&extra)
+        .map_err(|error| format!("serialize managed vLLM participant config: {error}"))?;
     serde_json::to_string(&serde_json::json!({
         "kv_connector": "KapslConnectorV1",
         "kv_role": "kv_both",
@@ -4881,11 +5682,15 @@ fn build_kv_transfer_config(
     .map_err(|error| format!("serialize managed vLLM KV transfer config: {error}"))
 }
 
+/// Weights, workspace and, for a compiled launch (`cuda_graphs`), the CUDA
+/// graph memory vLLM keeps on each device. The KV cache is charged separately
+/// by its exact grant.
 pub(crate) fn managed_vllm_memory_report(
     model_path: &Path,
     device_ids: &[usize],
     model_id: u32,
     replica_id: u32,
+    cuda_graphs: bool,
 ) -> Result<MemoryReport, String> {
     if device_ids.is_empty() {
         return Err("managed vLLM memory reporting requires at least one CUDA device".to_string());
@@ -4939,7 +5744,8 @@ pub(crate) fn managed_vllm_memory_report(
         .ok_or_else(|| "managed vLLM per-device weight rounding overflowed".to_string())?
         / device_ids.len();
     let workspace_bytes = (per_device_weights / 8).max(256 * 1024 * 1024);
-    let mut allocations = Vec::with_capacity(device_ids.len() * 2);
+    let cuda_graph_bytes = cuda_graphs.then(|| managed_vllm_cuda_graph_bytes(model_root));
+    let mut allocations = Vec::with_capacity(device_ids.len() * 3);
     for &device_id in device_ids {
         allocations.push(MemoryAllocation {
             allocation_id: format!("managed-vllm:{model_id}:{replica_id}:weights:{device_id}"),
@@ -4955,8 +5761,70 @@ pub(crate) fn managed_vllm_memory_report(
             source: MemoryAllocationSource::BackendManaged,
             bytes: workspace_bytes,
         });
+        if let Some(bytes) = cuda_graph_bytes {
+            // The graph pool lives as long as the vLLM process.
+            allocations.push(MemoryAllocation {
+                allocation_id: format!(
+                    "managed-vllm:{model_id}:{replica_id}:cuda-graphs:{device_id}"
+                ),
+                domain: MemoryDomain::Cuda { device_id },
+                class: MemoryAllocationClass::ModelSession,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes,
+            });
+        }
     }
     Ok(MemoryReport { allocations })
+}
+
+/// CUDA graph memory to charge on each device of a compiled launch, from the
+/// decoder depth in the model directory's config.json. Every tensor-parallel
+/// rank captures graphs for every layer, so the charge does not shrink with
+/// the rank count.
+pub(crate) fn managed_vllm_cuda_graph_bytes(model_root: &Path) -> usize {
+    match managed_vllm_decoder_layers(model_root) {
+        Some(layers) => layers
+            .saturating_mul(CUDA_GRAPH_BYTES_PER_LAYER)
+            .max(CUDA_GRAPH_MIN_BYTES),
+        None => CUDA_GRAPH_UNKNOWN_DEPTH_BYTES,
+    }
+}
+
+/// Decoder layer count from a Hugging Face config.json, including the text
+/// model of a multimodal config.
+fn managed_vllm_decoder_layers(model_root: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(model_root.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let layers_in = |object: &serde_json::Value| {
+        ["num_hidden_layers", "n_layer", "num_layers", "n_layers"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_u64))
+            .filter(|layers| *layers > 0)
+            .and_then(|layers| usize::try_from(layers).ok())
+    };
+    layers_in(&config).or_else(|| {
+        ["text_config", "llm_config", "language_config"]
+            .iter()
+            .find_map(|key| config.get(*key).and_then(layers_in))
+    })
+}
+
+/// The largest CUDA graph capture figure vLLM logged ("Graph capturing
+/// finished in N secs, took X GiB"), one line per worker. vLLM measures it as
+/// the drop in free device memory while it captures, so another process
+/// allocating at the same time inflates it.
+fn logged_cuda_graph_bytes(log: &str) -> Option<usize> {
+    const MARKER: &str = "Graph capturing finished in ";
+    log.lines()
+        .filter_map(|line| {
+            let rest = &line[line.find(MARKER)? + MARKER.len()..];
+            let mut words = rest[rest.find("took ")? + "took ".len()..].split_whitespace();
+            let gib = words.next()?.parse::<f64>().ok()?;
+            let unit = words.next()?;
+            (unit.starts_with("GiB") && gib.is_finite() && gib >= 0.0)
+                .then(|| (gib * (1024.0 * 1024.0 * 1024.0)).round() as usize)
+        })
+        .max()
 }
 
 fn estimate_vllm_tokens(text: &str) -> u64 {
@@ -4996,10 +5864,10 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
-    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.0. Keeping
+    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.3. Keeping
     // one exact cross-language fixture catches JSON/digest/arithmetic drift
     // before the executor-backed planner is exercised on a GPU host.
-    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.0","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:0221ae33b2c0585d8b3d97c875bbd9e8ceb6a8b7df5f4accd4ff435b6708b697","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
+    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.3","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -5015,6 +5883,133 @@ mod tests {
         assert!(!linux_proc_stat_is_live_group_member(zombie, 77).unwrap());
         assert!(!linux_proc_stat_is_live_group_member(other_group, 77).unwrap());
         assert!(parse_linux_proc_stat("malformed").is_err());
+    }
+
+    fn kv_snapshot(backing_bytes: u64) -> ManagedVllmKvDeviceSnapshot {
+        ManagedVllmKvDeviceSnapshot {
+            device_id: 0,
+            total_blocks: 320,
+            allocated_blocks: backing_bytes / 196_608,
+            backing_bytes,
+            participant_active: true,
+            ..Default::default()
+        }
+    }
+
+    fn resize_shape(minimum: u64, current: u64, alignment: u64) -> ManagedVllmKvResizeSnapshot {
+        ManagedVllmKvResizeSnapshot {
+            minimum_block_count: minimum,
+            current_block_count: current,
+            maximum_block_count: 320,
+            resize_alignment_blocks: alignment,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_idle_pool_is_trimmed_to_its_aligned_floor() {
+        // 100 blocks mapped at 196 608 bytes each; floor 30, alignment 16.
+        let devices = [kv_snapshot(100 * 196_608)];
+        let candidate =
+            kv_trim_candidate("p", &resize_shape(30, 100, 16), &devices).expect("trimmable");
+        assert_eq!(candidate.target_block_count, 32);
+        assert_eq!(
+            candidate.bytes,
+            [(
+                crate::runtime::memory::MemoryDomain::Cuda { device_id: 0 },
+                68 * 196_608
+            )]
+        );
+    }
+
+    #[test]
+    fn a_pool_in_use_resizing_or_at_its_floor_is_not_trimmed() {
+        let shape = resize_shape(30, 100, 16);
+        let busy = [ManagedVllmKvDeviceSnapshot {
+            active_sequences: 1,
+            ..kv_snapshot(100 * 196_608)
+        }];
+        assert!(kv_trim_candidate("p", &shape, &busy).is_none());
+
+        let idle = [kv_snapshot(100 * 196_608)];
+        let resizing = ManagedVllmKvResizeSnapshot {
+            pending_generation: Some(4),
+            ..shape.clone()
+        };
+        assert!(kv_trim_candidate("p", &resizing, &idle).is_none());
+        // 32 mapped is already the aligned floor.
+        assert!(kv_trim_candidate("p", &resize_shape(30, 32, 16), &idle).is_none());
+        assert!(kv_trim_candidate("p", &shape, &[]).is_none());
+    }
+
+    fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
+        metrics
+            .managed_vllm
+            .kv_backing_bytes
+            .with_label_values(&["m", "0", "0"])
+            .get()
+    }
+
+    #[test]
+    fn a_scrape_shows_a_resize_without_waiting_for_the_autoscaler() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // The coordinator completes a growth. Nothing asks the replica for its
+        // metrics, so the gauge still shows the old size.
+        let coordinator = std::cell::Cell::new(31_457_280_u64);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // A scrape brings it up to date, and brings the shrink in as well.
+        let live = [("p0", false, &*telemetry)];
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 31_457_280);
+        coordinator.set(18_874_368);
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+    }
+
+    #[test]
+    fn a_scrape_leaves_a_released_replica_at_zero() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        telemetry.mark_released();
+        assert_eq!(backing_gauge(&metrics), 0);
+
+        // Even a coordinator that still reports the old size cannot bring a
+        // retired replica back.
+        refresh_kv_gauges_of([("p0", true, &*telemetry)], |_| {
+            vec![kv_snapshot(18_874_368)]
+        });
+        assert_eq!(backing_gauge(&metrics), 0);
+    }
+
+    #[test]
+    fn a_scrape_asks_the_coordinator_about_each_replica_by_its_own_participant() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let first = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        let second = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 1, &[0], 1);
+        refresh_kv_gauges_of([("p0", false, &*first), ("p1", false, &*second)], |id| {
+            vec![kv_snapshot(if id == "p0" {
+                31_457_280
+            } else {
+                18_874_368
+            })]
+        });
+        let gauge = |replica: &str| {
+            metrics
+                .managed_vllm
+                .kv_backing_bytes
+                .with_label_values(&["m", replica, "0"])
+                .get()
+        };
+        assert_eq!((gauge("0"), gauge("1")), (31_457_280, 18_874_368));
     }
 
     fn settings_from_metadata(metadata: &str) -> Result<ManagedVllmSettings, String> {
@@ -5051,6 +6046,7 @@ mod tests {
                 strict: false,
             },
             live_resize: None,
+            connector_capabilities: ManagedVllmConnectorCapabilities::default(),
             timeout: Duration::from_secs(300),
             cuda_visible_devices: "0".to_string(),
             output_path: root.join("kv-plan.json"),
@@ -5090,10 +6086,12 @@ mod tests {
                     legacy_top_level_fraction_authored: false,
                     max_model_len: 512,
                     startup_timeout: Duration::from_secs(30),
+                    enforce_eager: true,
                 },
                 tensor_parallel_size: 1,
                 cuda_visible_devices: "0".to_string(),
                 planner_invocation: None,
+                connector_capabilities: ManagedVllmConnectorCapabilities::default(),
             },
             ManagedVllmLaunchSpec {
                 kv_transfer_config: "{}".to_string(),
@@ -5107,11 +6105,11 @@ mod tests {
     fn certified_profile_matches_certified_tuple() {
         assert_eq!(
             certified_vllm_profile(),
-            "kapsl-vllm-connector,0.7.0,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
         );
         assert_eq!(
             certified_vllm_elastic_profile(),
-            "kapsl-vllm-connector,0.7.0,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
         );
     }
 
@@ -5147,6 +6145,7 @@ mod tests {
             legacy_top_level_fraction_authored: false,
             max_model_len: 1024,
             startup_timeout: Duration::from_secs(300),
+            enforce_eager: true,
         };
         settings
             .apply_memory_mode_override(Some("legacy-fraction"))
@@ -5198,7 +6197,7 @@ mod tests {
         assert_eq!(template.grant_request.candidates[0].bytes_per_block, 1024);
         assert_eq!(
             template.grant_request.geometry_digest,
-            "sha256:0221ae33b2c0585d8b3d97c875bbd9e8ceb6a8b7df5f4accd4ff435b6708b697"
+            "sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2"
         );
     }
 
@@ -6016,12 +7015,91 @@ serving:
         let model_file = directory.path().join("model.safetensors");
         std::fs::write(&model_file, vec![0_u8; 123]).unwrap();
 
-        let from_directory = managed_vllm_memory_report(directory.path(), &[0], 7, 0).unwrap();
-        let from_model_file = managed_vllm_memory_report(&model_file, &[0], 7, 0).unwrap();
+        let from_directory =
+            managed_vllm_memory_report(directory.path(), &[0], 7, 0, false).unwrap();
+        let from_model_file = managed_vllm_memory_report(&model_file, &[0], 7, 0, false).unwrap();
 
         assert_eq!(from_model_file.allocations, from_directory.allocations);
         assert_eq!(from_model_file.allocations[0].bytes, 123);
-        assert!(managed_vllm_memory_report(&model_file, &[], 7, 0).is_err());
+        assert!(managed_vllm_memory_report(&model_file, &[], 7, 0, false).is_err());
+    }
+
+    #[test]
+    fn compiled_launch_charges_cuda_graph_memory_on_every_device() {
+        const MIB: usize = 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("model.safetensors"), vec![0_u8; 64]).unwrap();
+        std::fs::write(
+            directory.path().join("config.json"),
+            r#"{"model_type": "qwen2", "num_hidden_layers": 28}"#,
+        )
+        .unwrap();
+
+        let eager = managed_vllm_memory_report(directory.path(), &[0, 1], 7, 0, false).unwrap();
+        assert!(eager
+            .allocations
+            .iter()
+            .all(|allocation| !allocation.allocation_id.contains("cuda-graphs")));
+
+        let compiled = managed_vllm_memory_report(directory.path(), &[0, 1], 7, 0, true).unwrap();
+        let graphs = compiled
+            .allocations
+            .iter()
+            .filter(|allocation| allocation.allocation_id.contains("cuda-graphs"))
+            .collect::<Vec<_>>();
+        assert_eq!(graphs.len(), 2);
+        for (allocation, device_id) in graphs.iter().zip([0, 1]) {
+            assert_eq!(allocation.domain, MemoryDomain::Cuda { device_id });
+            assert_eq!(allocation.class, MemoryAllocationClass::ModelSession);
+            // 28 layers at 24 MiB, above the 512 MiB floor and above the
+            // 0.48 GiB pinned vLLM captured for 28-layer Qwen2.5 1.5B.
+            assert_eq!(allocation.bytes, 672 * MIB);
+            assert!(allocation.bytes > 492 * MIB);
+        }
+        assert_eq!(compiled.allocations.len(), eager.allocations.len() + 2);
+    }
+
+    #[test]
+    fn cuda_graph_charge_follows_decoder_depth() {
+        const MIB: usize = 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let charge = |config: &str| {
+            std::fs::write(directory.path().join("config.json"), config).unwrap();
+            managed_vllm_cuda_graph_bytes(directory.path())
+        };
+
+        // Shallow models get the floor; 24-layer Qwen2.5 0.5B captured 0.40 GiB.
+        assert_eq!(charge(r#"{"num_hidden_layers": 24}"#), 576 * MIB);
+        assert_eq!(charge(r#"{"num_hidden_layers": 4}"#), 512 * MIB);
+        assert_eq!(charge(r#"{"num_hidden_layers": 80}"#), 1920 * MIB);
+        assert_eq!(charge(r#"{"n_layer": 32}"#), 768 * MIB);
+        // A multimodal config keeps the decoder depth in its text config.
+        assert_eq!(
+            charge(r#"{"vision_config": {"depth": 32}, "text_config": {"num_hidden_layers": 36}}"#),
+            864 * MIB
+        );
+        assert_eq!(charge(r#"{"hidden_size": 1536}"#), 2048 * MIB);
+        assert_eq!(charge(r#"{"num_hidden_layers": 0}"#), 2048 * MIB);
+        assert_eq!(charge("not json"), 2048 * MIB);
+        std::fs::remove_file(directory.path().join("config.json")).unwrap();
+        assert_eq!(managed_vllm_cuda_graph_bytes(directory.path()), 2048 * MIB);
+    }
+
+    #[test]
+    fn logged_cuda_graph_bytes_takes_the_largest_worker_figure() {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let log = "\
+(EngineCore pid=1) INFO 11-27 02:08:11 [gpu_worker.py:512] Initial free memory 23.01 GiB
+(Worker_TP0 pid=2) INFO 11-27 02:08:17 [model_runner.py:895] Graph capturing finished in 5 secs, took 0.48 GiB
+(Worker_TP1 pid=3) INFO 11-27 02:08:17 [model_runner.py:895] Graph capturing finished in 5 secs, took 0.52 GiB\x1b[0m
+(Worker_TP1 pid=3) INFO Graph capturing finished in 5 secs, took -0.10 GiB
+(Worker_TP1 pid=3) INFO Graph capturing finished in 5 secs, took 9.0 MiB
+";
+        assert_eq!(
+            logged_cuda_graph_bytes(log),
+            Some((0.52 * GIB).round() as usize)
+        );
+        assert_eq!(logged_cuda_graph_bytes("no capture here\n"), None);
     }
 
     #[test]
@@ -6046,10 +7124,12 @@ serving:
                     legacy_top_level_fraction_authored: false,
                     max_model_len: 512,
                     startup_timeout: Duration::from_secs(30),
+                    enforce_eager: true,
                 },
                 tensor_parallel_size: 1,
                 cuda_visible_devices: "0".to_string(),
                 planner_invocation: None,
+                connector_capabilities: ManagedVllmConnectorCapabilities::default(),
             },
             ManagedVllmLaunchSpec {
                 kv_transfer_config: "{}".to_string(),
@@ -6110,7 +7190,7 @@ serving:
     }
 
     #[test]
-    fn elastic_process_disables_overlapping_vllm_batches() {
+    fn eager_flag_follows_the_setting() {
         let directory = tempfile::tempdir().unwrap();
         let model_root = directory.path().join("model");
         std::fs::create_dir(&model_root).unwrap();
@@ -6118,23 +7198,265 @@ serving:
         let process = Arc::get_mut(&mut process).expect("test owns the process");
         process.spec.model_root = model_root;
         process.spec.log_path = directory.path().join("vllm.log");
-        process.spec.settings.live_resize = Some(ManagedVllmLiveResizeSettings {
+        let eager_arguments = |process: &ManagedVllmProcess| {
+            process
+                .build_command()
+                .unwrap()
+                .get_args()
+                .filter(|argument| *argument == "--enforce-eager")
+                .count()
+        };
+
+        assert_eq!(eager_arguments(process), 1);
+        process.spec.settings.enforce_eager = false;
+        assert_eq!(eager_arguments(process), 0);
+    }
+
+    #[test]
+    fn enforce_eager_parses_as_an_optional_boolean() {
+        let settings = |vllm: &str| {
+            settings_from_metadata(&format!(
+                "
+serving:
+  vllm:
+    {vllm}
+"
+            ))
+        };
+
+        assert!(!settings("max_model_len: 1024").unwrap().enforce_eager);
+        assert!(settings("enforce_eager: true").unwrap().enforce_eager);
+        assert!(!settings("enforce_eager: false").unwrap().enforce_eager);
+        assert!(settings("enforce_eager: 0")
+            .unwrap_err()
+            .contains("enforce_eager must be a boolean"));
+    }
+
+    #[test]
+    fn compiled_launches_get_the_longer_default_startup_timeout() {
+        let settings = |vllm: &str| {
+            settings_from_metadata(&format!(
+                "
+serving:
+  vllm:
+    {vllm}
+"
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            settings("max_model_len: 1024").startup_timeout,
+            DEFAULT_COMPILED_STARTUP_TIMEOUT
+        );
+        assert_eq!(
+            settings("enforce_eager: true").startup_timeout,
+            DEFAULT_STARTUP_TIMEOUT
+        );
+        assert_eq!(
+            settings("enforce_eager: false").startup_timeout,
+            DEFAULT_COMPILED_STARTUP_TIMEOUT
+        );
+        // An authored timeout wins in either mode, whatever the key order.
+        assert_eq!(
+            settings("startup_timeout_seconds: 120\n    enforce_eager: true").startup_timeout,
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            settings("enforce_eager: false\n    startup_timeout_seconds: 90").startup_timeout,
+            Duration::from_secs(90)
+        );
+    }
+
+    fn test_live_resize_settings() -> ManagedVllmLiveResizeSettings {
+        ManagedVllmLiveResizeSettings {
             maximum_concurrency: 8,
             grow_utilization_percent: 80,
             shrink_utilization_percent: 25,
             shrink_idle: Duration::from_secs(60),
-        });
+        }
+    }
+
+    /// Number of `--no-async-scheduling` arguments in an elastic launch for a
+    /// connector with the given capabilities.
+    fn elastic_launch_sync_scheduling_flags(
+        capabilities: ManagedVllmConnectorCapabilities,
+    ) -> usize {
+        let directory = tempfile::tempdir().unwrap();
+        let model_root = directory.path().join("model");
+        std::fs::create_dir(&model_root).unwrap();
+        let mut process = test_managed_process();
+        let process = Arc::get_mut(&mut process).expect("test owns the process");
+        process.spec.model_root = model_root;
+        process.spec.log_path = directory.path().join("vllm.log");
+        process.spec.settings.live_resize = Some(test_live_resize_settings());
+        process.spec.connector_capabilities = capabilities;
         process.install_exact_launch("{\"exact\":true}".to_string(), 316_416, 309);
 
-        let command = process.build_command().unwrap();
-        let arguments = command
+        process
+            .build_command()
+            .unwrap()
             .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
+            .filter(|argument| *argument == "--no-async-scheduling")
+            .count()
+    }
 
-        assert!(arguments
-            .iter()
-            .any(|argument| argument == "--no-async-scheduling"));
+    #[test]
+    fn elastic_process_disables_overlapping_vllm_batches() {
+        // A connector that declares nothing is safe only with one model batch
+        // in flight. This is the launch every connector up to 0.7.1 gets.
+        assert_eq!(
+            elastic_launch_sync_scheduling_flags(ManagedVllmConnectorCapabilities::default()),
+            1
+        );
+    }
+
+    #[test]
+    fn elastic_process_keeps_async_scheduling_for_a_connector_that_fences_it() {
+        assert_eq!(
+            elastic_launch_sync_scheduling_flags(ManagedVllmConnectorCapabilities {
+                live_resize_async_scheduling: true,
+                ..Default::default()
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn fixed_pool_process_never_changes_vllm_scheduling() {
+        for live_resize_async_scheduling in [false, true] {
+            let mut process = test_managed_process();
+            let process = Arc::get_mut(&mut process).expect("test owns the process");
+            process.spec.connector_capabilities = ManagedVllmConnectorCapabilities {
+                live_resize_async_scheduling,
+                ..Default::default()
+            };
+
+            assert!(!process
+                .build_command()
+                .unwrap()
+                .get_args()
+                .any(|argument| argument == "--no-async-scheduling"));
+        }
+    }
+
+    #[test]
+    fn planner_resolves_geometry_under_the_scheduling_mode_of_the_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = synthetic_planner_invocation(directory.path());
+        let fencing = ManagedVllmConnectorCapabilities {
+            live_resize_async_scheduling: true,
+            ..Default::default()
+        };
+
+        // A fixed pool is planned without either flag, whatever the connector.
+        invocation.connector_capabilities = fencing;
+        assert!(managed_vllm_planner_live_resize_arguments(&invocation).is_empty());
+
+        invocation.live_resize = Some(test_live_resize_settings());
+        assert_eq!(
+            managed_vllm_planner_live_resize_arguments(&invocation),
+            ["--live-resize", "--live-resize-async-scheduling"]
+        );
+
+        // The launch passes --no-async-scheduling, and the planner forces the
+        // same mode when it is given --live-resize alone.
+        invocation.connector_capabilities = ManagedVllmConnectorCapabilities::default();
+        assert_eq!(
+            managed_vllm_planner_live_resize_arguments(&invocation),
+            ["--live-resize"]
+        );
+    }
+
+    fn certified_environment_report() -> serde_json::Value {
+        serde_json::json!({
+            "python": MANAGED_VLLM_PYTHON_VERSION,
+            "torch": MANAGED_VLLM_TORCH_VERSION,
+            "torchvision": MANAGED_VLLM_TORCHVISION_VERSION,
+            "torchaudio": MANAGED_VLLM_TORCHAUDIO_VERSION,
+            "vllm": MANAGED_VLLM_BACKEND_VERSION,
+            "connector_distribution": MANAGED_VLLM_ADAPTER_VERSION,
+            "connector": MANAGED_VLLM_ADAPTER_VERSION,
+            "profile": MANAGED_VLLM_PROFILE_ID,
+            "elastic_profile": MANAGED_VLLM_ELASTIC_PROFILE_ID,
+            "kv_abi_major": MANAGED_VLLM_KV_ABI_MAJOR,
+            "kv_abi_minor": MANAGED_VLLM_KV_ABI_MINOR,
+            "cuda_runtime": MANAGED_VLLM_CUDA_RUNTIME_VERSION,
+            "cuda_available": true,
+            "planner_schema_version": 1,
+            "planner_schema_const": 1,
+            "exact_cache_memory_flag": true,
+            "exact_cache_memory_guard_compatible": true,
+            "no_async_scheduling_flag": true,
+            "live_resize_async_scheduling": true,
+            "live_resize_drains_tail": true,
+        })
+    }
+
+    #[test]
+    fn environment_probe_reports_what_the_connector_declares() {
+        let mut report = certified_environment_report();
+        assert_eq!(
+            parse_certified_vllm_environment(&report.to_string()).unwrap(),
+            ManagedVllmConnectorCapabilities {
+                live_resize_async_scheduling: true,
+                live_resize_drains_tail: true,
+            }
+        );
+
+        // A connector without the declarations is certified all the same,
+        // keeps the synchronous launch and is shrunk only while idle.
+        report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
+        assert_eq!(
+            parse_certified_vllm_environment(&report.to_string()).unwrap(),
+            ManagedVllmConnectorCapabilities::default()
+        );
+    }
+
+    #[test]
+    fn environment_probe_rejects_a_missing_or_malformed_declaration() {
+        let mut report = certified_environment_report();
+        report["live_resize_async_scheduling"] = serde_json::json!("true");
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("live-resize scheduling capability"));
+
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("live_resize_async_scheduling");
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("live-resize scheduling capability"));
+
+        let mut report = certified_environment_report();
+        report["live_resize_drains_tail"] = serde_json::json!(1);
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("live_resize_drains_tail");
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
+    }
+
+    #[test]
+    fn environment_probe_still_pins_the_connector_version_exactly() {
+        // The declaration does not replace the pin: the previous connector
+        // is refused even though it would be launched synchronously.
+        let mut report = certified_environment_report();
+        report["connector"] = serde_json::json!("0.7.1");
+        report["connector_distribution"] = serde_json::json!("0.7.1");
+        report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
+
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("binary environment mismatch"));
     }
 
     #[cfg(all(unix, feature = "gpu-device-pool"))]
@@ -6184,10 +7506,12 @@ serving:
         let port = reserve_loopback_port().unwrap();
         let deployment = Arc::new(ManagedVllmDeployment {
             python: directory.path().join("missing-python"),
+            connector_capabilities: ManagedVllmConnectorCapabilities::default(),
             control_endpoint: format!("unix://{}", directory.path().join("kv.sock").display()),
             runtime_root: directory.path().to_path_buf(),
             lease_ttl_ms: 30_000,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             coordinator: parking_lot::RwLock::new(Some(coordinator.clone())),
         });
         let process = Arc::new(ManagedVllmProcess::new(
@@ -6205,10 +7529,12 @@ serving:
                     legacy_top_level_fraction_authored: false,
                     max_model_len: invocation.max_model_len,
                     startup_timeout: invocation.timeout,
+                    enforce_eager: true,
                 },
                 tensor_parallel_size: 1,
                 cuda_visible_devices: "0".to_string(),
                 planner_invocation: Some(invocation.clone()),
+                connector_capabilities: ManagedVllmConnectorCapabilities::default(),
             },
             ManagedVllmLaunchSpec {
                 kv_transfer_config: String::new(),
@@ -6228,6 +7554,8 @@ serving:
 
         let runtime = ManagedVllmRuntime {
             process: process.clone(),
+            model_id: 1,
+            replica_id: 0,
             participant_id: invocation.participant_base.clone(),
             participant_retired: parking_lot::Mutex::new(false),
         };
@@ -6480,5 +7808,165 @@ serving:
         assert_eq!(value[MANAGED_VLLM_CHAT_MARKER], true);
         assert_eq!(value["messages"][0]["role"], "user");
         assert_eq!(value["stop"][0], "stop");
+    }
+
+    /// The end of a real planner log (RTX 3090, 2026-11-28): a training job
+    /// held 21.8 GiB when an idle reload started the planner.
+    const PLANNER_OOM_LOG: &str = concat!(
+        "[W1128 10:41:07.000000000 CUDACachingAllocator.cpp:1270] memory allocation failed with OOM on device 0\n",
+        r#"{"error": {"kind": "runtime_geometry_unavailable", "message": "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB. GPU 0 has a total capacity of 23.56 GiB of which 176.44 MiB is free. Process 27165 has 256.00 MiB memory in use. Process 27985 has 21.83 GiB memory in use."}, "schema_version": 1, "status": "error", "supported": false}"#,
+        "\n[rank0]:[W1128 10:41:08.000000000 ProcessGroupNCCL.cpp:1479] process group destroyed at exit\n",
+    );
+
+    const PLANNER_LOG_PATH: &str = "/tmp/kapsl-vllm-1/model-0-replica-0/kv-planner.log";
+
+    fn planner_failure(log: &str) -> Option<ManagedVllmPlannerFailure> {
+        ManagedVllmPlannerFailure::from_log("exit status: 2", Path::new(PLANNER_LOG_PATH), log)
+    }
+
+    fn planner_document(kind: &str, message: &str) -> String {
+        serde_json::json!({
+            "error": {"kind": kind, "message": message},
+            "schema_version": MANAGED_VLLM_PLANNER_SCHEMA_VERSION,
+            "status": "error",
+            "supported": false,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_planner_out_of_memory_report_is_device_memory_unavailable() {
+        let failure = planner_failure(PLANNER_OOM_LOG).expect("the planner's error document");
+        assert!(failure.device_memory_unavailable());
+        let message = failure.to_string();
+        assert!(
+            message.starts_with(
+                "managed vLLM geometry planner exited with exit status: 2: certified runtime geometry provider failed: CUDA out of memory."
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "(planner error runtime_geometry_unavailable; log: {PLANNER_LOG_PATH})"
+            )),
+            "{message}"
+        );
+
+        // The CUDA runtime's own allocation error counts too.
+        let cuda_error = planner_document(
+            "runtime_geometry_unavailable",
+            "certified runtime geometry provider failed: CUDA error: out of memory",
+        );
+        assert!(planner_failure(&cuda_error)
+            .expect("document")
+            .device_memory_unavailable());
+
+        // The load transaction keeps the failure as a source, so the whole
+        // load error is recognisable and reads the same as before.
+        let load_error = managed_vllm_planner_load_error_for_tests(
+            "runtime_geometry_unavailable",
+            "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB.",
+        );
+        assert!(is_managed_vllm_device_memory_unavailable(
+            load_error.as_ref()
+        ));
+        assert!(load_error.to_string().starts_with(
+            "Failed to load model 7 on device 0: Backend error: managed vLLM geometry planner exited with exit status: 2: certified runtime geometry provider failed: CUDA out of memory."
+        ));
+    }
+
+    #[test]
+    fn other_planner_failures_are_not_device_memory_unavailable() {
+        // Planning rejections fail the same way on every retry, even when
+        // their message talks about memory.
+        let rejected = planner_failure(&planner_document(
+            "planning_failed",
+            "--max-bytes is below the one-sequence minimum; CUDA out of memory would follow",
+        ))
+        .expect("document");
+        assert!(!rejected.device_memory_unavailable());
+        assert!(rejected
+            .to_string()
+            .contains("(planner error planning_failed; log: "));
+        assert!(!is_managed_vllm_device_memory_unavailable(
+            managed_vllm_planner_load_error_for_tests(
+                "planning_failed",
+                "--max-model-len must be positive"
+            )
+            .as_ref()
+        ));
+
+        // Geometry that is unavailable for any reason but CUDA memory.
+        for message in [
+            "pinned vLLM is not installed; certified runtime geometry is unavailable",
+            "model must be an existing Hugging Face directory: /models/missing",
+            "certified runtime geometry provider failed: NCCL error: unhandled system error",
+        ] {
+            let failure =
+                planner_failure(&planner_document("runtime_geometry_unavailable", message))
+                    .expect("document");
+            assert!(!failure.device_memory_unavailable(), "{message}");
+        }
+
+        // No usable document: the failure stays an unstructured exit.
+        let oom_document = planner_document(
+            "runtime_geometry_unavailable",
+            "certified runtime geometry provider failed: CUDA out of memory.",
+        );
+        for log in [
+            String::new(),
+            "Traceback (most recent call last):\ntorch.OutOfMemoryError: CUDA out of memory.\n"
+                .to_string(),
+            oom_document[..oom_document.len() - 10].to_string(),
+            oom_document.replace("\"status\":\"error\"", "\"status\":\"planned\""),
+            oom_document.replace("\"supported\":false", "\"supported\":true"),
+            oom_document.replace("\"schema_version\":1", "\"schema_version\":2"),
+            oom_document.replace("runtime_geometry_unavailable", "out_of_memory"),
+            planner_document("runtime_geometry_unavailable", "  "),
+        ] {
+            assert!(planner_failure(&log).is_none(), "{log}");
+        }
+
+        let plain: DynError = "Failed to load model 7 on device 0: Backend error: managed vLLM geometry planner exited with exit status: 2; log: /tmp/kv-planner.log".into();
+        assert!(!is_managed_vllm_device_memory_unavailable(plain.as_ref()));
+    }
+
+    #[test]
+    fn only_the_current_planner_run_is_read_from_its_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("kv-planner.log");
+        std::fs::write(&log_path, PLANNER_OOM_LOG).unwrap();
+        let run_start = std::fs::metadata(&log_path).unwrap().len();
+
+        // An earlier run's out-of-memory report does not describe this run.
+        let tail = managed_vllm_planner_log_tail(&log_path, run_start).unwrap();
+        assert!(ManagedVllmPlannerFailure::from_log("exit status: 1", &log_path, &tail).is_none());
+
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            log,
+            "{}",
+            planner_document("planning_failed", "--max-model-len must be positive")
+        )
+        .unwrap();
+        let tail = managed_vllm_planner_log_tail(&log_path, run_start).unwrap();
+        let failure = ManagedVllmPlannerFailure::from_log("exit status: 2", &log_path, &tail)
+            .expect("this run's document");
+        assert!(!failure.device_memory_unavailable());
+
+        // A long explanation is cut in the message but still classified.
+        let long = format!(
+            "certified runtime geometry provider failed: CUDA out of memory. {}",
+            "é".repeat(4 * MANAGED_VLLM_PLANNER_ERROR_MESSAGE_CHARS)
+        );
+        let failure = planner_failure(&planner_document("runtime_geometry_unavailable", &long))
+            .expect("document");
+        assert!(failure.device_memory_unavailable());
+        assert!(failure.to_string().contains("é… (planner error"));
+        assert!(failure.to_string().chars().count() < 2 * MANAGED_VLLM_PLANNER_ERROR_MESSAGE_CHARS);
     }
 }

@@ -21,6 +21,7 @@ pub(crate) fn build_metrics_route(
         .and(metrics_auth)
         .map(move || -> warp::reply::Response {
             resources.refresh_device_pool_metrics();
+            resources.refresh_managed_vllm_metrics();
             let encoder = TextEncoder::new();
             let metric_families = registry_arc.gather();
             let mut buffer = vec![];
