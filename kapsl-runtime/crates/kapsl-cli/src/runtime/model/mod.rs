@@ -111,6 +111,10 @@ impl ModelRuntime {
         self.resources.memory().snapshot()
     }
 
+    pub(crate) fn cpu_threads(&self) -> CpuThreadBudget {
+        self.resources.cpu_threads()
+    }
+
     pub(crate) fn managed_vllm_has_live_resize_headroom(&self, model_id: u32) -> bool {
         self.resources
             .managed_vllm()

@@ -42,6 +42,7 @@ pub(crate) fn onnx_adapter_options(
             "bucket_dim_granularity": tuning.bucket_dim_granularity,
             "bucket_max_dims": tuning.bucket_max_dims,
             "peak_concurrency_hint": tuning.peak_concurrency_hint,
+            "intra_op_threads": tuning.intra_op_threads,
         })
     });
     serde_json::Map::from_iter([("onnx_tuning".into(), serde_json::json!(tuning))])

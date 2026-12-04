@@ -200,6 +200,11 @@ pub(crate) struct Args {
     #[arg(long, value_name = "N")]
     pub(crate) onnx_peak_concurrency_hint: Option<u32>,
 
+    /// Intra-op threads of each ONNX Runtime session (env: KAPSL_ORT_INTRA_OP_THREADS).
+    /// Default: ONNX Runtime's own, one thread per physical core.
+    #[arg(long, value_name = "N")]
+    pub(crate) onnx_intra_op_threads: Option<usize>,
+
     /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB)
     #[arg(long, value_name = "MIB", default_value = "256")]
     pub(crate) shm_size_mb: Option<usize>,
@@ -208,7 +213,8 @@ pub(crate) struct Args {
     /// Format: `<model_id|*>:key=value[,key=value...]`
     /// Use `*` to apply to all ONNX models.
     /// Keys: memory_pattern, disable_cpu_mem_arena, session_buckets,
-    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency
+    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency,
+    ///       intra_op_threads
     /// Example: --onnx-model-tuning 1:memory_pattern=false,session_buckets=8
     #[arg(long, value_name = "SPEC")]
     pub(crate) onnx_model_tuning: Vec<String>,

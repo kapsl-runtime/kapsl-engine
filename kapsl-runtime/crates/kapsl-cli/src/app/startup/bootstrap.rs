@@ -88,6 +88,31 @@ impl RuntimeBootstrap {
         #[cfg(feature = "gpu-device-pool")]
         resources.attach_device_memory_metrics(shared_metrics.clone());
 
+        // Fixed before the first load: llama.cpp reads its thread count from
+        // the environment when a context is created.
+        let cpu_replicas = count_cpu_startup_replicas(
+            startup_plans.iter().map(|(_, plan)| plan),
+            &self.device_info,
+        );
+        // The exported count reaches every llama.cpp context in the process,
+        // so a host whose models all run on a GPU keeps llama.cpp's default.
+        let exports_share = cpu_replicas > 0
+            || self
+                .device_info
+                .get_best_provider()
+                .eq_ignore_ascii_case("cpu");
+        let cpu_threads = resources.plan_cpu_threads(cpu_replicas, exports_share);
+        log::info!(
+            "CPU threads: {} in total, {} per CPU replica, {} per llama.cpp context; {} model(s) start on the CPU",
+            cpu_threads.total(),
+            cpu_threads.threads_per_replica(),
+            cpu_threads.gguf_threads(),
+            cpu_replicas,
+        );
+        if exports_share {
+            export_gguf_threads(cpu_threads.threads_per_replica());
+        }
+
         let model_runtime = Arc::new(ModelRuntime::new(
             load_planner,
             resources.clone(),

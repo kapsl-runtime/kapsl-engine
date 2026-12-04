@@ -43,6 +43,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         onnx_bucket_dim_granularity: None,
         onnx_bucket_max_dims: None,
         onnx_peak_concurrency_hint: None,
+        onnx_intra_op_threads: None,
         onnx_model_tuning: Vec::new(),
         shm_size_mb: None,
         kv_compression_bits: Some(3_u8),
