@@ -9,6 +9,7 @@ impl ModelRuntime {
         unique_id: u32,
         model_path: &Path,
     ) -> Result<(Arc<Scheduler>, EngineHandle), DynError> {
+        let started = Instant::now();
         #[cfg(feature = "gpu-device-pool")]
         self.resources
             .attach_device_memory_metrics(self.shared_metrics.clone());
@@ -53,6 +54,8 @@ impl ModelRuntime {
         }
         let swap_handle = swap_handles.pop().expect("length checked above");
         self.models.registry().upsert(model_info);
+        self.models
+            .record_load_duration(base_model_id, started.elapsed());
 
         log::info!(
             "✓ Replica #{} started for Model ID {}",

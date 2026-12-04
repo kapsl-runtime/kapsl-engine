@@ -13,6 +13,8 @@ pub(crate) struct RuntimeSupervisor {
     pub(crate) autoscaler_task: tokio::task::JoinHandle<()>,
     /// Does nothing until some model has an idle timeout.
     pub(crate) idle_unload_task: tokio::task::JoinHandle<()>,
+    /// Frees memory for refused KV growth and, when enabled, under pressure.
+    pub(crate) memory_reclaim_task: tokio::task::JoinHandle<()>,
     pub(crate) resources: Arc<RuntimeResources>,
     #[cfg(feature = "mcp-server")]
     pub(crate) mcp_server: Option<kapsl_mcp::McpServerHandle>,
@@ -29,6 +31,7 @@ impl RuntimeSupervisor {
             monitor,
             autoscaler_task,
             idle_unload_task,
+            memory_reclaim_task,
             resources,
             #[cfg(feature = "mcp-server")]
             mut mcp_server,
@@ -121,6 +124,7 @@ impl RuntimeSupervisor {
         monitor.abort();
         autoscaler_task.abort();
         idle_unload_task.abort();
+        memory_reclaim_task.abort();
         outcome
     }
 }
