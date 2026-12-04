@@ -324,12 +324,15 @@ fn host_only_instances_serve_host_memory_without_a_device() {
     );
 
     // With no device allocator, the adapter's own CUDA rows are left alone.
-    let adapter = MemoryReport::runtime(
-        "adapter",
-        kapsl_engine_api::MemoryDomain::Cuda { device_id: 0 },
-        kapsl_engine_api::MemoryAllocationClass::KvCache,
-        1,
-    );
+    let adapter = MemoryReport {
+        allocations: vec![kapsl_engine_api::MemoryAllocation {
+            allocation_id: "adapter".to_string(),
+            domain: kapsl_engine_api::MemoryDomain::Cuda { device_id: 0 },
+            class: kapsl_engine_api::MemoryAllocationClass::KvCache,
+            source: kapsl_engine_api::MemoryAllocationSource::RuntimeManaged,
+            bytes: 1,
+        }],
+    };
     assert_eq!(host.actual_memory(adapter.clone()), adapter);
     assert_eq!(free(&host, &allocation), KAPSL_STATUS_OK);
 }

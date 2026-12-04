@@ -70,6 +70,7 @@ impl RuntimeBootstrap {
 
         let registry = Arc::new(Registry::new());
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        models.configure_idle_unload(self.config.idle_unload.clone());
         let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
         let startup_plans =
             plan_startup_models(&self.config.model_paths, &models, load_planner.as_ref())?;
@@ -116,6 +117,10 @@ impl RuntimeBootstrap {
             monitor.telemetry(),
             model_runtime.shared_metrics().clone(),
             self.config.allow_client_force_cpu,
+            self.config
+                .idle_unload
+                .reload_on_request
+                .then(|| IdleReloader::for_runtime(model_runtime.clone())),
         );
         load_startup_models(startup_plans, &model_runtime, &models, &auto_scaler).await?;
 
@@ -237,6 +242,9 @@ impl PreparedServerRuntime {
             }
             None => None,
         };
+        let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
+            model_runtime: model_runtime.clone(),
+        });
         let autoscaler_task = spawn_auto_scaler_task(AutoScalerTaskConfig {
             auto_scaler,
             model_runtime,
@@ -257,6 +265,7 @@ impl PreparedServerRuntime {
             grpc_server,
             monitor,
             autoscaler_task,
+            idle_unload_task,
             resources,
             #[cfg(feature = "mcp-server")]
             mcp_server,
@@ -332,15 +341,8 @@ async fn prepare_managed_backends(
         .preflight_managed_vllm_admission(startup_plans)
         .await?;
 
+    let lazy_enabled = lazy_backends_enabled();
     if let Some(source) = uses_managed_vllm.then(certified_managed_vllm_source) {
-        let lazy_enabled = std::env::var("KAPSL_LAZY_BACKENDS")
-            .ok()
-            .is_none_or(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            });
         let validate_lazy_cache = source == CertifiedManagedVllmSource::LazyCache;
         let install_missing = source == CertifiedManagedVllmSource::Missing && lazy_enabled;
         if validate_lazy_cache || install_missing {
@@ -361,11 +363,58 @@ async fn prepare_managed_backends(
         None
     };
     drop(preliminary_admission);
+    // Every managed backend registers with the same KV coordinator, so a
+    // later backend adopts the control socket an earlier one settled.
+    let managed_sglang = if startup_plans
+        .iter()
+        .any(|(_, plan)| plan.uses_managed_sglang())
+    {
+        for (_, plan) in startup_plans
+            .iter()
+            .filter(|(_, plan)| plan.uses_managed_sglang())
+        {
+            validate_managed_sglang_launch_policy(plan.manifest())?;
+        }
+        // As for vLLM: the manager re-validates a cached pack on every start
+        // and installs a missing one when lazy backends are enabled.
+        let source = certified_managed_sglang_source();
+        let validate_lazy_cache = source == CertifiedManagedSglangSource::LazyCache;
+        let install_missing = source == CertifiedManagedSglangSource::Missing && lazy_enabled;
+        if validate_lazy_cache || install_missing {
+            let manager = BackendManager::from_env(config.offline || !lazy_enabled)?;
+            manager.ensure_sglang(&BackendTarget::current(device_info))?;
+        }
+        let prepared = prepare_managed_sglang(
+            config.state_dir.as_deref(),
+            config.kv_control.socket_path.as_deref(),
+            config.kv_control.lease_ttl_ms,
+        )?;
+        config.kv_control.socket_path = Some(prepared.control_socket);
+        Some(prepared.deployment)
+    } else {
+        None
+    };
     config.kv_control.validate(&config.transport)?;
     if let Some(deployment) = managed_vllm {
         resources.install_managed_vllm(deployment)?;
     }
+    if let Some(deployment) = managed_sglang {
+        resources.install_managed_server(deployment)?;
+    }
     Ok(())
+}
+
+/// `KAPSL_LAZY_BACKENDS` (default on) lets the runtime install a missing
+/// signed backend pack on first use.
+fn lazy_backends_enabled() -> bool {
+    std::env::var("KAPSL_LAZY_BACKENDS")
+        .ok()
+        .is_none_or(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
 }
 
 async fn load_startup_models(

@@ -15,7 +15,7 @@ pub(crate) struct PriorityReclaimResult {
     pub(crate) released_bytes: usize,
 }
 
-fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
+pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
     snapshot
         .rows
         .iter()
@@ -160,6 +160,26 @@ pub(crate) fn stop_model_and_replicas(
                 return Err(format!(
                     "managed vLLM teardown for model {} did not complete: {}",
                     base_model_id, error
+                ));
+            }
+        }
+    }
+
+    for deployment in resources.managed_servers() {
+        match deployment.shutdown_model(base_model_id) {
+            Ok(count) if count > 0 => log::info!(
+                "Stopped {} managed {} runtime(s) for model {}",
+                count,
+                deployment.name(),
+                base_model_id
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "managed {} teardown for model {} did not complete: {}",
+                    deployment.name(),
+                    base_model_id,
+                    error
                 ));
             }
         }

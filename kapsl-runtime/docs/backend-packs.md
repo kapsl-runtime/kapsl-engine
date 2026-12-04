@@ -18,8 +18,8 @@ verifies the signed index, artifact signature, checksum, platform, accelerator,
 ABI, and installed files, and atomically activates it. A second run uses the
 validated cache.
 
-The bridge rollout publishes managed vLLM, three standard-ABI ORT profiles,
-and two in-process llama.cpp profiles:
+The bridge rollout publishes managed vLLM, managed SGLang, three standard-ABI
+ORT profiles, and two in-process llama.cpp profiles:
 
 ```text
 llama-cpp/cpu
@@ -27,16 +27,28 @@ llama-cpp/cuda12
 onnx/cpu
 onnx/cuda12
 onnx/tensorrt10
+sglang/cu130
 vllm/cu130-flash-attn
 ```
+
+The managed vLLM and SGLang packs use external execution: each carries a
+Python environment that Kapsl launches as a supervised child process. SGLang is
+installed only for a package that names `sglang` as its serving backend. Stable
+and beta releases both publish the SGLang pack. Before a stable release is
+published, the release GPU gate installs that exact pack from the release
+candidate's offline bundle and serves a model through it. Its greedy outputs
+must match plain SGLang run from the same environment. It must also complete
+concurrent and over-capacity load without a restart, and give the device memory
+back when stopped.
 
 An ONNX model resolves exactly one execution provider after provider policy and
 declared fallbacks are resolved. The CPU pack contains and activates no CUDA
 libraries. Every ORT pack declares `adapter_abi: kapsl-backend-v1`, model and
 task support, execution-provider requirements, memory behavior, and callable
-capabilities in its signed manifest. Signed packs are the primary ONNX route;
-the embedded ORT implementation is selected only by the explicit
-`KAPSL_GENERIC_NATIVE_PACKS=0` rollback.
+capabilities in its signed manifest. Signed packs are the primary ONNX route
+on platforms where they are published (today `linux-x86_64`). Elsewhere, and
+with the explicit `KAPSL_GENERIC_NATIVE_PACKS=0` rollback, the embedded ORT
+implementation is used.
 TensorRT is never an automatic fastest-provider upgrade: the package must name
 `tensorrt` as its preferred provider or an allowed fallback.
 GGUF models never trigger lazy ONNX or vLLM pack installation, and ONNX models
@@ -121,6 +133,14 @@ release completes real GPU ownership, unload, reproducibility, and teardown
 qualification; preparing an archive does not promote it.
 The engine's existing Ed25519 backend-index publisher remains the sole owner of
 official release signing.
+
+The managed-vLLM pack takes its connector the same way. Release jobs build the
+`kapsl-vllm-connector` wheel from the exact `kapsl-integrations` commit in
+`.github/vllm-integration.lock` and record that commit as `integrations_ref`
+in the pack's installed manifest. The packager, the pack's bootstrap, and the
+engine each pin the connector version, so a lock file that names a commit with
+a different version fails the build before anything is signed. No repository
+variable or workflow input selects the connector.
 
 Host CI pins the canonical integrations-owned parity entrypoint by path and
 SHA-256, plus its tiny ONNX model source, in
@@ -287,7 +307,7 @@ connected machine.
 | `KAPSL_OFFLINE=1` | Disable backend-index and artifact network access. |
 | `KAPSL_LAZY_BACKENDS=0` | Disable automatic lazy installation and require a preinstalled backend. |
 | `KAPSL_LAZY_ONNX_PACKS=0` | Disable automatic ONNX pack activation. This does not authorize embedded fallback; ONNX loads fail closed while the signed route is selected. |
-| `KAPSL_GENERIC_NATIVE_PACKS=0` | Explicitly select the embedded ORT rollback. The signed `kapsl-backend-v1` route is enabled by default, and failures never cross to embedded ORT. |
+| `KAPSL_GENERIC_NATIVE_PACKS=0` | Explicitly select the embedded ORT rollback. The signed `kapsl-backend-v1` route is the default where signed ONNX packs are published (today `linux-x86_64`) and embedded ORT is the default elsewhere; set `1` to insist on signed packs. On a host using the signed route, failures never cross to embedded ORT. |
 | `KAPSL_LAZY_LLAMA_CPP_PACKS=0` | Keep the eager/compiled llama.cpp layout. The portable Linux x86_64 core defaults to lazy CPU packs when no eager GGUF feature is compiled. |
 | `KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=1` | Explicitly allow a signed CUDA pack whose `kv_mode` is `native`. Shared-pool packs and the eager shared-KV profile do not require or consume this rollback override. |
 | `KAPSL_PROVIDER_PATH` | Additional Kapsl provider-manifest roots. Verified lazy ONNX pack roots are appended automatically; this is not a loader search path. |
@@ -298,6 +318,9 @@ connected machine.
 `KAPSL_VLLM_PYTHON` and `KAPSL_VLLM_BUNDLE` remain development and legacy
 layout overrides. Every discovered vLLM environment still has to match the
 certified Python, PyTorch, CUDA, vLLM, connector, and shared-pool profile tuple.
+`KAPSL_SGLANG_PYTHON` and `KAPSL_SGLANG_BUNDLE` are the equivalent SGLang
+overrides; a discovered SGLang environment has to match the certified SGLang
+and adapter versions, KV ABI, and adapter configuration variable.
 
 ## Installed-file verification diagnostics
 
