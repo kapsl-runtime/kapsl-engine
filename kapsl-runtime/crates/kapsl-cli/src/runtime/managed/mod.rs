@@ -34,7 +34,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{ExitStatus, Stdio};
 
 pub(crate) const MANAGED_VLLM_ADAPTER_ID: &str = "kapsl-vllm-connector";
-pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.2";
+pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.3";
 pub(crate) const MANAGED_VLLM_BACKEND_VERSION: &str = "0.26.1rc1.dev1130+g2ec6f0d71";
 pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";
 pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";
@@ -461,7 +461,9 @@ impl ManagedVllmDeployment {
 
     /// Shrink one replica's KV pool to `target_block_count` and wait until the
     /// pages are unmapped and their charge is released. Returns the block
-    /// count reached. Fails when a sequence started in the meantime.
+    /// count reached. Fails when a sequence started in the meantime: a trim
+    /// goes to the floor, so it is never asked to drain a busy tail, even
+    /// from a connector that could.
     pub(crate) async fn trim_kv(
         &self,
         participant_id: &str,
@@ -472,7 +474,7 @@ impl ManagedVllmDeployment {
         let request_coordinator = coordinator.clone();
         let participant = participant_id.to_string();
         let generation = tokio::task::spawn_blocking(move || {
-            request_coordinator.request_managed_vllm_resize(&participant, target_block_count)
+            request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
         })
         .await
         .map_err(|error| format!("KV trim task failed: {error}"))??;
@@ -695,6 +697,11 @@ struct ManagedVllmConnectorCapabilities {
     /// connector accepts live resize only with one batch at a time, and vLLM
     /// must be started with `--no-async-scheduling`.
     live_resize_async_scheduling: bool,
+    /// The connector drains a shrinking pool's tail while requests still use
+    /// part of it, and gives the tail back if Kapsl cancels the shrink. Kapsl
+    /// may then shrink while the participant holds leases. Without this a
+    /// shrink is requested only while the participant holds none.
+    live_resize_drains_tail: bool,
 }
 
 fn discover_certified_vllm_python() -> Result<(PathBuf, ManagedVllmConnectorCapabilities), String> {
@@ -878,6 +885,9 @@ print(json.dumps({
     "live_resize_async_scheduling": getattr(
         kapsl_vllm_connector, "LIVE_RESIZE_ASYNC_SCHEDULING", False
     ) is True,
+    "live_resize_drains_tail": getattr(
+        kapsl_vllm_connector, "LIVE_RESIZE_DRAINS_TAIL", False
+    ) is True,
 }, sort_keys=True))
 "#;
     let output = Command::new(python)
@@ -929,6 +939,12 @@ fn parse_certified_vllm_environment(
             .and_then(|declared| declared.as_bool())
             .ok_or_else(|| {
                 "environment probe omitted the live-resize scheduling capability".to_string()
+            })?,
+        live_resize_drains_tail: report
+            .remove("live_resize_drains_tail")
+            .and_then(|declared| declared.as_bool())
+            .ok_or_else(|| {
+                "environment probe omitted the live-resize tail-drain capability".to_string()
             })?,
     };
     let actual: ManagedVllmEnvironment = serde_json::from_value(value)
@@ -4647,6 +4663,29 @@ async fn supervise_managed_vllm_live_resize(
     }
     if resize.pending_generation.is_some() {
         *low_utilization_since = None;
+        if resize.pending_shrink_cancellable && resize.unmet_demand_blocks != 0 {
+            // A shrink caps leases at its target while its tail drains, and a
+            // reservation was just turned away for it. Give the tail back;
+            // the reservation's next attempt either fits or asks for growth.
+            let cancel_coordinator = coordinator.clone();
+            let participant_base = participant_base.to_string();
+            let cancelled = tokio::task::spawn_blocking(move || {
+                cancel_coordinator.cancel_managed_vllm_shrink(
+                    &participant_base,
+                    "a reservation needs the capacity it was retiring",
+                )
+            })
+            .await
+            .map_err(|error| format!("live KV shrink cancellation task failed: {error}"))??;
+            if let Some(generation) = cancelled {
+                log::info!(
+                    "[vllm-supervisor] cancelled draining live KV shrink model={} generation={} unmet_demand_blocks={}",
+                    process.spec.served_model_name,
+                    generation,
+                    resize.unmet_demand_blocks,
+                );
+            }
+        }
         return Ok(());
     }
     let devices = coordinator.managed_vllm_kv_snapshot(participant_base)?;
@@ -4703,8 +4742,9 @@ async fn supervise_managed_vllm_live_resize(
             let raw = resize.current_block_count.saturating_sub(step).max(floor);
             let aligned = raw / resize.resize_alignment_blocks * resize.resize_alignment_blocks;
             // The idle timer is cleared once the shrink is admitted. A shrink
-            // deferred because a sequence is running is retried every tick
-            // until the replica has a moment without one.
+            // that is not admitted (a connector that cannot drain its tail
+            // while a sequence runs, or leases that do not fit the target) is
+            // retried every tick.
             Some(aligned.max(floor))
         } else {
             None
@@ -4722,8 +4762,9 @@ async fn supervise_managed_vllm_live_resize(
     };
     let resize_coordinator = coordinator.clone();
     let resize_participant = participant_base.to_string();
+    let drain_tail = process.spec.connector_capabilities.live_resize_drains_tail;
     let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&resize_participant, target)
+        resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
     })
     .await
     .map_err(|error| format!("live KV resize task failed: {error}"))?;
@@ -5823,10 +5864,10 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
-    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.2. Keeping
+    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.3. Keeping
     // one exact cross-language fixture catches JSON/digest/arithmetic drift
     // before the executor-backed planner is exercised on a GPU host.
-    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.2","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:952c0a538cbf8f402030932e85552f620f07857f7100b181f37b1000a9aef4db","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
+    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.3","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -6064,11 +6105,11 @@ mod tests {
     fn certified_profile_matches_certified_tuple() {
         assert_eq!(
             certified_vllm_profile(),
-            "kapsl-vllm-connector,0.7.2,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
         );
         assert_eq!(
             certified_vllm_elastic_profile(),
-            "kapsl-vllm-connector,0.7.2,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
         );
     }
 
@@ -6156,7 +6197,7 @@ mod tests {
         assert_eq!(template.grant_request.candidates[0].bytes_per_block, 1024);
         assert_eq!(
             template.grant_request.geometry_digest,
-            "sha256:952c0a538cbf8f402030932e85552f620f07857f7100b181f37b1000a9aef4db"
+            "sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2"
         );
     }
 
@@ -7275,6 +7316,7 @@ serving:
         assert_eq!(
             elastic_launch_sync_scheduling_flags(ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling: true,
+                ..Default::default()
             }),
             0
         );
@@ -7287,6 +7329,7 @@ serving:
             let process = Arc::get_mut(&mut process).expect("test owns the process");
             process.spec.connector_capabilities = ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling,
+                ..Default::default()
             };
 
             assert!(!process
@@ -7303,6 +7346,7 @@ serving:
         let mut invocation = synthetic_planner_invocation(directory.path());
         let fencing = ManagedVllmConnectorCapabilities {
             live_resize_async_scheduling: true,
+            ..Default::default()
         };
 
         // A fixed pool is planned without either flag, whatever the connector.
@@ -7345,6 +7389,7 @@ serving:
             "exact_cache_memory_guard_compatible": true,
             "no_async_scheduling_flag": true,
             "live_resize_async_scheduling": true,
+            "live_resize_drains_tail": true,
         })
     }
 
@@ -7355,12 +7400,14 @@ serving:
             parse_certified_vllm_environment(&report.to_string()).unwrap(),
             ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling: true,
+                live_resize_drains_tail: true,
             }
         );
 
-        // A connector without the declaration is certified all the same and
-        // keeps the synchronous launch.
+        // A connector without the declarations is certified all the same,
+        // keeps the synchronous launch and is shrunk only while idle.
         report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
         assert_eq!(
             parse_certified_vllm_environment(&report.to_string()).unwrap(),
             ManagedVllmConnectorCapabilities::default()
@@ -7382,6 +7429,19 @@ serving:
         assert!(parse_certified_vllm_environment(&report.to_string())
             .unwrap_err()
             .contains("live-resize scheduling capability"));
+
+        let mut report = certified_environment_report();
+        report["live_resize_drains_tail"] = serde_json::json!(1);
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("live_resize_drains_tail");
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
     }
 
     #[test]
@@ -7392,6 +7452,7 @@ serving:
         report["connector"] = serde_json::json!("0.7.1");
         report["connector_distribution"] = serde_json::json!("0.7.1");
         report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
 
         assert!(parse_certified_vllm_environment(&report.to_string())
             .unwrap_err()

@@ -36,6 +36,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const RESIZE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a shrink may wait for its tail to drain before Kapsl cancels it.
+/// A connector that drains its tail admits a shrink while requests still use
+/// part of it, and those requests may run for minutes. Cancelling gives the
+/// tail back to the backend; nothing physical has changed yet at that point.
+const RESIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a reservation that did not fit keeps asking for growth. A
 /// connector repeats a waiting reservation many times a second, so demand
 /// that is still real is always fresher than this.
@@ -169,6 +174,123 @@ struct SharedPoolAllocatorState {
     free_by_pool: HashMap<String, Vec<u64>>,
     quarantined_by_pool: HashMap<String, BTreeSet<u64>>,
     mapped_blocks_by_pool: HashMap<String, u64>,
+    /// The tail of a shrink that has been admitted but not committed.
+    retiring_by_pool: HashMap<String, RetiringTail>,
+    /// Leases that hold logical indices at or beyond a shrink's boundary.
+    displaced_by_pool: HashMap<String, DisplacedLeases>,
+}
+
+/// Indices a pending shrink took out of use. New reservations cannot get
+/// them; they are dropped when the shrink commits and freed if it is
+/// cancelled.
+struct RetiringTail {
+    target_block_count: u64,
+    withheld: Vec<u64>,
+}
+
+/// Leases whose logical indices lie in a shrinking or already shrunk tail.
+///
+/// A participant-managed pool places blocks itself, so Kapsl's indices only
+/// count capacity and a lease may hold any of them. When a shrink retires a
+/// tail some lease still holds, the lease keeps its index, and an index below
+/// the new boundary stands in for it: it is neither free nor leased, so the
+/// pool below the boundary still adds up. When the lease returns the tail
+/// index, the stand-in is freed instead; a growth that brings the index back
+/// below the boundary frees the stand-in as well.
+#[derive(Default)]
+struct DisplacedLeases {
+    held: BTreeSet<u64>,
+    stand_ins: BTreeSet<u64>,
+}
+
+impl SharedPoolAllocatorState {
+    /// The index a lease returning `block` gives back to the pool: its own,
+    /// or the stand-in of an index in a retiring or retired tail. A retiring
+    /// tail index is withheld with the rest of its tail, so a cancelled
+    /// shrink gets it back.
+    fn undisplace(&mut self, pool_id: &str, block: u64) -> u64 {
+        let Some(displaced) = self.displaced_by_pool.get_mut(pool_id) else {
+            return block;
+        };
+        if !displaced.held.remove(&block) {
+            return block;
+        }
+        let mapped = self
+            .mapped_blocks_by_pool
+            .get(pool_id)
+            .copied()
+            .unwrap_or_default();
+        // A displaced index below the mapped boundary belongs to a shrink
+        // that has not committed yet.
+        if block < mapped {
+            if let Some(retiring) = self.retiring_by_pool.get_mut(pool_id) {
+                retiring.withheld.push(block);
+            }
+        }
+        displaced
+            .stand_ins
+            .pop_first()
+            .expect("every displaced lease has a stand-in")
+    }
+
+    fn block_usage(&self, pool_id: &str) -> PoolBlockUsage {
+        let count = |blocks: usize| blocks as u64;
+        let mapped_blocks = self
+            .mapped_blocks_by_pool
+            .get(pool_id)
+            .copied()
+            .unwrap_or_default();
+        let free_blocks = self
+            .free_by_pool
+            .get(pool_id)
+            .map_or(0, |blocks| count(blocks.len()));
+        let quarantined_blocks = self
+            .quarantined_by_pool
+            .get(pool_id)
+            .map_or(0, |blocks| count(blocks.len()));
+        let withheld_blocks = self
+            .retiring_by_pool
+            .get(pool_id)
+            .map_or(0, |retiring| count(retiring.withheld.len()));
+        let (stand_in_blocks, displaced_beyond) =
+            self.displaced_by_pool
+                .get(pool_id)
+                .map_or((0, 0), |displaced| {
+                    (
+                        count(displaced.stand_ins.len()),
+                        count(displaced.held.range(mapped_blocks..).count()),
+                    )
+                });
+        // Leased blocks: every mapped index that is not free, quarantined,
+        // withheld by a pending shrink or standing in for a displaced lease,
+        // plus the displaced leases beyond the mapped boundary.
+        let active_blocks = mapped_blocks
+            .saturating_add(displaced_beyond)
+            .saturating_sub(
+                free_blocks
+                    .saturating_add(quarantined_blocks)
+                    .saturating_add(withheld_blocks)
+                    .saturating_add(stand_in_blocks),
+            );
+        PoolBlockUsage {
+            mapped_blocks,
+            active_blocks,
+            idle_blocks: mapped_blocks
+                .saturating_sub(active_blocks.saturating_add(quarantined_blocks)),
+            quarantined_blocks,
+        }
+    }
+}
+
+/// How one pool's blocks are used. Displaced leases beyond the mapped
+/// boundary count as active, so `active_blocks` can exceed what is mapped
+/// until they return their indices.
+#[derive(Debug, PartialEq, Eq)]
+struct PoolBlockUsage {
+    mapped_blocks: u64,
+    active_blocks: u64,
+    idle_blocks: u64,
+    quarantined_blocks: u64,
 }
 
 type ElasticPoolShape<'a> = (&'a str, &'a [KvSharedPoolDescriptor], u64, u64, u64, u64);
@@ -229,6 +351,9 @@ pub(crate) struct ManagedVllmKvResizeSnapshot {
     /// Blocks a recent reservation needed that the mapped pool could not
     /// supply. Zero when every recent reservation fitted.
     pub(crate) unmet_demand_blocks: u64,
+    /// The pending resize is a shrink whose tail is still draining, and Kapsl
+    /// may cancel it (see `cancel_managed_vllm_shrink`).
+    pub(crate) pending_shrink_cancellable: bool,
 }
 
 impl SharedPoolSet {
@@ -347,6 +472,8 @@ impl SharedPoolSet {
                 free_by_pool,
                 quarantined_by_pool,
                 mapped_blocks_by_pool,
+                retiring_by_pool: HashMap::new(),
+                displaced_by_pool: HashMap::new(),
             }),
             backing: provisioned.backing.clone(),
             memory_lease,
@@ -546,28 +673,6 @@ impl SharedPoolSet {
                 "elastic KV shrink target is outside or misaligned with mapped capacity",
             ));
         }
-        if self.allocation_modes.get(pool_id) == Some(&KvSharedPoolAllocationMode::RuntimeLeased) {
-            let state = self.state.lock();
-            let free = state
-                .free_by_pool
-                .get(pool_id)
-                .expect("validated elastic pool has a free list")
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            let quarantined = state
-                .quarantined_by_pool
-                .get(pool_id)
-                .expect("validated elastic pool has a quarantine set");
-            if (target_block_count..current)
-                .any(|block| !free.contains(&block) || quarantined.contains(&block))
-            {
-                return Err(KvContractError::invalid_request(
-                    "elastic KV shrink can retire only an entirely free, non-quarantined tail",
-                ));
-            }
-        }
-
         let mut next_handle_index = 0u32;
         let mut operations = Vec::with_capacity(bindings.len());
         for binding in bindings {
@@ -596,7 +701,152 @@ impl SharedPoolSet {
             operation.validate()?;
             operations.push(operation);
         }
+        self.withhold_tail(pool_id, target_block_count, current)?;
         Ok(operations)
+    }
+
+    /// Take a shrink's tail out of use until the shrink commits or is
+    /// cancelled.
+    ///
+    /// Free tail indices are withheld from new reservations. A runtime-leased
+    /// pool hands its indices to participants as physical blocks, so its tail
+    /// must be entirely free. In a participant-managed pool indices only count
+    /// capacity: a lease or quarantine entry in the tail gets a stand-in index
+    /// below the boundary (see [`DisplacedLeases`]), and the shrink is refused
+    /// only when the pool below the boundary has too few free indices for
+    /// that, i.e. when what is leased does not fit the target.
+    fn withhold_tail(
+        &self,
+        pool_id: &str,
+        target_block_count: u64,
+        current: u64,
+    ) -> Result<(), KvContractError> {
+        let runtime_leased =
+            self.allocation_modes.get(pool_id) == Some(&KvSharedPoolAllocationMode::RuntimeLeased);
+        let mut state = self.state.lock();
+        let SharedPoolAllocatorState {
+            free_by_pool,
+            quarantined_by_pool,
+            retiring_by_pool,
+            displaced_by_pool,
+            ..
+        } = &mut *state;
+        if retiring_by_pool.contains_key(pool_id) {
+            return Err(KvContractError::Internal {
+                message: "elastic KV pool already has a shrink in progress".to_string(),
+            });
+        }
+        let free = free_by_pool
+            .get_mut(pool_id)
+            .expect("validated elastic pool has a free list");
+        let quarantined = quarantined_by_pool
+            .get_mut(pool_id)
+            .expect("validated elastic pool has a quarantine set");
+        let displaced = displaced_by_pool.entry(pool_id.to_string()).or_default();
+        let tail = target_block_count..current;
+        let free_tail = free
+            .iter()
+            .copied()
+            .filter(|block| tail.contains(block))
+            .collect::<BTreeSet<_>>();
+        let quarantined_tail = quarantined.range(tail.clone()).copied().collect::<Vec<_>>();
+        let stand_ins_tail = displaced
+            .stand_ins
+            .range(tail.clone())
+            .copied()
+            .collect::<Vec<_>>();
+        let held_tail = tail
+            .clone()
+            .filter(|block| {
+                !free_tail.contains(block)
+                    && !quarantined.contains(block)
+                    && !displaced.stand_ins.contains(block)
+            })
+            .collect::<Vec<_>>();
+        if runtime_leased && (!held_tail.is_empty() || !quarantined_tail.is_empty()) {
+            return Err(KvContractError::invalid_request(
+                "elastic KV shrink can retire only an entirely free, non-quarantined tail",
+            ));
+        }
+        let needed = quarantined_tail.len() + stand_ins_tail.len() + held_tail.len();
+        let free_below = free.len() - free_tail.len();
+        if needed > free_below {
+            return Err(KvContractError::CapacityExhausted {
+                message: format!(
+                    "elastic KV shrink to {target_block_count} blocks leaves {free_below} free blocks for {} leased and {} quarantined blocks in its tail",
+                    held_tail.len() + stand_ins_tail.len(),
+                    quarantined_tail.len(),
+                ),
+            });
+        }
+
+        free.retain(|block| !free_tail.contains(block));
+        let mut withheld = free_tail.into_iter().collect::<Vec<_>>();
+        let mut take_free = || free.pop().expect("free indices were counted above");
+        for block in quarantined_tail {
+            quarantined.remove(&block);
+            quarantined.insert(take_free());
+            withheld.push(block);
+        }
+        for block in stand_ins_tail {
+            displaced.stand_ins.remove(&block);
+            displaced.stand_ins.insert(take_free());
+            withheld.push(block);
+        }
+        for block in held_tail {
+            displaced.held.insert(block);
+            displaced.stand_ins.insert(take_free());
+        }
+        retiring_by_pool.insert(
+            pool_id.to_string(),
+            RetiringTail {
+                target_block_count,
+                withheld,
+            },
+        );
+        Ok(())
+    }
+
+    /// Give a cancelled shrink's tail back. Nothing was unmapped, so every
+    /// tail index is usable again and the leases in it need no stand-ins.
+    fn cancel_shrink(&self, target_block_count: u64) -> Result<(), KvContractError> {
+        let (pool_id, _bindings, _minimum, current, _maximum, _alignment) = self.elastic_shape()?;
+        let mut state = self.state.lock();
+        let SharedPoolAllocatorState {
+            free_by_pool,
+            retiring_by_pool,
+            displaced_by_pool,
+            ..
+        } = &mut *state;
+        let retiring = match retiring_by_pool.remove(pool_id) {
+            Some(retiring) if retiring.target_block_count == target_block_count => retiring,
+            other => {
+                if let Some(other) = other {
+                    retiring_by_pool.insert(pool_id.to_string(), other);
+                }
+                return Err(KvContractError::Internal {
+                    message: "cancelled elastic KV shrink does not match the pool's shrink"
+                        .to_string(),
+                });
+            }
+        };
+        let free = free_by_pool
+            .get_mut(pool_id)
+            .expect("validated elastic pool has a free list");
+        free.extend(retiring.withheld);
+        if let Some(displaced) = displaced_by_pool.get_mut(pool_id) {
+            let restored = displaced.held.range(..current).copied().collect::<Vec<_>>();
+            for block in restored {
+                displaced.held.remove(&block);
+                free.push(
+                    displaced
+                        .stand_ins
+                        .pop_first()
+                        .expect("every displaced lease has a stand-in"),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn normalize_shrink_target(&self, requested_block_count: u64) -> Result<u64, KvContractError> {
@@ -679,13 +929,32 @@ impl SharedPoolSet {
             });
         }
         let mut state = self.state.lock();
-        state
-            .free_by_pool
+        let SharedPoolAllocatorState {
+            free_by_pool,
+            mapped_blocks_by_pool,
+            displaced_by_pool,
+            ..
+        } = &mut *state;
+        let free = free_by_pool
             .get_mut(pool_id)
-            .expect("validated elastic pool has a free list")
-            .extend((from_block_count..target_block_count).rev());
-        *state
-            .mapped_blocks_by_pool
+            .expect("validated elastic pool has a free list");
+        let mut displaced = displaced_by_pool.get_mut(pool_id);
+        for block in (from_block_count..target_block_count).rev() {
+            let freed = match displaced.as_deref_mut() {
+                // A lease still holds this index: it is in range again, and
+                // the index that stood in for it is free.
+                Some(displaced) if displaced.held.contains(&block) => {
+                    displaced.held.remove(&block);
+                    displaced
+                        .stand_ins
+                        .pop_first()
+                        .expect("every displaced lease has a stand-in")
+                }
+                _ => block,
+            };
+            free.push(freed);
+        }
+        *mapped_blocks_by_pool
             .get_mut(pool_id)
             .expect("validated elastic pool has mapped state") = target_block_count;
         drop(state);
@@ -714,6 +983,9 @@ impl SharedPoolSet {
         }
         {
             let mut state = self.state.lock();
+            // The withheld tail indices leave with the tail. Displaced leases
+            // keep their stand-ins until they return their indices.
+            state.retiring_by_pool.remove(pool_id);
             state
                 .free_by_pool
                 .get_mut(pool_id)
@@ -900,22 +1172,28 @@ impl SharedPoolSet {
     fn quarantine(&self, allocation: SharedPoolLeaseAllocation) {
         let mut state = self.state.lock();
         for (pool_id, blocks) in allocation.blocks_by_pool {
-            state
-                .quarantined_by_pool
-                .get_mut(&pool_id)
-                .expect("validated shared pool must have a quarantine set")
-                .extend(blocks);
+            for block in blocks {
+                let block = state.undisplace(&pool_id, block);
+                state
+                    .quarantined_by_pool
+                    .get_mut(&pool_id)
+                    .expect("validated shared pool must have a quarantine set")
+                    .insert(block);
+            }
         }
     }
 
     fn return_blocks(&self, blocks_by_pool: &BTreeMap<String, Vec<u64>>) {
         let mut state = self.state.lock();
         for (pool_id, blocks) in blocks_by_pool {
-            state
-                .free_by_pool
-                .get_mut(pool_id)
-                .expect("validated shared pool must have a free list")
-                .extend(blocks.iter().copied());
+            for block in blocks {
+                let block = state.undisplace(pool_id, *block);
+                state
+                    .free_by_pool
+                    .get_mut(pool_id)
+                    .expect("validated shared pool must have a free list")
+                    .push(block);
+            }
         }
     }
 
@@ -927,25 +1205,16 @@ impl SharedPoolSet {
         let allocator = self.state.lock();
         let mut devices = BTreeMap::<u32, ManagedVllmKvDeviceSnapshot>::new();
         for (pool_id, bindings) in &self.bindings_by_pool {
-            let mapped_blocks = allocator
-                .mapped_blocks_by_pool
-                .get(pool_id)
-                .copied()
-                .unwrap_or_default();
-            let idle_blocks = allocator
-                .free_by_pool
-                .get(pool_id)
-                .map_or(0_u64, |blocks| blocks.len() as u64);
-            let quarantined_blocks = allocator
-                .quarantined_by_pool
-                .get(pool_id)
-                .map_or(0_u64, |blocks| blocks.len() as u64);
+            let PoolBlockUsage {
+                mapped_blocks,
+                active_blocks,
+                idle_blocks,
+                quarantined_blocks,
+            } = allocator.block_usage(pool_id);
             for binding in bindings {
                 let KvMemoryDomain::Cuda { device_id } = &binding.memory_domain else {
                     continue;
                 };
-                let active_blocks =
-                    mapped_blocks.saturating_sub(idle_blocks.saturating_add(quarantined_blocks));
                 let snapshot =
                     devices
                         .entry(*device_id)
@@ -984,6 +1253,11 @@ impl SharedPoolSet {
             .get(pool_id)
             .map(Vec::len)
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn block_usage(&self, pool_id: &str) -> PoolBlockUsage {
+        self.state.lock().block_usage(pool_id)
     }
 
     #[cfg(test)]
@@ -1026,12 +1300,22 @@ struct SharedPoolResizeRecord {
     generation: u64,
     from_block_count: u64,
     target_block_count: u64,
+    /// A shrink whose scheduler drains the tail. It may wait for requests,
+    /// and is cancelled rather than fenced while the tail drains.
+    drain: bool,
     stage: KvPoolResizeStage,
     physical_operations: Vec<KvPoolResizeOperation>,
     worker_acks: BTreeSet<String>,
     scheduler_acks: BTreeSet<String>,
     deadline: Instant,
     failure: Option<String>,
+}
+
+impl SharedPoolResizeRecord {
+    /// A draining shrink before its scheduler acknowledged the retirement.
+    fn cancellable(&self) -> bool {
+        self.drain && self.stage == KvPoolResizeStage::RetireScheduler && self.failure.is_none()
+    }
 }
 
 fn densify_worker_resize_handle_indices(
@@ -1750,7 +2034,7 @@ impl ExternalKvCoordinator {
         let now = Instant::now();
         let (mut expired, resize_timeouts) = {
             let mut state = self.state.lock();
-            let resize_timeouts = state
+            let mut resize_timeouts = state
                 .participants
                 .iter()
                 .filter_map(|(participant_id, participant)| {
@@ -1760,6 +2044,24 @@ impl ExternalKvCoordinator {
                     })
                 })
                 .collect::<Vec<_>>();
+            // A shrink still draining its tail has changed nothing physical:
+            // give the tail back instead of fencing the participant.
+            resize_timeouts.retain(|participant_id| {
+                match Self::cancel_draining_shrink_locked(
+                    &mut state,
+                    participant_id,
+                    "its tail did not drain before the deadline",
+                ) {
+                    Ok(Some(_)) => false,
+                    Ok(None) => true,
+                    Err(error) => {
+                        log::error!(
+                            "[kv-control] could not cancel the draining KV shrink of participant '{participant_id}': {error}"
+                        );
+                        true
+                    }
+                }
+            });
             for participant_id in &resize_timeouts {
                 Self::fence_managed_readiness_locked(&mut state, participant_id);
                 if let Some(participant) = state.participants.get_mut(participant_id) {
@@ -2033,7 +2335,14 @@ impl ExternalKvCoordinator {
         &self,
         participant_base: &str,
     ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String> {
-        let (pools, pending_generation, pending_target, failure, unmet_demand_blocks) = {
+        let (
+            pools,
+            pending_generation,
+            pending_target,
+            failure,
+            unmet_demand_blocks,
+            pending_shrink_cancellable,
+        ) = {
             let state = self.state.lock();
             let Some(participant_id) = managed_participant_id_locked(&state, participant_base)?
             else {
@@ -2065,6 +2374,10 @@ impl ExternalKvCoordinator {
                     )
                 })
                 .unwrap_or((None, None, None));
+            let pending_shrink_cancellable = participant
+                .resize
+                .as_ref()
+                .is_some_and(SharedPoolResizeRecord::cancellable);
             let unmet_demand_blocks = participant
                 .unmet_demand
                 .filter(|(_, recorded)| recorded.elapsed() <= UNMET_KV_DEMAND_TTL)
@@ -2075,6 +2388,7 @@ impl ExternalKvCoordinator {
                 pending_target,
                 failure,
                 unmet_demand_blocks,
+                pending_shrink_cancellable,
             )
         };
         let (_pool_id, _bindings, minimum, current, maximum, alignment) =
@@ -2088,6 +2402,7 @@ impl ExternalKvCoordinator {
             pending_target_block_count: pending_target,
             failure,
             unmet_demand_blocks,
+            pending_shrink_cancellable,
         }))
     }
 
@@ -2137,12 +2452,20 @@ impl ExternalKvCoordinator {
 
     /// Begin one ordered live CUDA VMM resize. Growth precharges authority and
     /// maps/zeros physical pages before workers are notified. Shrink first
-    /// proves that the complete tail is logically free; physical release is
+    /// takes the tail out of Kapsl's own accounting; physical release is
     /// deferred until scheduler and worker acknowledgements complete.
+    ///
+    /// `drain_tail` says the participant's scheduler drains a tail that
+    /// running requests still use (the connector declares it). Such a shrink
+    /// is admitted while leases are held, as long as they fit the target,
+    /// and it is cancelled, not fenced, if the tail has not drained by
+    /// [`RESIZE_DRAIN_TIMEOUT`]. Without it a shrink waits for a moment in
+    /// which the participant holds no lease.
     pub(crate) fn request_managed_vllm_resize(
         &self,
         participant_base: &str,
         target_block_count: u64,
+        drain_tail: bool,
     ) -> Result<u64, String> {
         let mut state = self.state.lock();
         let participant_id =
@@ -2200,15 +2523,16 @@ impl ExternalKvCoordinator {
         let target_block_count = if target_block_count < current {
             // The backend places request blocks itself and cycles through
             // every mapped block, so while a sequence runs its blocks can lie
-            // anywhere, including the tail. The tail is known to be free only
-            // while the participant holds no lease; the check shares the
-            // state lock with `reserve`, so no sequence can start in between.
+            // anywhere, including the tail. Without draining, the tail is
+            // known to be free only while the participant holds no lease; the
+            // check shares the state lock with `reserve`, so no sequence can
+            // start in between.
             let active_sequences = state
                 .sequences
                 .keys()
                 .filter(|(candidate, _)| *candidate == participant_id)
                 .count();
-            if active_sequences != 0 {
+            if active_sequences != 0 && !drain_tail {
                 return Err(format!(
                     "managed KV resize was not admitted: participant '{participant_id}' holds {active_sequences} active sequence lease(s), so its tail blocks may be in use"
                 ));
@@ -2254,11 +2578,13 @@ impl ExternalKvCoordinator {
                 ));
             }
         };
-        let stage = if target_block_count > current {
-            KvPoolResizeStage::MapWorkers
-        } else {
+        let shrinking = target_block_count < current;
+        let stage = if shrinking {
             KvPoolResizeStage::RetireScheduler
+        } else {
+            KvPoolResizeStage::MapWorkers
         };
+        let drain = shrinking && drain_tail;
         state
             .participants
             .get_mut(&participant_id)
@@ -2267,11 +2593,17 @@ impl ExternalKvCoordinator {
             generation,
             from_block_count: current,
             target_block_count,
+            drain,
             stage,
             physical_operations,
             worker_acks: BTreeSet::new(),
             scheduler_acks: BTreeSet::new(),
-            deadline: Instant::now() + RESIZE_ACK_TIMEOUT,
+            deadline: Instant::now()
+                + if drain {
+                    RESIZE_DRAIN_TIMEOUT
+                } else {
+                    RESIZE_ACK_TIMEOUT
+                },
             failure: None,
         });
         if target_block_count > current {
@@ -2284,14 +2616,78 @@ impl ExternalKvCoordinator {
                 .unmet_demand = None;
         }
         log::info!(
-            "[kv-control] started live KV resize for participant '{}' generation={} blocks={}->{} stage={:?}",
+            "[kv-control] started live KV resize for participant '{}' generation={} blocks={}->{} stage={:?} drain={}",
             participant_id,
             generation,
             current,
             target_block_count,
             stage,
+            drain,
         );
         Ok(generation)
+    }
+
+    /// Cancel a shrink whose tail is still draining, e.g. because demand now
+    /// calls for growth. Returns the cancelled generation, or `None` when
+    /// there is no such shrink. Only a draining shrink can be cancelled: its
+    /// scheduler gives the tail back once it sees the cancellation, and no
+    /// worker has unmapped anything yet.
+    pub(crate) fn cancel_managed_vllm_shrink(
+        &self,
+        participant_base: &str,
+        reason: &str,
+    ) -> Result<Option<u64>, String> {
+        let mut state = self.state.lock();
+        let Some(participant_id) = managed_participant_id_locked(&state, participant_base)? else {
+            return Ok(None);
+        };
+        Self::cancel_draining_shrink_locked(&mut state, &participant_id, reason)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_draining_shrink_locked(
+        state: &mut CoordinatorState,
+        participant_id: &str,
+        reason: &str,
+    ) -> Result<Option<u64>, KvContractError> {
+        let Some(participant) = state.participants.get_mut(participant_id) else {
+            return Ok(None);
+        };
+        let Some((generation, from, target)) = participant
+            .resize
+            .as_ref()
+            .filter(|resize| resize.cancellable())
+            .map(|resize| {
+                (
+                    resize.generation,
+                    resize.from_block_count,
+                    resize.target_block_count,
+                )
+            })
+        else {
+            return Ok(None);
+        };
+        participant
+            .shared_pools
+            .as_ref()
+            .ok_or_else(|| KvContractError::Internal {
+                message: "elastic participant has no shared-pool backing".to_string(),
+            })?
+            .cancel_shrink(target)?;
+        participant.resize = None;
+        // The tail is usable again, which answers the demand seen so far just
+        // as a growth would. A reservation that still does not fit records it
+        // again.
+        participant.unmet_demand = None;
+        log::warn!(
+            "[kv-control] cancelled live KV shrink for participant '{}' generation={} blocks={}->{}: {}",
+            participant_id,
+            generation,
+            from,
+            target,
+            reason,
+        );
+        Ok(Some(generation))
     }
 
     pub(crate) fn managed_vllm_live_resize_alignment_blocks(
@@ -4754,7 +5150,9 @@ mod tests {
             assert_eq!(handles.len(), 2);
         }
 
-        let grow_generation = coordinator.request_managed_vllm_resize("vllm", 8).unwrap();
+        let grow_generation = coordinator
+            .request_managed_vllm_resize("vllm", 8, false)
+            .unwrap();
         let worker = KvResizeActor::Worker {
             shard: KvShard::default(),
         };
@@ -4838,7 +5236,9 @@ mod tests {
         // Six blocks is VMM-aligned but lies inside the single 4->8 growth
         // allocation. The coordinator resolves it to the preceding committed
         // boundary before asking the scheduler to retire blocks.
-        let shrink_generation = coordinator.request_managed_vllm_resize("vllm", 6).unwrap();
+        let shrink_generation = coordinator
+            .request_managed_vllm_resize("vllm", 6, false)
+            .unwrap();
         let pending = coordinator
             .managed_vllm_resize_snapshot("vllm")
             .unwrap()
@@ -4890,7 +5290,9 @@ mod tests {
         assert_eq!(kv_snapshot_bytes(&memory), (4 * 4096, 4 * 4096));
         assert_eq!(backing.released_to_blocks.load(Ordering::Acquire), 4);
 
-        let minimum_generation = coordinator.request_managed_vllm_resize("vllm", 2).unwrap();
+        let minimum_generation = coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .unwrap();
         let scheduler_minimum = coordinator
             .poll_resize(
                 &registration.participant_id,
@@ -4943,7 +5345,7 @@ mod tests {
         // them from the tail, so the coordinator cannot retire it yet. The
         // refusal is an ordinary deferral: nothing is fenced or released.
         let error = coordinator
-            .request_managed_vllm_resize("vllm", 2)
+            .request_managed_vllm_resize("vllm", 2, false)
             .expect_err("a shrink under a running sequence must be deferred");
         assert!(error.contains("resize was not admitted"), "{error}");
         assert!(error.contains("1 active sequence lease"), "{error}");
@@ -4961,7 +5363,9 @@ mod tests {
         coordinator
             .release(&registration.participant_id, &lease.lease_id, None)
             .unwrap();
-        coordinator.request_managed_vllm_resize("vllm", 2).unwrap();
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .unwrap();
         let admitted = coordinator
             .managed_vllm_resize_snapshot("vllm")
             .unwrap()
@@ -4979,7 +5383,480 @@ mod tests {
             .unwrap();
 
         // Growth only adds blocks behind the mapped tail.
-        coordinator.request_managed_vllm_resize("vllm", 8).unwrap();
+        coordinator
+            .request_managed_vllm_resize("vllm", 8, false)
+            .unwrap();
+    }
+
+    const ELASTIC_POOL: &str = "vllm.pool.0";
+
+    /// Reserve a two-block sequence. A fresh four-block pool hands out its
+    /// lowest indices first, so the first sequence holds blocks 0 and 1 and
+    /// the second holds the tail, 2 and 3.
+    fn reserve_sequence(
+        coordinator: &ExternalKvCoordinator,
+        participant_id: &str,
+        name: &str,
+    ) -> Result<String, KvContractError> {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let mut request = reservation(None);
+        request.sequence.request_id = name.to_string();
+        request.sequence.sequence_id = name.to_string();
+        coordinator
+            .reserve(participant_id, &request)
+            .map(|lease| lease.lease_id)
+    }
+
+    fn release_sequence(coordinator: &ExternalKvCoordinator, participant_id: &str, lease_id: &str) {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        coordinator.release(participant_id, lease_id, None).unwrap();
+    }
+
+    /// A four-block elastic pool whose tail, blocks 2 and 3, is held by a
+    /// running sequence while blocks 0 and 1 are free.
+    fn elastic_coordinator_with_busy_tail() -> (
+        Arc<MemoryAuthority>,
+        Arc<ExternalKvCoordinator>,
+        Arc<TestElasticBacking>,
+        KvParticipantRegistration,
+        KvRegistrationReceipt,
+        String,
+    ) {
+        let (memory, coordinator, backing, registration, receipt) = elastic_coordinator();
+        let participant_id = registration.participant_id.as_str();
+        let low = reserve_sequence(&coordinator, participant_id, "low").unwrap();
+        let tail = reserve_sequence(&coordinator, participant_id, "tail").unwrap();
+        release_sequence(&coordinator, participant_id, &low);
+        (memory, coordinator, backing, registration, receipt, tail)
+    }
+
+    fn shared_pools_of(
+        coordinator: &ExternalKvCoordinator,
+        participant_id: &str,
+    ) -> Arc<SharedPoolSet> {
+        coordinator
+            .state
+            .lock()
+            .participants
+            .get(participant_id)
+            .and_then(|participant| participant.shared_pools.clone())
+            .expect("elastic participant has shared pools")
+    }
+
+    fn usage(mapped: u64, active: u64, idle: u64, quarantined: u64) -> PoolBlockUsage {
+        PoolBlockUsage {
+            mapped_blocks: mapped,
+            active_blocks: active,
+            idle_blocks: idle,
+            quarantined_blocks: quarantined,
+        }
+    }
+
+    fn resize_snapshot(coordinator: &ExternalKvCoordinator) -> ManagedVllmKvResizeSnapshot {
+        coordinator
+            .managed_vllm_resize_snapshot("vllm")
+            .unwrap()
+            .expect("elastic snapshot")
+    }
+
+    fn expire_pending_resize(coordinator: &ExternalKvCoordinator, participant_id: &str) {
+        coordinator
+            .state
+            .lock()
+            .participants
+            .get_mut(participant_id)
+            .and_then(|participant| participant.resize.as_mut())
+            .expect("pending resize")
+            .deadline = Instant::now();
+    }
+
+    /// The pending retirement as the scheduler sees it.
+    fn poll_retirement(
+        coordinator: &ExternalKvCoordinator,
+        participant_id: &str,
+        receipt: &KvRegistrationReceipt,
+    ) -> KvPoolResizeOperation {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let poll = coordinator
+            .poll_resize(
+                participant_id,
+                &resize_poll(receipt, KvResizeActor::Scheduler, 0),
+            )
+            .unwrap();
+        assert_eq!(poll.operations.len(), 1);
+        assert_eq!(poll.operations[0].stage, KvPoolResizeStage::RetireScheduler);
+        poll.operations[0].clone()
+    }
+
+    /// Acknowledge the pending shrink as its scheduler, then as its worker.
+    fn finish_shrink(
+        coordinator: &ExternalKvCoordinator,
+        participant_id: &str,
+        receipt: &KvRegistrationReceipt,
+    ) {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let retirement = poll_retirement(coordinator, participant_id, receipt);
+        coordinator
+            .ack_resize(
+                participant_id,
+                &resize_ack(&retirement, KvResizeActor::Scheduler),
+            )
+            .unwrap();
+        let worker = KvResizeActor::Worker {
+            shard: KvShard::default(),
+        };
+        let unmap = coordinator
+            .poll_resize(participant_id, &resize_poll(receipt, worker, 0))
+            .unwrap();
+        assert_eq!(unmap.operations[0].stage, KvPoolResizeStage::UnmapWorkers);
+        coordinator
+            .ack_resize(participant_id, &resize_ack(&unmap.operations[0], worker))
+            .unwrap();
+    }
+
+    /// Acknowledge the pending growth as its worker, then as its scheduler.
+    fn finish_grow(
+        coordinator: &ExternalKvCoordinator,
+        participant_id: &str,
+        receipt: &KvRegistrationReceipt,
+    ) {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let worker = KvResizeActor::Worker {
+            shard: KvShard::default(),
+        };
+        let map = coordinator
+            .poll_resize(participant_id, &resize_poll(receipt, worker, 0))
+            .unwrap();
+        assert_eq!(map.operations[0].stage, KvPoolResizeStage::MapWorkers);
+        coordinator
+            .ack_resize(participant_id, &resize_ack(&map.operations[0], worker))
+            .unwrap();
+        let activate = coordinator
+            .poll_resize(
+                participant_id,
+                &resize_poll(receipt, KvResizeActor::Scheduler, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            activate.operations[0].stage,
+            KvPoolResizeStage::ActivateScheduler
+        );
+        coordinator
+            .ack_resize(
+                participant_id,
+                &resize_ack(&activate.operations[0], KvResizeActor::Scheduler),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn draining_shrink_is_admitted_while_its_leases_fit_the_target() {
+        let (_memory, coordinator, backing, registration, receipt) = elastic_coordinator();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        let low = reserve_sequence(&coordinator, participant_id, "low").unwrap();
+        let tail = reserve_sequence(&coordinator, participant_id, "tail").unwrap();
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 4, 0, 0));
+
+        // Four leased blocks cannot fit in two. The refusal is a deferral:
+        // nothing is withheld, fenced or released.
+        let error = coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .expect_err("leases that do not fit the target must defer the shrink");
+        assert!(error.contains("resize was not admitted"), "{error}");
+        assert!(
+            error.contains("leaves 0 free blocks for 2 leased"),
+            "{error}"
+        );
+        assert_eq!(resize_snapshot(&coordinator).pending_generation, None);
+        assert!(coordinator.managed_participant_is_active("vllm").unwrap());
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 4, 0, 0));
+
+        release_sequence(&coordinator, participant_id, &low);
+        // A connector that cannot drain its tail still waits for a moment
+        // without leases.
+        let error = coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .expect_err("a shrink that cannot drain must wait for the running sequence");
+        assert!(error.contains("1 active sequence lease"), "{error}");
+
+        // Two leased blocks fit, although they are the tail itself.
+        let generation = coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+        let pending = resize_snapshot(&coordinator);
+        assert_eq!(pending.pending_generation, Some(generation));
+        assert_eq!(pending.pending_target_block_count, Some(2));
+        assert!(pending.pending_shrink_cancellable);
+        // Blocks 0 and 1 stand in for the tail sequence's blocks, so nothing
+        // is free: a new sequence must wait, and says how much it needs.
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 0);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 2, 2, 0));
+        assert!(matches!(
+            reserve_sequence(&coordinator, participant_id, "waiting"),
+            Err(KvContractError::CapacityExhausted { .. })
+        ));
+        assert_eq!(resize_snapshot(&coordinator).unmet_demand_blocks, 2);
+
+        // The shrink commits while the tail sequence still runs. Its blocks
+        // count as active beyond the new boundary until it ends.
+        finish_shrink(&coordinator, participant_id, &receipt);
+        assert_eq!(backing.released_to_blocks.load(Ordering::Acquire), 2);
+        assert_eq!(resize_snapshot(&coordinator).current_block_count, 2);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 2, 0, 0));
+        release_sequence(&coordinator, participant_id, &tail);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 0, 2, 0));
+        assert_eq!(fill_until_exhausted(&coordinator, participant_id).0, 1);
+    }
+
+    #[test]
+    fn shrink_withholds_its_free_tail_from_new_sequences() {
+        let (_memory, coordinator, _backing, registration, receipt) = elastic_coordinator();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .unwrap();
+        assert!(!resize_snapshot(&coordinator).pending_shrink_cancellable);
+
+        // A sequence that starts before the shrink commits gets blocks below
+        // the boundary. Blocks 2 and 3 are free but retiring, and must not be
+        // handed out: they would be leased beyond the boundary once the
+        // shrink commits, and return to the pool as indices it no longer has.
+        let low = reserve_sequence(&coordinator, participant_id, "low").unwrap();
+        assert!(matches!(
+            reserve_sequence(&coordinator, participant_id, "late"),
+            Err(KvContractError::CapacityExhausted { .. })
+        ));
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 2, 2, 0));
+
+        finish_shrink(&coordinator, participant_id, &receipt);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 2, 0, 0));
+        release_sequence(&coordinator, participant_id, &low);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 0, 2, 0));
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 2);
+    }
+
+    #[test]
+    fn draining_shrink_is_cancelled_at_its_deadline_instead_of_fencing() {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let (memory, coordinator, backing, registration, receipt, tail) =
+            elastic_coordinator_with_busy_tail();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        let fence = Arc::new(ManagedVllmKvReadinessFence::new());
+        coordinator
+            .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
+            .unwrap();
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+        let retirement = poll_retirement(&coordinator, participant_id, &receipt);
+
+        // The tail sequence outlives the drain deadline. Nothing has been
+        // unmapped, so the shrink is called off and the participant stays in
+        // service.
+        expire_pending_resize(&coordinator, participant_id);
+        assert_eq!(coordinator.expire_stale(), 0);
+        let cancelled = resize_snapshot(&coordinator);
+        assert_eq!(cancelled.pending_generation, None);
+        assert_eq!(cancelled.failure, None);
+        assert_eq!(cancelled.current_block_count, 4);
+        assert!(coordinator.managed_participant_is_active("vllm").unwrap());
+        assert_eq!(fence.snapshot(), 0);
+        assert_eq!(backing.mapped_blocks.load(Ordering::Acquire), 4);
+        assert_eq!(kv_snapshot_bytes(&memory), (4 * 4096, 4 * 4096));
+
+        // A scheduler that finishes draining afterwards is refused, which
+        // tells it to give the tail back.
+        assert!(matches!(
+            coordinator.ack_resize(
+                participant_id,
+                &resize_ack(&retirement, KvResizeActor::Scheduler),
+            ),
+            Err(KvContractError::InvalidRequest { .. })
+        ));
+
+        // Every block is usable again: the tail sequence keeps its own and
+        // the two that stood in for them are free.
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 2, 2, 0));
+        release_sequence(&coordinator, participant_id, &tail);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 0, 4, 0));
+        assert_eq!(fill_until_exhausted(&coordinator, participant_id).0, 2);
+    }
+
+    #[test]
+    fn shrink_that_does_not_drain_is_still_fenced_at_its_deadline() {
+        let (_memory, coordinator, backing, registration, _receipt) = elastic_coordinator();
+        let participant_id = registration.participant_id.as_str();
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .unwrap();
+        assert_eq!(
+            coordinator
+                .cancel_managed_vllm_shrink("vllm", "test")
+                .unwrap(),
+            None
+        );
+
+        // Such a scheduler retires its tail at once, so a missing
+        // acknowledgement leaves its state unknown.
+        expire_pending_resize(&coordinator, participant_id);
+        assert_eq!(coordinator.expire_stale(), 1);
+        assert!(resize_snapshot(&coordinator)
+            .failure
+            .is_some_and(|message| message.contains("deadline")));
+        assert!(!coordinator.managed_participant_is_active("vllm").unwrap());
+        assert_eq!(backing.mapped_blocks.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let (_memory, coordinator, _backing, registration, receipt, _tail) =
+            elastic_coordinator_with_busy_tail();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        let generation = coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+        assert!(matches!(
+            reserve_sequence(&coordinator, participant_id, "waiting"),
+            Err(KvContractError::CapacityExhausted { .. })
+        ));
+        assert_eq!(resize_snapshot(&coordinator).unmet_demand_blocks, 2);
+
+        assert_eq!(
+            coordinator
+                .cancel_managed_vllm_shrink("vllm", "a reservation needs the capacity")
+                .unwrap(),
+            Some(generation)
+        );
+        let cancelled = resize_snapshot(&coordinator);
+        assert_eq!(cancelled.pending_generation, None);
+        assert!(!cancelled.pending_shrink_cancellable);
+        // The tail coming back answers the demand: nothing asks for growth.
+        assert_eq!(cancelled.unmet_demand_blocks, 0);
+        assert_eq!(
+            coordinator
+                .cancel_managed_vllm_shrink("vllm", "again")
+                .unwrap(),
+            None
+        );
+        let waiting = reserve_sequence(&coordinator, participant_id, "waiting").unwrap();
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 4, 0, 0));
+
+        // Once the scheduler has acknowledged, its tail is gone and workers
+        // may be unmapping it: the shrink can no longer be called off.
+        release_sequence(&coordinator, participant_id, &waiting);
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+        let retirement = poll_retirement(&coordinator, participant_id, &receipt);
+        coordinator
+            .ack_resize(
+                participant_id,
+                &resize_ack(&retirement, KvResizeActor::Scheduler),
+            )
+            .unwrap();
+        assert!(!resize_snapshot(&coordinator).pending_shrink_cancellable);
+        assert_eq!(
+            coordinator
+                .cancel_managed_vllm_shrink("vllm", "too late")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resize_snapshot(&coordinator).pending_target_block_count,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn tail_returned_while_draining_comes_back_if_the_shrink_is_cancelled() {
+        let (_memory, coordinator, _backing, registration, _receipt, tail) =
+            elastic_coordinator_with_busy_tail();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        let generation = coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+
+        // The tail sequence ends while its blocks drain. They join the
+        // retiring tail; the blocks that stood in for them are free again.
+        release_sequence(&coordinator, participant_id, &tail);
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 2);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 0, 4, 0));
+
+        assert_eq!(
+            coordinator
+                .cancel_managed_vllm_shrink("vllm", "test")
+                .unwrap(),
+            Some(generation)
+        );
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 4);
+        assert_eq!(fill_until_exhausted(&coordinator, participant_id).0, 2);
+    }
+
+    #[test]
+    fn tail_lease_that_expires_while_draining_quarantines_blocks_inside_the_target() {
+        let (_memory, coordinator, _backing, registration, receipt, tail) =
+            elastic_coordinator_with_busy_tail();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+
+        coordinator
+            .state
+            .lock()
+            .leases
+            .get_mut(&tail)
+            .expect("tail lease")
+            .expires_at = Instant::now();
+        assert_eq!(coordinator.expire_stale(), 1);
+        // The quarantine keeps two blocks' worth of capacity, counted on the
+        // stand-ins below the boundary; the tail itself is still retiring.
+        assert_eq!(pools.quarantined_blocks(ELASTIC_POOL), 2);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 0, 2, 2));
+
+        finish_shrink(&coordinator, participant_id, &receipt);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 0, 0, 2));
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 0);
+    }
+
+    #[test]
+    fn growth_brings_a_displaced_lease_back_inside_the_pool() {
+        let (_memory, coordinator, _backing, registration, receipt, tail) =
+            elastic_coordinator_with_busy_tail();
+        let participant_id = registration.participant_id.as_str();
+        let pools = shared_pools_of(&coordinator, participant_id);
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, true)
+            .unwrap();
+        finish_shrink(&coordinator, participant_id, &receipt);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 2, 0, 0));
+
+        // Regrowing maps blocks 2 and 3 again while the tail sequence still
+        // holds them. Its stand-ins, blocks 0 and 1, become free.
+        coordinator
+            .request_managed_vllm_resize("vllm", 4, true)
+            .unwrap();
+        finish_grow(&coordinator, participant_id, &receipt);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 2, 2, 0));
+        assert_eq!(pools.available_blocks(ELASTIC_POOL), 2);
+
+        release_sequence(&coordinator, participant_id, &tail);
+        assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 0, 4, 0));
+        assert_eq!(fill_until_exhausted(&coordinator, participant_id).0, 2);
     }
 
     /// Reserve distinct sequences until the pool turns one away.
@@ -5035,7 +5912,9 @@ mod tests {
         }
 
         // Growth answers the demand recorded so far.
-        coordinator.request_managed_vllm_resize("vllm", 8).unwrap();
+        coordinator
+            .request_managed_vllm_resize("vllm", 8, false)
+            .unwrap();
         assert_eq!(unmet(), 0);
 
         // The connector keeps repeating its reservation until the new blocks
@@ -5241,7 +6120,7 @@ mod tests {
         backing.fail_grow.store(true, Ordering::Release);
 
         let error = coordinator
-            .request_managed_vllm_resize("vllm", 8)
+            .request_managed_vllm_resize("vllm", 8, false)
             .expect_err("injected physical growth must fail");
         assert!(error
             .to_string()
@@ -5262,7 +6141,7 @@ mod tests {
         backing.fail_tail_release.store(true, Ordering::Release);
 
         let error = coordinator
-            .request_managed_vllm_resize("vllm", 8)
+            .request_managed_vllm_resize("vllm", 8, false)
             .expect_err("ambiguous physical growth must fail closed");
         assert!(error.contains("rollback retained the charge/backing"));
         assert_eq!(backing.mapped_blocks.load(Ordering::Acquire), 4);
@@ -5286,7 +6165,9 @@ mod tests {
         coordinator
             .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
             .unwrap();
-        coordinator.request_managed_vllm_resize("vllm", 8).unwrap();
+        coordinator
+            .request_managed_vllm_resize("vllm", 8, false)
+            .unwrap();
         {
             let mut state = coordinator.state.lock();
             state
