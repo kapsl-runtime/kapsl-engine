@@ -417,7 +417,7 @@ installer no longer downloads this multi-gigabyte pack by default; pass
 complete binary tuple before starting vLLM:
 Python `3.12.3`, PyTorch `2.13.0+cu130`, torchvision `0.28.0+cu130`, torchaudio
 `2.11.0+cu130`, CUDA runtime `13.0`, vLLM
-`0.26.1rc1.dev1130+g2ec6f0d71`, and `kapsl-vllm-connector` `0.7.2` with KV ABI
+`0.26.1rc1.dev1130+g2ec6f0d71`, and `kapsl-vllm-connector` `0.7.3` with KV ABI
 `1.5`. Fixed pools use profile
 `vllm-v1-packed-cuda-ipc/flash-attn`; live-resizable pools use
 `vllm-v1-packed-cuda-vmm/flash-attn-blnhc`. A missing or different bundle fails
@@ -479,14 +479,22 @@ publishing new native vLLM blocks. It grows the same way as soon as a
 request's reservation does not fit the mapped pool, without waiting for the
 threshold or the next supervision tick; that request stays in vLLM's waiting
 queue until the new blocks are active. Below the shrink threshold for the idle
-interval, vLLM first retires a free physical tail and workers then unmap it
+interval, vLLM first retires the physical tail and workers then unmap it
 before Kapsl lowers the authority charge. vLLM places request blocks itself
 and cycles through the whole pool, so a running sequence can own blocks in the
-tail: Kapsl admits a shrink only at a moment when the replica holds no
-sequence lease, and retries every supervisor tick until it finds one. A
-replica under continuous load therefore keeps its capacity. The stable tensor
-address, one-sequence physical minimum, native block-table ownership, and
-per-rank geometry do not change.
+tail. Connector `0.7.3` drains the tail instead of waiting for all of it to be
+free (`kapsl_vllm_connector.LIVE_RESIZE_DRAINS_TAIL`): free tail blocks leave
+vLLM's free queue at once, and each block a running request holds leaves as
+that request frees it. With such a connector Kapsl admits a shrink while
+requests run, as long as the blocks they hold fit in the smaller pool, and
+hands out nothing from the tail while the shrink is pending. A drain that has
+not finished within 120 seconds is cancelled and the tail goes back into use;
+so is a drain during which a request is turned away for lack of space. With an
+older connector Kapsl admits a shrink only at a moment when the replica holds
+no sequence lease, and retries every supervisor tick until it finds one, so a
+replica under continuous load keeps its capacity. The stable tensor address,
+one-sequence physical minimum, native block-table ownership, and per-rank
+geometry do not change.
 
 A live-resizable replica runs with vLLM's default scheduling. On the pinned
 build that is async scheduling: vLLM schedules the next model batch while the
@@ -505,11 +513,12 @@ as the launch. Fixed pools always run with vLLM's default scheduling.
 The defaults are 80% grow utilization, 25% shrink utilization, and 60 seconds
 of low utilization before shrink. `maximum_concurrency` is required and cannot
 be below the initial target. Set `live_resize.enabled: false` alone to retain a
-fixed exact pool. An incomplete acknowledgement, timeout, CUDA release
-failure, or ambiguous detach fences the replica and retains or quarantines the
-affected charge; it is never reassigned speculatively. A scheduler that finds
-a referenced block in a tail it was asked to retire changes nothing and tries
-again on later steps until the acknowledgement deadline.
+fixed exact pool. An incomplete acknowledgement, a timeout other than a
+cancelled drain, a CUDA release failure, or an ambiguous detach fences the
+replica and retains or quarantines the affected charge; it is never reassigned
+speculatively. A shrink admitted without draining that still finds a
+referenced tail block waits for it until the 30-second acknowledgement
+deadline.
 
 `enforce_eager` defaults to `false`: vLLM runs with its own compiled defaults,
 `torch.compile` and CUDA graphs. On an RTX 3090 the pinned build decoded a 1.5B
@@ -630,9 +639,9 @@ kapsl run \
   --kv-control-socket /run/kapsl/kv-control.sock \
   --kv-control-lease-ttl-ms 30000 \
   --kv-shared-pool-profile \
-    'kapsl-vllm-connector,0.7.2,<vllm-version>,vllm-v1-packed-cuda-ipc/flash-attn' \
+    'kapsl-vllm-connector,0.7.3,<vllm-version>,vllm-v1-packed-cuda-ipc/flash-attn' \
   --kv-shared-pool-profile \
-    'kapsl-vllm-connector,0.7.2,<vllm-version>,vllm-v1-packed-cuda-vmm/flash-attn-blnhc'
+    'kapsl-vllm-connector,0.7.3,<vllm-version>,vllm-v1-packed-cuda-vmm/flash-attn-blnhc'
 ```
 
 The profile flag is required only for `shared_pool` and is repeatable. Its four
