@@ -1068,11 +1068,7 @@ pub(super) async fn reserve_isolated_worker_memory(
         .map_err(|error| {
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
-    let priority = resources.priority().register(
-        owner,
-        priority_weight,
-        plan.claims().iter().map(|claim| claim.domain.clone()),
-    );
+    let priority = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
         .begin_load(&plan, engine_kind)
@@ -1160,11 +1156,7 @@ pub(super) async fn load_runtime_backend(
         .map_err(|error| {
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
-    let priority_lease = resources.priority().register(
-        owner,
-        priority_weight,
-        plan.claims().iter().map(|claim| claim.domain.clone()),
-    );
+    let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
         .begin_load(&plan, engine_kind)
@@ -1710,9 +1702,7 @@ mod tests {
         admission.reconcile(&initial).unwrap();
         let lease = admission.commit();
         let bytes = Arc::new(AtomicUsize::new(MIB));
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(MutableMemoryEngine {
                 bytes: bytes.clone(),
@@ -1763,9 +1753,7 @@ mod tests {
             .memory()
             .admit(&MemoryPlan::new())
             .expect("empty model lease");
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(DeferredStreamEngine {
                 activate: Arc::clone(&activate),
@@ -1823,9 +1811,7 @@ mod tests {
             .memory()
             .admit(&MemoryPlan::new())
             .expect("empty model lease");
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(WireStreamEngine),
             lease,
@@ -1894,9 +1880,7 @@ mod tests {
             .unwrap();
         admission.reconcile(&initial_report).unwrap();
         let lease = admission.commit();
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(backend),
             lease,

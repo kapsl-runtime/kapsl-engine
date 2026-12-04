@@ -25,6 +25,9 @@ pub(crate) struct ModelEntry {
     /// Idle timeout given for this model through the start API. It wins over
     /// startup configuration; the inner `None` keeps the model loaded.
     idle_timeout_override: Option<Option<Duration>>,
+    /// How long the model's last successful load (or replica load) took.
+    /// The reclaim planner prices an unload with it.
+    last_load: Option<Duration>,
 }
 
 impl ModelEntry {
@@ -39,6 +42,7 @@ impl ModelEntry {
             idle_unloaded: None,
             idle_unload_pending: false,
             idle_timeout_override: None,
+            last_load: None,
         }
     }
 
@@ -69,6 +73,37 @@ pub(crate) struct IdleUnloadConfig {
     pub(crate) reload_on_request: bool,
 }
 
+/// Process-wide memory reclaim policy, fixed at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryReclaimConfig {
+    /// A model may be unloaded for another model of the same priority weight
+    /// once it has been idle this long. `None` allows only lower weights.
+    pub(crate) equal_weight_idle_floor: Option<Duration>,
+    /// Release memory when the GPU is above the high watermark or a process
+    /// outside Kapsl squeezes it, unloading idle models if KV trims are not
+    /// enough.
+    pub(crate) on_pressure: bool,
+}
+
+impl Default for MemoryReclaimConfig {
+    fn default() -> Self {
+        Self {
+            equal_weight_idle_floor: Some(DEFAULT_RECLAIM_IDLE_FLOOR),
+            on_pressure: false,
+        }
+    }
+}
+
+impl MemoryReclaimConfig {
+    pub(crate) fn policy(&self) -> ReclaimPolicy {
+        ReclaimPolicy {
+            equal_weight_idle_floor: self.equal_weight_idle_floor,
+            pressure_may_unload: self.on_pressure,
+            reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
+        }
+    }
+}
+
 /// Single owner for model identity, runtime replicas, hot-swap handles, paths,
 /// and lifecycle serialization.
 pub(crate) struct ModelManager {
@@ -78,6 +113,7 @@ pub(crate) struct ModelManager {
     recycled_model_ids: Mutex<Vec<u32>>,
     next_replica_unique_id: AtomicU32,
     idle_unload: RwLock<IdleUnloadConfig>,
+    reclaim: RwLock<MemoryReclaimConfig>,
 }
 
 impl ModelManager {
@@ -89,6 +125,7 @@ impl ModelManager {
             recycled_model_ids: Mutex::new(Vec::new()),
             next_replica_unique_id: AtomicU32::new(1000),
             idle_unload: RwLock::new(IdleUnloadConfig::default()),
+            reclaim: RwLock::new(MemoryReclaimConfig::default()),
         })
     }
 
@@ -96,6 +133,48 @@ impl ModelManager {
     /// model is loaded.
     pub(crate) fn configure_idle_unload(&self, config: IdleUnloadConfig) {
         *self.idle_unload.write() = config;
+    }
+
+    /// Install the startup memory reclaim policy.
+    pub(crate) fn configure_reclaim(&self, config: MemoryReclaimConfig) {
+        *self.reclaim.write() = config;
+    }
+
+    pub(crate) fn reclaim_config(&self) -> MemoryReclaimConfig {
+        self.reclaim.read().clone()
+    }
+
+    /// Remember how long a load of this model (primary or replica) took.
+    pub(crate) fn record_load_duration(&self, model_id: u32, duration: Duration) {
+        self.entries
+            .write()
+            .entry(model_id)
+            .or_insert_with(ModelEntry::empty)
+            .last_load = Some(duration);
+    }
+
+    /// How long this model's last measured load took.
+    pub(crate) fn last_load_duration(&self, model_id: u32) -> Option<Duration> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .and_then(|entry| entry.last_load)
+    }
+
+    /// Median of the last measured load of every model, for pricing a model
+    /// that was never measured.
+    pub(crate) fn typical_load_duration(&self) -> Option<Duration> {
+        let mut durations = self
+            .entries
+            .read()
+            .values()
+            .filter_map(|entry| entry.last_load)
+            .collect::<Vec<_>>();
+        if durations.is_empty() {
+            return None;
+        }
+        durations.sort_unstable();
+        Some(durations[durations.len() / 2])
     }
 
     /// How long this model may stay loaded without requests. The start API's
@@ -401,6 +480,7 @@ impl ModelManager {
             entry.path = None;
             entry.placement = None;
             entry.idle_timeout_override = None;
+            entry.last_load = None;
         }
         entry.pool = None;
         entry.swap_handles.clear();
@@ -431,6 +511,27 @@ mod tests {
         drop(first);
         let again = manager.lock_lifecycle(7).await;
         drop(again);
+    }
+
+    #[test]
+    fn load_durations_are_kept_per_model_and_forgotten_with_the_identity() {
+        let manager = ModelManager::new(Arc::new(ModelRegistry::new()));
+        assert_eq!(manager.typical_load_duration(), None);
+        manager.record_load_duration(1, Duration::from_secs(2));
+        manager.record_load_duration(2, Duration::from_secs(40));
+        manager.record_load_duration(3, Duration::from_secs(9));
+        assert_eq!(manager.last_load_duration(2), Some(Duration::from_secs(40)));
+        assert_eq!(
+            manager.typical_load_duration(),
+            Some(Duration::from_secs(9))
+        );
+
+        // A stop keeps it: the same package loads again.
+        manager.stop_runtime(2);
+        assert_eq!(manager.last_load_duration(2), Some(Duration::from_secs(40)));
+        // A removal drops it: a recycled ID is a different model.
+        manager.remove(2);
+        assert_eq!(manager.last_load_duration(2), None);
     }
 
     #[test]

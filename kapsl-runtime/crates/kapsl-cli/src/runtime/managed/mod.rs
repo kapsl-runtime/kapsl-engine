@@ -3,6 +3,15 @@
 use super::*;
 
 mod bridge;
+mod server;
+mod sglang;
+
+use self::server::managed_kv_participant_config;
+pub(crate) use self::server::{ManagedServerDeployment, PreparedManagedServerDeployment};
+pub(crate) use self::sglang::{
+    certified_managed_sglang_source, create_managed_sglang_engine, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+};
 
 use self::bridge::{
     map_ureq_body_error, ManagedVllmBridgeError, ManagedVllmBridgeTelemetry, ManagedVllmByteStream,
@@ -25,7 +34,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{ExitStatus, Stdio};
 
 pub(crate) const MANAGED_VLLM_ADAPTER_ID: &str = "kapsl-vllm-connector";
-pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.2";
+pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.3";
 pub(crate) const MANAGED_VLLM_BACKEND_VERSION: &str = "0.26.1rc1.dev1130+g2ec6f0d71";
 pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";
 pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";
@@ -152,6 +161,9 @@ pub(crate) struct ManagedVllmDeployment {
     runtimes: parking_lot::Mutex<HashMap<u32, Vec<std::sync::Weak<ManagedVllmRuntime>>>>,
     #[cfg(unix)]
     coordinator: parking_lot::RwLock<Option<Arc<ExternalKvCoordinator>>>,
+    /// Where a refused KV growth is reported, so the reclaim task can free
+    /// memory for it. Unset in tests and before startup wires it.
+    kv_growth_demand: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
 }
 
 /// Deployment plus the KV-control settings derived during preparation.
@@ -219,6 +231,7 @@ impl ManagedVllmDeployment {
             runtime_root,
             lease_ttl_ms,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             #[cfg(unix)]
             coordinator: parking_lot::RwLock::new(None),
         });
@@ -324,6 +337,41 @@ impl ManagedVllmDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
+    /// Bring the KV gauges of every live replica up to what the coordinator
+    /// holds now.
+    ///
+    /// A replica's gauges are otherwise refreshed only when something asks it
+    /// for its metrics, which for a managed replica is the autoscaler's pass
+    /// every ten seconds. A pool that grows and shrinks again between two
+    /// passes never shows as grown, and one that has grown can still read as
+    /// shrunk for most of that interval. Scraping refreshes them, so what a
+    /// scrape reports is what the coordinator reports.
+    pub(crate) fn refresh_kv_gauges(&self) {
+        let Ok(coordinator) = self.coordinator() else {
+            return;
+        };
+        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
+            .runtimes
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let rows = runtimes.iter().filter_map(|runtime| {
+            let telemetry = runtime.process.telemetry.as_deref()?;
+            Some((
+                runtime.participant_id.as_str(),
+                *runtime.participant_retired.lock(),
+                telemetry,
+            ))
+        });
+        refresh_kv_gauges_of(rows, |participant_id| {
+            coordinator
+                .managed_vllm_kv_snapshot(participant_id)
+                .unwrap_or_default()
+        });
+    }
+
     pub(crate) fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
         let runtimes = self
             .runtimes
@@ -355,6 +403,138 @@ impl ManagedVllmDeployment {
                         })
                     })
             })
+    }
+
+    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedVllmRuntime>> {
+        let runtimes = self.runtimes.lock();
+        runtimes
+            .iter()
+            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
+            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(std::sync::Weak::upgrade))
+            .collect()
+    }
+
+    /// The ledger owner that each live replica's KV pool is charged to, as
+    /// `(model ID, replica ID, owner)`. KV of a managed server is charged to
+    /// its participant, not to the model, so reclaim needs this to see what
+    /// unloading a model frees.
+    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(None)
+            .into_iter()
+            .filter_map(|runtime| {
+                let owner = coordinator
+                    .managed_participant_owner(&runtime.participant_id)
+                    .ok()??;
+                Some((runtime.model_id, runtime.replica_id, owner))
+            })
+            .collect()
+    }
+
+    /// KV pools of this model's replicas that can be trimmed to their floor
+    /// right now, by replica ID. A pool qualifies while its participant
+    /// holds no sequence: only then is the tail known to be free.
+    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(Some(model_id))
+            .into_iter()
+            .filter(|runtime| {
+                runtime.process.spec.settings.live_resize.is_some()
+                    && !*runtime.participant_retired.lock()
+            })
+            .filter_map(|runtime| {
+                let resize = coordinator
+                    .managed_vllm_resize_snapshot(&runtime.participant_id)
+                    .ok()??;
+                let devices = coordinator
+                    .managed_vllm_kv_snapshot(&runtime.participant_id)
+                    .ok()?;
+                let candidate = kv_trim_candidate(&runtime.participant_id, &resize, &devices)?;
+                Some((runtime.replica_id, candidate))
+            })
+            .collect()
+    }
+
+    /// Shrink one replica's KV pool to `target_block_count` and wait until the
+    /// pages are unmapped and their charge is released. Returns the block
+    /// count reached. Fails when a sequence started in the meantime: a trim
+    /// goes to the floor, so it is never asked to drain a busy tail, even
+    /// from a connector that could.
+    pub(crate) async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let coordinator = self.coordinator()?;
+        let request_coordinator = coordinator.clone();
+        let participant = participant_id.to_string();
+        let generation = tokio::task::spawn_blocking(move || {
+            request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
+        })
+        .await
+        .map_err(|error| format!("KV trim task failed: {error}"))??;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = coordinator
+                .managed_vllm_resize_snapshot(participant_id)?
+                .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
+            if let Some(failure) = snapshot.failure {
+                return Err(format!("KV trim generation {generation} failed: {failure}"));
+            }
+            if snapshot.pending_generation != Some(generation) {
+                return Ok(snapshot.current_block_count);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "KV trim generation {generation} did not finish within {}s",
+                    timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    pub(crate) fn install_kv_growth_demand(
+        &self,
+        sender: tokio::sync::mpsc::Sender<KvGrowthDemand>,
+    ) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    /// A replica's pool could not grow by `blocks` because the GPU had no
+    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
+    /// full channel drops the report, and the supervisor repeats it on its
+    /// next attempt while the demand lasts.
+    fn report_kv_growth_refused(
+        &self,
+        participant_id: &str,
+        devices: &[ManagedVllmKvDeviceSnapshot],
+        blocks: u64,
+    ) {
+        let Some(sender) = self.kv_growth_demand.lock().clone() else {
+            return;
+        };
+        let Some(runtime) = self
+            .live_runtimes(None)
+            .into_iter()
+            .find(|runtime| runtime.participant_id == participant_id)
+        else {
+            return;
+        };
+        let bytes = kv_block_bytes(devices, blocks);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = sender.try_send(KvGrowthDemand {
+            model_id: runtime.model_id,
+            bytes,
+        });
     }
 
     /// Stop all managed replicas for a logical model at the lifecycle
@@ -413,6 +593,60 @@ impl ManagedVllmDeployment {
     }
 }
 
+/// Bytes that `blocks` KV blocks take on each device of a pool.
+fn kv_block_bytes(
+    devices: &[ManagedVllmKvDeviceSnapshot],
+    blocks: u64,
+) -> Vec<(crate::runtime::memory::MemoryDomain, usize)> {
+    devices
+        .iter()
+        .filter(|device| device.allocated_blocks > 0)
+        .map(|device| {
+            let bytes = u128::from(device.backing_bytes) * u128::from(blocks)
+                / u128::from(device.allocated_blocks);
+            (
+                crate::runtime::memory::MemoryDomain::Cuda {
+                    device_id: device.device_id as usize,
+                },
+                usize::try_from(bytes).unwrap_or(usize::MAX),
+            )
+        })
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect()
+}
+
+/// Whether a pool can be trimmed now, and to what. The target is the floor
+/// rounded up to the resize alignment, as the coordinator requires.
+fn kv_trim_candidate(
+    participant_id: &str,
+    resize: &ManagedVllmKvResizeSnapshot,
+    devices: &[ManagedVllmKvDeviceSnapshot],
+) -> Option<KvTrimCandidate> {
+    if resize.pending_generation.is_some() || resize.failure.is_some() || devices.is_empty() {
+        return None;
+    }
+    if devices.iter().any(|device| {
+        device.active_sequences != 0 || !device.participant_active || device.allocated_blocks == 0
+    }) {
+        return None;
+    }
+    let alignment = resize.resize_alignment_blocks.max(1);
+    let target = resize
+        .minimum_block_count
+        .div_ceil(alignment)
+        .checked_mul(alignment)?;
+    if target >= resize.current_block_count {
+        return None;
+    }
+    let bytes = kv_block_bytes(devices, resize.current_block_count - target);
+    (!bytes.is_empty()).then(|| KvTrimCandidate {
+        participant_id: participant_id.to_string(),
+        current_block_count: resize.current_block_count,
+        target_block_count: target,
+        bytes,
+    })
+}
+
 fn managed_vllm_runtime_root(state_dir: Option<&Path>) -> PathBuf {
     match state_dir {
         Some(state_dir) => state_dir
@@ -463,6 +697,11 @@ struct ManagedVllmConnectorCapabilities {
     /// connector accepts live resize only with one batch at a time, and vLLM
     /// must be started with `--no-async-scheduling`.
     live_resize_async_scheduling: bool,
+    /// The connector drains a shrinking pool's tail while requests still use
+    /// part of it, and gives the tail back if Kapsl cancels the shrink. Kapsl
+    /// may then shrink while the participant holds leases. Without this a
+    /// shrink is requested only while the participant holds none.
+    live_resize_drains_tail: bool,
 }
 
 fn discover_certified_vllm_python() -> Result<(PathBuf, ManagedVllmConnectorCapabilities), String> {
@@ -646,6 +885,9 @@ print(json.dumps({
     "live_resize_async_scheduling": getattr(
         kapsl_vllm_connector, "LIVE_RESIZE_ASYNC_SCHEDULING", False
     ) is True,
+    "live_resize_drains_tail": getattr(
+        kapsl_vllm_connector, "LIVE_RESIZE_DRAINS_TAIL", False
+    ) is True,
 }, sort_keys=True))
 "#;
     let output = Command::new(python)
@@ -697,6 +939,12 @@ fn parse_certified_vllm_environment(
             .and_then(|declared| declared.as_bool())
             .ok_or_else(|| {
                 "environment probe omitted the live-resize scheduling capability".to_string()
+            })?,
+        live_resize_drains_tail: report
+            .remove("live_resize_drains_tail")
+            .and_then(|declared| declared.as_bool())
+            .ok_or_else(|| {
+                "environment probe omitted the live-resize tail-drain capability".to_string()
             })?,
     };
     let actual: ManagedVllmEnvironment = serde_json::from_value(value)
@@ -2960,6 +3208,22 @@ struct ManagedVllmReservationMetricState {
     reserved_at: Option<std::time::Instant>,
 }
 
+/// Refresh each replica's KV gauges from its coordinator snapshot. A replica
+/// already retired keeps the zeros `mark_released` wrote, so a scrape does not
+/// bring it back. A scrape that read "not retired" just before a shutdown can
+/// still write once after the zeros, as the autoscaler's `metrics()` path can;
+/// the next scrape reads the empty snapshot and zeroes it again.
+fn refresh_kv_gauges_of<'a>(
+    replicas: impl IntoIterator<Item = (&'a str, bool, &'a ManagedVllmTelemetry)>,
+    snapshot_of: impl Fn(&str) -> Vec<ManagedVllmKvDeviceSnapshot>,
+) {
+    for (participant_id, retired, telemetry) in replicas {
+        if !retired {
+            telemetry.refresh_live(&snapshot_of(participant_id));
+        }
+    }
+}
+
 struct ManagedVllmTelemetry {
     metrics: kapsl_monitor::metrics::KapslMetrics,
     model: String,
@@ -4399,6 +4663,29 @@ async fn supervise_managed_vllm_live_resize(
     }
     if resize.pending_generation.is_some() {
         *low_utilization_since = None;
+        if resize.pending_shrink_cancellable && resize.unmet_demand_blocks != 0 {
+            // A shrink caps leases at its target while its tail drains, and a
+            // reservation was just turned away for it. Give the tail back;
+            // the reservation's next attempt either fits or asks for growth.
+            let cancel_coordinator = coordinator.clone();
+            let participant_base = participant_base.to_string();
+            let cancelled = tokio::task::spawn_blocking(move || {
+                cancel_coordinator.cancel_managed_vllm_shrink(
+                    &participant_base,
+                    "a reservation needs the capacity it was retiring",
+                )
+            })
+            .await
+            .map_err(|error| format!("live KV shrink cancellation task failed: {error}"))??;
+            if let Some(generation) = cancelled {
+                log::info!(
+                    "[vllm-supervisor] cancelled draining live KV shrink model={} generation={} unmet_demand_blocks={}",
+                    process.spec.served_model_name,
+                    generation,
+                    resize.unmet_demand_blocks,
+                );
+            }
+        }
         return Ok(());
     }
     let devices = coordinator.managed_vllm_kv_snapshot(participant_base)?;
@@ -4455,8 +4742,9 @@ async fn supervise_managed_vllm_live_resize(
             let raw = resize.current_block_count.saturating_sub(step).max(floor);
             let aligned = raw / resize.resize_alignment_blocks * resize.resize_alignment_blocks;
             // The idle timer is cleared once the shrink is admitted. A shrink
-            // deferred because a sequence is running is retried every tick
-            // until the replica has a moment without one.
+            // that is not admitted (a connector that cannot drain its tail
+            // while a sequence runs, or leases that do not fit the target) is
+            // retried every tick.
             Some(aligned.max(floor))
         } else {
             None
@@ -4473,9 +4761,10 @@ async fn supervise_managed_vllm_live_resize(
         return Ok(());
     };
     let resize_coordinator = coordinator.clone();
-    let participant_base = participant_base.to_string();
+    let resize_participant = participant_base.to_string();
+    let drain_tail = process.spec.connector_capabilities.live_resize_drains_tail;
     let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&participant_base, target)
+        resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
     })
     .await
     .map_err(|error| format!("live KV resize task failed: {error}"))?;
@@ -4485,6 +4774,13 @@ async fn supervise_managed_vllm_live_resize(
             generation
         }
         Err(error) if error.contains("resize was not admitted") => {
+            if target > resize.current_block_count {
+                deployment.report_kv_growth_refused(
+                    participant_base,
+                    &devices,
+                    target - resize.current_block_count,
+                );
+            }
             log::debug!(
                 "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
                 process.spec.served_model_name,
@@ -4508,6 +4804,8 @@ async fn supervise_managed_vllm_live_resize(
 
 struct ManagedVllmRuntime {
     process: Arc<ManagedVllmProcess>,
+    model_id: u32,
+    replica_id: u32,
     participant_id: String,
     participant_retired: parking_lot::Mutex<bool>,
 }
@@ -4709,6 +5007,8 @@ impl ManagedVllmEngine {
 
         let runtime = Arc::new(ManagedVllmRuntime {
             process: process.clone(),
+            model_id,
+            replica_id,
             participant_id,
             participant_retired: parking_lot::Mutex::new(false),
         });
@@ -5355,30 +5655,24 @@ fn build_kv_transfer_config(
     if vmm_conformance && !live_resize {
         return Err("managed vLLM VMM conformance requires live resize".to_string());
     }
-    let memory_domains = device_ids
-        .iter()
-        .map(|device_id| serde_json::json!({"kind": "cuda", "device_id": device_id}))
-        .collect::<Vec<_>>();
-    let rank_device_map = device_ids
-        .iter()
-        .enumerate()
-        .map(|(rank, device_id)| (rank.to_string(), serde_json::json!(device_id)))
-        .collect::<serde_json::Map<_, _>>();
-    let mut extra = serde_json::json!({
-        "kapsl_control_endpoint": control_endpoint,
-        "kapsl_participant_id": participant_id,
-        "kapsl_model_fingerprint": model_fingerprint,
-        "kapsl_kv_mode": "shared_pool",
-        "kapsl_memory_domains": memory_domains,
-        "kapsl_rank_device_map": rank_device_map,
-        "kapsl_lease_ttl_ms": lease_ttl_ms,
-        "kapsl_live_resize": live_resize,
-        "kapsl_vmm_conformance": vmm_conformance,
-    });
-    if let Some(grant) = provisioning_grant {
-        extra["kapsl_provisioning_grant"] = serde_json::to_value(grant)
-            .map_err(|error| format!("serialize managed vLLM provisioning grant: {error}"))?;
-    }
+    // The connector reads the same participant configuration document every
+    // adapter does; vLLM carries it as the connector's extra config.
+    let mut extra = managed_kv_participant_config(
+        control_endpoint,
+        participant_id,
+        model_fingerprint,
+        kapsl_kv_abi::KvParticipantMode::SharedPool,
+        device_ids,
+        lease_ttl_ms,
+    )?;
+    extra.live_resize = live_resize;
+    extra.vmm_conformance = vmm_conformance;
+    extra.provisioning_grant = provisioning_grant.cloned();
+    extra
+        .validate()
+        .map_err(|error| format!("managed vLLM participant config: {error}"))?;
+    let extra = serde_json::to_value(&extra)
+        .map_err(|error| format!("serialize managed vLLM participant config: {error}"))?;
     serde_json::to_string(&serde_json::json!({
         "kv_connector": "KapslConnectorV1",
         "kv_role": "kv_both",
@@ -5570,10 +5864,10 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
-    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.2. Keeping
+    // Frozen output emitted by kapsl_vllm_connector.planning 0.7.3. Keeping
     // one exact cross-language fixture catches JSON/digest/arithmetic drift
     // before the executor-backed planner is exercised on a GPU host.
-    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.2","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:952c0a538cbf8f402030932e85552f620f07857f7100b181f37b1000a9aef4db","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
+    const SYNTHETIC_PLANNER_OUTPUT: &str = r#"{"geometry":{"attention_backend":"FLASH_ATTN","identity":{"adapter_id":"kapsl-vllm-connector","adapter_version":"0.7.3","backend_version":"0.26.1rc1.dev1130+g2ec6f0d71","layout_version":1,"profile_id":"vllm-v1-packed-cuda-ipc/flash-attn"},"layout_id":"vllm-v1-packed","max_model_len":1024,"model_fingerprint":"sha256:model","ranks":[{"cache_groups":[{"block_size_tokens":16,"bytes_per_group_block":1024,"element_type":{"bits":16,"bytes":2,"name":"float16"},"group_id":"vllm.group.0","key_head_dim":4,"kv_heads":4,"layers":["layer.0"],"policy":{"kind":"full_attention"},"required_blocks_per_sequence":64,"value_head_dim":4}],"device_id":0,"fixed_overhead_blocks":1,"pool_bytes_per_block":1024,"rank":0,"required_blocks_per_sequence":64}],"tensor_parallel_size":1,"total_pool_bytes_per_block":1024},"geometry_digest":"sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2","policy":{"alignment_blocks":1,"headroom_percent":20,"prefix_blocks":0,"strict_concurrency":false,"target_concurrency":4},"schema_version":1,"sizing":{"ranks":[{"base_blocks":257,"bytes_per_block":1024,"concurrency_reduced":false,"desired_blocks":309,"desired_bytes":316416,"device_id":0,"effective_target_concurrency":4,"headroom_blocks":52,"maximum_blocks":309,"maximum_bytes":316416,"minimum_blocks":65,"minimum_bytes":66560,"rank":0,"sequence_blocks":64}],"total_desired_bytes":316416,"total_maximum_bytes":316416},"status":"planned","supported":true}"#;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -5589,6 +5883,133 @@ mod tests {
         assert!(!linux_proc_stat_is_live_group_member(zombie, 77).unwrap());
         assert!(!linux_proc_stat_is_live_group_member(other_group, 77).unwrap());
         assert!(parse_linux_proc_stat("malformed").is_err());
+    }
+
+    fn kv_snapshot(backing_bytes: u64) -> ManagedVllmKvDeviceSnapshot {
+        ManagedVllmKvDeviceSnapshot {
+            device_id: 0,
+            total_blocks: 320,
+            allocated_blocks: backing_bytes / 196_608,
+            backing_bytes,
+            participant_active: true,
+            ..Default::default()
+        }
+    }
+
+    fn resize_shape(minimum: u64, current: u64, alignment: u64) -> ManagedVllmKvResizeSnapshot {
+        ManagedVllmKvResizeSnapshot {
+            minimum_block_count: minimum,
+            current_block_count: current,
+            maximum_block_count: 320,
+            resize_alignment_blocks: alignment,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_idle_pool_is_trimmed_to_its_aligned_floor() {
+        // 100 blocks mapped at 196 608 bytes each; floor 30, alignment 16.
+        let devices = [kv_snapshot(100 * 196_608)];
+        let candidate =
+            kv_trim_candidate("p", &resize_shape(30, 100, 16), &devices).expect("trimmable");
+        assert_eq!(candidate.target_block_count, 32);
+        assert_eq!(
+            candidate.bytes,
+            [(
+                crate::runtime::memory::MemoryDomain::Cuda { device_id: 0 },
+                68 * 196_608
+            )]
+        );
+    }
+
+    #[test]
+    fn a_pool_in_use_resizing_or_at_its_floor_is_not_trimmed() {
+        let shape = resize_shape(30, 100, 16);
+        let busy = [ManagedVllmKvDeviceSnapshot {
+            active_sequences: 1,
+            ..kv_snapshot(100 * 196_608)
+        }];
+        assert!(kv_trim_candidate("p", &shape, &busy).is_none());
+
+        let idle = [kv_snapshot(100 * 196_608)];
+        let resizing = ManagedVllmKvResizeSnapshot {
+            pending_generation: Some(4),
+            ..shape.clone()
+        };
+        assert!(kv_trim_candidate("p", &resizing, &idle).is_none());
+        // 32 mapped is already the aligned floor.
+        assert!(kv_trim_candidate("p", &resize_shape(30, 32, 16), &idle).is_none());
+        assert!(kv_trim_candidate("p", &shape, &[]).is_none());
+    }
+
+    fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
+        metrics
+            .managed_vllm
+            .kv_backing_bytes
+            .with_label_values(&["m", "0", "0"])
+            .get()
+    }
+
+    #[test]
+    fn a_scrape_shows_a_resize_without_waiting_for_the_autoscaler() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // The coordinator completes a growth. Nothing asks the replica for its
+        // metrics, so the gauge still shows the old size.
+        let coordinator = std::cell::Cell::new(31_457_280_u64);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+
+        // A scrape brings it up to date, and brings the shrink in as well.
+        let live = [("p0", false, &*telemetry)];
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 31_457_280);
+        coordinator.set(18_874_368);
+        refresh_kv_gauges_of(live, |_| vec![kv_snapshot(coordinator.get())]);
+        assert_eq!(backing_gauge(&metrics), 18_874_368);
+    }
+
+    #[test]
+    fn a_scrape_leaves_a_released_replica_at_zero() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let telemetry = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        telemetry.refresh_live(&[kv_snapshot(18_874_368)]);
+        telemetry.mark_released();
+        assert_eq!(backing_gauge(&metrics), 0);
+
+        // Even a coordinator that still reports the old size cannot bring a
+        // retired replica back.
+        refresh_kv_gauges_of([("p0", true, &*telemetry)], |_| {
+            vec![kv_snapshot(18_874_368)]
+        });
+        assert_eq!(backing_gauge(&metrics), 0);
+    }
+
+    #[test]
+    fn a_scrape_asks_the_coordinator_about_each_replica_by_its_own_participant() {
+        let registry = Arc::new(prometheus::Registry::new());
+        let metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
+        let first = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 0, &[0], 1);
+        let second = ManagedVllmTelemetry::new(metrics.clone(), "m".to_string(), 1, &[0], 1);
+        refresh_kv_gauges_of([("p0", false, &*first), ("p1", false, &*second)], |id| {
+            vec![kv_snapshot(if id == "p0" {
+                31_457_280
+            } else {
+                18_874_368
+            })]
+        });
+        let gauge = |replica: &str| {
+            metrics
+                .managed_vllm
+                .kv_backing_bytes
+                .with_label_values(&["m", replica, "0"])
+                .get()
+        };
+        assert_eq!((gauge("0"), gauge("1")), (31_457_280, 18_874_368));
     }
 
     fn settings_from_metadata(metadata: &str) -> Result<ManagedVllmSettings, String> {
@@ -5684,11 +6105,11 @@ mod tests {
     fn certified_profile_matches_certified_tuple() {
         assert_eq!(
             certified_vllm_profile(),
-            "kapsl-vllm-connector,0.7.2,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-ipc/flash-attn"
         );
         assert_eq!(
             certified_vllm_elastic_profile(),
-            "kapsl-vllm-connector,0.7.2,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
+            "kapsl-vllm-connector,0.7.3,0.26.1rc1.dev1130+g2ec6f0d71,vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
         );
     }
 
@@ -5776,7 +6197,7 @@ mod tests {
         assert_eq!(template.grant_request.candidates[0].bytes_per_block, 1024);
         assert_eq!(
             template.grant_request.geometry_digest,
-            "sha256:952c0a538cbf8f402030932e85552f620f07857f7100b181f37b1000a9aef4db"
+            "sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2"
         );
     }
 
@@ -6895,6 +7316,7 @@ serving:
         assert_eq!(
             elastic_launch_sync_scheduling_flags(ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling: true,
+                ..Default::default()
             }),
             0
         );
@@ -6907,6 +7329,7 @@ serving:
             let process = Arc::get_mut(&mut process).expect("test owns the process");
             process.spec.connector_capabilities = ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling,
+                ..Default::default()
             };
 
             assert!(!process
@@ -6923,6 +7346,7 @@ serving:
         let mut invocation = synthetic_planner_invocation(directory.path());
         let fencing = ManagedVllmConnectorCapabilities {
             live_resize_async_scheduling: true,
+            ..Default::default()
         };
 
         // A fixed pool is planned without either flag, whatever the connector.
@@ -6965,6 +7389,7 @@ serving:
             "exact_cache_memory_guard_compatible": true,
             "no_async_scheduling_flag": true,
             "live_resize_async_scheduling": true,
+            "live_resize_drains_tail": true,
         })
     }
 
@@ -6975,12 +7400,14 @@ serving:
             parse_certified_vllm_environment(&report.to_string()).unwrap(),
             ManagedVllmConnectorCapabilities {
                 live_resize_async_scheduling: true,
+                live_resize_drains_tail: true,
             }
         );
 
-        // A connector without the declaration is certified all the same and
-        // keeps the synchronous launch.
+        // A connector without the declarations is certified all the same,
+        // keeps the synchronous launch and is shrunk only while idle.
         report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
         assert_eq!(
             parse_certified_vllm_environment(&report.to_string()).unwrap(),
             ManagedVllmConnectorCapabilities::default()
@@ -7002,6 +7429,19 @@ serving:
         assert!(parse_certified_vllm_environment(&report.to_string())
             .unwrap_err()
             .contains("live-resize scheduling capability"));
+
+        let mut report = certified_environment_report();
+        report["live_resize_drains_tail"] = serde_json::json!(1);
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("live_resize_drains_tail");
+        assert!(parse_certified_vllm_environment(&report.to_string())
+            .unwrap_err()
+            .contains("tail-drain capability"));
     }
 
     #[test]
@@ -7012,6 +7452,7 @@ serving:
         report["connector"] = serde_json::json!("0.7.1");
         report["connector_distribution"] = serde_json::json!("0.7.1");
         report["live_resize_async_scheduling"] = serde_json::json!(false);
+        report["live_resize_drains_tail"] = serde_json::json!(false);
 
         assert!(parse_certified_vllm_environment(&report.to_string())
             .unwrap_err()
@@ -7070,6 +7511,7 @@ serving:
             runtime_root: directory.path().to_path_buf(),
             lease_ttl_ms: 30_000,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             coordinator: parking_lot::RwLock::new(Some(coordinator.clone())),
         });
         let process = Arc::new(ManagedVllmProcess::new(
@@ -7112,6 +7554,8 @@ serving:
 
         let runtime = ManagedVllmRuntime {
             process: process.clone(),
+            model_id: 1,
+            replica_id: 0,
             participant_id: invocation.participant_base.clone(),
             participant_retired: parking_lot::Mutex::new(false),
         };
