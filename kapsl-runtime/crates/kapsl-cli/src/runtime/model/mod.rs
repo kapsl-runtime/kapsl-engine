@@ -2,20 +2,30 @@
 
 use super::*;
 
+mod activity;
 mod autoscaler;
 mod backend;
+mod idle_reload;
+mod idle_unload;
 mod lifecycle;
 pub(crate) mod load_plan;
 mod manager;
 mod package_preflight;
+mod reclaim;
 mod replica;
 mod scaling;
 
+pub(crate) use activity::*;
 pub(crate) use autoscaler::*;
+#[cfg(test)]
+pub(crate) use backend::BackendLoadFailure;
 use backend::*;
+pub(crate) use idle_reload::*;
+pub(crate) use idle_unload::*;
 pub(crate) use lifecycle::*;
 pub(crate) use load_plan::*;
 pub(crate) use manager::*;
+pub(crate) use reclaim::*;
 use replica::*;
 pub(crate) use scaling::*;
 
@@ -117,11 +127,22 @@ impl ModelRuntime {
         &self.shared_metrics
     }
 
-    pub(crate) async fn reclaim_one_lower_priority_model(
+    pub(crate) async fn reclaim_for_admission(
         &self,
         failure: &MemoryAdmissionFailure,
-    ) -> Option<PriorityReclaimResult> {
-        reclaim_one_lower_priority_model(failure, &self.models, &self.resources).await
+    ) -> AdmissionReclaim {
+        reclaim_for_admission(failure, &self.models, &self.resources).await
+    }
+
+    pub(crate) async fn reclaim_for_kv_growth(
+        &self,
+        demand: &KvGrowthDemand,
+    ) -> Vec<ReclaimOutcome> {
+        reclaim_for_kv_growth(demand, &self.models, &self.resources).await
+    }
+
+    pub(crate) async fn reclaim_for_pressure(&self) -> Vec<ReclaimOutcome> {
+        reclaim_for_pressure(&self.models, &self.resources).await
     }
 
     pub(crate) fn stop_model_and_replicas(
@@ -129,6 +150,74 @@ impl ModelRuntime {
         base_model_id: u32,
     ) -> Result<Vec<ModelInfo>, String> {
         stop_model_and_replicas(base_model_id, &self.models, &self.resources)
+    }
+
+    pub(crate) fn unload_idle_models(&self, now: Instant) -> Vec<u32> {
+        unload_idle_models(now, &self.models, &self.resources)
+    }
+
+    /// Topology used by loads that do not request their own.
+    pub(crate) fn default_placement(&self) -> ModelLoadPlacement {
+        self.load_planner.default_placement().clone()
+    }
+
+    /// Load a model in a blocking task without installing it. A typed memory
+    /// denial asks the reclaim planner for room (KV trims first, then idle
+    /// models by priority weight) and retries from a clean load transaction;
+    /// ordinary backend failures never enter arbitration. The start API and idle reloads share this, so
+    /// both admit a load the same way. The caller holds the model's lifecycle
+    /// lock. The outer error is a panicked or cancelled loader task.
+    pub(crate) async fn load_model_with_reclaim(
+        self: &Arc<Self>,
+        model_id: u32,
+        model_path: &Path,
+        placement: &ModelLoadPlacement,
+    ) -> Result<
+        Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
+        tokio::task::JoinError,
+    > {
+        let mut reclaim_rounds = 0usize;
+        let mut retried_without_reclaim = false;
+        loop {
+            let model_path_for_attempt = model_path.to_path_buf();
+            let placement_for_attempt = placement.clone();
+            let model_runtime_for_attempt = Arc::clone(self);
+            let attempt = tokio::task::spawn_blocking(move || {
+                model_runtime_for_attempt.load_model_blocking(
+                    model_id,
+                    &model_path_for_attempt,
+                    &placement_for_attempt,
+                )
+            })
+            .await;
+
+            let Ok(Err(error)) = &attempt else {
+                return attempt;
+            };
+            let Some(failure) = error.downcast_ref::<MemoryAdmissionFailure>() else {
+                return attempt;
+            };
+            if reclaim_rounds >= MAX_ADMISSION_RECLAIM_ROUNDS {
+                log::warn!(
+                    "Memory reclaim for model {} reached its bounded retry limit",
+                    model_id
+                );
+                return attempt;
+            }
+            reclaim_rounds += 1;
+            match self.reclaim_for_admission(failure).await {
+                AdmissionReclaim::Released => {}
+                // The ledger already shows the room, so the denial raced a
+                // release or came from a gate the ledger does not model.
+                // One plain retry covers the race.
+                AdmissionReclaim::NothingShort if !retried_without_reclaim => {
+                    retried_without_reclaim = true;
+                }
+                AdmissionReclaim::NothingShort
+                | AdmissionReclaim::CannotCover
+                | AdmissionReclaim::NotReclaimable => return attempt,
+            }
+        }
     }
 
     /// Load a model using the ambient Tokio runtime from a blocking lifecycle task.
@@ -148,11 +237,16 @@ impl ModelRuntime {
         model_path: &Path,
         placement: &ModelLoadPlacement,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
+        let started = Instant::now();
         self.preflight_package_admission(model_id, model_path, placement)?;
         let plan = self
             .load_planner
             .prepare(model_id, model_id, 0, model_path, Some(placement))?;
-        self.load_prepared_model(plan).await
+        let loaded = self.load_prepared_model(plan).await?;
+        // Package preparation is part of what a reload costs.
+        self.models
+            .record_load_duration(model_id, started.elapsed());
+        Ok(loaded)
     }
 
     pub(crate) async fn load_prepared_model(
@@ -231,6 +325,7 @@ impl ModelRuntime {
                 &device_ids,
                 plan.base_model_id,
                 plan.replica_id,
+                managed_vllm_uses_cuda_graphs(&plan.loader.manifest)?,
             )?;
             report.allocations.extend(model_report.allocations);
             for device_id in device_ids {

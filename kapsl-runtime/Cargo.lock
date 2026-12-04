@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "kapsl"
-version = "0.2.10"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -2351,8 +2351,9 @@ checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
 
 [[package]]
 name = "kapsl-backends"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71edafdee551b4c68bce5bc3e31f045793a79146a7484485dda6e04bcdce878d"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2383,7 +2384,8 @@ dependencies = [
 [[package]]
 name = "kapsl-communication"
 version = "0.5.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64c57d8c000615024e44b60711783bdc555461b010d325063cd21b64a7870eeb"
 dependencies = [
  "async-trait",
  "bincode",
@@ -2400,7 +2402,8 @@ dependencies = [
 [[package]]
 name = "kapsl-core"
 version = "0.3.1"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4328c2d4b6cec499618ecce62fdc852c6c1ee3f7b67f78fc573e0acfbf6b4192"
 dependencies = [
  "flate2",
  "fs2",
@@ -2420,7 +2423,8 @@ dependencies = [
 [[package]]
 name = "kapsl-engine-api"
 version = "0.3.1"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd73f7c65c30033a8f5ac5152f53b4ee6809391542a3fd5412247b8cbb46f27b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2455,8 +2459,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-hal"
-version = "0.3.3"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4105ccd8b670a5d9240b20ce9f4f6784814a1f1be8164bbc2f88791803143057"
 dependencies = [
  "cudarc",
  "half",
@@ -2470,8 +2475,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-kernels"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "956c26c7c13744da76d0013777a27c4ec9043b492826a0368cd46eab549b993a"
 dependencies = [
  "cudarc",
  "half",
@@ -2482,8 +2488,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-kv-abi"
-version = "0.6.1"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b68530c8c09f2d69e74d907604d2138092af172a77db5465f545a077e6a3f30"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2492,7 +2499,8 @@ dependencies = [
 [[package]]
 name = "kapsl-llama-cpp-2"
 version = "0.1.146-kapsl.2"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67ef128bd24f1b50606f81f4dd1d9b17cf5ca344407566563a4527777e1523ac"
 dependencies = [
  "encoding_rs",
  "enumflags2",
@@ -2505,7 +2513,8 @@ dependencies = [
 [[package]]
 name = "kapsl-llama-cpp-sys-2"
 version = "0.1.146-kapsl.2"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d254c52efc2def11444bb4ef0725ea2a7fbcc02e6148d7fea1d67fe13aafe2"
 dependencies = [
  "bindgen",
  "cc",
@@ -2517,8 +2526,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.3.8"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcb70c4231caa9ecd63541beb6429e2b796bbae811b0e21691701b4b4a931b5c"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2548,8 +2558,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-loader"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3faf2b31d3f1db60b946bfac8f9e284a9732a0939fc8d25d02b3b678125a6de0"
 dependencies = [
  "half",
  "log",
@@ -2577,17 +2588,14 @@ dependencies = [
 
 [[package]]
 name = "kapsl-monitor"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47867c9f550894bcf94814019c8bf4ca00bb5c7f5bb87ab096b7e7a5a98ede0d"
+checksum = "b839d066b2e69c68de87cba076366114cb91c512ebf18d97fc2c5089eb7c90fe"
 dependencies = [
- "anyhow",
  "async-trait",
  "futures",
  "kapsl-engine-api",
  "prometheus",
- "thiserror 1.0.69",
- "tokio",
 ]
 
 [[package]]
@@ -2601,8 +2609,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-rag"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1969d9f53927b83c4bec780bfb9f8022e8c3ddbf4f59edee3ade5c18dabcb061"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2621,8 +2630,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-rag-sdk"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fdfbc516f8d0a38ad4655a658b97f7531f8bf3cdb08cc5c19ed37c0f6c6a0d3"
 dependencies = [
  "async-trait",
  "futures",
@@ -2633,8 +2643,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-scheduler"
-version = "0.3.0"
-source = "git+https://github.com/kapsl-runtime/kapsl-sdk?rev=efb6db4cec93365c22a32c11ff4907e3a4d370a2#efb6db4cec93365c22a32c11ff4907e3a4d370a2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "122b53d4652de415ca98663c33e5d16679acafcf27a2303e2ff1b8dd1a21e6d8"
 dependencies = [
  "async-trait",
  "chrono",
