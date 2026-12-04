@@ -10,6 +10,7 @@ pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) state_layout: RuntimeStateLayout,
     pub(crate) auth_state: Arc<RwLock<ApiAuthState>>,
     pub(crate) log_sensitive_ids: bool,
+    pub(crate) allow_client_force_cpu: bool,
     pub(crate) http_bind_addr: IpAddr,
     pub(crate) http_port: u16,
     #[cfg(feature = "mcp-server")]
@@ -24,6 +25,8 @@ pub(crate) struct ResolvedRuntimeConfig {
     /// Idle unloading policy. The default keeps every model loaded until it
     /// is stopped explicitly.
     pub(crate) idle_unload: IdleUnloadConfig,
+    /// What may be released when memory is short.
+    pub(crate) reclaim: MemoryReclaimConfig,
     worker: bool,
     worker_model_id: Option<u32>,
     startup_summary: RuntimeStartupSummary,
@@ -187,6 +190,7 @@ pub(crate) fn resolve_runtime_config(
         state_layout.auth_store_path.clone(),
     )));
     let log_sensitive_ids = env_flag(LOG_SENSITIVE_IDS_ENV);
+    let allow_client_force_cpu = env_flag(ALLOW_CLIENT_FORCE_CPU_ENV);
     let http_bind_addr = parse_bind_ip(&args.http_bind, IpAddr::from([127, 0, 0, 1]), "http_bind");
     #[cfg(feature = "mcp-server")]
     let mcp_allowed_hosts = std::env::var("KAPSL_MCP_ALLOWED_HOSTS")
@@ -236,6 +240,15 @@ pub(crate) fn resolve_runtime_config(
         )?,
         reload_on_request: args.idle_reload || env_flag(IDLE_RELOAD_ENV),
     };
+    let reclaim = MemoryReclaimConfig {
+        equal_weight_idle_floor: resolve_reclaim_idle_floor(
+            args.reclaim_idle_floor_seconds,
+            std::env::var(RECLAIM_IDLE_FLOOR_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+        )?,
+        on_pressure: args.reclaim_on_pressure || env_flag(RECLAIM_ON_PRESSURE_ENV),
+    };
     let startup_summary = RuntimeStartupSummary {
         state_dir: args.state_dir.clone(),
         performance_profile: args.performance_profile,
@@ -253,6 +266,7 @@ pub(crate) fn resolve_runtime_config(
         state_layout,
         auth_state,
         log_sensitive_ids,
+        allow_client_force_cpu,
         http_bind_addr,
         http_port: args.metrics_port,
         #[cfg(feature = "mcp-server")]
@@ -269,6 +283,7 @@ pub(crate) fn resolve_runtime_config(
         kv_control,
         model_loading,
         idle_unload,
+        reclaim,
         worker: args.worker,
         worker_model_id: args.worker_model_id,
         startup_summary,
@@ -286,6 +301,25 @@ fn resolve_idle_unload(
         (None, None | Some("")) => return Ok(None),
         (None, Some(raw)) => raw.parse::<u64>().map_err(|_| {
             format!("{IDLE_UNLOAD_SECONDS_ENV} must be a whole number of seconds, got {raw:?}")
+        })?,
+    };
+    Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+}
+
+/// Resolve how long a model must be idle before it may be unloaded for
+/// another model of the same priority weight. The flag wins over the
+/// environment; 0 from either allows only lower weights.
+fn resolve_reclaim_idle_floor(
+    flag_seconds: Option<u64>,
+    env_value: Option<&str>,
+) -> Result<Option<Duration>, String> {
+    let seconds = match (flag_seconds, env_value.map(str::trim)) {
+        (Some(seconds), _) => seconds,
+        (None, None | Some("")) => return Ok(Some(DEFAULT_RECLAIM_IDLE_FLOOR)),
+        (None, Some(raw)) => raw.parse::<u64>().map_err(|_| {
+            format!(
+                "{RECLAIM_IDLE_FLOOR_SECONDS_ENV} must be a whole number of seconds, got {raw:?}"
+            )
         })?,
     };
     Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
@@ -428,6 +462,22 @@ mod tests {
         }
         let error = resolve_model_idle_timeouts(&[], Some("1=60,x")).unwrap_err();
         assert!(error.contains(MODEL_IDLE_UNLOAD_SECONDS_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_reclaim_idle_floor_defaults_to_five_minutes_and_zero_turns_it_off() {
+        assert_eq!(
+            resolve_reclaim_idle_floor(None, None),
+            Ok(Some(Duration::from_secs(300)))
+        );
+        assert_eq!(
+            resolve_reclaim_idle_floor(None, Some(" 60 ")),
+            Ok(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(resolve_reclaim_idle_floor(Some(0), Some("60")), Ok(None));
+        assert_eq!(resolve_reclaim_idle_floor(None, Some("0")), Ok(None));
+        let error = resolve_reclaim_idle_floor(None, Some("5m")).unwrap_err();
+        assert!(error.contains(RECLAIM_IDLE_FLOOR_SECONDS_ENV), "{error}");
     }
 
     #[test]
