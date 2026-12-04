@@ -25,6 +25,9 @@ Options:
   --idle-unload-model <MODEL_ID=SECONDS>
                               Idle timeout for one model; 0 keeps it loaded (repeatable)
   --idle-reload               Reload an idle-unloaded model on its next request (default: off)
+  --reclaim-idle-floor-seconds <SECONDS>
+                              Idle time before a model may be unloaded for one of equal weight (default: 300)
+  --reclaim-on-pressure       Release memory when a GPU is nearly full or squeezed (default: off)
   --provider <BACKEND>        cpu | cuda | tensorrt | metal | rocm | directml
   --admin-token <TOKEN>       Set admin token at startup
   --log-level <LEVEL>         trace | debug | info | warn | error (default: info)
@@ -213,6 +216,100 @@ and other processes cannot use it.
 
 Each idle stop is logged at `info` level with an `[idle-unload]` prefix, and
 each reload with `[idle-reload]`.
+
+### Releasing memory when it is short
+
+When a model cannot load because the memory it needs is in use, or a managed
+vLLM model's KV cache cannot grow, Kapsl releases memory held by other models
+instead of failing straight away. This applies to `POST /api/models/start`,
+`kapsl add-model`, reloads on request, and KV growth. Kapsl releases memory in
+levels, cheapest first:
+
+| Level | What is released | Effect on the model |
+|-------|------------------|---------------------|
+| `kv` | The unused part of an idle managed vLLM replica's KV pool, down to its smallest size. Needs live resizing (`kv_cache.mode: auto`). | Keeps serving; its pool grows again when requests return. |
+| `unload` | The whole replica: extra replicas first, then the model itself. | Stopped, as by idle unloading. |
+
+Levels that keep weights in host RAM, or keep the process while dropping its
+weights, are planned but not available yet.
+
+#### Which models give up memory
+
+Each model has a priority weight, 1 unless set. Set it in the package
+metadata as `scheduling.priority_weight`, or with
+`KAPSL_MODEL_PRIORITY_WEIGHTS` as comma-separated `MODEL_ID=WEIGHT` entries
+(`*` matches every model), for example
+`KAPSL_MODEL_PRIORITY_WEIGHTS=0=10,*=1`.
+
+For a model of weight W that needs memory:
+
+- KV pools are trimmed on models of weight W or lower.
+- Idle models of a lower weight may be unloaded.
+- Idle models of weight W may be unloaded once they have been idle for
+  `--reclaim-idle-floor-seconds` (300 by default). Set it to `0` to allow only
+  lower weights.
+- Models of a higher weight are never touched.
+
+A model counts as idle when no request is running or queued on it. Weight
+is a strict order: every lower-weight option is used before a higher-weight
+one. Among models of the same weight, Kapsl first unloads the one whose
+reload would cost users least: the longest idle, the quickest to load, and
+the most memory freed. Load times are measured on each load.
+
+Kapsl first works out everything it would release. If all of it together
+would not free enough, it releases nothing, and the load fails as it did
+before. A model with a load, stop, swap, or scale operation running is
+skipped.
+
+A model unloaded this way is marked like an idle-unloaded model: `kapsl list`
+shows it as `idle`, and with `--idle-reload` the next request for it loads it
+again. Each release is logged at `warn` level with a `[memory-reclaim]`
+prefix.
+
+#### Under memory pressure
+
+With `--reclaim-on-pressure` (or `KAPSL_RECLAIM_ON_PRESSURE=1`), Kapsl also
+checks every 5 seconds whether a GPU is above 92% of its budget, or a process
+outside Kapsl, such as a training job, is squeezing it. If so, it trims idle
+KV pools, then unloads idle models, lowest weight first and regardless of
+`--reclaim-idle-floor-seconds`, until use is back at 85%. It then waits 30
+seconds before releasing again. Unlike a load, pressure releases what it can
+even when that is not enough.
+
+On a GPU that uses Kapsl's device pool, an unloaded model's memory goes back
+to the pool, and to the GPU driver only once every model using that GPU has
+stopped (see "Memory that is freed" above). Until then the freed memory
+helps Kapsl's own models but not other processes.
+
+#### Seeing what can be released
+
+`GET /api/system/stats` includes a `memory_reclaim` object:
+
+```json
+"memory_reclaim": {
+  "equal_weight_idle_floor_seconds": 300,
+  "on_pressure": false,
+  "models": [
+    {
+      "model_id": 1,
+      "priority_weight": 1,
+      "idle_seconds": 1840,
+      "queued": false,
+      "reload_seconds": 37.2,
+      "releasable_bytes": { "kv": 3221225472, "unload": 7516192768 }
+    }
+  ]
+}
+```
+
+`idle_seconds` is `null` while a request is running. `reload_seconds` is the
+model's last measured load time, or a typical one on this host when it has
+not been measured. `releasable_bytes` is what each level would free now.
+
+| Flag | Variable | Description |
+|------|----------|-------------|
+| `--reclaim-idle-floor-seconds <SECONDS>` | `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS` | Idle time after which a model may be unloaded for one of the same weight; default 300, `0` allows only lower weights |
+| `--reclaim-on-pressure` | `KAPSL_RECLAIM_ON_PRESSURE=1` | Release memory when a GPU is above 92% or squeezed by another process; default off |
 
 ### GPU memory and shared KV
 

@@ -30,6 +30,7 @@ pub(crate) mod host;
 #[cfg(any(feature = "gpu-device-pool", test))]
 mod pool_clients;
 mod priority;
+mod reclaim;
 mod runtime_overhead;
 
 #[cfg(feature = "gpu-device-pool")]
@@ -44,6 +45,7 @@ pub(crate) use pool_clients::PoolClientCleanup;
 #[cfg(any(feature = "gpu-device-pool", test))]
 pub(crate) use pool_clients::{PoolClientLease, PoolClients};
 pub(crate) use priority::*;
+pub(crate) use reclaim::*;
 
 pub(crate) use arena_hold::ArenaHold;
 
@@ -922,14 +924,13 @@ impl MemoryPlan {
 
 /// Typed boundary for a model load rejected by `MemoryAuthority`.
 ///
-/// Lifecycle policy may downcast this error to reclaim an idle, strictly
-/// lower-priority model and retry. Backend/model failures remain ordinary
-/// errors and can never trigger an unrelated unload.
+/// Lifecycle policy may downcast this error, release memory through the
+/// reclaim planner, and retry. Backend/model failures remain ordinary errors
+/// and can never trigger an unrelated unload.
 #[derive(Debug)]
 pub(crate) struct MemoryAdmissionFailure {
     owner: MemoryOwner,
     priority_weight: u32,
-    domains: Vec<MemoryDomain>,
     /// Bytes the rejected plan asked for, summed per domain, so clients can
     /// explain a denial ("needs X, Y free") without parsing `message`.
     requested: Vec<(MemoryDomain, usize)>,
@@ -969,7 +970,6 @@ impl MemoryAdmissionFailure {
         Self {
             owner,
             priority_weight: priority_weight.max(1),
-            domains,
             requested,
             message: message.into(),
             reclaimable: true,
@@ -996,10 +996,6 @@ impl MemoryAdmissionFailure {
 
     pub(crate) fn priority_weight(&self) -> u32 {
         self.priority_weight
-    }
-
-    pub(crate) fn domains(&self) -> &[MemoryDomain] {
-        &self.domains
     }
 }
 

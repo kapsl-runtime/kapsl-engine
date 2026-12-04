@@ -162,6 +162,19 @@ impl RuntimeResources {
         self.managed_servers.read().clone()
     }
 
+    /// The ledger owner each managed replica's KV pool is charged to, as
+    /// `(model ID, replica ID, owner)`, across every managed deployment.
+    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let mut owners = self
+            .managed_vllm()
+            .map(|deployment| deployment.external_kv_owners())
+            .unwrap_or_default();
+        for deployment in self.managed_servers() {
+            owners.extend(deployment.external_kv_owners());
+        }
+        owners
+    }
+
     #[cfg(feature = "gpu-device-pool")]
     pub(crate) fn device_pool(
         &self,

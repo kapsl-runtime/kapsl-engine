@@ -161,6 +161,9 @@ pub(crate) struct ManagedVllmDeployment {
     runtimes: parking_lot::Mutex<HashMap<u32, Vec<std::sync::Weak<ManagedVllmRuntime>>>>,
     #[cfg(unix)]
     coordinator: parking_lot::RwLock<Option<Arc<ExternalKvCoordinator>>>,
+    /// Where a refused KV growth is reported, so the reclaim task can free
+    /// memory for it. Unset in tests and before startup wires it.
+    kv_growth_demand: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
 }
 
 /// Deployment plus the KV-control settings derived during preparation.
@@ -228,6 +231,7 @@ impl ManagedVllmDeployment {
             runtime_root,
             lease_ttl_ms,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             #[cfg(unix)]
             coordinator: parking_lot::RwLock::new(None),
         });
@@ -401,6 +405,136 @@ impl ManagedVllmDeployment {
             })
     }
 
+    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedVllmRuntime>> {
+        let runtimes = self.runtimes.lock();
+        runtimes
+            .iter()
+            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
+            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(std::sync::Weak::upgrade))
+            .collect()
+    }
+
+    /// The ledger owner that each live replica's KV pool is charged to, as
+    /// `(model ID, replica ID, owner)`. KV of a managed server is charged to
+    /// its participant, not to the model, so reclaim needs this to see what
+    /// unloading a model frees.
+    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(None)
+            .into_iter()
+            .filter_map(|runtime| {
+                let owner = coordinator
+                    .managed_participant_owner(&runtime.participant_id)
+                    .ok()??;
+                Some((runtime.model_id, runtime.replica_id, owner))
+            })
+            .collect()
+    }
+
+    /// KV pools of this model's replicas that can be trimmed to their floor
+    /// right now, by replica ID. A pool qualifies while its participant
+    /// holds no sequence: only then is the tail known to be free.
+    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(Some(model_id))
+            .into_iter()
+            .filter(|runtime| {
+                runtime.process.spec.settings.live_resize.is_some()
+                    && !*runtime.participant_retired.lock()
+            })
+            .filter_map(|runtime| {
+                let resize = coordinator
+                    .managed_vllm_resize_snapshot(&runtime.participant_id)
+                    .ok()??;
+                let devices = coordinator
+                    .managed_vllm_kv_snapshot(&runtime.participant_id)
+                    .ok()?;
+                let candidate = kv_trim_candidate(&runtime.participant_id, &resize, &devices)?;
+                Some((runtime.replica_id, candidate))
+            })
+            .collect()
+    }
+
+    /// Shrink one replica's KV pool to `target_block_count` and wait until the
+    /// pages are unmapped and their charge is released. Returns the block
+    /// count reached. Fails when a sequence started in the meantime.
+    pub(crate) async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let coordinator = self.coordinator()?;
+        let request_coordinator = coordinator.clone();
+        let participant = participant_id.to_string();
+        let generation = tokio::task::spawn_blocking(move || {
+            request_coordinator.request_managed_vllm_resize(&participant, target_block_count)
+        })
+        .await
+        .map_err(|error| format!("KV trim task failed: {error}"))??;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = coordinator
+                .managed_vllm_resize_snapshot(participant_id)?
+                .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
+            if let Some(failure) = snapshot.failure {
+                return Err(format!("KV trim generation {generation} failed: {failure}"));
+            }
+            if snapshot.pending_generation != Some(generation) {
+                return Ok(snapshot.current_block_count);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "KV trim generation {generation} did not finish within {}s",
+                    timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    pub(crate) fn install_kv_growth_demand(
+        &self,
+        sender: tokio::sync::mpsc::Sender<KvGrowthDemand>,
+    ) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    /// A replica's pool could not grow by `blocks` because the GPU had no
+    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
+    /// full channel drops the report, and the supervisor repeats it on its
+    /// next attempt while the demand lasts.
+    fn report_kv_growth_refused(
+        &self,
+        participant_id: &str,
+        devices: &[ManagedVllmKvDeviceSnapshot],
+        blocks: u64,
+    ) {
+        let Some(sender) = self.kv_growth_demand.lock().clone() else {
+            return;
+        };
+        let Some(runtime) = self
+            .live_runtimes(None)
+            .into_iter()
+            .find(|runtime| runtime.participant_id == participant_id)
+        else {
+            return;
+        };
+        let bytes = kv_block_bytes(devices, blocks);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = sender.try_send(KvGrowthDemand {
+            model_id: runtime.model_id,
+            bytes,
+        });
+    }
+
     /// Stop all managed replicas for a logical model at the lifecycle
     /// boundary, without waiting for scheduler worker handles to be dropped.
     /// The process-group fence inside `shutdown` makes it safe to retire the
@@ -455,6 +589,60 @@ impl ManagedVllmDeployment {
             Err(failures.join("; "))
         }
     }
+}
+
+/// Bytes that `blocks` KV blocks take on each device of a pool.
+fn kv_block_bytes(
+    devices: &[ManagedVllmKvDeviceSnapshot],
+    blocks: u64,
+) -> Vec<(crate::runtime::memory::MemoryDomain, usize)> {
+    devices
+        .iter()
+        .filter(|device| device.allocated_blocks > 0)
+        .map(|device| {
+            let bytes = u128::from(device.backing_bytes) * u128::from(blocks)
+                / u128::from(device.allocated_blocks);
+            (
+                crate::runtime::memory::MemoryDomain::Cuda {
+                    device_id: device.device_id as usize,
+                },
+                usize::try_from(bytes).unwrap_or(usize::MAX),
+            )
+        })
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect()
+}
+
+/// Whether a pool can be trimmed now, and to what. The target is the floor
+/// rounded up to the resize alignment, as the coordinator requires.
+fn kv_trim_candidate(
+    participant_id: &str,
+    resize: &ManagedVllmKvResizeSnapshot,
+    devices: &[ManagedVllmKvDeviceSnapshot],
+) -> Option<KvTrimCandidate> {
+    if resize.pending_generation.is_some() || resize.failure.is_some() || devices.is_empty() {
+        return None;
+    }
+    if devices.iter().any(|device| {
+        device.active_sequences != 0 || !device.participant_active || device.allocated_blocks == 0
+    }) {
+        return None;
+    }
+    let alignment = resize.resize_alignment_blocks.max(1);
+    let target = resize
+        .minimum_block_count
+        .div_ceil(alignment)
+        .checked_mul(alignment)?;
+    if target >= resize.current_block_count {
+        return None;
+    }
+    let bytes = kv_block_bytes(devices, resize.current_block_count - target);
+    (!bytes.is_empty()).then(|| KvTrimCandidate {
+        participant_id: participant_id.to_string(),
+        current_block_count: resize.current_block_count,
+        target_block_count: target,
+        bytes,
+    })
 }
 
 fn managed_vllm_runtime_root(state_dir: Option<&Path>) -> PathBuf {
@@ -4533,9 +4721,9 @@ async fn supervise_managed_vllm_live_resize(
         return Ok(());
     };
     let resize_coordinator = coordinator.clone();
-    let participant_base = participant_base.to_string();
+    let resize_participant = participant_base.to_string();
     let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&participant_base, target)
+        resize_coordinator.request_managed_vllm_resize(&resize_participant, target)
     })
     .await
     .map_err(|error| format!("live KV resize task failed: {error}"))?;
@@ -4545,6 +4733,13 @@ async fn supervise_managed_vllm_live_resize(
             generation
         }
         Err(error) if error.contains("resize was not admitted") => {
+            if target > resize.current_block_count {
+                deployment.report_kv_growth_refused(
+                    participant_base,
+                    &devices,
+                    target - resize.current_block_count,
+                );
+            }
             log::debug!(
                 "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
                 process.spec.served_model_name,
@@ -4568,6 +4763,8 @@ async fn supervise_managed_vllm_live_resize(
 
 struct ManagedVllmRuntime {
     process: Arc<ManagedVllmProcess>,
+    model_id: u32,
+    replica_id: u32,
     participant_id: String,
     participant_retired: parking_lot::Mutex<bool>,
 }
@@ -4769,6 +4966,8 @@ impl ManagedVllmEngine {
 
         let runtime = Arc::new(ManagedVllmRuntime {
             process: process.clone(),
+            model_id,
+            replica_id,
             participant_id,
             participant_retired: parking_lot::Mutex::new(false),
         });
@@ -5654,6 +5853,52 @@ mod tests {
             participant_active: true,
             ..Default::default()
         }
+    }
+
+    fn resize_shape(minimum: u64, current: u64, alignment: u64) -> ManagedVllmKvResizeSnapshot {
+        ManagedVllmKvResizeSnapshot {
+            minimum_block_count: minimum,
+            current_block_count: current,
+            maximum_block_count: 320,
+            resize_alignment_blocks: alignment,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_idle_pool_is_trimmed_to_its_aligned_floor() {
+        // 100 blocks mapped at 196 608 bytes each; floor 30, alignment 16.
+        let devices = [kv_snapshot(100 * 196_608)];
+        let candidate =
+            kv_trim_candidate("p", &resize_shape(30, 100, 16), &devices).expect("trimmable");
+        assert_eq!(candidate.target_block_count, 32);
+        assert_eq!(
+            candidate.bytes,
+            [(
+                crate::runtime::memory::MemoryDomain::Cuda { device_id: 0 },
+                68 * 196_608
+            )]
+        );
+    }
+
+    #[test]
+    fn a_pool_in_use_resizing_or_at_its_floor_is_not_trimmed() {
+        let shape = resize_shape(30, 100, 16);
+        let busy = [ManagedVllmKvDeviceSnapshot {
+            active_sequences: 1,
+            ..kv_snapshot(100 * 196_608)
+        }];
+        assert!(kv_trim_candidate("p", &shape, &busy).is_none());
+
+        let idle = [kv_snapshot(100 * 196_608)];
+        let resizing = ManagedVllmKvResizeSnapshot {
+            pending_generation: Some(4),
+            ..shape.clone()
+        };
+        assert!(kv_trim_candidate("p", &resizing, &idle).is_none());
+        // 32 mapped is already the aligned floor.
+        assert!(kv_trim_candidate("p", &resize_shape(30, 32, 16), &idle).is_none());
+        assert!(kv_trim_candidate("p", &shape, &[]).is_none());
     }
 
     fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
@@ -7205,6 +7450,7 @@ serving:
             runtime_root: directory.path().to_path_buf(),
             lease_ttl_ms: 30_000,
             runtimes: parking_lot::Mutex::new(HashMap::new()),
+            kv_growth_demand: parking_lot::Mutex::new(None),
             coordinator: parking_lot::RwLock::new(Some(coordinator.clone())),
         });
         let process = Arc::new(ManagedVllmProcess::new(
@@ -7247,6 +7493,8 @@ serving:
 
         let runtime = ManagedVllmRuntime {
             process: process.clone(),
+            model_id: 1,
+            replica_id: 0,
             participant_id: invocation.participant_base.clone(),
             participant_retired: parking_lot::Mutex::new(false),
         };
