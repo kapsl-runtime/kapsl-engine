@@ -566,7 +566,7 @@ mod tests {
             manager.install_loaded(
                 3,
                 PathBuf::from("/tmp/model.aimod"),
-                Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded)),
+                Arc::new(ReplicaPool::new()),
                 Vec::new(),
             )
         };
@@ -607,7 +607,7 @@ mod tests {
             manager.install_loaded(
                 3,
                 PathBuf::from("/tmp/model.aimod"),
-                Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded)),
+                Arc::new(ReplicaPool::new()),
                 Vec::new(),
             )
         };
