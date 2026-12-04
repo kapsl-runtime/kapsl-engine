@@ -30,6 +30,7 @@ pub(crate) mod host;
 #[cfg(any(feature = "gpu-device-pool", test))]
 mod pool_clients;
 mod priority;
+mod reclaim;
 mod runtime_overhead;
 
 #[cfg(feature = "gpu-device-pool")]
@@ -44,6 +45,7 @@ pub(crate) use pool_clients::PoolClientCleanup;
 #[cfg(any(feature = "gpu-device-pool", test))]
 pub(crate) use pool_clients::{PoolClientLease, PoolClients};
 pub(crate) use priority::*;
+pub(crate) use reclaim::*;
 
 pub(crate) use arena_hold::ArenaHold;
 
@@ -922,14 +924,13 @@ impl MemoryPlan {
 
 /// Typed boundary for a model load rejected by `MemoryAuthority`.
 ///
-/// Lifecycle policy may downcast this error to reclaim an idle, strictly
-/// lower-priority model and retry. Backend/model failures remain ordinary
-/// errors and can never trigger an unrelated unload.
+/// Lifecycle policy may downcast this error, release memory through the
+/// reclaim planner, and retry. Backend/model failures remain ordinary errors
+/// and can never trigger an unrelated unload.
 #[derive(Debug)]
 pub(crate) struct MemoryAdmissionFailure {
     owner: MemoryOwner,
     priority_weight: u32,
-    domains: Vec<MemoryDomain>,
     /// Bytes the rejected plan asked for, summed per domain, so clients can
     /// explain a denial ("needs X, Y free") without parsing `message`.
     requested: Vec<(MemoryDomain, usize)>,
@@ -969,7 +970,6 @@ impl MemoryAdmissionFailure {
         Self {
             owner,
             priority_weight: priority_weight.max(1),
-            domains,
             requested,
             message: message.into(),
             reclaimable: true,
@@ -997,10 +997,6 @@ impl MemoryAdmissionFailure {
     pub(crate) fn priority_weight(&self) -> u32 {
         self.priority_weight
     }
-
-    pub(crate) fn domains(&self) -> &[MemoryDomain] {
-        &self.domains
-    }
 }
 
 impl fmt::Display for MemoryAdmissionFailure {
@@ -1014,6 +1010,60 @@ impl fmt::Display for MemoryAdmissionFailure {
 }
 
 impl std::error::Error for MemoryAdmissionFailure {}
+
+/// Why a model load could not get the CUDA device pool it needs.
+///
+/// `CapacityRefused` means the device's memory is held by something else
+/// (another process, or other models' weights): automatic sizing found no safe
+/// capacity, an idle pool could not grow, or the backing allocation failed. A
+/// retry may succeed later. `Internal` is every other failure (a missing
+/// device authority, a retired-arena conflict) and is not worth retrying.
+#[derive(Debug)]
+pub(crate) enum DevicePoolError {
+    CapacityRefused(String),
+    Internal(String),
+}
+
+impl DevicePoolError {
+    #[cfg(any(feature = "gpu-device-pool", test))]
+    pub(crate) fn capacity_refused(message: impl Into<String>) -> Self {
+        Self::CapacityRefused(message.into())
+    }
+
+    pub(crate) fn is_capacity_refusal(&self) -> bool {
+        matches!(self, Self::CapacityRefused(_))
+    }
+}
+
+impl From<String> for DevicePoolError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl From<&str> for DevicePoolError {
+    fn from(message: &str) -> Self {
+        Self::Internal(message.to_string())
+    }
+}
+
+impl From<DevicePoolError> for String {
+    fn from(error: DevicePoolError) -> Self {
+        error.to_string()
+    }
+}
+
+impl std::fmt::Display for DevicePoolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityRefused(message) | Self::Internal(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for DevicePoolError {}
 
 #[cfg(any(feature = "gpu-device-pool", test))]
 pub(crate) fn classify_external_allocation(allocation_id: &str) -> MemoryAllocationClass {
@@ -1533,6 +1583,27 @@ impl MemoryAuthority {
             domain_budgets,
             live_ceiling: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// A host-only authority whose host budget is exactly `safe_bytes`.
+    #[cfg(test)]
+    pub(crate) fn with_host_budget_for_test(safe_bytes: usize) -> Arc<Self> {
+        let host = HostMemoryManager::with_budget(host::HostMemoryBudget {
+            limit_bytes: safe_bytes,
+            safe_bytes,
+        });
+        Arc::new(Self {
+            host,
+            #[cfg(feature = "gpu-device-pool")]
+            cuda: None,
+            providers: Arc::new(ProviderMemoryLedger::with_budgets(HashMap::new())),
+            operations: Mutex::new(()),
+            accounting: Mutex::new(AuthorityAccounting::default()),
+            next_lease_id: AtomicU64::new(1),
+            device_domains: HashMap::new(),
+            domain_budgets: HashMap::from([(MemoryDomain::Host, safe_bytes)]),
+            live_ceiling: Mutex::new(HashMap::new()),
+        })
     }
 
     #[cfg_attr(feature = "gpu-device-pool", allow(dead_code))]
@@ -2596,6 +2667,30 @@ impl MemoryAuthority {
         Ok(lease)
     }
 
+    /// Reserve host memory for one allocation the runtime makes on a native
+    /// backend's behalf, before the allocation exists.
+    pub(crate) fn admit_governed_host(
+        self: &Arc<Self>,
+        owner: MemoryOwner,
+        class: MemoryAllocationClass,
+        bytes: usize,
+    ) -> Result<GovernedHostLease, String> {
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
+            MemoryDomain::Host,
+            owner,
+            class,
+            bytes,
+        ));
+        let lease = self.admit(&plan)?;
+        self.host.add_governed(bytes);
+        Ok(GovernedHostLease {
+            _lease: lease,
+            host: Arc::clone(&self.host),
+            bytes,
+        })
+    }
+
     /// Admit the first candidate that fits, preserving caller order.
     ///
     /// All candidates are evaluated and the winner is reserved while holding
@@ -2827,7 +2922,7 @@ impl MemoryAuthority {
     pub(crate) fn ensure_cuda_pools(
         &self,
         bootstrap: &DeviceMemoryBootstrapPlan,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         if let Some(manager) = self.cuda.as_ref() {
             manager.ensure_pools_for_plan(bootstrap)?;
         }
@@ -2866,6 +2961,22 @@ fn owner_for_device(plan: &MemoryPlan, device_id: usize) -> Result<MemoryOwner, 
         ));
     }
     Ok(owner)
+}
+
+/// Host reservation backing one governed native allocation. It is charged
+/// like any lease, so the host budget and pressure see it, and it is kept out
+/// of the backend's memory report so lease reconciliation never charges the
+/// same bytes again.
+pub(crate) struct GovernedHostLease {
+    _lease: MemoryLease,
+    host: Arc<HostMemoryManager>,
+    bytes: usize,
+}
+
+impl Drop for GovernedHostLease {
+    fn drop(&mut self) {
+        self.host.sub_governed(self.bytes);
+    }
 }
 
 /// In-flight load transaction. Dropping it rolls back every domain.
@@ -3958,6 +4069,23 @@ mod tests {
                 bytes,
             }],
         }
+    }
+
+    #[test]
+    fn governed_host_leases_are_tracked_apart_until_dropped() {
+        let authority = MemoryAuthority::with_host_budget_for_test(8 * MIB);
+        let lease = authority
+            .admit_governed_host(
+                MemoryOwner::new(7, 2),
+                MemoryAllocationClass::TransientWorkspace,
+                MIB,
+            )
+            .unwrap();
+        assert_eq!(authority.host.governed_bytes(), MIB);
+        assert_eq!(authority.host.reserved_bytes(), MIB);
+        drop(lease);
+        assert_eq!(authority.host.governed_bytes(), 0);
+        assert_eq!(authority.host.reserved_bytes(), 0);
     }
 
     fn authority_with_provider_budget(domain: MemoryDomain, budget: usize) -> Arc<MemoryAuthority> {

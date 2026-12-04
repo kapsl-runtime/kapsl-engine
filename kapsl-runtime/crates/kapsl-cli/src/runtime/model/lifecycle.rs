@@ -1,19 +1,4 @@
 use super::*;
-use std::cmp::Reverse;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PriorityReclaimAction {
-    Replica { replica_id: u32 },
-    Model,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PriorityReclaimResult {
-    pub(crate) model_id: u32,
-    pub(crate) priority_weight: u32,
-    pub(crate) action: PriorityReclaimAction,
-    pub(crate) released_bytes: usize,
-}
 
 pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
     snapshot
@@ -22,113 +7,6 @@ pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) ->
         .filter(|row| row.owner.model_id == model_id)
         .map(MemorySnapshotRow::used_bytes)
         .fold(0usize, usize::saturating_add)
-}
-
-/// Reclaim one idle, strictly lower-weight victim after a typed memory
-/// admission failure. Extra replicas are removed before the primary model is
-/// unloaded. The global reclamation mutex serializes competing high-priority
-/// loads; model lifecycle locks keep stop/swap/autoscale from interleaving.
-pub(crate) async fn reclaim_one_lower_priority_model(
-    failure: &MemoryAdmissionFailure,
-    models: &Arc<ModelManager>,
-    resources: &Arc<RuntimeResources>,
-) -> Option<PriorityReclaimResult> {
-    if !failure.is_reclaimable() {
-        return None;
-    }
-    let _reclamation = resources.priority().lock_reclamation().await;
-    let snapshot = resources.memory().snapshot();
-    let candidates = resources.priority().reclaim_candidates(
-        &snapshot,
-        failure.owner().model_id,
-        failure.priority_weight(),
-        failure.domains(),
-    );
-
-    for candidate in candidates {
-        let Some(pool) = models.pool(candidate.model_id) else {
-            continue;
-        };
-        let (high, low) = pool.get_queue_depth();
-        if high.saturating_add(low) != 0 {
-            continue;
-        }
-
-        let _victim_lifecycle = models.lock_lifecycle(candidate.model_id).await;
-        let Some(pool) = models.pool(candidate.model_id) else {
-            continue;
-        };
-        let (high, low) = pool.get_queue_depth();
-        if high.saturating_add(low) != 0 {
-            continue;
-        }
-
-        let before = model_authority_bytes(&snapshot, candidate.model_id);
-        let mut extra_replicas = models
-            .registry()
-            .list_replicas(candidate.model_id)
-            .into_iter()
-            .filter(|replica| replica.replica_id > 0 && replica.status == ModelStatus::Active)
-            .collect::<Vec<_>>();
-        extra_replicas.sort_by_key(|replica| Reverse(replica.replica_id));
-
-        let action = if let Some(replica) = extra_replicas.first() {
-            if let Err(error) =
-                scale_down_model(candidate.model_id, replica.replica_id, replica.id, models).await
-            {
-                log::warn!(
-                    "Priority arbiter could not scale down model {} replica {}: {}",
-                    candidate.model_id,
-                    replica.replica_id,
-                    error,
-                );
-                continue;
-            }
-            PriorityReclaimAction::Replica {
-                replica_id: replica.replica_id,
-            }
-        } else {
-            if let Err(error) = stop_model_and_replicas(candidate.model_id, models, resources) {
-                log::warn!(
-                    "Priority arbiter could not stop model {}: {}",
-                    candidate.model_id,
-                    error,
-                );
-                continue;
-            }
-            PriorityReclaimAction::Model
-        };
-
-        // Scheduler executors release their final engine `Arc` after their
-        // closed queues drain. Wait briefly for that ordinary asynchronous drop
-        // so the retry observes returned authority capacity, while remaining
-        // bounded if an in-flight backend is slow to tear down.
-        let mut after = model_authority_bytes(&resources.memory().snapshot(), candidate.model_id);
-        for _ in 0..20 {
-            if after < before {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            after = model_authority_bytes(&resources.memory().snapshot(), candidate.model_id);
-        }
-        let released_bytes = before.saturating_sub(after);
-        log::warn!(
-            "[priority-arbiter] {:?} for model {} (weight {}) released {} authority bytes for model {} (weight {})",
-            action,
-            candidate.model_id,
-            candidate.priority_weight,
-            released_bytes,
-            failure.owner().model_id,
-            failure.priority_weight(),
-        );
-        return Some(PriorityReclaimResult {
-            model_id: candidate.model_id,
-            priority_weight: candidate.priority_weight,
-            action,
-            released_bytes,
-        });
-    }
-    None
 }
 
 /// Stop every runtime replica for one logical model and retain its registry
@@ -329,36 +207,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn typed_admission_failure_unloads_only_idle_lower_weight_model() {
-        let device_info = DeviceInfo {
-            total_memory: 10 * 1024 * 1024,
-            ..test_device_info()
-        };
-        let resources = RuntimeResources::new(&device_info).expect("runtime resources");
-        let registry = Arc::new(ModelRegistry::new());
-        registry.register(ModelInfo::new(
-            1,
-            "low".to_string(),
+    /// Load a model that holds `bytes` of host memory at priority `weight`.
+    fn install_host_model(
+        models: &ModelManager,
+        resources: &RuntimeResources,
+        model_id: u32,
+        weight: u32,
+        bytes: usize,
+    ) {
+        models.registry().register(ModelInfo::new(
+            model_id,
+            format!("model-{model_id}"),
             "1".to_string(),
             "onnx".to_string(),
             "cpu".to_string(),
             "basic".to_string(),
-            "/tmp/low.aimod".to_string(),
+            format!("/tmp/model-{model_id}.aimod"),
         ));
-        let models = ModelManager::new(registry.clone());
-        let owner = MemoryOwner::new(1, 0);
-        let mut victim_plan = MemoryPlan::new();
-        victim_plan.push(MemoryClaim::runtime(
+        let owner = MemoryOwner::new(model_id, 0);
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
             MemoryDomain::Host,
             owner,
             MemoryAllocationClass::PersistentWeights,
-            1024,
+            bytes,
         ));
-        let lease = resources.memory().admit(&victim_plan).expect("lease");
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let lease = resources.memory().admit(&plan).expect("lease");
+        let priority = resources.priority().register(owner, weight);
         let engine: EngineHandle = Arc::new(LeasedTestEngine {
             lease: std::sync::Mutex::new(Some(lease)),
             priority: std::sync::Mutex::new(Some(priority)),
@@ -367,38 +242,124 @@ mod tests {
         let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
         pool.add_replica(0, scheduler);
         models.install_loaded(
-            1,
-            PathBuf::from("/tmp/low.aimod"),
+            model_id,
+            PathBuf::from(format!("/tmp/model-{model_id}.aimod")),
             Arc::new(pool),
             Vec::new(),
         );
+    }
 
-        let mut request_plan = MemoryPlan::new();
-        request_plan.push(MemoryClaim::runtime(
+    fn host_available(resources: &RuntimeResources) -> usize {
+        resources
+            .memory()
+            .snapshot()
+            .domain(&MemoryDomain::Host)
+            .expect("host domain")
+            .available_bytes
+    }
+
+    fn refused_load(model_id: u32, weight: u32, bytes: usize) -> MemoryAdmissionFailure {
+        let owner = MemoryOwner::new(model_id, 0);
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
             MemoryDomain::Host,
-            MemoryOwner::new(9, 0),
+            owner,
             MemoryAllocationClass::PersistentWeights,
-            2048,
+            bytes,
         ));
-        let failure = MemoryAdmissionFailure::new(
-            MemoryOwner::new(9, 0),
-            5,
-            &request_plan,
-            "synthetic pressure",
-        );
-        let reclaimed = reclaim_one_lower_priority_model(&failure, &models, &resources)
-            .await
-            .expect("lower-priority victim");
+        MemoryAdmissionFailure::new(owner, weight, &plan, "synthetic pressure")
+    }
 
-        assert_eq!(reclaimed.model_id, 1);
-        assert_eq!(reclaimed.action, PriorityReclaimAction::Model);
+    fn host_fixture() -> (Arc<ModelManager>, Arc<RuntimeResources>, usize) {
+        let device_info = DeviceInfo {
+            total_memory: 64 * 1024 * 1024,
+            ..test_device_info()
+        };
+        let resources = RuntimeResources::new(&device_info).expect("runtime resources");
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let room = host_available(&resources);
+        (models, resources, room)
+    }
+
+    #[tokio::test]
+    async fn a_refused_load_unloads_an_idle_lower_weight_model_that_covers_it() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+
         assert!(!models.contains_pool(1));
-        assert_eq!(registry.get(1).unwrap().status, ModelStatus::Inactive);
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Inactive
+        );
+        // Marked like an idle unload, so `--idle-reload` can bring it back.
+        assert!(models.is_idle_unloaded(1));
         assert!(resources
             .memory()
             .snapshot()
             .rows
             .iter()
             .all(|row| row.owner.model_id != 1));
+        assert!(host_available(&resources) >= room * 3 / 4);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_released_when_everything_allowed_would_not_be_enough() {
+        let (models, resources, room) = host_fixture();
+        // Weights may take at most half of host memory, so keep the two
+        // models under that.
+        install_host_model(&models, &resources, 1, 1, room / 8);
+        install_host_model(&models, &resources, 2, 9, room / 4);
+
+        // Model 1 may go, but freeing it leaves the load short; model 2 has
+        // a higher weight than the load and must not go.
+        let failure = refused_load(9, 5, room * 7 / 8);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+        assert!(models.contains_pool(2));
+    }
+
+    #[tokio::test]
+    async fn an_equal_weight_model_goes_only_once_idle_past_the_floor() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 5, room / 2);
+        let failure = refused_load(9, 5, room * 3 / 4);
+
+        // Just loaded: idle for less than the 5-minute default floor.
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+
+        models.configure_reclaim(MemoryReclaimConfig {
+            equal_weight_idle_floor: Some(Duration::ZERO),
+            ..MemoryReclaimConfig::default()
+        });
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        assert!(!models.contains_pool(1));
+    }
+
+    #[tokio::test]
+    async fn a_load_that_fits_already_releases_nothing() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 4);
+        let failure = refused_load(9, 5, room / 2);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::NothingShort
+        );
+        assert!(models.contains_pool(1));
     }
 }

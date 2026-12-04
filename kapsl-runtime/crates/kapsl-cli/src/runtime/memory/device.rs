@@ -92,6 +92,13 @@ impl DeviceBootstrapDemand {
             .copied()
             .fold(0usize, usize::saturating_add)
     }
+
+    /// Whether automatic mode the operator did not request explicitly
+    /// provisions a pool: some model's route allocates from it, and no
+    /// isolated worker on the device would compete with a parent backing.
+    fn wants_implicit_pool(&self) -> bool {
+        self.wants_pool && !self.has_isolated_worker
+    }
 }
 
 /// Why a dynamic load that needs a bigger pool than the one already admitted is refused. The harness
@@ -198,6 +205,16 @@ impl DeviceMemoryBootstrapPlan {
 
     fn demand(&self, device_id: usize) -> DeviceBootstrapDemand {
         self.devices.get(&device_id).cloned().unwrap_or_default()
+    }
+
+    /// `(minimum pooled, planned external)` bytes on a device whose demand
+    /// makes automatic mode provision a pool; `None` when it would not.
+    #[cfg(test)]
+    pub(crate) fn implicit_pool_demand(&self, device_id: usize) -> Option<(usize, usize)> {
+        let demand = self.demand(device_id);
+        demand
+            .wants_implicit_pool()
+            .then(|| (demand.minimum_pool_bytes(), demand.planned_external_bytes()))
     }
 }
 
@@ -497,9 +514,7 @@ impl DeviceMemoryManager {
                 DevicePoolMode::Fixed(capacity) => {
                     self.validate_fixed_pool(device_id, capacity, &demand)?;
                 }
-                DevicePoolMode::Auto { explicit }
-                    if explicit || (demand.wants_pool && !demand.has_isolated_worker) =>
-                {
+                DevicePoolMode::Auto { explicit } if explicit || demand.wants_implicit_pool() => {
                     let (_, decision) = self.auto_pool_sizing_decision(device_id, &demand)?;
                     if explicit && decision.capacity_bytes.is_none() {
                         return Err(format!(
@@ -521,9 +536,7 @@ impl DeviceMemoryManager {
                 DevicePoolMode::Fixed(capacity) => {
                     self.materialize_pool(device_id, capacity, false)?;
                 }
-                DevicePoolMode::Auto { explicit }
-                    if explicit || (demand.wants_pool && !demand.has_isolated_worker) =>
-                {
+                DevicePoolMode::Auto { explicit } if explicit || demand.wants_implicit_pool() => {
                     self.materialize_auto_pool(device_id, &demand, explicit)?;
                 }
                 DevicePoolMode::Auto { .. } => {}
@@ -565,9 +578,9 @@ impl DeviceMemoryManager {
     pub(crate) fn ensure_pools_for_plan(
         &self,
         bootstrap: &DeviceMemoryBootstrapPlan,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         for (&device_id, demand) in &bootstrap.devices {
-            if !demand.wants_pool || demand.has_isolated_worker {
+            if !demand.wants_implicit_pool() {
                 continue;
             }
             let Some(authority) = self.devices.get(&device_id) else {
@@ -602,7 +615,7 @@ impl DeviceMemoryManager {
         device_id: usize,
         demand: &DeviceBootstrapDemand,
         explicit: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         let authority = self
             .devices
             .get(&device_id)
@@ -621,7 +634,7 @@ impl DeviceMemoryManager {
         device_id: usize,
         demand: &DeviceBootstrapDemand,
         explicit: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         let authority = self
             .devices
             .get(&device_id)
@@ -645,9 +658,9 @@ impl DeviceMemoryManager {
                 .reason
                 .unwrap_or_else(|| "no viable capacity".to_string());
             if explicit {
-                return Err(format!(
+                return Err(DevicePoolError::capacity_refused(format!(
                     "automatic CUDA pool sizing failed on device {device_id}: {reason}"
-                ));
+                )));
             }
             log::warn!(
                 "[device-memory] automatic CUDA pool disabled on device {}: {} (safe_budget={} planned_external={} unpooled_reserve={})",
@@ -680,7 +693,7 @@ impl DeviceMemoryManager {
         device_id: usize,
         demand: &DeviceBootstrapDemand,
         explicit: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         let authority = self
             .devices
             .get(&device_id)
@@ -710,25 +723,26 @@ impl DeviceMemoryManager {
             .keys()
             .any(|(candidate, _)| *candidate == device_id)
         {
-            return Err(refusal.refuse(
+            return Err(DevicePoolError::capacity_refused(refusal.refuse(
                 device_id,
                 required_capacity,
                 "the pool has admitted workloads",
-            ));
+            )));
         }
         if pool.free_bytes() != current_capacity {
-            return Err(refusal.refuse(
+            return Err(DevicePoolError::capacity_refused(refusal.refuse(
                 device_id,
                 required_capacity,
                 "the pool still has live allocations",
-            ));
+            )));
         }
         if !pool.clients.retire().map_err(|error| {
             format!("cannot rematerialize automatic CUDA pool on device {device_id}: {error}")
         })? {
             return Err(format!(
                 "cannot rematerialize automatic CUDA pool on device {device_id}: backend clients are still live"
-            ));
+            )
+            .into());
         }
         {
             let mut pools = self.pools.lock().unwrap();
@@ -741,9 +755,10 @@ impl DeviceMemoryManager {
             Ok(true) => {}
             result => {
                 self.pools.lock().unwrap().insert(device_id, pool);
-                return Err(result.err().unwrap_or_else(|| {
-                    "arena still has live region or compatibility leases".into()
-                }));
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| "arena still has live region or compatibility leases".into())
+                    .into());
             }
         }
         if let Some(metrics) = self.metrics.lock().unwrap().clone() {
@@ -806,7 +821,7 @@ impl DeviceMemoryManager {
         device_id: usize,
         capacity: usize,
         allow_allocation_fallback: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         let authority = self
             .devices
             .get(&device_id)
@@ -821,7 +836,7 @@ impl DeviceMemoryManager {
         device_id: usize,
         capacity: usize,
         allow_allocation_fallback: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DevicePoolError> {
         if self.has_pool(device_id) {
             return Ok(());
         }
@@ -840,7 +855,8 @@ impl DeviceMemoryManager {
             .budget
             .lock()
             .unwrap()
-            .set_pooled_bytes(device_id, capacity)?;
+            .set_pooled_bytes(device_id, capacity)
+            .map_err(DevicePoolError::capacity_refused)?;
         let pool = match GpuArenaRegion::new(Arc::clone(&authority.cuda), capacity) {
             Ok(pool) => Arc::new(pool),
             Err(error) => {
@@ -858,9 +874,9 @@ impl DeviceMemoryManager {
                     );
                     return Ok(());
                 }
-                return Err(format!(
+                return Err(DevicePoolError::capacity_refused(format!(
                     "failed to create {capacity}-byte device pool on CUDA device {device_id}: {error}"
-                ));
+                )));
             }
         };
         let region = match authority.regions.install_arena(pool) {
@@ -872,7 +888,7 @@ impl DeviceMemoryManager {
                     .lock()
                     .unwrap()
                     .set_pooled_bytes(device_id, previous.pooled_bytes)?;
-                return Err(error);
+                return Err(error.into());
             }
         };
         self.pools.lock().unwrap().insert(

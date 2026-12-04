@@ -19,6 +19,8 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
         use std::time::Duration;
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         let mut last_check = std::time::Instant::now();
+        // Models already told once that they stay at a single replica.
+        let mut single_replica_notified = std::collections::HashSet::new();
 
         loop {
             interval.tick().await;
@@ -95,6 +97,16 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
                 };
 
                 if let Some(target_replicas) = should_scale_up {
+                    if !autoscaler_may_add_replica(&model_info) {
+                        if single_replica_notified.insert(base_model_id) {
+                            log::warn!(
+                                "Auto-scaler: managed SGLang model {} stays at one replica (policy wanted {}); a second SGLang replica is not supported in this release",
+                                base_model_id,
+                                target_replicas,
+                            );
+                        }
+                        continue;
+                    }
                     let live_resize_headroom =
                         model_runtime.has_in_place_kv_headroom(&model_info, base_model_id);
                     if healthy_replicas == current_replicas
@@ -247,6 +259,13 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
     })
 }
 
+/// Managed SGLang runs one replica per model: only one CUDA device and one
+/// scheduler rank have been exercised, and a second SGLang process on the same
+/// GPU never has. Lift this once an autoscaled SGLang replica is GPU-verified.
+fn autoscaler_may_add_replica(model: &ModelInfo) -> bool {
+    model.device != "sglang"
+}
+
 /// Whether a replica that batches requests itself still has room under its
 /// batch target. Always `false` for a backend that leaves batching to Kapsl.
 fn has_internal_batching_headroom(model: &ModelInfo, metrics: Option<&EngineMetrics>) -> bool {
@@ -328,6 +347,13 @@ mod managed_server_autoscaling_tests {
                 ..Default::default()
             })
         ));
+    }
+
+    #[test]
+    fn autoscaler_never_adds_a_managed_sglang_replica() {
+        assert!(!autoscaler_may_add_replica(&model("sglang")));
+        assert!(autoscaler_may_add_replica(&model("vllm")));
+        assert!(autoscaler_may_add_replica(&model("CUDAExecutionProvider")));
     }
 
     #[test]

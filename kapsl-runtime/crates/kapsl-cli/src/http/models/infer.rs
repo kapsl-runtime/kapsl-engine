@@ -40,13 +40,10 @@ pub(crate) fn build_model_infer_route(
             if let Err(error) = inference.ensure_loaded(model_id).await {
                 if error != IdleReloadError::NotLoaded {
                     log::warn!("Infer request could not reload model_id={}: {}", model_id, error);
-                    let (status, body) = idle_reload_error_reply(&error);
-                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&body),
-                        status,
-                    ));
+                    return Ok::<_, warp::Rejection>(idle_reload_error_response(&error));
                 }
             }
+            let reply: Result<_, warp::Rejection> = async move {
             let scheduler = models.pool(model_id);
 
             match scheduler {
@@ -297,6 +294,9 @@ pub(crate) fn build_model_infer_route(
                     ))
                 }
             }
+            }
+            .await;
+            reply.map(reply_into_response)
         }
     });
 

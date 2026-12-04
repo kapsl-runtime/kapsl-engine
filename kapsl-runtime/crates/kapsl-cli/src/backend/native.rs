@@ -693,6 +693,7 @@ impl NativePackInstance {
         let host = NativeBackendHost::new(
             resources,
             &pack.manifest.backend,
+            provider,
             device_id,
             model_id,
             replica_id,
@@ -1990,12 +1991,33 @@ fn read_ffi_error(api: &KapslBackendApiV1, status: i32, error: KapslOwnedBuffer)
     }
 }
 
-fn status_engine_error(status: i32, message: String) -> EngineError {
+/// How the kapsl-llm engine inside a pack words one of its own refusals of a bad request
+/// (`LLM execution error: ` + the `Invalid input: ` text of an `InvalidInput` error).
+const PACK_LLM_INVALID_INPUT: &str = "LLM execution error: Invalid input: ";
+
+/// The refusal text of a pack that answered a request it rejected as `BACKEND_ERROR`.
+///
+/// A pack runs the generation loop on its own threads and reports a failure there as plain text
+/// with the generic backend status, so the error type does not cross the C boundary. The refusals
+/// that name a bad request (for example a prompt longer than the TensorRT shape profile) keep
+/// kapsl-llm's `Invalid input:` wording; recognise that wording so these are answered as client
+/// errors with the message unchanged. Anything else stays a backend error.
+fn pack_invalid_input_message(message: &str) -> Option<&str> {
+    let start = message.find(PACK_LLM_INVALID_INPUT)? + PACK_LLM_INVALID_INPUT.len();
+    let text = message[start..].trim();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn status_engine_error(status: i32, message: String) -> EngineError {
     match status {
         KAPSL_STATUS_INVALID_ARGUMENT | KAPSL_STATUS_INCOMPATIBLE_ABI => {
             EngineError::invalid_input(message)
         }
         KAPSL_STATUS_CANCELLED => EngineError::cancelled(message),
+        KAPSL_STATUS_BACKEND_ERROR => match pack_invalid_input_message(&message) {
+            Some(text) => EngineError::invalid_input(text),
+            None => EngineError::backend(message),
+        },
         _ => EngineError::backend(message),
     }
 }
@@ -2223,6 +2245,51 @@ mod tests {
             licenses: Vec::new(),
             priority: 0,
         }
+    }
+
+    const OVER_LONG: &str = "Backend error: LLM execution error: Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";
+
+    #[test]
+    fn a_pack_refusal_of_a_bad_request_is_invalid_input_with_its_message() {
+        let error = status_engine_error(KAPSL_STATUS_BACKEND_ERROR, OVER_LONG.to_string());
+        match &error {
+            EngineError::InvalidInput { message, .. } => assert_eq!(
+                message,
+                "prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)"
+        );
+    }
+
+    #[test]
+    fn other_pack_failures_stay_backend_errors() {
+        for message in [
+            "Backend error: LLM execution error: CUDA out of memory",
+            "Backend error: LLM execution error: Invalid input: ",
+            "Backend error: something Invalid input: elsewhere",
+            "native backend returned status 3 without an error message",
+        ] {
+            assert!(
+                matches!(
+                    status_engine_error(KAPSL_STATUS_BACKEND_ERROR, message.to_string()),
+                    EngineError::Backend { .. }
+                ),
+                "{message}"
+            );
+        }
+        // the marker only counts on the generic backend status
+        assert!(matches!(
+            status_engine_error(KAPSL_STATUS_PANIC, OVER_LONG.to_string()),
+            EngineError::Backend { .. }
+        ));
+        assert!(matches!(
+            status_engine_error(KAPSL_STATUS_CANCELLED, OVER_LONG.to_string()),
+            EngineError::Cancelled { .. }
+        ));
     }
 
     #[test]

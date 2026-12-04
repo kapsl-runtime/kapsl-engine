@@ -782,6 +782,23 @@ pub(crate) fn idle_reload_error_reply(
     (status, body)
 }
 
+/// [`idle_reload_error_reply`] as a response that also carries the `Retry-After`
+/// header when the refusal is temporary, as the OpenAI routes do. The JSON body
+/// keeps its `retry_after_seconds` field.
+pub(crate) fn idle_reload_error_response(error: &IdleReloadError) -> warp::reply::Response {
+    use warp::http::{header::RETRY_AFTER, HeaderValue};
+    use warp::Reply;
+
+    let (status, body) = idle_reload_error_reply(error);
+    let mut response = warp::reply::with_status(warp::reply::json(&body), status).into_response();
+    if let Some(seconds) = error.retry_after_seconds() {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
 pub(crate) fn inferred_batch_size(shape: &[i64]) -> usize {
     shape
         .first()

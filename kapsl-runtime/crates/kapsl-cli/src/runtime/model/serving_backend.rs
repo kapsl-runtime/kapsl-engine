@@ -393,12 +393,11 @@ async fn load_managed_server_replica(
         shared_metrics,
     );
     let swap_handles = vec![engine.clone()];
-    let mut scheduler = Scheduler::new(
+    let mut scheduler = Scheduler::new_with_cpu_pool(
         vec![engine],
-        plan.batch_size,
+        resources.cpu_pool().clone(),
         1,
         plan.scheduler_queue_size,
-        true,
         plan.scheduler_max_micro_batch,
         plan.scheduler_queue_delay_ms,
         None,
