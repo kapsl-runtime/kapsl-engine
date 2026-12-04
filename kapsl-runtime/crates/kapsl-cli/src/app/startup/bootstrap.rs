@@ -71,6 +71,7 @@ impl RuntimeBootstrap {
         let registry = Arc::new(Registry::new());
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         models.configure_idle_unload(self.config.idle_unload.clone());
+        models.configure_reclaim(self.config.reclaim.clone());
         let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
         let startup_plans =
             plan_startup_models(&self.config.model_paths, &models, load_planner.as_ref())?;
@@ -270,6 +271,16 @@ impl PreparedServerRuntime {
         let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
             model_runtime: model_runtime.clone(),
         });
+        // Only managed vLLM reports refused KV growth; without it the sender
+        // drops here and the task serves pressure alone, if enabled.
+        let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
+        if let Some(deployment) = resources.managed_vllm() {
+            deployment.install_kv_growth_demand(kv_growth_sender);
+        }
+        let memory_reclaim_task = spawn_memory_reclaim_task(MemoryReclaimTaskConfig {
+            model_runtime: model_runtime.clone(),
+            kv_growth,
+        });
         let autoscaler_task = spawn_auto_scaler_task(AutoScalerTaskConfig {
             auto_scaler,
             model_runtime,
@@ -291,6 +302,7 @@ impl PreparedServerRuntime {
             monitor,
             autoscaler_task,
             idle_unload_task,
+            memory_reclaim_task,
             resources,
             #[cfg(feature = "mcp-server")]
             mcp_server,
@@ -466,7 +478,13 @@ async fn load_startup_models(
                 let model_runtime = model_runtime.clone();
                 let model_id = plan.base_model_id();
                 async move {
+                    let started = std::time::Instant::now();
                     let result = model_runtime.load_prepared_model(plan).await;
+                    if result.is_ok() {
+                        model_runtime
+                            .models()
+                            .record_load_duration(model_id, started.elapsed());
+                    }
                     (model_id, model_path, result)
                 }
             }))

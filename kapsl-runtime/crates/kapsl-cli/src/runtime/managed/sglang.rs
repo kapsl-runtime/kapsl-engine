@@ -689,6 +689,7 @@ pub(crate) fn create_managed_sglang_engine(
         ManagedServerSpec {
             served_model_name: manifest.project_name.clone(),
             participant_base,
+            replica_id,
             endpoint: format!("http://127.0.0.1:{port}"),
             log_path: replica_dir.join("sglang.log"),
             startup_timeout: settings.startup_timeout,

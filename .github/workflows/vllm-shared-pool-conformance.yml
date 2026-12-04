@@ -74,7 +74,7 @@ jobs:
       EXPECTED_TORCHAUDIO_VERSION: "2.11.0+cu130"
       EXPECTED_TORCHCODEC_VERSION: "0.16.0+cu130"
       EXPECTED_VLLM_VERSION: "0.26.1rc1.dev1130+g2ec6f0d71"
-      EXPECTED_CONNECTOR_VERSION: "0.7.2"
+      EXPECTED_CONNECTOR_VERSION: "0.7.3"
       EXPECTED_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-ipc/flash-attn"
       EXPECTED_ELASTIC_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
       EXPECTED_PLANNER_SCHEMA_VERSION: "1"
@@ -279,7 +279,7 @@ jobs:
         working-directory: kapsl-integrations-vllm/integrations/vllm
         run: $VENV_DIR/bin/python -m unittest discover -s tests -v
 
-      - name: Verify pinned vLLM refuses retirement of a live tail block
+      - name: Verify pinned vLLM drains a live tail block and returns a cancelled one
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -287,10 +287,7 @@ jobs:
           import json
           import sys
 
-          from kapsl_vllm_connector.shared_pool import (
-              SharedPoolTailBusyError,
-              VllmElasticBlockPool,
-          )
+          from kapsl_vllm_connector.shared_pool import VllmElasticBlockPool
           from vllm.v1.core.block_pool import BlockPool
 
           pool = BlockPool(
@@ -301,26 +298,58 @@ jobs:
           elastic = VllmElasticBlockPool(initial_blocks=4, maximum_blocks=8)
           elastic.bind(pool)
           elastic.apply(8)
-          pool.blocks[7].ref_cnt = 1
-          rejected = False
-          try:
-              elastic.apply(4)
-          except SharedPoolTailBusyError:
-              # Connector 0.7.1 reports a referenced tail with its own error
-              # type, raised before the block pool is touched.
-              rejected = True
-          if not rejected or elastic.current_blocks != 8 or pool.num_gpu_blocks != 8:
-              raise SystemExit("pinned vLLM live-tail retirement did not fail closed")
-          pool.blocks[7].ref_cnt = 0
-          elastic.apply(4)
-          if elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
-              raise SystemExit("pinned vLLM free-tail retirement did not commit")
+
+
+          def hold_last_block():
+              # Allocate every free block, then free all but block 7, so a request
+              # holds exactly one tail block.
+              held = pool.get_new_blocks(pool.get_num_free_blocks())
+              tail = pool.blocks[7]
+              if not any(block is tail for block in held):
+                  raise SystemExit("pinned vLLM did not hand out the tail block")
+              pool.free_blocks([block for block in held if block is not tail])
+              return tail
+
+
+          # Connector 0.7.3 drains a tail a request still holds: the free tail blocks
+          # leave the free queue at once and the held block stays with its request.
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          if (
+              elastic.current_blocks != 8
+              or pool.num_gpu_blocks != 8
+              or elastic.draining_blocks != 1
+              or pool.get_num_free_blocks() != 3
+          ):
+              raise SystemExit("pinned vLLM live-tail drain did not hold the tail back")
+          # vLLM frees the held block through BlockPool.free_blocks, and the connector
+          # takes it back out of the free queue in the same call.
+          pool.free_blocks([tail])
+          if elastic.draining_blocks != 0 or pool.get_num_free_blocks() != 3:
+              raise SystemExit("pinned vLLM freed tail block was not drained")
+          if not elastic.retire(4) or elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
+              raise SystemExit("pinned vLLM drained-tail retirement did not commit")
+
+          # A cancelled drain gives the tail back: the drained blocks at once, the held
+          # block when its request frees it.
+          elastic.apply(8)
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          elastic.cancel_retire()
+          if elastic.current_blocks != 8 or pool.get_num_free_blocks() != 6:
+              raise SystemExit("pinned vLLM cancelled drain did not return the drained tail")
+          pool.free_blocks([tail])
+          if pool.get_num_free_blocks() != 7 or pool.num_gpu_blocks != 8:
+              raise SystemExit("pinned vLLM cancelled drain did not return the held block")
           with open(sys.argv[1], "w", encoding="utf-8") as output:
               json.dump(
                   {
                       "status": "passed",
-                      "live_tail_rejected": True,
-                      "free_tail_retired": True,
+                      "live_tail_drained": True,
+                      "drained_tail_retired": True,
+                      "cancelled_drain_returned": True,
                   },
                   output,
                   indent=2,
