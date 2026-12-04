@@ -213,6 +213,30 @@ impl ManagedServerDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
+    /// The ledger owner each live replica's KV is charged to, as
+    /// `(model ID, replica ID, owner)`.
+    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        let runtimes = self
+            .runtimes
+            .lock()
+            .values()
+            .flat_map(|runtimes| runtimes.iter().filter_map(std::sync::Weak::upgrade))
+            .collect::<Vec<_>>();
+        runtimes
+            .into_iter()
+            .filter_map(|runtime| {
+                let spec = &runtime.process.spec;
+                let owner = coordinator
+                    .managed_participant_owner(&spec.participant_base)
+                    .ok()??;
+                Some((runtime.model_id, spec.replica_id, owner))
+            })
+            .collect()
+    }
+
     /// Stop every replica of a logical model at the lifecycle boundary and
     /// retire its participants, without waiting for scheduler handles to drop.
     pub(crate) fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
@@ -272,6 +296,7 @@ pub(super) struct ManagedServerSpec {
     pub(super) served_model_name: String,
     /// Base of the KV participant ID the server registers under.
     pub(super) participant_base: String,
+    pub(super) replica_id: u32,
     /// Private `http://127.0.0.1:<port>` origin of the server.
     pub(super) endpoint: String,
     pub(super) log_path: PathBuf,
@@ -861,6 +886,7 @@ fn start_managed_server_supervisor(
 
 pub(super) struct ManagedServerRuntime {
     process: Arc<ManagedServerProcess>,
+    model_id: u32,
     participant_retired: Mutex<bool>,
 }
 
@@ -925,6 +951,7 @@ impl ManagedServerEngine {
         )?;
         let runtime = Arc::new(ManagedServerRuntime {
             process: process.clone(),
+            model_id,
             participant_retired: Mutex::new(false),
         });
         deployment.register_runtime(model_id, &runtime);
@@ -1491,6 +1518,7 @@ mod tests {
             ManagedServerSpec {
                 served_model_name: "model".to_string(),
                 participant_base: "kapsl-model-1-0".to_string(),
+                replica_id: 0,
                 endpoint: "http://127.0.0.1:9".to_string(),
                 log_path: std::env::temp_dir().join("kapsl-managed-server-test.log"),
                 startup_timeout: Duration::from_secs(1),

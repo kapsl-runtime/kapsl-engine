@@ -42,6 +42,8 @@ pub(crate) const MODEL_LOAD_PARALLELISM_ENV: &str = "KAPSL_MODEL_LOAD_PARALLELIS
 pub(crate) const IDLE_UNLOAD_SECONDS_ENV: &str = "KAPSL_IDLE_UNLOAD_SECONDS";
 pub(crate) const MODEL_IDLE_UNLOAD_SECONDS_ENV: &str = "KAPSL_MODEL_IDLE_UNLOAD_SECONDS";
 pub(crate) const IDLE_RELOAD_ENV: &str = "KAPSL_IDLE_RELOAD";
+pub(crate) const RECLAIM_IDLE_FLOOR_SECONDS_ENV: &str = "KAPSL_RECLAIM_IDLE_FLOOR_SECONDS";
+pub(crate) const RECLAIM_ON_PRESSURE_ENV: &str = "KAPSL_RECLAIM_ON_PRESSURE";
 pub(crate) const PROVIDER_POLICY_ENV: &str = "KAPSL_PROVIDER_POLICY";
 
 // Scheduling and runtime pressure policy.

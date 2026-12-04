@@ -1973,6 +1973,22 @@ impl ExternalKvCoordinator {
         Ok(activation.active)
     }
 
+    /// The ledger owner the managed participant's KV is charged to, or
+    /// `None` when no participant is registered under `participant_base`.
+    pub(crate) fn managed_participant_owner(
+        &self,
+        participant_base: &str,
+    ) -> Result<Option<MemoryOwner>, String> {
+        let state = self.state.lock();
+        let Some(participant_id) = managed_participant_id_locked(&state, participant_base)? else {
+            return Ok(None);
+        };
+        Ok(state
+            .participants
+            .get(&participant_id)
+            .map(|participant| participant.owner))
+    }
+
     /// Return a bounded per-device view of physical, logical, idle, and
     /// quarantined capacity for one supervised managed-vLLM namespace.
     /// Metrics are sampled after cloning the pool reference, so collection
