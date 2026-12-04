@@ -50,6 +50,14 @@ pub(crate) struct RuntimeResources {
     managed_vllm: RwLock<Option<Arc<ManagedVllmDeployment>>>,
     /// Managed backends on the neutral launcher, at most one per backend.
     managed_servers: RwLock<Vec<Arc<ManagedServerDeployment>>>,
+    /// Runs `force_cpu` requests for every replica, so their combined CPU
+    /// work is bounded by one thread count instead of one pool per replica.
+    cpu_pool: CpuPool,
+}
+
+/// Sized by Rayon's default: the logical CPU count, or `RAYON_NUM_THREADS`.
+fn shared_cpu_pool() -> Result<CpuPool, String> {
+    CpuPool::new(0).map_err(|error| format!("failed to create CPU thread pool: {error}"))
 }
 
 impl RuntimeResources {
@@ -69,6 +77,7 @@ impl RuntimeResources {
                 pressure: ResourcePressure::from_env(),
                 managed_vllm: RwLock::new(None),
                 managed_servers: RwLock::new(Vec::new()),
+                cpu_pool: shared_cpu_pool()?,
             }))
         }
     }
@@ -94,6 +103,7 @@ impl RuntimeResources {
             pressure: ResourcePressure::from_env(),
             managed_vllm: RwLock::new(None),
             managed_servers: RwLock::new(Vec::new()),
+            cpu_pool: shared_cpu_pool()?,
         }))
     }
 
@@ -111,6 +121,10 @@ impl RuntimeResources {
 
     pub(crate) fn priority(&self) -> &Arc<PriorityArbiter> {
         &self.priority
+    }
+
+    pub(crate) fn cpu_pool(&self) -> &CpuPool {
+        &self.cpu_pool
     }
 
     pub(crate) fn install_managed_vllm(
