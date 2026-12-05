@@ -16,21 +16,3 @@ rust-version = "1.92"
 
 [patch.crates-io]
 esaxx-rs = { path = "patches/esaxx-rs" }
-# TEMPORARY, remove before merge: the SDK commit that merged GGUF pooled
-# tasks (kapsl-sdk#231). Its crates are not on crates.io yet.
-kapsl-backends = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-communication = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-core = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-engine-api = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-grpc = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-hal = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-kernels = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-kv-abi = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-llama-cpp-2 = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-llama-cpp-sys-2 = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-llm = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-loader = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-monitor = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-rag = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-rag-sdk = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
-kapsl-scheduler = { git = "https://github.com/kapsl-runtime/kapsl-sdk", rev = "59e61685fe3ed6c9ca0a8f16c580117b1cd028cc" }
