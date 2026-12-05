@@ -4,7 +4,9 @@ use crate::app::config::constants::MODEL_LOAD_PARALLELISM_ENV;
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 use crate::backend::{BackendManager, BackendTarget};
-use crate::http::server::{start_http_server, HttpServerConfig, HttpServerDependencies};
+use crate::http::server::{
+    preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
+};
 use crate::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
@@ -30,11 +32,9 @@ use crate::runtime::resources::{
 };
 #[cfg(feature = "mcp-server")]
 use crate::runtime::serving::start_runtime_mcp_server;
-use crate::runtime::serving::{
-    preflight_http_bind, InferenceService, RuntimeSupervisor, RuntimeTransport,
-};
 #[cfg(feature = "grpc-server")]
 use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
+use crate::runtime::serving::{InferenceService, RuntimeSupervisor, RuntimeTransport};
 use crate::DynError;
 use futures::{stream, StreamExt};
 use kapsl_core::{AutoScaler, ModelRegistry, ScalingPolicy};

@@ -13,12 +13,13 @@ use crate::http::metrics::build_metrics_route;
 use crate::http::models::{build_model_routes, ModelRoutesConfig};
 use crate::http::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::http::rag::build_rag_routes;
+use crate::http::reply::reply_into_response;
 use crate::http::static_files::build_static_routes;
 use crate::http::system::build_system_routes;
 use crate::runtime::config::RuntimeStateLayout;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
-use crate::runtime::serving::{reply_into_response, InferenceService};
+use crate::runtime::serving::InferenceService;
 use crate::DynError;
 use kapsl_core::AutoScaler;
 use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
@@ -266,4 +267,25 @@ fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth_state: &RwLock<ApiA
     log::info!("   - POST /api/auth/access/users/:id/keys - Create API key (admin)");
     log::info!("   - POST /api/auth/access/keys/:id/revoke - Revoke API key (admin)");
     log::info!("   - POST /api/rag/query - Query indexed RAG chunks\n");
+}
+
+pub(crate) fn preflight_http_bind(http_bind: IpAddr, port: u16) -> Result<(), DynError> {
+    use std::net::{SocketAddr, TcpListener};
+
+    let addr = SocketAddr::new(http_bind, port);
+    match TcpListener::bind(addr) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) => {
+            let mut message = format!("Failed to bind HTTP API on {}: {}", addr, error);
+            if matches!(error.kind(), std::io::ErrorKind::AddrInUse) {
+                message.push_str(
+                    ". Another process is already using this port. Stop the other runtime or pick a different port with --metrics-port.",
+                );
+            }
+            Err(message.into())
+        }
+    }
 }

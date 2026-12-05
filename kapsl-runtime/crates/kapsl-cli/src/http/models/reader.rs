@@ -1,6 +1,6 @@
+use crate::http::reply::reply_into_response;
 use crate::runtime::model::ModelManager;
 use crate::runtime::resources::{update_throughput, ModelTelemetry};
-use crate::runtime::serving::reply_into_response;
 use kapsl_core::ModelInfo;
 use kapsl_scheduler::ReplicaScheduler;
 use serde::Serialize;

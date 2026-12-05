@@ -1,7 +1,8 @@
 use crate::features::rag::RagService;
+use crate::http::reply::reply_into_response;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::ModelTelemetry;
-use crate::runtime::serving::{reply_into_response, InferenceService};
+use crate::runtime::serving::InferenceService;
 use kapsl_core::AutoScaler;
 use parking_lot::RwLock;
 use std::sync::Arc;

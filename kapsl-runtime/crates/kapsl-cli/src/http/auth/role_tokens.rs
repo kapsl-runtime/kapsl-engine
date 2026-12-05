@@ -1,7 +1,7 @@
 //! Administrative routes for the legacy role-token configuration.
 
 use crate::features::auth::{ApiAuthState, ApiRoleTokenConfig};
-use crate::runtime::serving::reply_into_response;
+use crate::http::reply::reply_into_response;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use warp::Filter;

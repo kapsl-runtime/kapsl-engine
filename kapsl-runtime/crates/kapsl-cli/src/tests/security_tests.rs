@@ -25,6 +25,7 @@ use crate::features::packaging::{
     resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
 };
 use crate::http::auth::{api_auth_filter, build_auth_routes};
+use crate::http::reply::status_code_for_engine_error;
 use crate::runtime::config::{
     auto_tuned_gguf_prefill_chunk_size, manifest_llm_pipeline_stages,
     manifest_queue_overflow_policy, parse_queue_overflow_policy_literal,
@@ -36,9 +37,9 @@ use crate::runtime::resources::{
     evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,
     RuntimePressureState,
 };
+use crate::runtime::serving::redact_identifier_for_logs;
 #[cfg(feature = "grpc-server")]
 use crate::runtime::serving::GrpcAuthorizer;
-use crate::runtime::serving::{redact_identifier_for_logs, status_code_for_engine_error};
 #[cfg(feature = "mcp-server")]
 use crate::runtime::serving::{scope_mcp_session_id, RuntimeMcpAuthorizer};
 use kapsl_core::loader::Manifest;

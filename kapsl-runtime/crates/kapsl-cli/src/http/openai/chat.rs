@@ -3,11 +3,10 @@
 use super::types::*;
 use crate::features::auth::{now_unix_seconds, scope_session_id_for_authorization};
 use crate::http::openai::{ensure_model_loaded, resolve_model};
+use crate::http::reply::{reply_into_response, status_code_for_engine_error};
 use crate::runtime::managed::managed_vllm_chat_input;
 use crate::runtime::model::ModelManager;
-use crate::runtime::serving::{
-    reply_into_response, status_code_for_engine_error, InferenceService,
-};
+use crate::runtime::serving::InferenceService;
 use futures::StreamExt;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, InferenceRequest, OpenAiWireEndpoint, OpenAiWireFormat,

@@ -1,8 +1,8 @@
+use crate::http::reply::reply_into_response;
 use crate::runtime::config::DeviceUnavailable;
 use crate::runtime::memory::MemoryAdmissionFailure;
 use crate::runtime::model::load_plan::ModelLoadPlacement;
 use crate::runtime::model::ModelRuntime;
-use crate::runtime::serving::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -1,5 +1,5 @@
+use crate::http::reply::reply_into_response;
 use crate::runtime::model::ModelManager;
-use crate::runtime::serving::reply_into_response;
 use kapsl_engine_api::EngineHandle;
 use serde::Serialize;
 use std::sync::Arc;
