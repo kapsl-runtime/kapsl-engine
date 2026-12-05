@@ -151,7 +151,7 @@ mod tests {
         models.install_loaded(
             model_id,
             PathBuf::from("/tmp/model.aimod"),
-            Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded)),
+            Arc::new(ReplicaPool::new()),
             Vec::new(),
         );
     }

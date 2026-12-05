@@ -158,6 +158,15 @@ impl ModelLoadPlan {
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.loader.manifest
     }
+
+    /// Whether placement runs this model on the CPU provider. A managed
+    /// server never does: it sizes its own threads.
+    pub(crate) fn selects_cpu_provider(&self, device_info: &DeviceInfo) -> bool {
+        !self.uses_managed_vllm()
+            && !self.uses_managed_sglang()
+            && select_mesh_devices(&self.loader.manifest.hardware_requirements, device_info)
+                .is_ok_and(|selection| selection.logical_provider == "cpu")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,29 +270,16 @@ pub(super) fn build_model_load_plan(
     let priority_weight = resolve_model_priority_weight(&loader.manifest, base_model_id);
     let pipeline_stages = manifest_llm_pipeline_stages(&loader.manifest);
     let requested_topology = placement.topology.trim().to_ascii_lowercase();
-    let topology_choice = if serving_backend.selected == ResolvedServingBackend::Vllm
-        && matches!(
-            requested_topology.as_str(),
-            "tensor-parallel" | "tensor_parallel"
-        ) {
-        let degree = placement.tp_degree.max(1);
-        EffectiveTopologyChoice {
-            mesh_topology: kapsl_hal::device_mesh::MeshTopology::TensorParallel {
-                degree,
-                mesh_shape: (1, degree),
-            },
-            worker_topology: "tensor-parallel",
-            worker_tp_degree: degree,
-            use_pipeline_backend: false,
-        }
-    } else {
-        resolve_effective_topology_choice(
-            &loader.manifest,
-            &placement.topology,
-            placement.tp_degree,
-            pipeline_stages.as_deref(),
-        )
-    };
+    let topology_choice = serving_backend_strategy(serving_backend.selected)
+        .topology_override(&requested_topology, placement.tp_degree)
+        .unwrap_or_else(|| {
+            resolve_effective_topology_choice(
+                &loader.manifest,
+                &placement.topology,
+                placement.tp_degree,
+                pipeline_stages.as_deref(),
+            )
+        });
     let EffectiveTopologyChoice {
         mesh_topology,
         worker_topology,
@@ -344,6 +340,19 @@ pub(crate) fn onnx_peak_sessions(engine_kind: EngineKind, tuning: &BackendLoadTu
         }
         BackendLoadTuning::None => 1,
     }
+}
+
+/// Startup models that placement runs on the CPU provider. Each starts as one
+/// replica, so this is the number of CPU replicas the thread budget is split
+/// between.
+pub(crate) fn count_cpu_startup_replicas<'a>(
+    plans: impl IntoIterator<Item = &'a ModelLoadPlan>,
+    device_info: &DeviceInfo,
+) -> usize {
+    plans
+        .into_iter()
+        .filter(|plan| plan.selects_cpu_provider(device_info))
+        .count()
 }
 
 #[cfg(feature = "gpu-device-pool")]

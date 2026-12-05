@@ -2,10 +2,12 @@
 
 use super::*;
 
+mod cpu_threads;
 mod cuda_versions;
 mod gpu_sampler;
 mod monitor;
 
+pub(crate) use cpu_threads::*;
 pub(crate) use cuda_versions::*;
 pub(crate) use gpu_sampler::*;
 pub(crate) use monitor::*;
@@ -50,6 +52,16 @@ pub(crate) struct RuntimeResources {
     managed_vllm: RwLock<Option<Arc<ManagedVllmDeployment>>>,
     /// Managed backends on the neutral launcher, at most one per backend.
     managed_servers: RwLock<Vec<Arc<ManagedServerDeployment>>>,
+    /// Runs `force_cpu` requests for every replica, so their combined CPU
+    /// work is bounded by one thread count instead of one pool per replica.
+    cpu_pool: CpuPool,
+    /// Threads for the models that execute on the CPU, fixed on first use.
+    cpu_threads: std::sync::OnceLock<CpuThreadBudget>,
+}
+
+/// Sized by Rayon's default: the logical CPU count, or `RAYON_NUM_THREADS`.
+fn shared_cpu_pool() -> Result<CpuPool, String> {
+    CpuPool::new(0).map_err(|error| format!("failed to create CPU thread pool: {error}"))
 }
 
 impl RuntimeResources {
@@ -69,6 +81,8 @@ impl RuntimeResources {
                 pressure: ResourcePressure::from_env(),
                 managed_vllm: RwLock::new(None),
                 managed_servers: RwLock::new(Vec::new()),
+                cpu_pool: shared_cpu_pool()?,
+                cpu_threads: std::sync::OnceLock::new(),
             }))
         }
     }
@@ -94,6 +108,8 @@ impl RuntimeResources {
             pressure: ResourcePressure::from_env(),
             managed_vllm: RwLock::new(None),
             managed_servers: RwLock::new(Vec::new()),
+            cpu_pool: shared_cpu_pool()?,
+            cpu_threads: std::sync::OnceLock::new(),
         }))
     }
 
@@ -111,6 +127,35 @@ impl RuntimeResources {
 
     pub(crate) fn priority(&self) -> &Arc<PriorityArbiter> {
         &self.priority
+    }
+
+    pub(crate) fn cpu_pool(&self) -> &CpuPool {
+        &self.cpu_pool
+    }
+
+    /// Fix the CPU thread budget for the CPU replicas that load at startup.
+    /// `exports_share` says whether startup publishes the per-replica share
+    /// to llama.cpp through the environment. The first call decides; a later
+    /// one returns the same budget.
+    pub(crate) fn plan_cpu_threads(
+        &self,
+        startup_cpu_replicas: usize,
+        exports_share: bool,
+    ) -> CpuThreadBudget {
+        *self.cpu_threads.get_or_init(|| {
+            CpuThreadBudget::new(
+                CpuThreadSettings::from_env(),
+                startup_cpu_replicas,
+                exports_share,
+            )
+        })
+    }
+
+    /// The CPU thread budget. Where startup planned none (an isolated worker,
+    /// a test) it is the budget of a single CPU replica, with llama.cpp's
+    /// thread count as the environment of the process gives it.
+    pub(crate) fn cpu_threads(&self) -> CpuThreadBudget {
+        self.plan_cpu_threads(1, false)
     }
 
     pub(crate) fn install_managed_vllm(

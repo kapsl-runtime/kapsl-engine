@@ -2351,9 +2351,9 @@ checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
 
 [[package]]
 name = "kapsl-backends"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71edafdee551b4c68bce5bc3e31f045793a79146a7484485dda6e04bcdce878d"
+checksum = "ae328a6f23687769cb6020a94b724b5249c42fd551ac643039e6c439d005b0b3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2526,9 +2526,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.3.10"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcb70c4231caa9ecd63541beb6429e2b796bbae811b0e21691701b4b4a931b5c"
+checksum = "fb1250f350e7bd843390956f064620f5c633295c9312b1bc60daf6994619af90"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2643,9 +2643,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-scheduler"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "122b53d4652de415ca98663c33e5d16679acafcf27a2303e2ff1b8dd1a21e6d8"
+checksum = "834735301072d1ea694fe10e2eb571af41133ec205505deaeb7dcae2ff33ef43"
 dependencies = [
  "async-trait",
  "chrono",

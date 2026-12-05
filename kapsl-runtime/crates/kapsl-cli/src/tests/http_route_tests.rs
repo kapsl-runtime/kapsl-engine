@@ -68,7 +68,7 @@ async fn grpc_uses_shared_scheduler_pressure_and_session_isolation() {
         observed_sessions: captured.clone(),
     });
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(9, PathBuf::from("/unused"), Arc::new(pool), vec![]);
     let pressure_state = Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8));
@@ -613,7 +613,7 @@ fn generation_models(seen: Arc<Mutex<Vec<SeenGeneration>>>) -> Arc<ModelManager>
     ));
     let engine: EngineHandle = Arc::new(GenerationCaptureEngine { seen });
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(4, PathBuf::from("/unused"), Arc::new(pool), vec![]);
     models
@@ -882,7 +882,7 @@ fn test_openai_routes_with_model() -> warp::filters::BoxedFilter<(warp::reply::R
     let models = ModelManager::new(registry);
     let engine: EngineHandle = Arc::new(OpenAiTestEngine);
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(
         MODEL_ID,
@@ -913,7 +913,7 @@ fn test_openai_routes_with_session_capture(
     let models = ModelManager::new(registry);
     let engine: EngineHandle = Arc::new(SessionCaptureEngine { observed_sessions });
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(
         MODEL_ID,
@@ -952,7 +952,7 @@ fn test_openai_routes_with_embedding_model(
     let models = ModelManager::new(registry);
     let engine: EngineHandle = Arc::new(OpenAiEmbeddingTestEngine);
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(MODEL_ID, model_path, Arc::new(pool), vec![]);
     build_openai_routes(OpenAiRoutesConfig {
@@ -994,7 +994,7 @@ fn counted_idle_unloaded_model(
     models.install_loaded(
         MODEL_ID,
         PathBuf::from("/tmp/test-model.aimod"),
-        Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded)),
+        Arc::new(ReplicaPool::new()),
         vec![],
     );
     models.begin_idle_unload(MODEL_ID);
@@ -1013,7 +1013,7 @@ fn counted_idle_unloaded_model(
                     let engine: EngineHandle = Arc::new(OpenAiTestEngine);
                     let scheduler =
                         Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-                    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+                    let pool = ReplicaPool::new();
                     pool.add_replica(0, scheduler);
                     (Arc::new(pool), Vec::new())
                 })
@@ -1896,7 +1896,7 @@ fn over_long_routes() -> (TestRoute, TestRoute, TestRoute) {
     let models = ModelManager::new(registry);
     let engine: EngineHandle = Arc::new(OverLongPackEngine);
     let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-    let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+    let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(
         MODEL_ID,

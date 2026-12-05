@@ -313,7 +313,7 @@ mod tests {
     }
 
     fn empty_pool() -> Arc<ReplicaPool<Scheduler>> {
-        Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded))
+        Arc::new(ReplicaPool::new())
     }
 
     /// A loader that counts its calls and resolves with `outcome` once

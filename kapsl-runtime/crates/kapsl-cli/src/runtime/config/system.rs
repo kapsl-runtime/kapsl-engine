@@ -26,3 +26,10 @@ pub(crate) fn logical_cpu_cores() -> usize {
         .map(|parallelism| parallelism.get())
         .unwrap_or(1)
 }
+
+/// Return the host's physical core count, when the platform reports one.
+pub(crate) fn physical_cpu_cores() -> Option<usize> {
+    System::new()
+        .physical_core_count()
+        .filter(|cores| *cores > 0)
+}

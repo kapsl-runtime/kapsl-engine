@@ -693,6 +693,7 @@ impl NativePackInstance {
         let host = NativeBackendHost::new(
             resources,
             &pack.manifest.backend,
+            provider,
             device_id,
             model_id,
             replica_id,
@@ -1265,6 +1266,7 @@ impl NativePackInstance {
         let _cancel_pause = self.cancel_target.pause();
         let result = self.unload_locked();
         self.request_profile.flush(|line| log::info!("{line}"));
+        self.host.flush_profile();
         result
     }
 
