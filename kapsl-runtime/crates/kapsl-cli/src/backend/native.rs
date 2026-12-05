@@ -73,23 +73,51 @@ fn active_native_packs() -> &'static Mutex<Vec<Arc<ActiveNativePack>>> {
     ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Signed native packs are the bridge-release default. Setting this switch to
-/// false is the explicit rollback that permits the embedded ORT path.
+/// Whether ONNX models on this host take the signed native pack route.
+///
+/// Signed ONNX packs are published only for some platforms (see
+/// `onnx_lazy_packs_supported_for_platform`). Where they exist they are the
+/// default; elsewhere the default is the embedded ONNX Runtime, because a
+/// signed route that can never install a pack would refuse every ONNX model.
+/// An explicit `KAPSL_GENERIC_NATIVE_PACKS` value always wins: `0` is the
+/// rollback to embedded ORT, `1` insists on signed packs.
 pub(crate) fn generic_native_backend_packs_enabled() -> Result<bool, String> {
-    let value = match std::env::var(GENERIC_NATIVE_PACKS_ENV) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!(
-                "{GENERIC_NATIVE_PACKS_ENV} must be valid UTF-8 and set to 0 or 1"
-            ))
-        }
-    };
-    resolve_generic_native_packs_switch(value.as_deref())
+    generic_native_backend_packs_enabled_for(&crate::backend::current_platform())
 }
 
-fn resolve_generic_native_packs_switch(value: Option<&str>) -> Result<bool, String> {
-    value.map_or(Ok(true), parse_generic_native_packs_switch)
+/// The same decision for packs that will be installed on `platform`, which is
+/// not the current host when preparing packs or bundles for another target.
+pub(crate) fn generic_native_backend_packs_enabled_for(platform: &str) -> Result<bool, String> {
+    let value = generic_native_packs_switch_value()?;
+    resolve_generic_native_packs_switch(value.as_deref(), platform)
+}
+
+/// Whether `KAPSL_GENERIC_NATIVE_PACKS` is set at all, so messages can tell an
+/// explicit rollback from the platform default.
+pub(crate) fn generic_native_packs_switch_is_set() -> Result<bool, String> {
+    Ok(generic_native_packs_switch_value()?.is_some())
+}
+
+fn generic_native_packs_switch_value() -> Result<Option<String>, String> {
+    match std::env::var(GENERIC_NATIVE_PACKS_ENV) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{GENERIC_NATIVE_PACKS_ENV} must be valid UTF-8 and set to 0 or 1"
+        )),
+    }
+}
+
+fn resolve_generic_native_packs_switch(
+    value: Option<&str>,
+    platform: &str,
+) -> Result<bool, String> {
+    match value {
+        Some(value) => parse_generic_native_packs_switch(value),
+        None => Ok(crate::backend::onnx_lazy_packs_supported_for_platform(
+            platform,
+        )),
+    }
 }
 
 fn parse_generic_native_packs_switch(value: &str) -> Result<bool, String> {
@@ -665,6 +693,7 @@ impl NativePackInstance {
         let host = NativeBackendHost::new(
             resources,
             &pack.manifest.backend,
+            provider,
             device_id,
             model_id,
             replica_id,
@@ -1237,6 +1266,7 @@ impl NativePackInstance {
         let _cancel_pause = self.cancel_target.pause();
         let result = self.unload_locked();
         self.request_profile.flush(|line| log::info!("{line}"));
+        self.host.flush_profile();
         result
     }
 
@@ -1962,12 +1992,33 @@ fn read_ffi_error(api: &KapslBackendApiV1, status: i32, error: KapslOwnedBuffer)
     }
 }
 
-fn status_engine_error(status: i32, message: String) -> EngineError {
+/// How the kapsl-llm engine inside a pack words one of its own refusals of a bad request
+/// (`LLM execution error: ` + the `Invalid input: ` text of an `InvalidInput` error).
+const PACK_LLM_INVALID_INPUT: &str = "LLM execution error: Invalid input: ";
+
+/// The refusal text of a pack that answered a request it rejected as `BACKEND_ERROR`.
+///
+/// A pack runs the generation loop on its own threads and reports a failure there as plain text
+/// with the generic backend status, so the error type does not cross the C boundary. The refusals
+/// that name a bad request (for example a prompt longer than the TensorRT shape profile) keep
+/// kapsl-llm's `Invalid input:` wording; recognise that wording so these are answered as client
+/// errors with the message unchanged. Anything else stays a backend error.
+fn pack_invalid_input_message(message: &str) -> Option<&str> {
+    let start = message.find(PACK_LLM_INVALID_INPUT)? + PACK_LLM_INVALID_INPUT.len();
+    let text = message[start..].trim();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn status_engine_error(status: i32, message: String) -> EngineError {
     match status {
         KAPSL_STATUS_INVALID_ARGUMENT | KAPSL_STATUS_INCOMPATIBLE_ABI => {
             EngineError::invalid_input(message)
         }
         KAPSL_STATUS_CANCELLED => EngineError::cancelled(message),
+        KAPSL_STATUS_BACKEND_ERROR => match pack_invalid_input_message(&message) {
+            Some(text) => EngineError::invalid_input(text),
+            None => EngineError::backend(message),
+        },
         _ => EngineError::backend(message),
     }
 }
@@ -2195,6 +2246,51 @@ mod tests {
             licenses: Vec::new(),
             priority: 0,
         }
+    }
+
+    const OVER_LONG: &str = "Backend error: LLM execution error: Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";
+
+    #[test]
+    fn a_pack_refusal_of_a_bad_request_is_invalid_input_with_its_message() {
+        let error = status_engine_error(KAPSL_STATUS_BACKEND_ERROR, OVER_LONG.to_string());
+        match &error {
+            EngineError::InvalidInput { message, .. } => assert_eq!(
+                message,
+                "prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)"
+        );
+    }
+
+    #[test]
+    fn other_pack_failures_stay_backend_errors() {
+        for message in [
+            "Backend error: LLM execution error: CUDA out of memory",
+            "Backend error: LLM execution error: Invalid input: ",
+            "Backend error: something Invalid input: elsewhere",
+            "native backend returned status 3 without an error message",
+        ] {
+            assert!(
+                matches!(
+                    status_engine_error(KAPSL_STATUS_BACKEND_ERROR, message.to_string()),
+                    EngineError::Backend { .. }
+                ),
+                "{message}"
+            );
+        }
+        // the marker only counts on the generic backend status
+        assert!(matches!(
+            status_engine_error(KAPSL_STATUS_PANIC, OVER_LONG.to_string()),
+            EngineError::Backend { .. }
+        ));
+        assert!(matches!(
+            status_engine_error(KAPSL_STATUS_CANCELLED, OVER_LONG.to_string()),
+            EngineError::Cancelled { .. }
+        ));
     }
 
     #[test]
@@ -2635,7 +2731,11 @@ mod tests {
 
     #[test]
     fn migration_switch_is_strict_and_explicit() {
-        assert!(resolve_generic_native_packs_switch(None).unwrap());
+        assert!(resolve_generic_native_packs_switch(None, "linux-x86_64").unwrap());
+        assert!(!resolve_generic_native_packs_switch(None, "windows-x86_64").unwrap());
+        assert!(!resolve_generic_native_packs_switch(None, "macos-aarch64").unwrap());
+        assert!(resolve_generic_native_packs_switch(Some("1"), "windows-x86_64").unwrap());
+        assert!(!resolve_generic_native_packs_switch(Some("0"), "linux-x86_64").unwrap());
         assert!(parse_generic_native_packs_switch("1").unwrap());
         assert!(!parse_generic_native_packs_switch("off").unwrap());
         assert!(parse_generic_native_packs_switch("enabled").is_err());

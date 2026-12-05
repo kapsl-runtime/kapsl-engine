@@ -71,6 +71,7 @@ impl RuntimeBootstrap {
         let registry = Arc::new(Registry::new());
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         models.configure_idle_unload(self.config.idle_unload.clone());
+        models.configure_reclaim(self.config.reclaim.clone());
         let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
         let startup_plans =
             plan_startup_models(&self.config.model_paths, &models, load_planner.as_ref())?;
@@ -87,6 +88,31 @@ impl RuntimeBootstrap {
         let resources = RuntimeResources::new(&self.device_info)?;
         #[cfg(feature = "gpu-device-pool")]
         resources.attach_device_memory_metrics(shared_metrics.clone());
+
+        // Fixed before the first load: llama.cpp reads its thread count from
+        // the environment when a context is created.
+        let cpu_replicas = count_cpu_startup_replicas(
+            startup_plans.iter().map(|(_, plan)| plan),
+            &self.device_info,
+        );
+        // The exported count reaches every llama.cpp context in the process,
+        // so a host whose models all run on a GPU keeps llama.cpp's default.
+        let exports_share = cpu_replicas > 0
+            || self
+                .device_info
+                .get_best_provider()
+                .eq_ignore_ascii_case("cpu");
+        let cpu_threads = resources.plan_cpu_threads(cpu_replicas, exports_share);
+        log::info!(
+            "CPU threads: {} in total, {} per CPU replica, {} per llama.cpp context; {} model(s) start on the CPU",
+            cpu_threads.total(),
+            cpu_threads.threads_per_replica(),
+            cpu_threads.gguf_threads(),
+            cpu_replicas,
+        );
+        if exports_share {
+            export_gguf_threads(cpu_threads.threads_per_replica());
+        }
 
         let model_runtime = Arc::new(ModelRuntime::new(
             load_planner,
@@ -116,6 +142,7 @@ impl RuntimeBootstrap {
             resources.pressure().clone(),
             monitor.telemetry(),
             model_runtime.shared_metrics().clone(),
+            self.config.allow_client_force_cpu,
             self.config
                 .idle_unload
                 .reload_on_request
@@ -244,6 +271,16 @@ impl PreparedServerRuntime {
         let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
             model_runtime: model_runtime.clone(),
         });
+        // Only managed vLLM reports refused KV growth; without it the sender
+        // drops here and the task serves pressure alone, if enabled.
+        let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
+        if let Some(deployment) = resources.managed_vllm() {
+            deployment.install_kv_growth_demand(kv_growth_sender);
+        }
+        let memory_reclaim_task = spawn_memory_reclaim_task(MemoryReclaimTaskConfig {
+            model_runtime: model_runtime.clone(),
+            kv_growth,
+        });
         let autoscaler_task = spawn_auto_scaler_task(AutoScalerTaskConfig {
             auto_scaler,
             model_runtime,
@@ -265,6 +302,7 @@ impl PreparedServerRuntime {
             monitor,
             autoscaler_task,
             idle_unload_task,
+            memory_reclaim_task,
             resources,
             #[cfg(feature = "mcp-server")]
             mcp_server,
@@ -340,15 +378,8 @@ async fn prepare_managed_backends(
         .preflight_managed_vllm_admission(startup_plans)
         .await?;
 
+    let lazy_enabled = lazy_backends_enabled();
     if let Some(source) = uses_managed_vllm.then(certified_managed_vllm_source) {
-        let lazy_enabled = std::env::var("KAPSL_LAZY_BACKENDS")
-            .ok()
-            .is_none_or(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            });
         let validate_lazy_cache = source == CertifiedManagedVllmSource::LazyCache;
         let install_missing = source == CertifiedManagedVllmSource::Missing && lazy_enabled;
         if validate_lazy_cache || install_missing {
@@ -369,11 +400,58 @@ async fn prepare_managed_backends(
         None
     };
     drop(preliminary_admission);
+    // Every managed backend registers with the same KV coordinator, so a
+    // later backend adopts the control socket an earlier one settled.
+    let managed_sglang = if startup_plans
+        .iter()
+        .any(|(_, plan)| plan.uses_managed_sglang())
+    {
+        for (_, plan) in startup_plans
+            .iter()
+            .filter(|(_, plan)| plan.uses_managed_sglang())
+        {
+            validate_managed_sglang_launch_policy(plan.manifest())?;
+        }
+        // As for vLLM: the manager re-validates a cached pack on every start
+        // and installs a missing one when lazy backends are enabled.
+        let source = certified_managed_sglang_source();
+        let validate_lazy_cache = source == CertifiedManagedSglangSource::LazyCache;
+        let install_missing = source == CertifiedManagedSglangSource::Missing && lazy_enabled;
+        if validate_lazy_cache || install_missing {
+            let manager = BackendManager::from_env(config.offline || !lazy_enabled)?;
+            manager.ensure_sglang(&BackendTarget::current(device_info))?;
+        }
+        let prepared = prepare_managed_sglang(
+            config.state_dir.as_deref(),
+            config.kv_control.socket_path.as_deref(),
+            config.kv_control.lease_ttl_ms,
+        )?;
+        config.kv_control.socket_path = Some(prepared.control_socket);
+        Some(prepared.deployment)
+    } else {
+        None
+    };
     config.kv_control.validate(&config.transport)?;
     if let Some(deployment) = managed_vllm {
         resources.install_managed_vllm(deployment)?;
     }
+    if let Some(deployment) = managed_sglang {
+        resources.install_managed_server(deployment)?;
+    }
     Ok(())
+}
+
+/// `KAPSL_LAZY_BACKENDS` (default on) lets the runtime install a missing
+/// signed backend pack on first use.
+fn lazy_backends_enabled() -> bool {
+    std::env::var("KAPSL_LAZY_BACKENDS")
+        .ok()
+        .is_none_or(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
 }
 
 async fn load_startup_models(
@@ -400,7 +478,13 @@ async fn load_startup_models(
                 let model_runtime = model_runtime.clone();
                 let model_id = plan.base_model_id();
                 async move {
+                    let started = std::time::Instant::now();
                     let result = model_runtime.load_prepared_model(plan).await;
+                    if result.is_ok() {
+                        model_runtime
+                            .models()
+                            .record_load_duration(model_id, started.elapsed());
+                    }
                     (model_id, model_path, result)
                 }
             }))

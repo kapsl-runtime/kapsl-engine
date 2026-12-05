@@ -337,11 +337,55 @@ def validate_mixed_memory(
     }
 
 
+def idle_pool_baseline(metrics_text: str, *, llama_model_id: int) -> dict[str, int]:
+    """Pool allocated bytes per device with the model loaded and idle.
+
+    Sampled after load and before any request. It holds the allocations that
+    live as long as the model: the llama.cpp pack's shared-KV block table, and
+    any weights the pool carries. Request KV must return to this baseline, not
+    to zero.
+    """
+    metrics = parse_prometheus(metrics_text)
+    workload = f"gguf:{llama_model_id}:0"
+    admitted = _integral_by_device(
+        metrics,
+        "kapsl_gpu_device_pool_owner_admitted",
+        {"owner": f"{workload}:persistent-weights"},
+    )
+    idle_kv = _integral_by_device(
+        metrics,
+        "kapsl_gpu_device_pool_owner_usage_bytes",
+        {"owner": f"{workload}:kv-cache"},
+        required=False,
+    )
+    allocated = _integral_by_device(metrics, "kapsl_gpu_device_pool_allocated_bytes")
+    if not admitted or any(value != 1 for value in admitted.values()):
+        raise ValueError(
+            f"llama.cpp workload is not admitted at idle: admitted={admitted}"
+        )
+    if any(value != 0 for value in idle_kv.values()):
+        raise ValueError(f"llama.cpp holds request KV before any request: {idle_kv}")
+    if not set(admitted).issubset(allocated):
+        raise ValueError(
+            f"pool allocated bytes are missing for devices {sorted(admitted)}: {allocated}"
+        )
+    return {device: allocated[device] for device in admitted}
+
+
 def validate_released_mixed_memory(
-    metrics_text: str, *, llama_model_id: int, active_devices: set[str]
+    metrics_text: str,
+    *,
+    llama_model_id: int,
+    active_devices: set[str],
+    baseline_allocated: dict[str, int],
 ) -> dict[str, Any]:
     if not active_devices:
         raise ValueError("active llama.cpp KV devices were empty")
+    if not active_devices.issubset(baseline_allocated):
+        raise ValueError(
+            f"no idle allocated-bytes baseline for devices {sorted(active_devices)}: "
+            f"{baseline_allocated}"
+        )
     metrics = parse_prometheus(metrics_text)
     workload = f"gguf:{llama_model_id}:0"
     admission_owner = f"{workload}:persistent-weights"
@@ -385,7 +429,7 @@ def validate_released_mixed_memory(
         fragmentation,
     )
     if any(not active_devices.issubset(values) for values in pool_maps) or any(
-        pool_allocated[device] != 0
+        pool_allocated[device] != baseline_allocated[device]
         or pool_free[device] <= 0
         or pool_free_ranges[device] != 1
         or largest_free_ranges[device] != pool_free[device]
@@ -393,12 +437,14 @@ def validate_released_mixed_memory(
         for device in active_devices
     ):
         raise ValueError(
-            "llama.cpp request KV did not return to one fully reusable range: "
-            f"allocated={pool_allocated} free={pool_free} ranges={pool_free_ranges} "
+            "llama.cpp request KV did not return to its idle baseline in one fully reusable range: "
+            f"allocated={pool_allocated} idle_baseline={baseline_allocated} "
+            f"free={pool_free} ranges={pool_free_ranges} "
             f"largest={largest_free_ranges} fragmentation={fragmentation}"
         )
     return {
         "llama_residual_kv_bytes": residual_kv,
+        "idle_baseline_allocated_bytes": baseline_allocated,
         "general_pool_allocated_bytes": pool_allocated,
         "general_pool_free_bytes": pool_free,
         "general_pool_free_ranges": pool_free_ranges,
@@ -422,6 +468,7 @@ def main() -> int:
         parser.error("request and token counts must be positive")
 
     llama_model_id = None
+    idle_baseline: dict[str, int] | None = None
     memory_setup_error: Exception | None = None
     if args.metrics_url:
         try:
@@ -429,6 +476,12 @@ def main() -> int:
                 f"{args.base_url.rstrip('/')}/api/models", timeout=args.timeout_seconds
             ) as response:
                 llama_model_id = primary_model_id(json.load(response), args.llama_model)
+            with urllib.request.urlopen(
+                args.metrics_url, timeout=METRICS_REQUEST_TIMEOUT_SECONDS
+            ) as response:
+                idle_baseline = idle_pool_baseline(
+                    response.read().decode("utf-8"), llama_model_id=llama_model_id
+                )
         except (OSError, ValueError, KeyError, TypeError) as error:
             memory_setup_error = error
 
@@ -502,6 +555,10 @@ def main() -> int:
             failures.append(f"mixed memory accounting failed: {memory_setup_error}")
         elif llama_model_id is None:
             failures.append("mixed memory accounting failed: llama.cpp model ID is missing")
+        elif idle_baseline is None:
+            failures.append(
+                "mixed memory accounting failed: no idle allocated-bytes baseline was sampled"
+            )
         elif active_memory is None:
             failures.append(
                 "mixed memory accounting failed: no in-flight shared-KV sample was observed; "
@@ -521,6 +578,7 @@ def main() -> int:
                         metrics_text,
                         llama_model_id=llama_model_id,
                         active_devices=set(active_memory["llama_owner_usage_bytes"]),
+                        baseline_allocated=idle_baseline,
                     )
                     break
                 except (OSError, ValueError, KeyError, TypeError) as error:

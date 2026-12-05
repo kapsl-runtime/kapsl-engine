@@ -219,6 +219,8 @@ Set these environment variables:
 | `GPU_RUNNER_GITHUB_APP_ID` | Numeric GitHub App ID |
 | `GCP_GPU_RUNNER_GROUP_ID` | Repository runner group ID; normally `1` |
 | `GCP_GPU_SUBNET` | Empty for default VPC, or the full subnet resource path |
+| `GCP_GPU_ZONES` | Optional, comma-separated fallback zones tried in order after `GCP_GPU_ZONE`. Only a capacity error (`ZONE_RESOURCE_POOL_EXHAUSTED` / `STOCKOUT`) moves on; quota or permission errors stop the run. |
+| `GCP_GPU_SUBNET_MAP` | Optional JSON `{"region": "projects/P/regions/R/subnetworks/N"}` for fallback zones outside the region of `GCP_GPU_SUBNET`. When any private subnet is configured, a fallback zone in a region without one is skipped; it never drops to the default network. |
 | `GCP_GPU_EXTERNAL_IP` | `true` for an ephemeral address, or `false` with Cloud NAT |
 
 Set this environment secret:
@@ -320,6 +322,61 @@ in the past, and both the instance name and zone pass strict validation. The
 normal cleanup path deletes only the deterministic instance for the current
 GitHub run.
 
+## When GCP has no L4 capacity
+
+Provisioning fails with `ZONE_RESOURCE_POOL_EXHAUSTED` (`STOCKOUT`) when the
+zone has no L4 machine. Nothing was built wrong, and the run keeps its signed
+artifacts. In order of preference:
+
+1. Point `GCP_GPU_ZONE` at another L4 zone of the subnet's region, then re-run
+   only the failed jobs. The run reuses its artifacts.
+2. Wait and re-run the failed jobs later.
+3. Qualify that run's CUDA artifact by hand and waive the automated job for
+   that run only.
+
+### Waiving the GCP job for one run
+
+1. Download the run's `runtime-cuda-linux-x86_64` artifact on a GPU host and
+   cover what the automated job covers: the signed ORT CUDA 12 and TensorRT 10
+   packs, the managed vLLM shared pool, and llama.cpp next to vLLM. Record the
+   artifact digest that the artifacts API reports
+   (`gh api repos/kapsl-runtime/kapsl-engine/actions/runs/<run>/artifacts --jq '.artifacts[] | {name, digest}'`)
+   and check that the downloaded zip has the same SHA-256.
+2. Post the results in this repository (an issue or PR comment).
+3. Merge `.github/stable-gpu-gate-waiver.json` into `main`:
+
+   ```json
+   {
+     "schema_version": 1,
+     "release_tag": "v1.2.3",
+     "run_id": 46080324165,
+     "candidate": {
+       "artifact": "runtime-cuda-linux-x86_64",
+       "digest": "sha256:<64 hex digits>"
+     },
+     "reason": "Why the automated job could not run.",
+     "manual_qualification": {
+       "performed_on": "2026-11-28",
+       "hardware": "1x RTX 3090 24 GB, driver 595",
+       "evidence": "https://github.com/kapsl-runtime/kapsl-engine/..."
+     }
+   }
+   ```
+
+4. Re-run the failed jobs of that release run. The GCP job is tried again. If
+   it still fails, `release-conformance-gate` reads the waiver from `main` and
+   `stable_gpu_gate_waiver.py` accepts it only when the tag, the run ID and the
+   digest of that run's CUDA artifact all match. Then the run publishes the
+   artifacts that were qualified.
+
+- The waiver is read when the gate runs, not from the tag, so no rebuild is
+  needed, and it can only publish the exact artifact that was qualified.
+- Only the GPU job can be waived. Infrastructure authentication, signing and
+  CPU parity must still pass.
+- Anything malformed or mismatched keeps publication blocked.
+- The run still ends as failed, because the GCP job failed. The gate's warning
+  names the waiver, so the record stays in the run.
+
 Official references:
 
 - [GitHub JIT runner REST API](https://docs.github.com/en/rest/actions/self-hosted-runners)
@@ -327,3 +384,21 @@ Official references:
 - [Google GitHub OIDC authentication](https://github.com/google-github-actions/auth)
 - [GCE maximum VM runtime](https://cloud.google.com/compute/docs/instances/limit-vm-runtime)
 - [Google Deep Learning VM images](https://cloud.google.com/deep-learning-vm/docs/images)
+
+
+## Capacity fallback (zones)
+
+An L4 zone can run out of capacity (`ZONE_RESOURCE_POOL_EXHAUSTED`), which is different from a quota error.
+
+`provision-any` tries `GCP_GPU_ZONE` and then each zone in `GCP_GPU_ZONES`, in order, and records the zone it created the VM in as a job output; verification, serial-log capture and teardown use that zone. Zones in a region without a private subnet are skipped when private subnets are configured.
+
+A zone outside the subnet's region needs a subnet in that region first (an admin step, shown for `europe-west1`). No firewall change is needed because the runner uses no ingress rule. Cloud NAT is regional, so with `GCP_GPU_EXTERNAL_IP=false` the new region also needs its own router and NAT, as above. The L4 quota is per region and must be at least 1 in each region used.
+
+```bash
+gcloud compute networks subnets create kapsl-gpu-runners --project "$GCP_GPU_PROJECT_ID" \
+  --network kapsl-ci --region europe-west1 --range 10.89.0.0/24
+gh variable set GCP_GPU_SUBNET_MAP --repo kapsl-runtime/kapsl-engine --env gcp-gpu-conformance \
+  --body '{"europe-west1": "projects/'"$GCP_GPU_PROJECT_ID"'/regions/europe-west1/subnetworks/kapsl-gpu-runners"}'
+gh variable set GCP_GPU_ZONES --repo kapsl-runtime/kapsl-engine --env gcp-gpu-conformance \
+  --body 'us-central1-c,us-central1-a,europe-west1-b,europe-west1-c'
+```

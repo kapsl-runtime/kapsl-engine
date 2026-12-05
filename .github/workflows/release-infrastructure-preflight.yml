@@ -20,6 +20,8 @@ jobs:
     env:
       GCP_GPU_PROJECT_ID: ${{ vars.GCP_GPU_PROJECT_ID }}
       GCP_GPU_ZONE: ${{ vars.GCP_GPU_ZONE }}
+      GCP_GPU_ZONES: ${{ vars.GCP_GPU_ZONES }}
+      GCP_GPU_SUBNET_MAP: ${{ vars.GCP_GPU_SUBNET_MAP }}
       GCP_GPU_RUNNER_IMAGE: ${{ vars.GCP_GPU_RUNNER_IMAGE }}
       GCP_GPU_SUBNET: ${{ vars.GCP_GPU_SUBNET }}
       GCP_GPU_EXTERNAL_IP: ${{ vars.GCP_GPU_EXTERNAL_IP }}
@@ -74,8 +76,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gcloud compute zones describe "$GCP_GPU_ZONE" \
-            --project "$GCP_GPU_PROJECT_ID" --format='value(name)' | grep -Fx "$GCP_GPU_ZONE"
+          # Every candidate zone (primary first) must be well-formed and exist.
+          zone_re='^[a-z]+-[a-z0-9]+[0-9]-[a-z]$'
+          [[ "$GCP_GPU_ZONE" =~ $zone_re ]] || { echo "GCP_GPU_ZONE is not a zone name." >&2; exit 1; }
+          IFS=',' read -ra extra_zones <<< "${GCP_GPU_ZONES:-}"
+          for zone in "${extra_zones[@]}"; do
+            [[ -z "$zone" || "$zone" =~ $zone_re ]] || { echo "GCP_GPU_ZONES has a malformed zone." >&2; exit 1; }
+          done
+          if [[ -n "${GCP_GPU_SUBNET_MAP:-}" ]]; then
+            jq -e 'type == "object" and all(.[]; type == "string")' <<<"$GCP_GPU_SUBNET_MAP" >/dev/null \
+              || { echo "GCP_GPU_SUBNET_MAP must be a JSON object of region to subnet." >&2; exit 1; }
+          fi
+          IFS=',' read -ra zone_list <<< "${GCP_GPU_ZONE},${GCP_GPU_ZONES:-}"
+          for zone in "${zone_list[@]}"; do
+            [[ -n "$zone" ]] || continue
+            gcloud compute zones describe "$zone" \
+              --project "$GCP_GPU_PROJECT_ID" --format='value(name)' | grep -Fx "$zone"
+          done
           image_ref=${GCP_GPU_RUNNER_IMAGE#https://www.googleapis.com/compute/v1/}
           image_project=${image_ref#projects/}
           image_project=${image_project%%/*}

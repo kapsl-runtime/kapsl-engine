@@ -19,6 +19,10 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
         use std::time::Duration;
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         let mut last_check = std::time::Instant::now();
+        // Models already told once that they stay at a single replica.
+        let mut single_replica_notified = std::collections::HashSet::new();
+        // CPU models already told once that the thread budget holds them back.
+        let mut cpu_capped_notified = std::collections::HashSet::new();
 
         loop {
             interval.tick().await;
@@ -77,7 +81,7 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
                 let metrics_available = pool_metrics.is_some();
 
                 // Check for scale-up
-                let (should_scale_up, scale_up_enforces_minimum) = {
+                let (should_scale_up, scale_up_enforces_minimum, minimum_replicas) = {
                     let mut auto_scaler = auto_scaler_clone.write();
                     let minimum_replicas = auto_scaler.get_policy(base_model_id).min_replicas;
                     let decision = auto_scaler.should_scale_up(
@@ -91,14 +95,24 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
                     let enforces_minimum = current_replicas >= 1
                         && current_replicas < minimum_replicas
                         && decision.is_some_and(|target| target >= minimum_replicas);
-                    (decision, enforces_minimum)
+                    (decision, enforces_minimum, minimum_replicas)
                 };
 
                 if let Some(target_replicas) = should_scale_up {
+                    if !autoscaler_may_add_replica(&model_info) {
+                        if single_replica_notified.insert(base_model_id) {
+                            log::warn!(
+                                "Auto-scaler: managed SGLang model {} stays at one replica (policy wanted {}); a second SGLang replica is not supported in this release",
+                                base_model_id,
+                                target_replicas,
+                            );
+                        }
+                        continue;
+                    }
                     let live_resize_headroom =
-                        model_runtime.managed_vllm_has_live_resize_headroom(base_model_id);
+                        model_runtime.has_in_place_kv_headroom(&model_info, base_model_id);
                     if healthy_replicas == current_replicas
-                        && should_defer_managed_vllm_replication(
+                        && should_defer_process_replication(
                             &model_info,
                             pool_metrics.as_ref(),
                             live_resize_headroom,
@@ -109,7 +123,8 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
                             (metrics.kv_cache_sequences, metrics.batch_size)
                         });
                         log::info!(
-                            "Auto-scaler: deferring managed vLLM model {} process replication; internal continuous batching has {}/{} active sequences (live_resize_headroom={})",
+                            "Auto-scaler: deferring managed {} model {} process replication; internal continuous batching has {}/{} active sequences (live_resize_headroom={})",
+                            model_info.device,
                             base_model_id,
                             active,
                             target,
@@ -147,6 +162,32 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
                         capped_target
                     );
                     }
+                    // Every CPU replica runs threads of its own, so replicas
+                    // past the CPU thread budget would only compete for the
+                    // same cores.
+                    let cpu_threads = model_runtime.cpu_threads();
+                    let cpu_target = cap_cpu_replica_target(
+                        &model_info,
+                        current_replicas,
+                        capped_target,
+                        minimum_replicas,
+                        cpu_threads,
+                    );
+                    if cpu_target < capped_target && cpu_capped_notified.insert(base_model_id) {
+                        let replica_threads = cpu_replica_threads(&model_info, cpu_threads);
+                        log::warn!(
+                            "Auto-scaler: CPU model {} stays at {} replica(s) (policy wanted {}): they run {} of {} CPU threads and another replica needs {}; lower {} (or {} for a GGUF model) to run more, smaller replicas",
+                            base_model_id,
+                            cpu_target.max(current_replicas),
+                            capped_target,
+                            (current_replicas as usize).saturating_mul(replica_threads),
+                            cpu_threads.total(),
+                            replica_threads,
+                            CPU_THREADS_PER_REPLICA_ENV,
+                            GGUF_THREADS_ENV,
+                        );
+                    }
+                    let capped_target = cpu_target;
 
                     if capped_target <= current_replicas {
                         continue;
@@ -246,11 +287,58 @@ pub(crate) fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::tas
     })
 }
 
-fn managed_vllm_has_internal_batching_headroom(
+/// Managed SGLang runs one replica per model: only one CUDA device and one
+/// scheduler rank have been exercised, and a second SGLang process on the same
+/// GPU never has. Lift this once an autoscaled SGLang replica is GPU-verified.
+fn autoscaler_may_add_replica(model: &ModelInfo) -> bool {
+    model.device != "sglang"
+}
+
+/// Threads one CPU replica of `model` runs: a llama.cpp context its own
+/// count, any other backend the per-replica share.
+fn cpu_replica_threads(model: &ModelInfo, budget: CpuThreadBudget) -> usize {
+    let gguf = model.framework.eq_ignore_ascii_case("gguf")
+        || model
+            .format
+            .as_deref()
+            .is_some_and(|format| format.eq_ignore_ascii_case("gguf"));
+    if gguf {
+        budget.gguf_threads()
+    } else {
+        budget.threads_per_replica()
+    }
+}
+
+/// Scale-up target once the CPU thread budget is applied. Only a CPU model is
+/// capped: it gets another replica only while the threads of its own replicas
+/// leave room for one under the budget. A configured minimum is still met.
+///
+/// The count is per model, not over every CPU model. A model gains nothing
+/// from replicas past the host's cores, whatever else is loaded, but a model
+/// that is busy while its neighbours idle can use the cores they leave.
+fn cap_cpu_replica_target(
     model: &ModelInfo,
-    metrics: Option<&EngineMetrics>,
-) -> bool {
-    if model.device != "vllm" {
+    current_replicas: u32,
+    target_replicas: u32,
+    minimum_replicas: u32,
+    budget: CpuThreadBudget,
+) -> u32 {
+    if model.device != "cpu" {
+        return target_replicas;
+    }
+    let replica_threads = cpu_replica_threads(model, budget);
+    let used_threads = (current_replicas as usize).saturating_mul(replica_threads);
+    let room = budget.room_for_replicas(used_threads, replica_threads);
+    let within_budget = current_replicas.saturating_add(u32::try_from(room).unwrap_or(u32::MAX));
+    target_replicas.min(within_budget.max(minimum_replicas))
+}
+
+/// Whether a replica that batches requests itself still has room under its
+/// batch target. Always `false` for a backend that leaves batching to Kapsl.
+fn has_internal_batching_headroom(model: &ModelInfo, metrics: Option<&EngineMetrics>) -> bool {
+    let batches_internally = serving_backend_strategy_for_device(&model.device)
+        .is_some_and(|backend| backend.batches_internally());
+    if !batches_internally {
         return false;
     }
     let Some(metrics) = metrics else {
@@ -259,18 +347,18 @@ fn managed_vllm_has_internal_batching_headroom(
     metrics.batch_size == 0 || metrics.kv_cache_sequences < metrics.batch_size
 }
 
-fn should_defer_managed_vllm_replication(
+fn should_defer_process_replication(
     model: &ModelInfo,
     metrics: Option<&EngineMetrics>,
     live_resize_headroom: bool,
     scale_up_enforces_minimum: bool,
 ) -> bool {
     !scale_up_enforces_minimum
-        && (live_resize_headroom || managed_vllm_has_internal_batching_headroom(model, metrics))
+        && (live_resize_headroom || has_internal_batching_headroom(model, metrics))
 }
 
 #[cfg(test)]
-mod managed_vllm_autoscaling_tests {
+mod managed_server_autoscaling_tests {
     use super::*;
 
     fn model(device: &str) -> ModelInfo {
@@ -286,9 +374,9 @@ mod managed_vllm_autoscaling_tests {
     }
 
     #[test]
-    fn managed_vllm_replication_waits_for_internal_target_saturation() {
+    fn managed_server_replication_waits_for_internal_target_saturation() {
         let managed = model("vllm");
-        assert!(managed_vllm_has_internal_batching_headroom(
+        assert!(has_internal_batching_headroom(
             &managed,
             Some(&EngineMetrics {
                 batch_size: 16,
@@ -296,7 +384,7 @@ mod managed_vllm_autoscaling_tests {
                 ..Default::default()
             })
         ));
-        assert!(!managed_vllm_has_internal_batching_headroom(
+        assert!(!has_internal_batching_headroom(
             &managed,
             Some(&EngineMetrics {
                 batch_size: 16,
@@ -304,11 +392,85 @@ mod managed_vllm_autoscaling_tests {
                 ..Default::default()
             })
         ));
-        assert!(managed_vllm_has_internal_batching_headroom(&managed, None));
-        assert!(!managed_vllm_has_internal_batching_headroom(
+        assert!(has_internal_batching_headroom(&managed, None));
+        assert!(!has_internal_batching_headroom(
             &model("CUDAExecutionProvider"),
             Some(&EngineMetrics::default())
         ));
+        let sglang = model("sglang");
+        assert!(has_internal_batching_headroom(
+            &sglang,
+            Some(&EngineMetrics {
+                batch_size: 4,
+                kv_cache_sequences: 3,
+                ..Default::default()
+            })
+        ));
+        assert!(!has_internal_batching_headroom(
+            &sglang,
+            Some(&EngineMetrics {
+                batch_size: 4,
+                kv_cache_sequences: 4,
+                ..Default::default()
+            })
+        ));
+    }
+
+    #[test]
+    fn autoscaler_never_adds_a_managed_sglang_replica() {
+        assert!(!autoscaler_may_add_replica(&model("sglang")));
+        assert!(autoscaler_may_add_replica(&model("vllm")));
+        assert!(autoscaler_may_add_replica(&model("CUDAExecutionProvider")));
+    }
+
+    fn sixteen_threads() -> CpuThreadSettings {
+        CpuThreadSettings {
+            host_threads: 16,
+            ..CpuThreadSettings::default()
+        }
+    }
+
+    #[test]
+    fn cpu_replicas_stop_at_the_thread_budget() {
+        let cpu = model("cpu");
+        // Default budget: the one startup replica runs every thread.
+        let full = CpuThreadBudget::new(sixteen_threads(), 1, true);
+        assert_eq!(cap_cpu_replica_target(&cpu, 1, 4, 1, full), 1);
+        // A share of 4 threads leaves room for three more replicas.
+        let settings = CpuThreadSettings {
+            per_replica: Some(4),
+            ..sixteen_threads()
+        };
+        let shared = CpuThreadBudget::new(settings, 1, true);
+        assert_eq!(cap_cpu_replica_target(&cpu, 1, 4, 1, shared), 4);
+        assert_eq!(cap_cpu_replica_target(&cpu, 3, 8, 1, shared), 4);
+        assert_eq!(cap_cpu_replica_target(&cpu, 4, 8, 1, shared), 4);
+        // Two models start on the CPU with 8 threads each: either may grow to
+        // two replicas, whether or not the other one is busy.
+        let two_models = CpuThreadBudget::new(sixteen_threads(), 2, true);
+        assert_eq!(cap_cpu_replica_target(&cpu, 1, 4, 1, two_models), 2);
+        // A configured minimum is met even past the budget.
+        assert_eq!(cap_cpu_replica_target(&cpu, 1, 4, 3, full), 3);
+        // Other devices are not the budget's business.
+        assert_eq!(cap_cpu_replica_target(&model("cuda"), 1, 4, 1, full), 4);
+    }
+
+    #[test]
+    fn a_llama_cpp_replica_counts_the_threads_its_context_runs() {
+        // The operator keeps llama.cpp at 4 threads on a 16-thread budget, so
+        // four GGUF replicas fit without any other setting.
+        let settings = CpuThreadSettings {
+            gguf_threads: Some(4),
+            ..sixteen_threads()
+        };
+        let budget = CpuThreadBudget::new(settings, 1, true);
+        let mut gguf = model("cpu");
+        gguf.framework = "gguf".to_string();
+        assert_eq!(cpu_replica_threads(&gguf, budget), 4);
+        assert_eq!(cpu_replica_threads(&model("cpu"), budget), 16);
+        assert_eq!(cap_cpu_replica_target(&gguf, 1, 4, 1, budget), 4);
+        // A model of another backend counts the whole share and stays at one.
+        assert_eq!(cap_cpu_replica_target(&model("cpu"), 1, 4, 1, budget), 1);
     }
 
     #[test]
@@ -319,13 +481,13 @@ mod managed_vllm_autoscaling_tests {
             kv_cache_sequences: 0,
             ..Default::default()
         };
-        assert!(should_defer_managed_vllm_replication(
+        assert!(should_defer_process_replication(
             &managed,
             Some(&idle),
             true,
             false,
         ));
-        assert!(!should_defer_managed_vllm_replication(
+        assert!(!should_defer_process_replication(
             &managed,
             Some(&idle),
             true,

@@ -47,6 +47,77 @@ struct MemoryAuthorityResponse {
     domains: Vec<MemoryDomainUsageResponse>,
 }
 
+/// What reclaim may release now, and under which settings.
+#[derive(Debug, Serialize)]
+struct MemoryReclaimResponse {
+    /// Idle seconds after which a model may be unloaded for another of the
+    /// same priority weight; `null` allows only lower weights.
+    equal_weight_idle_floor_seconds: Option<u64>,
+    /// Whether memory pressure releases memory (`--reclaim-on-pressure`).
+    on_pressure: bool,
+    models: Vec<ReclaimableModelResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReclaimableModelResponse {
+    model_id: u32,
+    priority_weight: u32,
+    /// Seconds since its last request; `null` while one is in flight.
+    idle_seconds: Option<u64>,
+    queued: bool,
+    /// Expected seconds to load it again: its last measured load, or a
+    /// typical one on this host.
+    reload_seconds: f64,
+    /// Bytes each release level would free now, by level name (`kv`,
+    /// `unload`).
+    releasable_bytes: BTreeMap<&'static str, usize>,
+}
+
+fn summarize_memory_reclaim(
+    config: &MemoryReclaimConfig,
+    models: &[ReclaimModel],
+) -> MemoryReclaimResponse {
+    let total = |bytes: &[(MemoryDomain, usize)]| {
+        bytes
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .fold(0usize, usize::saturating_add)
+    };
+    MemoryReclaimResponse {
+        equal_weight_idle_floor_seconds: config
+            .equal_weight_idle_floor
+            .map(|floor| floor.as_secs()),
+        on_pressure: config.on_pressure,
+        models: models
+            .iter()
+            .map(|model| {
+                let kv = model
+                    .replicas
+                    .iter()
+                    .filter_map(|replica| replica.kv_trim.as_ref())
+                    .map(|trim| total(&trim.bytes))
+                    .fold(0usize, usize::saturating_add);
+                let unload = model
+                    .replicas
+                    .iter()
+                    .map(|replica| total(&replica.bytes))
+                    .fold(0usize, usize::saturating_add);
+                ReclaimableModelResponse {
+                    model_id: model.model_id,
+                    priority_weight: model.priority_weight,
+                    idle_seconds: model.idle_for.map(|idle| idle.as_secs()),
+                    queued: model.queued,
+                    reload_seconds: model.reload.as_secs_f64(),
+                    releasable_bytes: BTreeMap::from([
+                        (ReleaseLevel::Kv.as_str(), kv),
+                        (ReleaseLevel::Unload.as_str(), unload),
+                    ]),
+                }
+            })
+            .collect(),
+    }
+}
+
 #[derive(Default)]
 struct ModelMemoryAggregate {
     replicas: BTreeSet<u32>,
@@ -250,6 +321,7 @@ struct SystemStatsResponse {
     /// Seconds since the last GPU sample when `gpu_sampling` is not `fresh`.
     gpu_sampling_age_secs: Option<u64>,
     memory_authority: MemoryAuthorityResponse,
+    memory_reclaim: MemoryReclaimResponse,
 }
 
 pub(crate) fn build_system_routes(
@@ -311,9 +383,19 @@ pub(crate) fn build_system_routes(
             );
             let memory = resources_for_system_stats.memory();
             let sampling = memory.cuda_sampling_state();
+            let snapshot = memory.snapshot();
+            let memory_reclaim = summarize_memory_reclaim(
+                &models_for_system_stats.reclaim_config(),
+                &reclaim_models(
+                    &models_for_system_stats,
+                    &resources_for_system_stats,
+                    &snapshot,
+                    Instant::now(),
+                ),
+            );
             let memory_authority = summarize_memory_authority(
                 &models_for_system_stats,
-                memory.snapshot(),
+                snapshot,
                 |domain, available| memory.grantable_bytes(domain, available),
             );
             warp::reply::json(&SystemStatsResponse {
@@ -330,6 +412,7 @@ pub(crate) fn build_system_routes(
                 gpu_sampling: sampling.as_str(),
                 gpu_sampling_age_secs: sampling.age().map(|age| age.as_secs()),
                 memory_authority,
+                memory_reclaim,
             })
         });
 
@@ -343,6 +426,47 @@ pub(crate) fn build_system_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_summary_totals_each_level_across_replicas_and_devices() {
+        let cuda = |device_id| MemoryDomain::Cuda { device_id };
+        let model = ReclaimModel {
+            model_id: 3,
+            priority_weight: 2,
+            idle_for: Some(Duration::from_secs(90)),
+            queued: false,
+            reload: Duration::from_millis(37_500),
+            replicas: vec![
+                ReclaimReplica {
+                    replica_id: 0,
+                    unique_id: 3,
+                    bytes: vec![(cuda(0), 10), (cuda(1), 5)],
+                    kv_trim: Some(KvTrimCandidate {
+                        participant_id: "kapsl-m-3-0".to_string(),
+                        current_block_count: 8,
+                        target_block_count: 2,
+                        bytes: vec![(cuda(0), 4)],
+                    }),
+                },
+                ReclaimReplica {
+                    replica_id: 1,
+                    unique_id: 1001,
+                    bytes: vec![(cuda(0), 7)],
+                    kv_trim: None,
+                },
+            ],
+        };
+        let summary = summarize_memory_reclaim(&MemoryReclaimConfig::default(), &[model]);
+        assert_eq!(summary.equal_weight_idle_floor_seconds, Some(300));
+        assert!(!summary.on_pressure);
+        let row = &summary.models[0];
+        assert_eq!(row.idle_seconds, Some(90));
+        assert_eq!(row.reload_seconds, 37.5);
+        assert_eq!(
+            row.releasable_bytes,
+            BTreeMap::from([("kv", 4), ("unload", 22)])
+        );
+    }
 
     #[test]
     fn owner_kinds_are_labelled_for_the_stats_response() {

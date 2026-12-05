@@ -31,6 +31,26 @@ fn run_accepts_positional_and_backward_compatible_model_paths() {
     assert_eq!(args.idle_unload_seconds, None, "idle unload is opt-in");
     assert!(args.idle_unload_model.is_empty());
     assert!(!args.idle_reload, "idle reload is opt-in");
+    assert_eq!(args.reclaim_idle_floor_seconds, None);
+    assert!(!args.reclaim_on_pressure, "pressure reclaim is opt-in");
+}
+
+#[test]
+fn run_accepts_memory_reclaim_settings() {
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "run",
+        "llm.aimod",
+        "--reclaim-idle-floor-seconds",
+        "0",
+        "--reclaim-on-pressure",
+    ])
+    .unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.reclaim_idle_floor_seconds, Some(0));
+    assert!(args.reclaim_on_pressure);
 }
 
 #[test]

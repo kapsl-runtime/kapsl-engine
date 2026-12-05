@@ -74,7 +74,7 @@ jobs:
       EXPECTED_TORCHAUDIO_VERSION: "2.11.0+cu130"
       EXPECTED_TORCHCODEC_VERSION: "0.16.0+cu130"
       EXPECTED_VLLM_VERSION: "0.26.1rc1.dev1130+g2ec6f0d71"
-      EXPECTED_CONNECTOR_VERSION: "0.7.1"
+      EXPECTED_CONNECTOR_VERSION: "0.7.3"
       EXPECTED_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-ipc/flash-attn"
       EXPECTED_ELASTIC_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
       EXPECTED_PLANNER_SCHEMA_VERSION: "1"
@@ -279,7 +279,7 @@ jobs:
         working-directory: kapsl-integrations-vllm/integrations/vllm
         run: $VENV_DIR/bin/python -m unittest discover -s tests -v
 
-      - name: Verify pinned vLLM refuses retirement of a live tail block
+      - name: Verify pinned vLLM drains a live tail block and returns a cancelled one
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -287,10 +287,7 @@ jobs:
           import json
           import sys
 
-          from kapsl_vllm_connector.shared_pool import (
-              SharedPoolTailBusyError,
-              VllmElasticBlockPool,
-          )
+          from kapsl_vllm_connector.shared_pool import VllmElasticBlockPool
           from vllm.v1.core.block_pool import BlockPool
 
           pool = BlockPool(
@@ -301,26 +298,58 @@ jobs:
           elastic = VllmElasticBlockPool(initial_blocks=4, maximum_blocks=8)
           elastic.bind(pool)
           elastic.apply(8)
-          pool.blocks[7].ref_cnt = 1
-          rejected = False
-          try:
-              elastic.apply(4)
-          except SharedPoolTailBusyError:
-              # Connector 0.7.1 reports a referenced tail with its own error
-              # type, raised before the block pool is touched.
-              rejected = True
-          if not rejected or elastic.current_blocks != 8 or pool.num_gpu_blocks != 8:
-              raise SystemExit("pinned vLLM live-tail retirement did not fail closed")
-          pool.blocks[7].ref_cnt = 0
-          elastic.apply(4)
-          if elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
-              raise SystemExit("pinned vLLM free-tail retirement did not commit")
+
+
+          def hold_last_block():
+              # Allocate every free block, then free all but block 7, so a request
+              # holds exactly one tail block.
+              held = pool.get_new_blocks(pool.get_num_free_blocks())
+              tail = pool.blocks[7]
+              if not any(block is tail for block in held):
+                  raise SystemExit("pinned vLLM did not hand out the tail block")
+              pool.free_blocks([block for block in held if block is not tail])
+              return tail
+
+
+          # Connector 0.7.3 drains a tail a request still holds: the free tail blocks
+          # leave the free queue at once and the held block stays with its request.
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          if (
+              elastic.current_blocks != 8
+              or pool.num_gpu_blocks != 8
+              or elastic.draining_blocks != 1
+              or pool.get_num_free_blocks() != 3
+          ):
+              raise SystemExit("pinned vLLM live-tail drain did not hold the tail back")
+          # vLLM frees the held block through BlockPool.free_blocks, and the connector
+          # takes it back out of the free queue in the same call.
+          pool.free_blocks([tail])
+          if elastic.draining_blocks != 0 or pool.get_num_free_blocks() != 3:
+              raise SystemExit("pinned vLLM freed tail block was not drained")
+          if not elastic.retire(4) or elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
+              raise SystemExit("pinned vLLM drained-tail retirement did not commit")
+
+          # A cancelled drain gives the tail back: the drained blocks at once, the held
+          # block when its request frees it.
+          elastic.apply(8)
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          elastic.cancel_retire()
+          if elastic.current_blocks != 8 or pool.get_num_free_blocks() != 6:
+              raise SystemExit("pinned vLLM cancelled drain did not return the drained tail")
+          pool.free_blocks([tail])
+          if pool.get_num_free_blocks() != 7 or pool.num_gpu_blocks != 8:
+              raise SystemExit("pinned vLLM cancelled drain did not return the held block")
           with open(sys.argv[1], "w", encoding="utf-8") as output:
               json.dump(
                   {
                       "status": "passed",
-                      "live_tail_rejected": True,
-                      "free_tail_retired": True,
+                      "live_tail_drained": True,
+                      "drained_tail_retired": True,
+                      "cancelled_drain_returned": True,
                   },
                   output,
                   indent=2,
@@ -852,7 +881,6 @@ jobs:
             --port "$direct_port" \
             --attention-backend FLASH_ATTN \
             --max-model-len 1024 \
-            --enforce-eager \
             --enable-prefix-caching \
             --kv-cache-memory-bytes "$DIRECT_KV_BYTES" \
             --tensor-parallel-size "$TP_SIZE" \
@@ -1610,6 +1638,10 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # The job-level CUDA_LAUNCH_BLOCKING=1 serializes every kernel launch. TensorRT times many kernels
+          # during its first engine build, so with it set that build is several times slower and can run past
+          # the load limit below. The vLLM gates keep it; this step does not need it.
+          unset CUDA_LAUNCH_BLOCKING
           KAPSL_GPU_INTEGRATION=1 \
           KAPSL_GPU_TEST_BINARY="$CANDIDATE_RUNTIME_BINARY" \
           KAPSL_GPU_TEST_BUNDLE="$ORT_TENSORRT_BUNDLE" \
@@ -1627,14 +1659,32 @@ jobs:
           KAPSL_GPU_TEST_OUTPUT_DIR="$ORT_BRIDGE_EVIDENCE_DIR/tensorrt10" \
             engine/.github/scripts/test-gpu-device-pool-integration.sh
 
-      - name: Remove signed ORT qualification scratch
+      - name: Qualify the exact signed managed-SGLang pack
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # The candidate runtime installs the sglang/cu130 pack from its own offline bundle, serves the
+          # conformance model through it, and compares greedy outputs with plain SGLang from that same
+          # installed environment. The script unsets CUDA_LAUNCH_BLOCKING: serialized launches make
+          # SGLang's CUDA-graph capture several times slower, and users do not run with it.
+          KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY" \
+          KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR" \
+          KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR" \
+          KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack" \
+          KAPSL_SGLANG_QUAL_WORK_DIR="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          KAPSL_SGLANG_QUAL_PORT=19097 \
+          KAPSL_SGLANG_QUAL_BASELINE_PORT=19098 \
+            engine/.github/scripts/certify-managed-sglang-pack.sh
+
+      - name: Remove signed pack qualification scratch
         if: always()
         shell: bash
         run: |
           candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           candidate_root="$RUNNER_TEMP/kapsl-release-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bridge_work="$RUNNER_TEMP/kapsl-ort-bridge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work"
+          sglang_work="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work"
 
       - name: Upload conformance evidence
         if: always() && env.OUTPUT_DIR != ''
@@ -1648,4 +1698,5 @@ jobs:
             ${{ env.OUTPUT_DIR }}/*.sha256
             ${{ env.OUTPUT_DIR }}/wheels/*.whl
             ${{ env.OUTPUT_DIR }}/ort-bridge/**
+            ${{ env.OUTPUT_DIR }}/sglang-pack/**
           if-no-files-found: error

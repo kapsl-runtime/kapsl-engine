@@ -271,6 +271,11 @@ pub(crate) fn build_worker_command(
                 .arg("--onnx-peak-concurrency-hint")
                 .arg(value.to_string());
         }
+        if let Some(value) = onnx_tuning.intra_op_threads {
+            command
+                .arg("--onnx-intra-op-threads")
+                .arg(value.to_string());
+        }
     }
     Ok(command)
 }

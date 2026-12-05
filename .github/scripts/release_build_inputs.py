@@ -40,6 +40,9 @@ def components(stable, cache_only=False):
     ]
     if not cache_only:
         result.append({"component": "vllm", "target": "", "profile": ""})
+        # The stable GPU gate qualifies the signed SGLang pack of the exact
+        # candidate (certify-managed-sglang-pack.sh), so stable ships it too.
+        result.append({"component": "sglang", "target": "", "profile": ""})
         if not stable:
             result.append({"component": "ort-cpu", "target": "", "profile": ""})
     return result

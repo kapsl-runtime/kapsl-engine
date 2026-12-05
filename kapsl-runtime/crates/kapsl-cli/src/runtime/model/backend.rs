@@ -1070,11 +1070,7 @@ pub(super) async fn reserve_isolated_worker_memory(
         .map_err(|error| {
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
-    let priority = resources.priority().register(
-        owner,
-        priority_weight,
-        plan.claims().iter().map(|claim| claim.domain.clone()),
-    );
+    let priority = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
         .begin_load(&plan, engine_kind)
@@ -1087,6 +1083,35 @@ pub(super) async fn reserve_isolated_worker_memory(
         _lease: admission.commit(),
         _priority: priority,
     })
+}
+
+/// A backend's own load failure behind the load context. The backend's error
+/// stays the source, so callers can still tell why the load failed.
+#[derive(Debug)]
+pub(crate) struct BackendLoadFailure {
+    context: String,
+    source: EngineError,
+}
+
+impl BackendLoadFailure {
+    pub(crate) fn new(context: impl Into<String>, source: EngineError) -> Self {
+        Self {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for BackendLoadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.context, self.source)
+    }
+}
+
+impl std::error::Error for BackendLoadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// Execute the runtime-owned backend load transaction.
@@ -1133,11 +1158,7 @@ pub(super) async fn load_runtime_backend(
         .map_err(|error| {
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
-    let priority_lease = resources.priority().register(
-        owner,
-        priority_weight,
-        plan.claims().iter().map(|claim| claim.domain.clone()),
-    );
+    let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
         .begin_load(&plan, engine_kind)
@@ -1146,7 +1167,7 @@ pub(super) async fn load_runtime_backend(
 
     if let Err(error) = backend.load(model_file_path).await {
         backend.unload();
-        return Err(format!("{load_context}: {error}").into());
+        return Err(Box::new(BackendLoadFailure::new(load_context, error)));
     }
 
     let actual_report = backend.actual_memory();
@@ -1683,9 +1704,7 @@ mod tests {
         admission.reconcile(&initial).unwrap();
         let lease = admission.commit();
         let bytes = Arc::new(AtomicUsize::new(MIB));
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(MutableMemoryEngine {
                 bytes: bytes.clone(),
@@ -1736,9 +1755,7 @@ mod tests {
             .memory()
             .admit(&MemoryPlan::new())
             .expect("empty model lease");
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(DeferredStreamEngine {
                 activate: Arc::clone(&activate),
@@ -1796,9 +1813,7 @@ mod tests {
             .memory()
             .admit(&MemoryPlan::new())
             .expect("empty model lease");
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(WireStreamEngine),
             lease,
@@ -1867,9 +1882,7 @@ mod tests {
             .unwrap();
         admission.reconcile(&initial_report).unwrap();
         let lease = admission.commit();
-        let priority = resources
-            .priority()
-            .register(owner, 1, [MemoryDomain::Host]);
+        let priority = resources.priority().register(owner, 1);
         let engine = MemoryTrackedEngine::new(
             Box::new(backend),
             lease,
