@@ -2,6 +2,7 @@
 
 use crate::app::config::constants::MODEL_LOAD_PARALLELISM_ENV;
 use crate::app::config::ResolvedRuntimeConfig;
+use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 use crate::backend::{BackendManager, BackendTarget};
 use crate::http::server::{
@@ -30,11 +31,11 @@ use crate::runtime::model::{
 use crate::runtime::resources::{
     cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
 };
-#[cfg(feature = "mcp-server")]
-use crate::runtime::serving::start_runtime_mcp_server;
+use crate::runtime::serving::{InferenceService, RuntimeTransport};
 #[cfg(feature = "grpc-server")]
-use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
-use crate::runtime::serving::{InferenceService, RuntimeSupervisor, RuntimeTransport};
+use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
+#[cfg(feature = "mcp-server")]
+use crate::transport::mcp::start_runtime_mcp_server;
 use crate::DynError;
 use futures::{stream, StreamExt};
 use kapsl_core::{AutoScaler, ModelRegistry, ScalingPolicy};

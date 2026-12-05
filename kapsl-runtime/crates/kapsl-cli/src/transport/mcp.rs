@@ -7,7 +7,7 @@ use crate::features::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
 };
 use crate::runtime::model::{IdleReloadError, ModelManager};
-use crate::runtime::serving::inference::InferenceService;
+use crate::runtime::serving::InferenceService;
 use kapsl_mcp::{
     AuthorizationError as McpAuthorizationError, EngineFacade, McpServerConfig, McpServerHandle,
     Principal, RequestAuthorizer,

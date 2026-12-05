@@ -5,7 +5,7 @@ use crate::features::auth::{
     ApiRole, ApiScope,
 };
 use crate::runtime::model::ModelManager;
-use crate::runtime::serving::inference::InferenceService;
+use crate::runtime::serving::InferenceService;
 use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest};
 use kapsl_grpc::tonic::Status;
 use kapsl_grpc::{EngineFacade, EngineStream, RequestAuthorizer};
