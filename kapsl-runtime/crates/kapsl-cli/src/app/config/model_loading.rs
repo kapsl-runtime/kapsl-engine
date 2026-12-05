@@ -4,10 +4,13 @@
 //! model-loading abstractions. Runtime code receives an injected planner or a
 //! narrow worker configuration and never depends on CLI fields directly.
 
-use super::*;
+use crate::app::cli::Args;
+use crate::app::config::onnx_session::build_onnx_session_config_profile;
 use crate::runtime::model::{
     BackendTuningProvider, ModelLoadDefaults, ModelLoadPlacement, ModelLoadPlanner,
 };
+use kapsl_hal::device::DeviceInfo;
+use std::sync::Arc;
 
 /// Model-loading policy resolved from CLI input before hardware is probed.
 #[derive(Clone)]
