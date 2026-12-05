@@ -1,5 +1,27 @@
 use super::super::archive::{write_package_archive, PackageArchivePlan};
-use super::*;
+use crate::app::terminal::{run_with_loading, Ansi};
+use crate::backend::{apply_serving_backend_override, ServingBackendPolicy};
+use crate::features::packaging::build::{
+    find_model_file_in_context, infer_framework_from_model_path,
+};
+use crate::features::packaging::context::axes::{
+    default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
+    resolve_axis_triple, AxisOverrides, FORMAT_OPTIONS, MODEL_TYPE_OPTIONS,
+};
+use crate::features::packaging::context::files::{
+    collect_context_files, collect_existing_file_references_from_metadata,
+    normalize_output_path_for_context,
+};
+use crate::features::packaging::context::manifest::parse_context_manifest;
+use crate::features::packaging::context::prompts::{
+    prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
+    prompt_select_with_default, prompt_task_for_model_type,
+};
+use crate::features::packaging::types::PackageKapslResponse;
+use kapsl_core::loader::Manifest;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// Inputs and precedence overrides for a directory-context package build.
 ///

@@ -1,6 +1,7 @@
 //! Request and response contracts exposed by the authentication API.
 
-use super::*;
+use crate::features::auth::model::{ApiRole, ApiUserStatus};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ApiAuthStatusResponse {

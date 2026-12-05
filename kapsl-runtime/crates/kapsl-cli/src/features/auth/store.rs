@@ -1,6 +1,11 @@
 //! Filesystem representation and location of the authentication store.
 
-use super::*;
+use crate::app::config::constants::{AUTH_STORE_PATH_ENV, DEFAULT_AUTH_STORE_FILENAME};
+use crate::features::auth::model::{ApiAuthKey, ApiAuthUser};
+use crate::runtime::config::optional_env_var;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct ApiAuthStoreFile {

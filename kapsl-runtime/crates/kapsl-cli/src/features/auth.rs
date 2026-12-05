@@ -3,8 +3,6 @@
 //! The implementation is split by responsibility while this module keeps the
 //! existing crate-level API stable for runtime, HTTP, packaging, and tests.
 
-use super::*;
-
 mod contracts;
 mod credentials;
 mod model;
