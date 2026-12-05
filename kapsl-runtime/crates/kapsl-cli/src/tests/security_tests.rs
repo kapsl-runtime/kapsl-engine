@@ -1,5 +1,56 @@
-use super::*;
+use crate::app::cli::{
+    parse_runtime_args_and_matches, AppliedPerformanceTuning, Args, OAuthProvider,
+    PerformanceProfile,
+};
+use crate::app::config::constants::{
+    DEFAULT_REMOTE_URL, GGUF_PREFILL_CHUNK_SIZE_ENV, MODEL_PEAK_CONCURRENCY_ENV,
+    ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV, ORT_DISABLE_CPU_MEM_ARENA_ENV,
+    ORT_MEMORY_PATTERN_ENV, ORT_SESSION_BUCKETS_ENV, REMOTE_URL_ENV, TCP_AUTH_TOKEN_ENV,
+};
+use crate::app::config::onnx_session::{
+    auto_onnx_runtime_tuning, build_onnx_session_config_profile,
+};
+use crate::app::config::performance::apply_performance_profile;
+#[cfg(feature = "mcp-server")]
+use crate::features::auth::ApiPrincipal;
+use crate::features::auth::{
+    authorize_api_request, format_authorization_header, generate_random_id, key_scopes_allow,
+    now_unix_seconds, parse_authorization_token, scope_session_id_for_authorization,
+    validate_native_tcp_exposure, ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile,
+    ApiAuthUser, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus,
+    CreateApiKeyRequest,
+};
+use crate::features::packaging::{
+    auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
+    resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
+};
 use crate::http::auth::{api_auth_filter, build_auth_routes};
+use crate::runtime::config::{
+    auto_tuned_gguf_prefill_chunk_size, manifest_llm_pipeline_stages,
+    manifest_queue_overflow_policy, parse_queue_overflow_policy_literal,
+    resolve_effective_topology_choice, select_mesh_devices,
+    validate_inference_request_against_model_info,
+};
+use crate::runtime::memory::{MemoryDomain, MemoryDomainSnapshot, MemorySnapshot};
+use crate::runtime::resources::{
+    evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,
+    RuntimePressureState,
+};
+#[cfg(feature = "grpc-server")]
+use crate::runtime::serving::GrpcAuthorizer;
+use crate::runtime::serving::{redact_identifier_for_logs, status_code_for_engine_error};
+#[cfg(feature = "mcp-server")]
+use crate::runtime::serving::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+use kapsl_core::loader::Manifest;
+use kapsl_engine_api::{
+    BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,
+};
+use kapsl_hal::device::DeviceInfo;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::net::IpAddr;
+use std::sync::Arc;
 
 #[cfg(target_pointer_width = "64")]
 #[test]

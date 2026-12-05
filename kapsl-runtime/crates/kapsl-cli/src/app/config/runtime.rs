@@ -1,7 +1,35 @@
 //! Translation from CLI and environment input into immutable runtime configuration.
 
-use super::*;
+use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
+use crate::app::config::constants::{
+    ALLOW_CLIENT_FORCE_CPU_ENV, ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV,
+    API_WRITER_TOKEN_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
+    MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV, RECLAIM_ON_PRESSURE_ENV,
+    TCP_AUTH_TOKEN_ENV,
+};
+use crate::app::config::model_loading::ModelLoadingConfig;
+use crate::app::config::performance::apply_performance_profile;
+use crate::app::terminal::print_startup_banner;
+use crate::backend::{
+    configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
+};
+use crate::features::auth::ApiAuthState;
+use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
+use crate::runtime::kv::KvControlConfig;
+use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
+use crate::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
+use crate::runtime::serving::{
+    env_flag, parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode,
+};
+use crate::DynError;
 use clap::ArgMatches;
+use kapsl_hal::device::DeviceInfo;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) model_paths: Vec<PathBuf>,

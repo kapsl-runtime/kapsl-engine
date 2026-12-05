@@ -5,9 +5,17 @@
 //! `--onnx-model-tuning` specs. This module owns that precedence chain; the CLI
 //! surface itself lives in [`crate::app::cli`].
 
-use super::*;
+use crate::app::cli::Args;
+use crate::app::config::constants::{
+    MODEL_PEAK_CONCURRENCY_ENV, ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV,
+    ORT_DISABLE_CPU_MEM_ARENA_ENV, ORT_INTRA_OP_THREADS_ENV, ORT_MEMORY_PATTERN_ENV,
+    ORT_SESSION_BUCKETS_ENV,
+};
+use crate::runtime::config::{logical_cpu_cores, optional_env_var};
 use crate::runtime::model::{BackendLoadTuning, BackendTuningProvider};
 use kapsl_backends::OnnxRuntimeTuning;
+use kapsl_core::EngineKind;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OnnxSessionConfigProfile {

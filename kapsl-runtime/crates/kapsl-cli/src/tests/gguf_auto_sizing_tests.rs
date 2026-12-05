@@ -1,5 +1,15 @@
-use super::*;
+use crate::app::config::constants::{
+    GGUF_MAX_CONCURRENT_ENV, GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV,
+    LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV,
+};
+use crate::features::auth::now_unix_seconds;
+use crate::runtime::config::{
+    export_gguf_auto_sizing_hint, resolve_isolate_process, seal_env_auto_sizing,
+    unseal_env_auto_sizing,
+};
+use kapsl_core::loader::Manifest;
 use kapsl_core::HardwareRequirements;
+use std::fs::{self, File};
 use std::sync::{Mutex, OnceLock};
 
 fn env_lock() -> &'static Mutex<()> {
