@@ -296,6 +296,13 @@ KV pools, then unloads idle models, lowest weight first and regardless of
 seconds before releasing again. Unlike a load, pressure releases what it can
 even when that is not enough.
 
+Kapsl sees processes outside it only with `KAPSL_COTENANCY_GUARD=1` (see
+FULL_DOCUMENTATION.md); without it, only Kapsl's own use above 92% starts a
+release, and Kapsl logs this at startup. With the guard on, a process outside
+Kapsl lowers the budget by the GPU memory it holds, so Kapsl releases until
+its use is back at 85% of what is left. Kapsl's own backend processes, such as
+managed vLLM servers and their workers, are not counted as outside processes.
+
 On a GPU that uses Kapsl's device pool, an unloaded model's memory goes back
 to the pool, and to the GPU driver only once every model using that GPU has
 stopped (see "Memory that is freed" above). Until then the freed memory
@@ -329,7 +336,7 @@ not been measured. `releasable_bytes` is what each level would free now.
 | Flag | Variable | Description |
 |------|----------|-------------|
 | `--reclaim-idle-floor-seconds <SECONDS>` | `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS` | Idle time after which a model may be unloaded for one of the same weight; default 300, `0` allows only lower weights |
-| `--reclaim-on-pressure` | `KAPSL_RECLAIM_ON_PRESSURE=1` | Release memory when a GPU is above 92% or squeezed by another process; default off |
+| `--reclaim-on-pressure` | `KAPSL_RECLAIM_ON_PRESSURE=1` | Release memory when a GPU is above 92%, or squeezed by another process (needs `KAPSL_COTENANCY_GUARD=1`); default off |
 
 ### GPU memory and shared KV
 

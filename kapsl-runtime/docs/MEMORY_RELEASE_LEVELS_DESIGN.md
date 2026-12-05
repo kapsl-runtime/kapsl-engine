@@ -1,7 +1,7 @@
 # Memory release levels and pressure-driven reclaim: design
 
 Status: phases 1 and 2 are implemented (see "Implementation status" at the
-end); phases 3 to 5 are proposals. Nothing is GPU-verified yet. It covers
+end) and GPU-checked on 2026-12-04; phases 3 to 5 are proposals. It covers
 three items from the 2026-11-29 review that compared Kapsl with kvcached:
 
 - 11: choose which model gives up memory by what it frees and how recently it
@@ -397,6 +397,27 @@ Found and fixed on the way:
 - The arbiter's per-registration domains and the failure's domain list were
   only read by the old ranking; they are gone. Ledger rows are the source of
   truth for what a model holds.
+
+GPU check (2026-12-04, RTX 3090, managed vLLM Qwen2.5 0.5B at weight 1 and
+1.5B at weight 5): a refused load trimmed the 1.5B model's KV and unloaded
+the 0.5B one; a load nothing could cover released nothing; a weight-1
+reload did not evict weight 5 and succeeded once room was made; refused KV
+growth unloaded the weight-1 model. Fixed after it:
+
+- A pressure release stopped as soon as use fell under the 92% trigger,
+  not at the 85% target; it now runs to 85%.
+- Pressure counted use as budget minus room, which stops at the budget. A
+  co-tenant squeezing the budget below Kapsl's use therefore looked like a
+  small need, and each 30 s round released one step. Pressure, and the
+  shortfall of a load, now count use beyond the budget.
+- After an unload the executor stopped waiting at the first drop in use,
+  the KV lease, so it logged a fraction of what was freed and checked the
+  next step before the weights were gone. It now waits for most of the
+  planned bytes, at most 5 s.
+- The co-tenancy guard counted Kapsl's own managed vLLM processes as a
+  co-tenant (7 GB with nothing else on the GPU), so `--reclaim-on-pressure`
+  with the guard unloaded a weight-5 model that a correct count would have
+  kept. Kapsl's descendant processes are no longer counted.
 
 Limits:
 

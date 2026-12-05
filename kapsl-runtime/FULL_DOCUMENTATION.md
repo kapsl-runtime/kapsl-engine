@@ -115,7 +115,7 @@ Key run flags:
 - `--idle-unload-model <MODEL_ID>=<SECONDS>` (repeatable): idle timeout for one model, overriding `--idle-unload-seconds`; `0` keeps that model loaded. Also read from `KAPSL_MODEL_IDLE_UNLOAD_SECONDS` as comma-separated entries.
 - `--idle-reload` (default off): load a model that was stopped for being idle again when the next request for it arrives. If its memory is in use, for example by a training job, the request fails with HTTP 503 and can be retried. Also read from `KAPSL_IDLE_RELOAD`.
 - `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
-- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
+- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
 ONNX runtime tuning flags:
 
@@ -681,7 +681,7 @@ backing capacity.
 
 GPU co-tenancy env vars:
 
-- `KAPSL_COTENANCY_GUARD` (`1`/`true`/`on`, default off): probe each monitor tick (via `nvidia-smi --query-compute-apps`) for other processes using the GPU — e.g. a training job sharing the card. When enabled:
+- `KAPSL_COTENANCY_GUARD` (`1`/`true`/`on`, default off): probe each monitor tick (via `nvidia-smi --query-compute-apps`) for other processes using the GPU — e.g. a training job sharing the card. Kapsl's own process and its descendants (managed vLLM servers and their workers) are not counted; a process whose parent cannot be read, such as one `nvidia-smi` reports from another PID namespace, is. When enabled:
   - The live KV block ceiling shrinks by the co-tenant's VRAM footprint (plus a safety reserve of 10% of the budget, 512 MiB minimum), so the scheduler admits fewer concurrent sequences instead of racing the neighbor into an OOM. The ceiling shrinks immediately but recovers gradually (a quarter of the gap per 2 s tick) so batch width doesn't flap with the trainer's allocation sawtooth. Excess requests queue and are subject to the normal `KAPSL_SCHEDULER_QUEUE_OVERFLOW_POLICY` ingress rejection.
   - Co-tenant bytes are excluded from the GPU-memory pressure ratio, so a neighbor's usage no longer trips conserve/emergency and truncates request outputs — co-tenant pressure is answered with lower concurrency, not shorter answers.
   - The auto-scaler suppresses queue-depth scale-ups while a co-tenant is squeezing the ceiling, since a new replica on the same starved device would thrash.
