@@ -1,13 +1,22 @@
 //! `POST /v1/chat/completions`.
 
 use super::types::*;
-use super::*;
+use crate::features::auth::{now_unix_seconds, scope_session_id_for_authorization};
+use crate::http::openai::{ensure_model_loaded, resolve_model};
+use crate::runtime::managed::managed_vllm_chat_input;
+use crate::runtime::model::ModelManager;
+use crate::runtime::serving::{
+    reply_into_response, status_code_for_engine_error, InferenceService,
+};
 use futures::StreamExt;
 use kapsl_engine_api::{
-    OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest,
-    OpenAiWireResponse, OpenAiWireResponseHead, OpenAiWireStreamResponse,
+    BinaryTensorPacket, EngineError, InferenceRequest, OpenAiWireEndpoint, OpenAiWireFormat,
+    OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest, OpenAiWireResponse,
+    OpenAiWireResponseHead, OpenAiWireStreamResponse,
 };
+use std::sync::Arc;
 use warp::hyper::body::Buf;
+use warp::Filter;
 
 const VLLM_BRIDGE_MODE_ENV: &str = "KAPSL_VLLM_BRIDGE_MODE";
 

@@ -1,6 +1,9 @@
 //! Authentication HTTP facade and route composition.
 
-use super::*;
+use crate::features::auth::ApiAuthState;
+use parking_lot::RwLock;
+use std::sync::Arc;
+use warp::Filter;
 
 mod access;
 mod login;

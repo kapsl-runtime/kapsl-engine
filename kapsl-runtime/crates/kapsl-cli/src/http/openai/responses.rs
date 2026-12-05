@@ -6,8 +6,21 @@
 //! multimodal inputs until those semantics can be honoured end to end.
 
 use super::types::*;
-use super::*;
+use crate::features::auth::{now_unix_seconds, scope_session_id_for_authorization};
+use crate::http::openai::{ensure_model_loaded, resolve_model};
+use crate::runtime::model::ModelManager;
+use crate::runtime::serving::{
+    reply_into_response, status_code_for_engine_error, InferenceService,
+};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use futures::StreamExt;
+use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Deserialize;
+use std::sync::Arc;
+use warp::Filter;
 
 pub(crate) struct ResponsesConfig {
     pub(crate) models: Arc<ModelManager>,

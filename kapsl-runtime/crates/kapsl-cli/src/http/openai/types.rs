@@ -1,8 +1,13 @@
 //! Wire types for the OpenAI-compatible surface, plus the translation between
 //! them and the runtime's native `InferenceRequest`.
 
-use super::*;
+use crate::runtime::serving::reply_into_response;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use kapsl_llm::prompt_adapter::{chat_template_from_model_identifiers, ChatTurn};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Deserialize;
 
 /// `POST /v1/chat/completions` request body.
 ///

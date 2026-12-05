@@ -1,5 +1,19 @@
 use super::*;
+use crate::features::rag::RagService;
+use crate::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
+use crate::http::engine::build_engine_routes;
+use crate::http::metrics::build_metrics_route;
+use crate::http::models::{
+    build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
+    ModelInferStreamRouteConfig,
+};
+use crate::http::openai::{build_openai_routes, OpenAiRoutesConfig};
+use crate::http::rag::build_rag_routes;
+use crate::http::static_files::build_static_routes;
+use crate::http::system::build_system_routes;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use kapsl_rag::vector::SqliteVectorStore;
+use kapsl_rag::FsDocStore;
 use std::net::SocketAddr;
 use warp::http::StatusCode;
 use warp::Reply;

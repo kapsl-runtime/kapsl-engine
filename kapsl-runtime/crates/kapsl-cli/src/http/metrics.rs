@@ -1,4 +1,10 @@
-use super::*;
+use crate::features::auth::{ApiAuthState, ApiRole, ApiScope};
+use crate::http::auth::{api_auth_filter, map_api_auth_rejection};
+use crate::runtime::resources::RuntimeResources;
+use parking_lot::RwLock;
+use prometheus::{Encoder, Registry, TextEncoder};
+use std::sync::Arc;
+use warp::Filter;
 
 pub(crate) fn build_metrics_route(
     registry_arc: Arc<Registry>,
