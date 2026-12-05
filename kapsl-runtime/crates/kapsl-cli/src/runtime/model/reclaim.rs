@@ -28,6 +28,12 @@ const PRESSURE_HIGH_WATERMARK_PERCENT: usize = 92;
 const PRESSURE_LOW_WATERMARK_PERCENT: usize = 85;
 /// Rounds of reclaim-then-retry for one refused load.
 pub(crate) const MAX_ADMISSION_RECLAIM_ROUNDS: usize = 4;
+/// Longest wait for a step's release to show in the ledger. An unloaded
+/// engine's leases drop once its scheduler queue drains, and sampled device
+/// use refreshes every 2 seconds.
+const RELEASE_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the ledger is read while a release settles.
+const RELEASE_SETTLE_POLL: Duration = Duration::from_millis(50);
 
 /// One step of a plan that ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,18 +147,46 @@ fn missing_bytes(
 ) -> Vec<(MemoryDomain, usize)> {
     let mut missing = Vec::new();
     for (domain, bytes) in requested {
-        let available = snapshot
-            .domain(domain)
-            .or_else(|| {
-                // Pinned and mapped host memory come out of the host budget.
-                domains_share_capacity(domain, &MemoryDomain::Host)
-                    .then(|| snapshot.domain(&MemoryDomain::Host))
-                    .flatten()
-            })
-            .map_or(0, |item| grantable(&item.domain, item.available_bytes));
-        add_domain_bytes(&mut missing, domain, bytes.saturating_sub(available));
+        let item = snapshot.domain(domain).or_else(|| {
+            // Pinned and mapped host memory come out of the host budget.
+            domains_share_capacity(domain, &MemoryDomain::Host)
+                .then(|| snapshot.domain(&MemoryDomain::Host))
+                .flatten()
+        });
+        let (available, over_budget) = item.map_or((0, 0), |item| {
+            (
+                grantable(&item.domain, item.available_bytes),
+                item.used_bytes().saturating_sub(item.budget_bytes),
+            )
+        });
+        // A budget a co-tenant squeezed below what Kapsl holds shows no room;
+        // the overshoot must be released too before the request fits.
+        add_domain_bytes(
+            &mut missing,
+            domain,
+            bytes.saturating_add(over_budget).saturating_sub(available),
+        );
     }
     missing
+}
+
+/// What a device holds as pressure counts it. The room-based figure includes
+/// the stricter ledger grant, but it stops at the budget, so a budget
+/// squeezed below Kapsl's use needs the ledger's own use to show the
+/// overshoot.
+fn pressure_used_bytes(
+    domain: &MemoryDomainSnapshot,
+    grantable: &impl Fn(&MemoryDomain, usize) -> usize,
+) -> usize {
+    domain.used_bytes().max(
+        domain
+            .budget_bytes
+            .saturating_sub(grantable(&domain.domain, domain.available_bytes)),
+    )
+}
+
+fn watermark_bytes(budget: usize, percent: usize) -> usize {
+    budget / 100 * percent
 }
 
 /// Bytes to release on each device that is above the high watermark, or on
@@ -168,14 +202,30 @@ fn pressure_need(
             continue;
         }
         let budget = domain.budget_bytes;
-        let used = budget.saturating_sub(grantable(&domain.domain, domain.available_bytes));
-        let high = budget / 100 * PRESSURE_HIGH_WATERMARK_PERCENT;
-        let low = budget / 100 * PRESSURE_LOW_WATERMARK_PERCENT;
+        let used = pressure_used_bytes(domain, grantable);
+        let high = watermark_bytes(budget, PRESSURE_HIGH_WATERMARK_PERCENT);
+        let low = watermark_bytes(budget, PRESSURE_LOW_WATERMARK_PERCENT);
         if used >= high || snapshot.foreign_pressure_active {
             add_domain_bytes(&mut need, &domain.domain, used.saturating_sub(low));
         }
     }
     need
+}
+
+/// Whether every device a pressure release started for is back at or below
+/// the low watermark. Stopping as soon as a device drops under the high one
+/// would leave it just below the trigger, to start again on the next rise.
+fn pressure_relieved(
+    snapshot: &MemorySnapshot,
+    devices: &[MemoryDomain],
+    grantable: &impl Fn(&MemoryDomain, usize) -> usize,
+) -> bool {
+    devices.iter().all(|device| {
+        snapshot.domain(device).is_none_or(|domain| {
+            pressure_used_bytes(domain, grantable)
+                <= watermark_bytes(domain.budget_bytes, PRESSURE_LOW_WATERMARK_PERCENT)
+        })
+    })
 }
 
 fn domain_used_bytes(snapshot: &MemorySnapshot, domains: &[(MemoryDomain, usize)]) -> usize {
@@ -280,6 +330,30 @@ async fn run_step(
     }
 }
 
+/// Whether a step that took `used_before` down to `used_after` released
+/// enough of the `expected` bytes to stop waiting: nine tenths, because the
+/// planner's figure comes from rows that may not all leave at once.
+fn release_settled(used_before: usize, used_after: usize, expected: usize) -> bool {
+    used_before.saturating_sub(used_after) >= expected / 10 * 9
+}
+
+/// Read the use of `domains` until most of `expected` has gone or
+/// [`RELEASE_SETTLE_TIMEOUT`] passes, and return the last reading.
+async fn wait_for_release(
+    resources: &RuntimeResources,
+    domains: &[(MemoryDomain, usize)],
+    used_before: usize,
+    expected: usize,
+) -> usize {
+    let deadline = Instant::now() + RELEASE_SETTLE_TIMEOUT;
+    let mut used_after = domain_used_bytes(&resources.memory().snapshot(), domains);
+    while !release_settled(used_before, used_after, expected) && Instant::now() < deadline {
+        tokio::time::sleep(RELEASE_SETTLE_POLL).await;
+        used_after = domain_used_bytes(&resources.memory().snapshot(), domains);
+    }
+    used_after
+}
+
 /// Carry out `plan` in order and stop once `satisfied` holds for a fresh
 /// snapshot. Steps that cannot run are skipped and logged.
 pub(crate) async fn execute_reclaim_plan(
@@ -305,16 +379,16 @@ pub(crate) async fn execute_reclaim_plan(
             continue;
         }
         // An unloaded engine is dropped when its scheduler's queue drains,
-        // shortly after the stop returns. Wait briefly for its charge to go,
-        // so the next check and the caller's retry see the room.
-        let mut used_after = domain_used_bytes(&resources.memory().snapshot(), &step.bytes);
-        for _ in 0..20 {
-            if used_after < used_before {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            used_after = domain_used_bytes(&resources.memory().snapshot(), &step.bytes);
-        }
+        // shortly after the stop returns, and its leases go one by one (the
+        // KV pool first, the weights later). Wait for most of what the plan
+        // expects to go, so the next check and the caller's retry see the
+        // room instead of only the first lease.
+        let expected = step
+            .bytes
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .fold(0usize, usize::saturating_add);
+        let used_after = wait_for_release(resources, &step.bytes, used_before, expected).await;
         let released_bytes = used_before.saturating_sub(used_after);
         log::warn!(
             "[memory-reclaim] {} for {reason}: model {} (weight {}) {}; released {} bytes",
@@ -450,8 +524,12 @@ pub(crate) async fn reclaim_for_pressure(
     if plan.steps.is_empty() {
         return Vec::new();
     }
+    let devices = need
+        .iter()
+        .map(|(domain, _)| domain.clone())
+        .collect::<Vec<_>>();
     execute_reclaim_plan(&plan, "memory pressure", models, resources, |snapshot| {
-        pressure_need(snapshot, &grantable).is_empty()
+        pressure_relieved(snapshot, &devices, &grantable)
     })
     .await
 }
@@ -472,6 +550,12 @@ pub(crate) fn spawn_memory_reclaim_task(
     } = config;
     tokio::spawn(async move {
         let on_pressure = model_runtime.models().reclaim_config().on_pressure;
+        if on_pressure && !crate::runtime::resources::cotenancy_guard_enabled() {
+            log::info!(
+                "[memory-reclaim] pressure releases watch Kapsl's own use only; set \
+                 KAPSL_COTENANCY_GUARD=1 to also react to GPU memory held by processes outside Kapsl"
+            );
+        }
         let mut pressure_tick = tokio::time::interval(PRESSURE_CHECK_INTERVAL);
         pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut growth_open = true;
@@ -576,5 +660,85 @@ mod tests {
             [(cuda.clone(), 5 * GIB)]
         );
         assert!(pressure_need(&at(80, true), &as_is).is_empty());
+    }
+
+    /// A device whose budget a co-tenant squeezed to `budget` while Kapsl
+    /// holds `used`: the snapshot shows no room left.
+    fn squeezed_domain(budget: usize, used: usize) -> MemoryDomainSnapshot {
+        MemoryDomainSnapshot {
+            observed_bytes: used,
+            available_bytes: budget.saturating_sub(used),
+            ..cuda_domain(budget, 0)
+        }
+    }
+
+    #[test]
+    fn pressure_counts_use_beyond_a_squeezed_budget() {
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        // Run 2 of the GPU check: 7.5 GiB held, ceiling squeezed to 0.4 GiB.
+        // The room-based figure stops at the budget and asked for 60 MiB.
+        let snapshot = MemorySnapshot {
+            domains: vec![squeezed_domain(400 << 20, 7680 << 20)],
+            foreign_pressure_active: true,
+            ..MemorySnapshot::default()
+        };
+        assert_eq!(
+            pressure_need(&snapshot, &as_is),
+            [(cuda, (7680 << 20) - (400 << 20) / 100 * 85)]
+        );
+    }
+
+    #[test]
+    fn a_pressure_release_continues_to_the_low_watermark() {
+        let budget = 100 * GIB;
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        let at = |used_gib: usize| MemorySnapshot {
+            domains: vec![cuda_domain(budget, budget - used_gib * GIB)],
+            ..MemorySnapshot::default()
+        };
+        let devices = [cuda];
+        // Below the high watermark is not yet relieved: the trigger would fire
+        // again at the next small rise.
+        assert!(pressure_need(&at(90), &as_is).is_empty());
+        assert!(!pressure_relieved(&at(90), &devices, &as_is));
+        assert!(pressure_relieved(&at(85), &devices, &as_is));
+        assert!(pressure_relieved(&at(60), &devices, &as_is));
+        // A device the snapshot no longer lists has nothing left to release.
+        assert!(pressure_relieved(
+            &MemorySnapshot::default(),
+            &devices,
+            &as_is
+        ));
+        // Use beyond a squeezed budget is not relieved by a zero room figure.
+        let squeezed = MemorySnapshot {
+            domains: vec![squeezed_domain(4 * GIB, 6 * GIB)],
+            foreign_pressure_active: true,
+            ..MemorySnapshot::default()
+        };
+        assert!(!pressure_relieved(&squeezed, &devices, &as_is));
+    }
+
+    #[test]
+    fn missing_bytes_includes_use_beyond_a_squeezed_budget() {
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        let snapshot = MemorySnapshot {
+            domains: vec![squeezed_domain(10 * GIB, 12 * GIB)],
+            ..MemorySnapshot::default()
+        };
+        // 1 GiB requested, 2 GiB over budget already: 3 GiB must go.
+        assert_eq!(
+            missing_bytes(&[(cuda.clone(), GIB)], &snapshot, &as_is),
+            [(cuda, 3 * GIB)]
+        );
+    }
+
+    #[test]
+    fn a_release_settles_once_most_of_the_planned_bytes_are_gone() {
+        // Only the KV lease (30 MiB of a 1.8 GiB unload) has gone.
+        assert!(!release_settled(8 * GIB, 8 * GIB - (30 << 20), 1800 << 20));
+        assert!(release_settled(8 * GIB, 8 * GIB - (1700 << 20), 1800 << 20));
+        assert!(release_settled(8 * GIB, 8 * GIB, 0));
+        // Use that rose meanwhile is not a release.
+        assert!(!release_settled(8 * GIB, 9 * GIB, GIB));
     }
 }
