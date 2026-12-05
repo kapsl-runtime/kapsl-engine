@@ -3,7 +3,9 @@ use super::super::{
     AxisOverrides, ContextPackageRequest, PackageKapslRequest, PackageKapslResponse,
 };
 use super::output::print_build_summary;
-use crate::app::{cli_stdin_is_tty, dyn_error_from_message, run_with_loading, BuildCommandArgs};
+use crate::app::cli::BuildCommandArgs;
+use crate::app::error::dyn_error_from_message;
+use crate::app::terminal::{cli_stdin_is_tty, run_with_loading};
 use crate::DynError;
 use std::path::{Path, PathBuf};
 

@@ -1,4 +1,4 @@
-use crate::app::Ansi;
+use crate::app::terminal::Ansi;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;

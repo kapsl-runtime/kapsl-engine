@@ -1,8 +1,7 @@
 use super::{is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse};
-use crate::app::{
-    dyn_error_from_message, Ansi, ExtensionCommandArgs, ExtensionInstallCommandArgs,
-    ExtensionSubcommand,
-};
+use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
+use crate::app::error::dyn_error_from_message;
+use crate::app::terminal::Ansi;
 use crate::features::auth::format_authorization_header;
 use crate::features::http_client::{format_remote_http_error, native_tls_http_agent_with_timeout};
 use crate::DynError;
@@ -99,7 +98,7 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
 
 #[cfg(test)]
 mod tests {
-    use crate::app::{
+    use crate::app::cli::{
         Cli, ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand, KapslCommand,
     };
     use clap::Parser;

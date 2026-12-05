@@ -8,6 +8,9 @@ use crate::runtime::memory::{
     KvGrowthDemand, MemoryAdmission, MemoryAdmissionFailure, MemoryDomain, MemoryOwner,
     MemorySnapshot,
 };
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+use crate::runtime::model::load_plan::{ModelLoadPlacement, ModelLoadPlan, ModelLoadPlanner};
 use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
@@ -43,7 +46,6 @@ pub(crate) use backend::BackendLoadFailure;
 pub(crate) use idle_reload::*;
 pub(crate) use idle_unload::*;
 pub(crate) use lifecycle::*;
-pub(crate) use load_plan::*;
 pub(crate) use manager::*;
 pub(crate) use reclaim::*;
 use replica::*;

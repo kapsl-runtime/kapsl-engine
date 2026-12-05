@@ -2161,10 +2161,10 @@ impl BackendManager {
 }
 
 pub(crate) fn execute_backend_command(
-    args: crate::app::BackendCommandArgs,
+    args: crate::app::cli::BackendCommandArgs,
 ) -> Result<(), crate::DynError> {
     match args.command {
-        crate::app::BackendSubcommand::Ensure(args) => {
+        crate::app::cli::BackendSubcommand::Ensure(args) => {
             let device_info = DeviceInfo::probe();
             let requested = args
                 .target
@@ -2348,7 +2348,7 @@ pub(crate) fn execute_backend_command(
             }
             Ok(())
         }
-        crate::app::BackendSubcommand::List(args) => {
+        crate::app::cli::BackendSubcommand::List(args) => {
             let manager = BackendManager::from_env(true)?;
             let entries = manager.list()?;
             if args.json {
@@ -2373,7 +2373,7 @@ pub(crate) fn execute_backend_command(
             }
             Ok(())
         }
-        crate::app::BackendSubcommand::Prune(args) => {
+        crate::app::cli::BackendSubcommand::Prune(args) => {
             let manager = BackendManager::from_env(true)?;
             let (bytes, entries) = manager.prune(args.old_versions)?;
             println!("Pruned {entries} backend cache item(s), reclaiming {bytes} bytes.");

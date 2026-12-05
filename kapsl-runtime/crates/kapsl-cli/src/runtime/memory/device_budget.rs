@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn two_onnx_models_that_outgrow_the_budget_together_at_peak_are_denied() {
-        use crate::runtime::model::onnx_arena_peak_bytes;
+        use crate::runtime::model::load_plan::onnx_arena_peak_bytes;
         // GPU run 5 and 6 ledger rows at 4 busy sessions: ResNet-50 1,761,607,680 B
         // and ZFNet-512 2,437,110,191 B, 4,198,717,871 B together.
         const RESNET: usize = 102_576_593;

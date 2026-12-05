@@ -2,7 +2,7 @@
 
 use crate::app::cli::{AddModelCommandArgs, ListCommandArgs, RemoveModelCommandArgs};
 use crate::app::config::constants::PROVIDER_POLICY_ENV;
-use crate::app::dyn_error_from_message;
+use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::Ansi;
 use crate::features::http_client::format_remote_http_error;
 use crate::runtime::config::optional_env_var;
@@ -1234,7 +1234,7 @@ mod command_tests {
     fn an_onnx_peak_plan_denial_reads_needs_the_peak_and_the_free_bytes() {
         // ONNX on ORT's own arena is admitted at its peak plan: YOLOX-nano at 4 sessions is
         // 1,625,423,128 B, and the 409 body carries that figure as the cuda:0 request.
-        let peak = crate::runtime::model::onnx_arena_peak_bytes(3_702_598, 4);
+        let peak = crate::runtime::model::load_plan::onnx_arena_peak_bytes(3_702_598, 4);
         assert_eq!(peak, 1_625_423_128);
         let body = format!(
             r#"{{"status":"denied","reason":"memory_admission","requested":[{{"domain":"cuda:0","bytes":{peak}}}]}}"#

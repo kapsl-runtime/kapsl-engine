@@ -2,7 +2,9 @@ use super::super::{
     is_likely_headless_session, perform_browser_login_flow, perform_device_code_login_flow,
     resolved_login_remote_url,
 };
-use crate::app::{dyn_error_from_message, Ansi, LoginCommandArgs, OAuthProvider};
+use crate::app::cli::{LoginCommandArgs, OAuthProvider};
+use crate::app::error::dyn_error_from_message;
+use crate::app::terminal::Ansi;
 use crate::DynError;
 
 pub(crate) fn execute_login_command(args: LoginCommandArgs) -> Result<(), DynError> {

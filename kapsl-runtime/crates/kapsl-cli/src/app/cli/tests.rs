@@ -168,7 +168,7 @@ fn backend_ensure_accepts_explicit_target() {
     let Some(KapslCommand::Backend(args)) = cli.command else {
         panic!("expected backend command");
     };
-    let crate::app::BackendSubcommand::Ensure(args) = args.command else {
+    let crate::app::cli::BackendSubcommand::Ensure(args) = args.command else {
         panic!("expected backend ensure");
     };
     assert_eq!(args.target.as_deref(), Some("linux-x86_64-cuda"));
@@ -180,7 +180,7 @@ fn backend_ensure_target_is_optional() {
     let Some(KapslCommand::Backend(args)) = cli.command else {
         panic!("expected backend command");
     };
-    let crate::app::BackendSubcommand::Ensure(args) = args.command else {
+    let crate::app::cli::BackendSubcommand::Ensure(args) = args.command else {
         panic!("expected backend ensure");
     };
     assert_eq!(args.target, None);

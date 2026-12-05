@@ -12,7 +12,7 @@ use crate::app::config::constants::{
     ORT_SESSION_BUCKETS_ENV,
 };
 use crate::runtime::config::{logical_cpu_cores, optional_env_var};
-use crate::runtime::model::{BackendLoadTuning, BackendTuningProvider};
+use crate::runtime::model::load_plan::{BackendLoadTuning, BackendTuningProvider};
 use kapsl_backends::OnnxRuntimeTuning;
 use kapsl_core::EngineKind;
 use std::collections::HashMap;

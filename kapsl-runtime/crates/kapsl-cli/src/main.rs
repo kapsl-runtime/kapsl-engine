@@ -1,3 +1,20 @@
+use crate::app::cli::{
+    parse_runtime_args_and_matches, runtime_argv_from_invocation, Cli, KapslCommand,
+};
+use crate::app::config::resolve_runtime_config;
+use crate::app::startup::RuntimeBootstrap;
+use crate::backend::{
+    execute_backend_command, execute_backend_plan_command, execute_bundle_command,
+};
+use crate::features::extensions::execute_extension_command;
+use crate::features::packaging::{
+    execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
+};
+use crate::features::providers::execute_provider_command;
+use crate::runtime::resources::{fill_cuda_versions, nvml_cuda_version};
+use crate::runtime::serving::{
+    execute_add_model_command, execute_list_command, execute_remove_model_command,
+};
 use clap::Parser;
 use kapsl_hal::device::DeviceInfo;
 use std::sync::Arc;
@@ -9,11 +26,6 @@ mod features;
 mod http;
 mod observability;
 mod runtime;
-
-use app::*;
-use backend::*;
-use features::*;
-use runtime::*;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(test)]

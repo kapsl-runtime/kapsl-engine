@@ -18,8 +18,8 @@ use super::{
     BackendAccelerator, BackendManager, BackendPackManifest, BackendTarget,
     LlamaCppBackendPackProfile,
 };
-use crate::runtime::RuntimeResources;
-use crate::runtime::{MemoryDomain, MemorySnapshot};
+use crate::runtime::memory::{MemoryDomain, MemorySnapshot};
+use crate::runtime::resources::RuntimeResources;
 use futures::channel::mpsc;
 use kapsl_backend_abi::*;
 use kapsl_core::{EngineKind, Manifest};

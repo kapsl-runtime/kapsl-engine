@@ -3,7 +3,7 @@
 use clap::{ArgMatches, FromArgMatches};
 
 use super::Args;
-use crate::app::dyn_error_from_message;
+use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 
 pub(crate) fn parse_runtime_args_and_matches(
