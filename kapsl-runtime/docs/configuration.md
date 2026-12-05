@@ -98,6 +98,25 @@ Options:
 | `KAPSL_BACKEND_INDEX_PATH` | Use a local signed index and adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Additional trusted raw Ed25519 public keys for development or controlled rotation |
 
+### CPU threads
+
+A model on the CPU runs in threads that its backend creates. Kapsl fixes one CPU thread budget at startup and uses it for two things: the thread count of each llama.cpp context, and the number of replicas the autoscaler may give a CPU model.
+
+| Variable | Description |
+|----------|-------------|
+| `KAPSL_CPU_THREADS` | Total threads for CPU inference. Default: the physical cores the process may use (CPU affinity and a container CPU quota are respected). |
+| `KAPSL_CPU_THREADS_PER_REPLICA` | Threads of one CPU replica. Default: `KAPSL_CPU_THREADS` divided by the number of models that start on the CPU, but not fewer than 4 (or all of them on a host with fewer). |
+| `KAPSL_GGUF_THREADS` | Threads of each llama.cpp context. When a model starts on the CPU, or the host has no GPU, the runtime sets it to the per-replica share; a value you set is kept. Without it llama.cpp uses 4 threads whatever the core count. Keep it at or below the physical core count: more threads than cores can make llama.cpp many times slower. |
+| `KAPSL_ORT_INTRA_OP_THREADS` | Intra-op threads of each ONNX Runtime session (flag: `--onnx-intra-op-threads`; per model: `--onnx-model-tuning <id>:intra_op_threads=N`). The runtime does not set it: a session keeps ONNX Runtime's default of one thread per physical core. |
+
+The autoscaler adds a replica to a CPU model only while the threads of that model's replicas leave room for one more under `KAPSL_CPU_THREADS`. A llama.cpp replica counts the threads of its context; a replica of any other backend counts the per-replica share. So a single CPU model keeps one replica that runs on every core, and two CPU models on 16 cores get 8 threads each and may grow to two replicas each. A minimum replica count in a model's scaling policy is always met.
+
+To run more, smaller replicas, lower the threads of one. On 16 cores, `KAPSL_GGUF_THREADS=4` allows four llama.cpp replicas of 4 threads. For an ONNX model, `KAPSL_CPU_THREADS_PER_REPLICA=4` allows four replicas; set `--onnx-intra-op-threads 4` with it if each session should also be limited to 4 threads. Extra replicas cost memory, and the autoscaler adds them only after sustained load, so one replica on all cores is the default.
+
+The settings are read when a model loads and are fixed once the runtime is serving. `KAPSL_GGUF_THREADS` reaches every llama.cpp context in the process, including models on a GPU. On a host with a GPU where no model starts on the CPU the runtime does not set it, so set it yourself if you load a GGUF model on the CPU later.
+
+The pool that runs `force_cpu` requests is separate; `RAYON_NUM_THREADS` sizes it.
+
 ### Idle model unloading
 
 By default a model stays loaded until you stop or remove it. If Kapsl shares a

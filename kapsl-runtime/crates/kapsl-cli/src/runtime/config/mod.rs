@@ -387,6 +387,24 @@ pub(crate) fn export_gguf_auto_sizing_hint(
     );
 }
 
+/// Publish one CPU replica's thread count to llama.cpp, which reads it from
+/// the environment when a context is created. A value the operator set is
+/// kept. Like the GGUF sizing hints, this is only written while startup still
+/// controls which threads exist.
+pub(crate) fn export_gguf_threads(threads_per_replica: usize) {
+    if env_auto_sizing_sealed() {
+        return;
+    }
+    if std::env::var_os(GGUF_THREADS_ENV).is_some() {
+        log::info!("CPU threads: keeping the explicit {GGUF_THREADS_ENV} setting.");
+        return;
+    }
+    std::env::set_var(GGUF_THREADS_ENV, threads_per_replica.to_string());
+    log::info!(
+        "CPU threads: setting {GGUF_THREADS_ENV}={threads_per_replica} from the CPU thread budget."
+    );
+}
+
 pub(crate) fn parse_priority_weight_override(raw: &str, model_id: u32) -> Option<u32> {
     for entry in raw.split(',') {
         let Some((selector, value)) = entry.split_once('=') else {

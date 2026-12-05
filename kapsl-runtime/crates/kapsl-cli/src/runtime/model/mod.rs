@@ -119,6 +119,10 @@ impl ModelRuntime {
         self.resources.memory().snapshot()
     }
 
+    pub(crate) fn cpu_threads(&self) -> CpuThreadBudget {
+        self.resources.cpu_threads()
+    }
+
     /// Whether the model's replicas can still grow their KV capacity in
     /// place, so load on them need not mean another process.
     pub(crate) fn has_in_place_kv_headroom(&self, model: &ModelInfo, base_model_id: u32) -> bool {

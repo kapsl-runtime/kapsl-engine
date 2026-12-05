@@ -32,6 +32,7 @@ pub(crate) fn merge_onnx_runtime_tuning(
         peak_concurrency_hint: overrides
             .peak_concurrency_hint
             .or(base.peak_concurrency_hint),
+        intra_op_threads: overrides.intra_op_threads.or(base.intra_op_threads),
     }
 }
 
@@ -105,9 +106,12 @@ pub(crate) fn apply_onnx_tuning_pair(
         "peak_concurrency" | "peak_concurrency_hint" => {
             target.peak_concurrency_hint = Some(parse_positive_setting("peak_concurrency", value)?);
         }
+        "intra_op_threads" | "intra_threads" => {
+            target.intra_op_threads = Some(parse_positive_setting("intra_op_threads", value)?);
+        }
         other => {
             return Err(format!(
-                "unknown ONNX tuning key '{}'; expected one of memory_pattern, disable_cpu_mem_arena, session_buckets, bucket_dim_granularity, bucket_max_dims, peak_concurrency",
+                "unknown ONNX tuning key '{}'; expected one of memory_pattern, disable_cpu_mem_arena, session_buckets, bucket_dim_granularity, bucket_max_dims, peak_concurrency, intra_op_threads",
                 other
             ));
         }
@@ -144,6 +148,9 @@ pub(crate) fn auto_onnx_runtime_tuning(args: &Args) -> OnnxRuntimeTuning {
         bucket_dim_granularity: Some(64),
         bucket_max_dims: Some(4),
         peak_concurrency_hint: Some(session_pool as u32),
+        // ONNX Runtime's own default (one thread per physical core) unless
+        // the operator sets a count: a lower one never measured faster.
+        intra_op_threads: None,
     }
 }
 
@@ -155,6 +162,7 @@ pub(crate) fn env_onnx_runtime_tuning() -> Result<OnnxRuntimeTuning, String> {
         bucket_dim_granularity: parse_env_usize_override(ORT_BUCKET_DIM_GRANULARITY_ENV)?,
         bucket_max_dims: parse_env_usize_override(ORT_BUCKET_MAX_DIMS_ENV)?,
         peak_concurrency_hint: parse_env_u32_override(MODEL_PEAK_CONCURRENCY_ENV)?,
+        intra_op_threads: parse_env_usize_override(ORT_INTRA_OP_THREADS_ENV)?,
     })
 }
 
@@ -210,6 +218,7 @@ pub(crate) fn build_onnx_session_config_profile(
         bucket_dim_granularity: args.onnx_bucket_dim_granularity,
         bucket_max_dims: args.onnx_bucket_max_dims,
         peak_concurrency_hint: args.onnx_peak_concurrency_hint,
+        intra_op_threads: args.onnx_intra_op_threads,
     };
     profile.global = merge_onnx_runtime_tuning(&profile.global, &cli_tuning);
 
@@ -260,5 +269,30 @@ mod dependency_injection_tests {
             BackendTuningProvider::resolve(&profile, 7, EngineKind::GgufGenerate),
             BackendLoadTuning::None
         ));
+    }
+
+    #[test]
+    fn intra_op_threads_follow_the_tuning_precedence() {
+        let (model_id, per_model) =
+            parse_onnx_model_tuning_spec("7:intra_op_threads=2,peak_concurrency=1").unwrap();
+        assert_eq!(model_id, Some(7));
+        assert_eq!(per_model.intra_op_threads, Some(2));
+        assert!(parse_onnx_model_tuning_spec("7:intra_op_threads=many").is_err());
+
+        let global = OnnxRuntimeTuning {
+            intra_op_threads: Some(8),
+            ..OnnxRuntimeTuning::default()
+        };
+        let profile = OnnxSessionConfigProfile {
+            global: global.clone(),
+            per_model: HashMap::from([(7, per_model)]),
+        };
+        assert_eq!(profile.resolve(7).intra_op_threads, Some(2));
+        assert_eq!(profile.resolve(8).intra_op_threads, Some(8));
+        // A layer without a thread count keeps the one below it.
+        assert_eq!(
+            merge_onnx_runtime_tuning(&global, &OnnxRuntimeTuning::default()).intra_op_threads,
+            Some(8)
+        );
     }
 }
