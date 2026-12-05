@@ -1,7 +1,21 @@
 //! Serving-backend selection and preliminary admission policy.
 
-use super::*;
+use crate::backend::manager::{
+    BackendAccelerator, BackendManager, BackendTarget, LlamaCppBackendPackProfile,
+    OnnxBackendPackProfile,
+};
+use crate::features::packaging::looks_like_model_file_path;
+use crate::runtime::config::check_requested_device_usable;
+use crate::DynError;
 use clap::ValueEnum;
+use flate2::read::GzDecoder;
+use kapsl_core::loader::Manifest;
+use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_hal::device::DeviceInfo;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use tar::Archive;
 
 const SERVING_METADATA_KEY: &str = "serving";
 const BACKEND_METADATA_KEY: &str = "backend";

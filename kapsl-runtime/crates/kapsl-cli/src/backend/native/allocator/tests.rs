@@ -1,4 +1,26 @@
-use super::*;
+#[cfg(feature = "gpu-device-pool")]
+use crate::backend::native::allocator::GpuAllocator;
+use crate::backend::native::allocator::{
+    AllocationLedger, DeviceAllocation, DeviceAllocator, HostAllocator, NativeBackendHost,
+};
+use crate::backend::request_profile::RequestProfile;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::memory::gpu_pool::GpuDevicePool;
+use crate::runtime::{
+    MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner, RuntimeResources,
+};
+use kapsl_backend_abi::*;
+use kapsl_engine_api::{CancellationToken, MemoryReport};
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_hal::gpu_arena::PoolBackend;
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "gpu-device-pool")]
+use std::ffi::c_void;
+#[cfg(feature = "gpu-device-pool")]
+use std::panic::AssertUnwindSafe;
+#[cfg(feature = "gpu-device-pool")]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 type Owner = (u32, u32);
 

@@ -1,5 +1,4 @@
 use clap::Parser;
-use flate2::read::GzDecoder;
 use futures::StreamExt;
 use kapsl_backends::BackendFactory;
 use kapsl_communication::ipc::{IpcServer, TcpServer};
@@ -25,7 +24,7 @@ use parking_lot::{Mutex, RwLock};
 use prometheus::Registry;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -34,7 +33,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, System};
-use tar::Archive;
 use tokio::sync::Mutex as AsyncMutex;
 
 mod app;
