@@ -1,4 +1,15 @@
-use super::*;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::replica::{load_replica, LoadedReplica, ReplicaLoadRole};
+use crate::runtime::model::ModelRuntime;
+use crate::DynError;
+use kapsl_core::ModelStatus;
+use kapsl_engine_api::EngineHandle;
+use kapsl_scheduler::Scheduler;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 impl ModelRuntime {
     /// Scale up a model by adding a new replica.

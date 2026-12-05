@@ -1,8 +1,17 @@
 //! Resolved external KV-control configuration and listener startup.
 
-use super::*;
+use crate::runtime::managed::PreparedManagedVllmDeployment;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
 use crate::runtime::memory::GpuSharedPoolProvisioner;
+use crate::runtime::resources::RuntimeResources;
+use crate::runtime::serving::RuntimeTransportConfig;
+use crate::DynError;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
 // Coordinator and accounting types are portable; control.rs gates the Unix
 // socket transport internally so non-Unix fail-closed paths still compile.

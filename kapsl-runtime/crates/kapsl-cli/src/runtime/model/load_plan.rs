@@ -1,5 +1,30 @@
-use super::*;
-use kapsl_backends::OnnxRuntimeTuning;
+use crate::backend::{
+    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
+    validate_runtime_serving_backend, ResolvedServingBackend, ServingBackendDecision,
+};
+use crate::features::packaging::resolve_package_loader;
+use crate::runtime::config::{
+    check_requested_device_usable, export_gguf_auto_sizing_hint, log_queue_policy_caveat,
+    manifest_llm_pipeline_stages, pin_default_cuda_device, resolve_effective_topology_choice,
+    resolve_isolate_process, resolve_isolate_process_strict, resolve_model_priority_weight,
+    resolve_queue_overflow_policy, resolve_scheduler_tuning_for_framework, select_mesh_devices,
+    EffectiveTopologyChoice,
+};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::memory::DeviceMemoryBootstrapPlan;
+use crate::runtime::model::backend::IsolatedWorkerMemory;
+use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::serving::{
+    spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
+};
+use crate::DynError;
+use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
+use kapsl_core::loader::Manifest;
+use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_hal::device::DeviceInfo;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Immutable runtime defaults injected into model-load planning.
 ///

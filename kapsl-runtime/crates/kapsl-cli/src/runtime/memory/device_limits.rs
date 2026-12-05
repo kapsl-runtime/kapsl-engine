@@ -1,7 +1,7 @@
 //! Device-memory limits and co-tenancy ceiling policy.
 
-use super::optional_env_var;
 use crate::app::{CUDA_DEVICE_MEMORY_LIMIT_ENV, KAPSL_GPU_MEMORY_LIMIT_MB_ENV};
+use crate::runtime::config::optional_env_var;
 
 /// Resolve the per-device VRAM cap (bytes) for cooperative software-vGPU
 /// self-limiting, reading the environment so a HAMi-capped pod self-configures

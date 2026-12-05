@@ -1,6 +1,8 @@
 //! Per-load inference activity, read by the opt-in idle unloader.
 
-use super::*;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// High bit of [`ModelActivity::state`]: the idle unloader has claimed this
 /// load, so no new request may start on it.

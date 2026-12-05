@@ -1,7 +1,18 @@
 //! Runtime-owned model registry state and lifecycle serialization.
 
-use super::*;
-use tokio::sync::OwnedMutexGuard;
+use crate::runtime::memory::{ReclaimPolicy, DEFAULT_RECLAIM_IDLE_FLOOR, DEFAULT_REUSE_HALF_LIFE};
+use crate::runtime::model::activity::{ModelActivity, ModelActivityGuard};
+use crate::runtime::model::load_plan::ModelLoadPlacement;
+use kapsl_core::ModelRegistry;
+use kapsl_engine_api::EngineHandle;
+use kapsl_scheduler::{ReplicaPool, Scheduler};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Runtime-owned state for one logical model. The lifecycle mutex survives
 /// asynchronous loads and explicit-ID reuse, so stop/remove/swap serialize
@@ -492,6 +503,8 @@ impl ModelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kapsl_core::ModelInfo;
+    use std::time::Instant;
 
     #[tokio::test]
     async fn lifecycle_lock_serializes_same_model_but_not_different_models() {

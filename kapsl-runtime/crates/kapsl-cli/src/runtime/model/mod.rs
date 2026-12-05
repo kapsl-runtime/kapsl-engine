@@ -1,6 +1,26 @@
 //! Model planning, loading, lifecycle, registry, and scaling orchestration.
 
-use super::*;
+use crate::runtime::config::select_mesh_devices;
+use crate::runtime::managed::{
+    managed_vllm_memory_report, managed_vllm_uses_cuda_graphs, validate_managed_vllm_launch_policy,
+};
+use crate::runtime::memory::{
+    KvGrowthDemand, MemoryAdmission, MemoryAdmissionFailure, MemoryDomain, MemoryOwner,
+    MemorySnapshot,
+};
+use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
+use crate::DynError;
+use kapsl_communication::ipc::IpcServer;
+use kapsl_communication::transport::TransportServer;
+use kapsl_core::{EngineKind, ModelInfo, ModelRegistry};
+use kapsl_engine_api::EngineHandle;
+use kapsl_hal::device::DeviceInfo;
+use kapsl_scheduler::{ReplicaPool, ReplicaScheduler, Scheduler};
+use prometheus::Registry;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod activity;
 mod autoscaler;
@@ -20,7 +40,6 @@ pub(crate) use activity::*;
 pub(crate) use autoscaler::*;
 #[cfg(test)]
 pub(crate) use backend::BackendLoadFailure;
-use backend::*;
 pub(crate) use idle_reload::*;
 pub(crate) use idle_unload::*;
 pub(crate) use lifecycle::*;
@@ -28,7 +47,6 @@ pub(crate) use load_plan::*;
 pub(crate) use manager::*;
 pub(crate) use reclaim::*;
 use replica::*;
-pub(crate) use scaling::*;
 use serving_backend::*;
 
 /// Worker-only values translated from CLI arguments at the application edge.

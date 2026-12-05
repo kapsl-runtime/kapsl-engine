@@ -1,7 +1,18 @@
 //! Compose the gRPC adapter with the runtime's policy and inference services.
 
-use super::*;
-use kapsl_grpc::{tonic::Status, EngineFacade, EngineStream, RequestAuthorizer};
+use crate::features::auth::{
+    authorize_api_request, scope_session_id_for_authorization, ApiAuthState, ApiAuthorizationError,
+    ApiRole, ApiScope,
+};
+use crate::runtime::model::ModelManager;
+use crate::runtime::serving::inference::InferenceService;
+use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest};
+use kapsl_grpc::tonic::Status;
+use kapsl_grpc::{EngineFacade, EngineStream, RequestAuthorizer};
+use kapsl_scheduler::ReplicaScheduler;
+use parking_lot::RwLock;
+use std::net::IpAddr;
+use std::sync::Arc;
 
 pub(crate) struct GrpcEngine {
     pub(crate) models: Arc<ModelManager>,

@@ -1,7 +1,11 @@
 //! Weighted arbitration for memory pressure and admission.
 
-use super::*;
-use std::sync::Weak;
+use crate::runtime::memory::MemoryOwner;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Clone)]
 struct PriorityRegistrationRecord {

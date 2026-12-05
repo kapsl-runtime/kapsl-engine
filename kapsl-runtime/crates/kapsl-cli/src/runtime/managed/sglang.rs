@@ -11,7 +11,30 @@ use super::server::{
     ManagedKvStatus, ManagedServerDriver, ManagedServerEngine, ManagedServerProcess,
     ManagedServerSpec,
 };
-use super::*;
+use crate::backend::{
+    backend_cache_root, runtime_release_version, ResolvedServingBackend,
+    MANAGED_SGLANG_PACK_PROFILE,
+};
+use crate::runtime::kv::ExternalKvCoordinator;
+use crate::runtime::managed::server::{
+    managed_kv_participant_config, ManagedServerDeployment, PreparedManagedServerDeployment,
+};
+use crate::runtime::managed::{
+    child_cuda_visibility, model_fingerprint, reserve_loopback_port, sanitize_identifier,
+    DEFAULT_STARTUP_TIMEOUT, MANAGED_VLLM_KV_ABI_MAJOR, MANAGED_VLLM_KV_ABI_MINOR,
+};
+use kapsl_core::loader::Manifest;
+use kapsl_engine_api::{
+    Engine, EngineError, MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
+    MemoryDomain, MemoryReport,
+};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) const MANAGED_SGLANG_ADAPTER_ID: &str = "kapsl-sglang-adapter";
 pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = "0.2.0";
@@ -703,6 +726,7 @@ pub(crate) fn create_managed_sglang_engine(
 mod tests {
     use super::*;
     use kapsl_kv_abi::KvCoordinator as _;
+    use std::collections::HashMap;
 
     fn manifest(sglang: Option<&str>) -> Manifest {
         Manifest {

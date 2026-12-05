@@ -1,39 +1,7 @@
 use clap::Parser;
-use futures::StreamExt;
-use kapsl_backends::BackendFactory;
-use kapsl_communication::ipc::{IpcServer, TcpServer};
-use kapsl_communication::shm::memory::ShmManager;
-use kapsl_communication::shm::{SchedulerSnapshot, ShmServer};
-use kapsl_communication::transport::TransportServer;
-use kapsl_core::loader::Manifest;
-use kapsl_core::{AutoScaler, EngineKind, ModelInfo, ModelRegistry, ModelStatus, PackageLoader};
-use kapsl_engine_api::{
-    BatchingPolicy, BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics,
-    EngineModelInfo, InferenceRequest, TensorDtype,
-};
 use kapsl_hal::device::DeviceInfo;
-use kapsl_llm::block_manager::{new_shared_allocator, SharedBlockAllocator};
-use kapsl_llm::global_scheduler::{EngineHandle as KvEngineHandle, GlobalKvScheduler};
-use kapsl_llm::llm_backend::LLMBackend;
-use kapsl_monitor::middleware::MonitoringMiddleware;
-use kapsl_scheduler::{
-    determine_priority, CpuPool, ReplicaPool, ReplicaScheduler,
-    RequestMetadata as SchedulerRequestMetadata, Scheduler,
-};
-use parking_lot::{Mutex, RwLock};
-use prometheus::Registry;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{Read, Write};
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{Pid, System};
-use tokio::sync::Mutex as AsyncMutex;
+use std::time::Instant;
 
 mod app;
 mod backend;

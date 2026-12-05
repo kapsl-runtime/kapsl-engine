@@ -1,6 +1,13 @@
 //! Autoscaler task wiring around the model runtime facade.
 
-use super::*;
+use crate::runtime::model::serving_backend::serving_backend_strategy_for_device;
+use crate::runtime::model::ModelRuntime;
+use crate::runtime::resources::{CpuThreadBudget, CPU_THREADS_PER_REPLICA_ENV, GGUF_THREADS_ENV};
+use kapsl_core::{AutoScaler, ModelInfo, ModelStatus};
+use kapsl_engine_api::EngineMetrics;
+use kapsl_scheduler::ReplicaScheduler;
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 pub(crate) struct AutoScalerTaskConfig {
     pub(crate) auto_scaler: Arc<RwLock<AutoScaler>>,
@@ -360,6 +367,7 @@ fn should_defer_process_replication(
 #[cfg(test)]
 mod managed_server_autoscaling_tests {
     use super::*;
+    use crate::runtime::resources::CpuThreadSettings;
 
     fn model(device: &str) -> ModelInfo {
         ModelInfo::new(

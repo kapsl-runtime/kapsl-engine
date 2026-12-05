@@ -4,7 +4,9 @@
 //! activated. An opaque participant has no bindings: it is usable as soon as
 //! it has registered, and each registration is identified by its epoch.
 
-use super::*;
+use crate::runtime::kv::control::{participant_matches_managed_base, ExternalKvCoordinator};
+use kapsl_kv_abi::{KvMemoryDomain, KvParticipantRegistration};
+use std::collections::BTreeMap;
 
 /// Registration and live leases of the one opaque participant that a managed
 /// backend registered under its supervised base ID.
@@ -93,10 +95,14 @@ fn registered_capacity_bytes(registration: &KvParticipantRegistration) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::memory::MemoryAuthority;
     use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
     use kapsl_kv_abi::{
         KvBackendCapabilities, KvCapacityGroup, KvCapacityModel, KvCoordinator as _,
+        KvGroupReservation, KvReserveRequest, KvSequenceKey,
     };
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn coordinator() -> Arc<ExternalKvCoordinator> {
         let info = DeviceInfo {

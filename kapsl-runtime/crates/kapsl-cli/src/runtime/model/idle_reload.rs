@@ -6,8 +6,20 @@
 //! using it) the request fails with an error that says so, and the model
 //! stays stopped until a later request can load it.
 
-use super::*;
+use crate::runtime::managed::is_managed_vllm_device_memory_unavailable;
+use crate::runtime::memory::{DevicePoolError, MemoryAdmissionFailure};
+use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::ModelRuntime;
 use futures::future::{BoxFuture, FutureExt, Shared};
+use kapsl_core::ModelStatus;
+use kapsl_engine_api::{EngineError, EngineHandle};
+use kapsl_scheduler::{ReplicaPool, Scheduler};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How long requests fail fast with the last reload error before another
 /// load is attempted. A denied load is not free, and during a long training
@@ -274,6 +286,14 @@ impl IdleReloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
+    use crate::runtime::memory::{
+        MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+    };
+    use crate::runtime::model::manager::IdleUnloadConfig;
+    use crate::DynError;
+    use kapsl_core::{ModelInfo, ModelRegistry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MODEL_ID: u32 = 7;
 

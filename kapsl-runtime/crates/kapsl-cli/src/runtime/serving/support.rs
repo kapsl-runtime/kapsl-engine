@@ -1,8 +1,18 @@
 //! Runtime command clients and shared serving-boundary helpers.
 
-use super::*;
+use crate::app::cli::{AddModelCommandArgs, ListCommandArgs, RemoveModelCommandArgs};
+use crate::app::config::constants::PROVIDER_POLICY_ENV;
+use crate::app::dyn_error_from_message;
+use crate::app::terminal::Ansi;
 use crate::features::http_client::format_remote_http_error;
+use crate::runtime::config::optional_env_var;
+use crate::runtime::model::IdleReloadError;
+use crate::DynError;
+use kapsl_engine_api::{EngineError, InferenceRequest};
+use kapsl_scheduler::{determine_priority, RequestMetadata as SchedulerRequestMetadata};
 use std::collections::HashMap;
+use std::net::IpAddr;
+use warp::Reply;
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct ListedModel {
@@ -847,6 +857,7 @@ pub(crate) fn scheduler_priority_for_openai_wire_parts(
 #[cfg(test)]
 mod command_tests {
     use super::*;
+    use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
 
     fn listed_model(id: u32, name: &str) -> ListedModel {

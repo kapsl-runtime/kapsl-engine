@@ -1,6 +1,16 @@
 //! Process-scoped resource ownership and resource-pressure monitoring.
 
-use super::*;
+use crate::backend::ResolvedServingBackend;
+use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
+use crate::runtime::managed::{ManagedServerDeployment, ManagedVllmDeployment};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
+use crate::runtime::memory::{MemoryAuthority, MemoryOwner, PriorityArbiter};
+use kapsl_hal::device::DeviceInfo;
+use kapsl_scheduler::CpuPool;
+use parking_lot::RwLock;
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
 
 mod cpu_threads;
 mod cuda_versions;

@@ -10,8 +10,42 @@
 //! the parent module. The HTTP bridge, the readiness fence, and the process
 //! helpers are shared with it from there.
 
-use super::*;
-use std::sync::Weak;
+use crate::backend::ResolvedServingBackend;
+use crate::runtime::kv::ExternalKvCoordinator;
+use crate::runtime::managed::bridge::{
+    map_ureq_body_error, ManagedVllmBridgeError, ManagedVllmByteStream, ManagedVllmHttpBridge,
+    ManagedVllmRequestTimeouts, ManagedVllmSseStream,
+};
+#[cfg(unix)]
+use crate::runtime::managed::process_group_alive;
+use crate::runtime::managed::{
+    absolute_path, bridge_error_is_transport_failure, estimate_vllm_tokens,
+    managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
+    managed_vllm_wire_response_head, metric_usize, ManagedVllmKvReadinessFence,
+    ManagedVllmReplicaState, HEALTH_TIMEOUT, MANAGED_VLLM_CHAT_MARKER,
+    MAX_CONSECUTIVE_HEALTH_FAILURES, MAX_OPENAI_WIRE_RESPONSE_BYTES, MAX_RESTARTS,
+    SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
+};
+use crate::runtime::memory::MemoryOwner;
+use futures::{stream, StreamExt};
+use kapsl_engine_api::{
+    BatchingPolicy, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineMetrics,
+    EngineStream, InferenceRequest, MemoryReport, OpenAiWireFormat, OpenAiWireRequest,
+    OpenAiWireResponse, OpenAiWireStream, OpenAiWireStreamResponse, TensorDtype,
+};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 /// KV participant state that decides whether a managed server may take
 /// traffic, and that its engine reports as metrics.
@@ -1487,6 +1521,7 @@ fn translate_managed_server_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::managed::build_kv_transfer_config;
 
     struct TestDriver;
 

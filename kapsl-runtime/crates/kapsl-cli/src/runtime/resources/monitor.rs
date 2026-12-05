@@ -1,6 +1,28 @@
 //! Runtime telemetry sampling, pressure evaluation, and metrics export.
 
-use super::*;
+use crate::app::config::constants::{
+    COTENANCY_GUARD_ENV, PRESSURE_CONSERVE_MAX_TOKENS_ENV, PRESSURE_EMERGENCY_MAX_TOKENS_ENV,
+    PRESSURE_GPU_MEM_CONSERVE_PCT_ENV, PRESSURE_GPU_MEM_EMERGENCY_PCT_ENV,
+    PRESSURE_GPU_UTIL_CONSERVE_PCT_ENV, PRESSURE_GPU_UTIL_EMERGENCY_PCT_ENV,
+    PRESSURE_MEMORY_CONSERVE_PCT_ENV, PRESSURE_MEMORY_EMERGENCY_PCT_ENV,
+};
+use crate::runtime::config::optional_env_var;
+use crate::runtime::memory::{
+    device_vram_cap_bytes, CeilingSample, GpuRegionMetrics, MemorySnapshot,
+};
+use crate::runtime::model::ModelManager;
+use crate::runtime::resources::gpu_sampler::{
+    nvidia_smi_timeout, nvml_device_rows, run_blocking_with_timeout, run_command_with_timeout,
+    sample_device_memory_blocking, GpuSample, GpuSampler, GPU_SAMPLE_BACKOFF,
+};
+use crate::runtime::resources::RuntimeResources;
+use kapsl_hal::device::DeviceInfo;
+use parking_lot::RwLock;
+use prometheus::Registry;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, System};
 
 #[derive(Debug, Clone, Default)]
