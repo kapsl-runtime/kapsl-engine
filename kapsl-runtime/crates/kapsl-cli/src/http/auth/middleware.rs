@@ -1,6 +1,11 @@
 //! Warp authentication middleware and rejection mapping.
 
-use super::*;
+use crate::features::auth::{
+    authorize_api_request, ApiAuthState, ApiAuthorizationError, ApiRole, ApiScope,
+};
+use parking_lot::RwLock;
+use serde_json::json;
+use std::sync::Arc;
 use warp::{Filter, Reply};
 
 #[derive(Debug)]

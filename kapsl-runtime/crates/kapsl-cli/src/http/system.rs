@@ -1,5 +1,21 @@
-use super::*;
+use crate::runtime::memory::{
+    MemoryDomain, MemoryOwner, MemorySnapshot, ReclaimModel, ReleaseLevel,
+};
+use crate::runtime::model::{reclaim_models, MemoryReclaimConfig, ModelManager};
+use crate::runtime::resources::{
+    cuda_versions, CudaVersions, RuntimePressureState, RuntimeResources, RuntimeSamples,
+};
+use crate::runtime::serving::reply_into_response;
+use kapsl_hal::device::DeviceInfo;
+use kapsl_scheduler::ReplicaScheduler;
+use parking_lot::RwLock;
+use serde::Serialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use warp::Filter;
 
 #[derive(Debug, Serialize)]
 struct ModelMemoryUsageResponse {
@@ -426,6 +442,9 @@ pub(crate) fn build_system_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::memory::{KvTrimCandidate, MemoryDomainSnapshot, ReclaimReplica};
+    use kapsl_core::ModelRegistry;
+    use std::time::Duration;
 
     #[test]
     fn reclaim_summary_totals_each_level_across_replicas_and_devices() {

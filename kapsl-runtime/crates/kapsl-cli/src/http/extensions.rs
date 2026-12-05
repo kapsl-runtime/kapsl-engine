@@ -1,4 +1,21 @@
-use super::*;
+use crate::features::extensions::{
+    download_and_install_marketplace_extension, extension_key, fetch_extension_marketplace,
+    select_sync_source_id, ExtensionErrorResponse, ExtensionInstallRequest,
+    ExtensionInstallResponse, SyncExtensionRequest,
+};
+use crate::features::rag::{normalize_tenant_id, RagService};
+use crate::runtime::serving::reply_into_response;
+use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, InstalledExtension};
+use kapsl_rag::ConnectorClient;
+use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind, ConnectorResult};
+use kapsl_rag_sdk::types::{DeltaOp, DocumentDelta};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
+use warp::Filter;
 
 pub(crate) fn build_extension_routes(
     extension_manager_for_api: Arc<ExtensionManager>,

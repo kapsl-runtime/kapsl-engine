@@ -1,6 +1,7 @@
 //! Ownership and shutdown coordination for long-lived runtime tasks.
 
 use super::*;
+use crate::http::server::HttpServerHandle;
 
 /// All process-scoped serving tasks that must terminate together.
 pub(crate) struct RuntimeSupervisor {
