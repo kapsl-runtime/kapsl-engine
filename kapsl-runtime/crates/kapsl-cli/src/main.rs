@@ -20,7 +20,6 @@ use std::time::Instant;
 mod app;
 mod backend;
 mod features;
-mod http;
 mod observability;
 mod runtime;
 mod transport;

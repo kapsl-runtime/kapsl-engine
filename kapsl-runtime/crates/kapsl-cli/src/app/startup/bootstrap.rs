@@ -5,9 +5,6 @@ use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 use crate::backend::{BackendManager, BackendTarget};
-use crate::http::server::{
-    preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
-};
 use crate::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
@@ -34,6 +31,9 @@ use crate::runtime::resources::{
 use crate::runtime::serving::{InferenceService, RuntimeTransport};
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
+use crate::transport::http::server::{
+    preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
+};
 #[cfg(feature = "mcp-server")]
 use crate::transport::mcp::start_runtime_mcp_server;
 use crate::DynError;
