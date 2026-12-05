@@ -141,6 +141,27 @@ pub(crate) fn fill_cuda_versions<'a>(
     }
 }
 
+/// Detect devices the way every `kapsl` command should see them.
+///
+/// kapsl-hal reads the CUDA version from `nvidia-smi`, which can exceed its
+/// probe timeout (Cloud Run L4: 1.4 s). Without a version, manifests with
+/// `min_cuda_version` reject the device and backend packs resolve against a
+/// different target, so fill missing versions from NVML. Use this instead of
+/// `DeviceInfo::probe()` so `run`, `bundle`, `backend ensure` and
+/// `backend-plan` agree on the host.
+pub(crate) fn probe_devices() -> kapsl_hal::device::DeviceInfo {
+    let mut device_info = kapsl_hal::device::DeviceInfo::probe();
+    fill_cuda_versions(
+        device_info
+            .devices
+            .iter_mut()
+            .filter(|device| matches!(device.backend, kapsl_hal::device::DeviceBackend::Cuda))
+            .map(|device| &mut device.cuda_version),
+        nvml_cuda_version,
+    );
+    device_info
+}
+
 /// Per-device `(utilization percent, used bytes, total bytes)` rows read
 /// through NVML, in device-index order. `None` when NVML cannot be loaded or
 /// no device could be read, so the caller falls back to `nvidia-smi`.
