@@ -10,17 +10,33 @@
 //! with their embedded vocabulary, and embed all inputs of a request in one
 //! call. Their usage counts only token-ID inputs.
 
-use super::*;
+use crate::features::auth::scope_session_id_for_authorization;
+use crate::http::openai::types::openai_error;
+use crate::http::openai::{ensure_model_loaded, resolve_model, ResolvedModel};
+use crate::runtime::model::ModelManager;
+use crate::runtime::serving::{
+    reply_into_response, status_code_for_engine_error, InferenceService,
+};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
-use kapsl_engine_api::{EngineError, EngineModelInfo, NamedTensor, RequestMetadata};
+use base64::Engine as _;
+use kapsl_core::ModelInfo;
+use kapsl_engine_api::{
+    BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, NamedTensor,
+    RequestMetadata, TensorDtype,
+};
 use kapsl_llm::model_paths::find_model_asset;
+use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokenizers::Tokenizer;
+use warp::Filter;
 
 const MAX_INPUTS: usize = 2_048;
 const MAX_TOKENS_PER_INPUT: usize = 8_192;

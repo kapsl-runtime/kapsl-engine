@@ -1,6 +1,38 @@
 //! HTTP API composition and server lifecycle.
 
-use super::*;
+use crate::app::config::constants::{
+    API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV, DEFAULT_REMOTE_URL,
+    EXTENSION_MARKETPLACE_URL,
+};
+use crate::features::auth::{ApiAuthState, ApiRole, ApiScope};
+use crate::features::rag::RagService;
+use crate::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
+use crate::http::engine::build_engine_routes;
+use crate::http::extensions::build_extension_routes;
+use crate::http::metrics::build_metrics_route;
+use crate::http::models::{build_model_routes, ModelRoutesConfig};
+use crate::http::openai::{build_openai_routes, OpenAiRoutesConfig};
+use crate::http::rag::build_rag_routes;
+use crate::http::static_files::build_static_routes;
+use crate::http::system::build_system_routes;
+use crate::runtime::config::RuntimeStateLayout;
+use crate::runtime::model::ModelRuntime;
+use crate::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
+use crate::runtime::serving::{reply_into_response, InferenceService};
+use crate::DynError;
+use kapsl_core::AutoScaler;
+use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
+use kapsl_rag::vector::SqliteVectorStore;
+use kapsl_rag::{ConnectorClient, FsDocStore};
+use parking_lot::RwLock;
+use prometheus::Registry;
+use std::collections::HashMap;
+use std::fs;
+use std::net::IpAddr;
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
+use warp::Filter;
 
 /// Immutable HTTP listener and persistent-state settings.
 pub(crate) struct HttpServerConfig {

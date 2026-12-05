@@ -1,6 +1,9 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
 use super::*;
+use crate::features::infer_adapter::{
+    default_request_adapter_registry, parse_inference_request_with_registry,
+};
 use kapsl_mcp::{
     AuthorizationError as McpAuthorizationError, EngineFacade, McpServerConfig, McpServerHandle,
     Principal, RequestAuthorizer,

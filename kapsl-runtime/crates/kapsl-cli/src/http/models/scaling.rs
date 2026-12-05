@@ -1,4 +1,8 @@
-use super::*;
+use crate::runtime::serving::reply_into_response;
+use kapsl_core::{AutoScaler, ScalingPolicy};
+use parking_lot::RwLock;
+use std::sync::Arc;
+use warp::Filter;
 
 pub(crate) struct ModelScalingRoutes {
     pub(crate) reader: warp::filters::BoxedFilter<(warp::reply::Response,)>,

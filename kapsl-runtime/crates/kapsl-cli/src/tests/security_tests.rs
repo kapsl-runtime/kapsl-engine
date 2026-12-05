@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::auth::{api_auth_filter, build_auth_routes};
 
 #[cfg(target_pointer_width = "64")]
 #[test]

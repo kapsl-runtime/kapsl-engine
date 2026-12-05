@@ -5,7 +5,6 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures::StreamExt;
-use infer_adapter::{default_request_adapter_registry, parse_inference_request_with_registry};
 use kapsl_backends::BackendFactory;
 use kapsl_communication::ipc::{IpcServer, TcpServer};
 use kapsl_communication::shm::memory::ShmManager;
@@ -24,13 +23,6 @@ use kapsl_llm::block_manager::{new_shared_allocator, SharedBlockAllocator};
 use kapsl_llm::global_scheduler::{EngineHandle as KvEngineHandle, GlobalKvScheduler};
 use kapsl_llm::llm_backend::LLMBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
-use kapsl_rag::extension::{
-    ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry, InstalledExtension,
-};
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::{ConnectorClient, FsDocStore};
-use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind, ConnectorResult};
-use kapsl_rag_sdk::types::{DeltaOp, DocumentDelta};
 use kapsl_scheduler::{
     determine_priority, CpuPool, ReplicaPool, ReplicaScheduler,
     RequestMetadata as SchedulerRequestMetadata, Scheduler,
@@ -65,7 +57,6 @@ mod runtime;
 use app::*;
 use backend::*;
 use features::*;
-use http::*;
 use runtime::*;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
