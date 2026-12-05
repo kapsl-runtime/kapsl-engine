@@ -1,6 +1,6 @@
 //! Isolation of client session identifiers by authenticated principal.
 
-use super::*;
+use crate::features::auth::credentials::{parse_authorization_token, sha256_hex};
 
 const LOCAL_LOOPBACK_PRINCIPAL: &str = "local-loopback";
 

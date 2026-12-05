@@ -1,6 +1,14 @@
 //! Input normalization and API-key scope policy.
 
-use super::*;
+use crate::app::config::constants::TCP_AUTH_TOKEN_ENV;
+use crate::features::auth::model::{
+    ApiAuthGrant, ApiAuthorizationError, ApiRole, ApiScope, AuthorizedAccess,
+};
+use crate::features::auth::session::ApiPrincipal;
+use crate::features::auth::state::{now_unix_seconds, ApiAuthState};
+use parking_lot::RwLock;
+use std::collections::HashSet;
+use std::net::IpAddr;
 
 /// Apply the shared API authorization policy for any northbound protocol.
 ///

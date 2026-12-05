@@ -1,6 +1,13 @@
 //! Core authentication and authorization types.
 
-use super::*;
+use crate::app::config::constants::{
+    API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
+};
+use crate::features::auth::credentials::constant_time_eq;
+use crate::features::auth::policy::{key_scopes_allow, normalize_optional_text};
+use crate::features::auth::session::ApiPrincipal;
+use crate::runtime::config::optional_env_var;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
