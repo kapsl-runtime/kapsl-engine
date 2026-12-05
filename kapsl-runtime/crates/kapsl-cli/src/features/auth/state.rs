@@ -1,6 +1,24 @@
 //! Authentication state and user/API-key lifecycle operations.
 
-use super::*;
+use crate::features::auth::contracts::{
+    ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
+    CreateApiKeyResponse, CreateAuthUserRequest, UpdateAuthUserRequest,
+};
+use crate::features::auth::credentials::{
+    constant_time_eq, generate_api_key, generate_random_id, parse_authorization_token, sha256_hex,
+};
+use crate::features::auth::model::{
+    role_description, ApiAuthGrant, ApiAuthGrantMatch, ApiAuthKey, ApiAuthUser, ApiRole,
+    ApiRoleTokenConfig, ApiRoleTokenStatus, ApiUserStatus,
+};
+use crate::features::auth::policy::{
+    normalize_optional_text, normalize_required_text, normalize_scopes, normalize_username,
+};
+use crate::features::auth::store::ApiAuthStoreFile;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub(crate) struct ApiAuthState {
