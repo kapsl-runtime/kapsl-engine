@@ -967,7 +967,9 @@ class InstallerAssetTests(TestCase):
         self.assertEqual(self.listed("linux-x86_64"), [
             "kapsl-1.2.3-linux-x86_64.tar.gz", "kapsl-1.2.3-linux-x86_64",
             "kapsl-1.2.3-linux-x86_64-cuda12.tar.gz",
-            "kapsl-provider-tensorrt10-1.2.3-linux-x86_64.tar.gz"])
+            "kapsl-provider-tensorrt10-1.2.3-linux-x86_64.tar.gz",
+            "kapsl-backend-vllm-1.2.3-linux-x86_64.tar.gz",
+            "kapsl-backend-vllm-1.2.3-linux-x86_64.tar.gz.sha256"])
         for platform in ("linux-aarch64", "macos-aarch64", "macos-x86_64"):
             self.assertEqual(self.listed(platform),
                              [f"kapsl-1.2.3-{platform}.tar.gz", f"kapsl-1.2.3-{platform}"])
@@ -981,7 +983,9 @@ class InstallerAssetTests(TestCase):
         for literal in ('BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}.tar.gz"',
                         'BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}-cuda12.tar.gz"',
                         'BIN_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}"',
-                        'pack_file="kapsl-provider-${provider}${provider_version}-${VERSION}-${PLATFORM}.tar.gz"'):
+                        'pack_file="kapsl-provider-${provider}${provider_version}-${VERSION}-${PLATFORM}.tar.gz"',
+                        'pack_file="kapsl-backend-vllm-${VERSION}-${PLATFORM}.tar.gz"',
+                        'download "${pack_url}.sha256" "$checksum_tmp"'):
             self.assertIn(literal, shell)
         powershell = (ROOT / "installers/install.ps1").read_text()
         for literal in ('$BundleFile = "$BinName-$Version-$Platform.zip"',
@@ -1002,7 +1006,7 @@ class InstallerAssetTests(TestCase):
                 (assets / name).write_bytes(b"fixture")
             result = self.verify(*platforms, "--assets-dir", str(assets))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("All 10 installer assets are present", result.stdout)
+            self.assertIn("All 12 installer assets are present", result.stdout)
             # A release with only the CUDA archive and the installers' packages.
             (assets / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
             (assets / "kapsl-1.2.3-linux-x86_64").unlink()
@@ -1037,7 +1041,7 @@ class InstallerAssetTests(TestCase):
                 arguments = ("--platform", "linux-x86_64", "--public-root", public)
                 result = self.verify(*arguments, environment=environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("All 4 installer assets are public", result.stdout)
+                self.assertIn("All 6 installer assets are public", result.stdout)
                 (release / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
                 result = self.verify(*arguments, environment=environment)
                 self.assertNotEqual(result.returncode, 0)

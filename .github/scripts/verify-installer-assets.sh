@@ -71,6 +71,9 @@ installer_assets() {
     # install.sh --accelerator cuda and tensorrt.
     echo "kapsl-${version}-${platform}-cuda12.tar.gz"
     echo "kapsl-provider-tensorrt10-${version}-${platform}.tar.gz"
+    # install.sh --prefetch-backends vllm, which also verifies the checksum.
+    echo "kapsl-backend-vllm-${version}-${platform}.tar.gz"
+    echo "kapsl-backend-vllm-${version}-${platform}.tar.gz.sha256"
   fi
 }
 
