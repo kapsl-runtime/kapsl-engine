@@ -13,6 +13,8 @@ on:
       - ".github/scripts/llama_cpp_cpu_parity.py"
       - ".github/scripts/generate-backend-index.py"
       - ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+      - ".github/llama-cpp-integration.lock"
+      - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "kapsl-runtime/**"
@@ -94,6 +96,34 @@ jobs:
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
+
+      - name: Resolve certified llama.cpp integrations commit
+        id: llama-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/llama-cpp-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_LLAMA_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      # The llama.cpp pack source lives in kapsl-integrations at the locked commit.
+      - name: Checkout certified llama.cpp adapter
+        uses: actions/checkout@v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.llama-integrations.outputs.ref }}
+          path: kapsl-integrations-llama
+
+      - name: Verify certified llama.cpp integrations checkout
+        run: .github/scripts/verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama "$KAPSL_LLAMA_INTEGRATIONS_REF"
+
+      - name: Install certified llama.cpp packaging toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-llama/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
 
       - name: Download pinned parity model
         env:
