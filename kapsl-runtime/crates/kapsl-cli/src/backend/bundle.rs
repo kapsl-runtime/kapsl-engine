@@ -28,7 +28,7 @@ use crate::backend::{
     BackendAcceleratorRequirements, BackendMemoryBehavior, BackendPackCapabilities,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
-use crate::runtime::resources::probe_devices;
+use crate::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use crate::DynError;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -814,8 +814,9 @@ fn target_for_bundle_host(
     };
     if accelerator != BackendAccelerator::Cpu && !device_info.has_cuda {
         return Err(format!(
-            "Offline bundle requires {}, but no CUDA device is available",
-            declared.accelerator
+            "Offline bundle requires {}, but {}",
+            declared.accelerator,
+            no_cuda_reason(BUILD_USES_CUDA)
         )
         .into());
     }

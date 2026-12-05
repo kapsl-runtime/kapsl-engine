@@ -275,10 +275,25 @@ pub(crate) struct DeviceMemoryManager {
     runtime_overhead: HashMap<usize, usize>,
 }
 
-/// Read the PCI bus id the CUDA driver reports for each visible ordinal.
+/// Whether a failed `cuInit` is the driver saying that this process sees no
+/// device. With every GPU hidden (`CUDA_VISIBLE_DEVICES=""`, or a value that
+/// matches nothing) `cuInit` does not succeed with a device count of zero: it
+/// fails with `CUDA_ERROR_NO_DEVICE`. That is an answer to the question, not a
+/// failure to ask it.
+fn init_error_means_no_visible_device(code: cudarc::driver::sys::CUresult) -> bool {
+    code == cudarc::driver::sys::CUresult::CUDA_ERROR_NO_DEVICE
+}
+
+/// Read the PCI bus id the CUDA driver reports for each visible ordinal. Empty
+/// when the driver reports that this process sees no device.
 fn enumerate_cuda_pci_ids() -> Result<Vec<Option<String>>, String> {
     use cudarc::driver::{result, sys};
-    result::init().map_err(|error| format!("CUDA init failed: {error}"))?;
+    if let Err(error) = result::init() {
+        if init_error_means_no_visible_device(error.0) {
+            return Ok(Vec::new());
+        }
+        return Err(format!("CUDA init failed: {error}"));
+    }
     let count =
         result::device::get_count().map_err(|error| format!("CUDA device count: {error}"))?;
     (0..count)
@@ -329,8 +344,9 @@ pub(crate) fn install_cuda_ordinal_map(
     }
     // This module only builds with `gpu-device-pool`, so the CUDA runtime is
     // always enumerable here. An empty enumeration is a real answer (for example
-    // `CUDA_VISIBLE_DEVICES=""`) and marks every engine device hidden; a failed
-    // one installs no map rather than a map that would hide every device.
+    // `CUDA_VISIBLE_DEVICES=""`, which the driver reports as a failed `cuInit`)
+    // and marks every engine device hidden; any other failure installs no map
+    // rather than a map that would hide every device.
     let ordinal_pci = match enumerate_cuda_pci_ids() {
         Ok(ids) => ids,
         Err(error) => {
@@ -2464,6 +2480,35 @@ impl DeviceMemoryLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_that_sees_no_device_gets_an_empty_enumeration_that_hides_every_device() {
+        use cudarc::driver::sys::CUresult;
+        use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
+
+        // `CUDA_VISIBLE_DEVICES=""`: `cuInit` fails with this code.
+        assert!(init_error_means_no_visible_device(
+            CUresult::CUDA_ERROR_NO_DEVICE
+        ));
+        // Every other failure leaves the question unanswered.
+        for code in [
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+            CUresult::CUDA_ERROR_NOT_INITIALIZED,
+            CUresult::CUDA_ERROR_SYSTEM_DRIVER_MISMATCH,
+            CUresult::CUDA_ERROR_UNKNOWN,
+        ] {
+            assert!(!init_error_means_no_visible_device(code), "{code:?}");
+        }
+
+        let engine = [0, 1].map(|id| EngineCudaDevice {
+            id,
+            pci_bus_id: Some(format!("00000000:0{}:00.0", id + 2)),
+        });
+        let map = CudaOrdinalMap::build(&engine, &[]);
+        for device in &engine {
+            assert_eq!(map.status(device.id), Some(&CudaMatch::Hidden));
+        }
+    }
 
     #[test]
     fn internal_disable_wins_over_every_public_pool_setting() {

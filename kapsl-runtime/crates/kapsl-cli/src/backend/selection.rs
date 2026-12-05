@@ -6,7 +6,7 @@ use crate::backend::manager::{
 };
 use crate::features::packaging::looks_like_model_file_path;
 use crate::runtime::config::check_requested_device_usable;
-use crate::runtime::resources::probe_devices;
+use crate::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use crate::DynError;
 use clap::ValueEnum;
 use flate2::read::GzDecoder;
@@ -321,8 +321,9 @@ pub(crate) fn resolve_serving_backend(
         ),
         Some(ServingBackendPolicy::Vllm) => {
             return Err(format!(
-                "model `{}` requires serving backend `vllm`, but no CUDA device is available",
-                manifest.project_name
+                "model `{}` requires serving backend `vllm`, but {}",
+                manifest.project_name,
+                no_cuda_reason(BUILD_USES_CUDA)
             ));
         }
         // SGLang is never chosen by `auto`: it must be asked for by name.
@@ -332,8 +333,9 @@ pub(crate) fn resolve_serving_backend(
         ),
         Some(ServingBackendPolicy::Sglang) => {
             return Err(format!(
-                "model `{}` requires serving backend `sglang`, but no CUDA device is available",
-                manifest.project_name
+                "model `{}` requires serving backend `sglang`, but {}",
+                manifest.project_name,
+                no_cuda_reason(BUILD_USES_CUDA)
             ));
         }
         Some(ServingBackendPolicy::Auto) if kind.is_gguf() => (
@@ -1056,7 +1058,10 @@ mod tests {
         assert!(decision.selected.is_managed_server());
         assert!(resolve_serving_backend(&safetensors, false)
             .unwrap_err()
-            .contains("requires serving backend `sglang`, but no CUDA device is available"));
+            .contains(&format!(
+                "requires serving backend `sglang`, but {}",
+                no_cuda_reason(BUILD_USES_CUDA)
+            )));
 
         let mut gguf = manifest("gguf", "causal-lm", "generate");
         set_policy(&mut gguf, "sglang");
