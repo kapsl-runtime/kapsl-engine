@@ -293,6 +293,17 @@ jobs:
 
           Remove-Item $certPath -Force
 
+      # The public installers download these on every channel.
+      - name: Package raw binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: .github/scripts/package-portable-runtime.sh
+
+      - name: Package raw binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/package-windows-portable-runtime.ps1
+
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -361,6 +372,18 @@ jobs:
           if [ "$mismatch" -ne 0 ]; then
             exit 1
           fi
+
+      # One platform per build-runtime-installers matrix entry. This runs
+      # before the pre-release and the R2 upload, so a beta whose install
+      # command cannot work is never published.
+      - name: Verify the installers' assets before publication
+        run: |
+          .github/scripts/verify-installer-assets.sh \
+            --version "${{ needs.prepare-version.outputs.version }}" \
+            --platform linux-x86_64 \
+            --platform macos-aarch64 \
+            --platform windows-x86_64 \
+            --assets-dir release-assets
 
       - name: Prepare GitHub release assets
         shell: bash
@@ -457,6 +480,13 @@ jobs:
           .github/scripts/verify-public-backend-release.sh \
             release-assets/backend-index.json \
             "$public_root"
+
+          .github/scripts/verify-installer-assets.sh \
+            --version "${{ needs.prepare-version.outputs.version }}" \
+            --platform linux-x86_64 \
+            --platform macos-aarch64 \
+            --platform windows-x86_64 \
+            --public-root "$public_root"
 
           # Keep the mutable latest directory as an exact mirror. Artifact names
           # contain their version, so --delete prevents old betas accumulating here.

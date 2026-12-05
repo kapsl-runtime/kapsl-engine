@@ -377,6 +377,36 @@ expect_status 0
 expect_binary "single-exe"
 mv "${test_root}/held-portable.tar.gz" "${asset_dir}/${portable_asset}"
 
+echo "case: the release check covers every asset install.sh downloaded"
+covered="${test_root}/covered-assets"
+"${script_dir}/verify-installer-assets.sh" \
+    --version "${version}" --platform linux-x86_64 --list > "${covered}"
+# Downloads outside a default install: the explicit managed-vLLM prefetch, and
+# the split provider pack of releases older than the merged CUDA archive.
+cat >> "${covered}" <<EOF
+kapsl-backend-vllm-${version}-linux-x86_64.tar.gz
+kapsl-backend-vllm-${version}-linux-x86_64.tar.gz.sha256
+kapsl-provider-cuda12-${version}-linux-x86_64.tar.gz
+EOF
+requested="${test_root}/requested-assets"
+sed -n 's#.*"GET /runtime/\(beta/\)\{0,1\}v'"${version}"'/\([^ ]*\) HTTP.*#\2#p' "${server_log}" \
+    | sort -u > "${requested}"
+log_file="${requested}"
+if [ ! -s "${requested}" ]; then
+    fail "the fixture server recorded no asset downloads"
+fi
+while IFS= read -r asset; do
+    if ! grep -Fxq "${asset}" "${covered}"; then
+        fail "install.sh downloaded '${asset}', which verify-installer-assets.sh does not check"
+    fi
+done < "${requested}"
+for asset in "${portable_asset}" "kapsl-${version}-linux-x86_64" "${cuda_asset}" \
+    "kapsl-provider-tensorrt10-${version}-linux-x86_64.tar.gz"; do
+    if ! grep -Fxq "${asset}" "${requested}"; then
+        fail "no case downloaded '${asset}'"
+    fi
+done
+
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} install.sh case(s) failed." >&2
     exit 1
