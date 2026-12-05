@@ -4,7 +4,7 @@
 //! preparation machine. The offline runtime feeds those artifacts back through
 //! `BackendManager`; there is no weaker import-only verification path.
 
-use crate::app::BundleCommandArgs;
+use crate::app::cli::BundleCommandArgs;
 use crate::backend::{
     backend_cache_root, current_platform, runtime_release_version, safe_extract_tar_gz,
     sha256_file, BackendAccelerator, BackendIndex, BackendManager, BackendPackManifest,

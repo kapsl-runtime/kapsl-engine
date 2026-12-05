@@ -3,7 +3,9 @@ use super::super::{
     PullKapslRequest, PushKapslRequest, DEFAULT_REPO,
 };
 use super::output::print_transfer_summary;
-use crate::app::{dyn_error_from_message, run_with_loading, PullCommandArgs, PushCommandArgs};
+use crate::app::cli::{PullCommandArgs, PushCommandArgs};
+use crate::app::error::dyn_error_from_message;
+use crate::app::terminal::run_with_loading;
 use crate::DynError;
 use std::fs;
 use std::path::PathBuf;

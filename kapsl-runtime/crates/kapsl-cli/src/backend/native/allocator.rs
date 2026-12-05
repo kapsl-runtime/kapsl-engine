@@ -3,10 +3,10 @@
 
 use crate::backend::native::host_log;
 use crate::backend::request_profile::RequestProfile;
-use crate::runtime::{
+use crate::runtime::memory::{
     GovernedHostLease, MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
-    RuntimeResources,
 };
+use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, EngineError, MemoryReport};
 use std::alloc::Layout;

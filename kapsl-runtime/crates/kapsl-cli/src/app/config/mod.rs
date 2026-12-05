@@ -6,5 +6,4 @@ pub(crate) mod onnx_session;
 pub(crate) mod performance;
 mod runtime;
 
-pub(crate) use constants::*;
 pub(crate) use runtime::*;

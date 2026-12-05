@@ -13,7 +13,9 @@ use crate::backend::{
     ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
-use crate::runtime::{provider_policy, select_mesh_devices, MemoryDomain, MemorySnapshot};
+use crate::runtime::config::select_mesh_devices;
+use crate::runtime::memory::{MemoryDomain, MemorySnapshot};
+use crate::runtime::serving::provider_policy;
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;

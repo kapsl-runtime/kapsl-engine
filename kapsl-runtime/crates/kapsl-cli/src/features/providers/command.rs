@@ -1,7 +1,7 @@
 use super::installer::ProviderInstaller;
 use super::pack::{configured_download_base_url, release_version, ProviderPack};
 use super::transfer::NativeProviderPackTransfer;
-use crate::app::{
+use crate::app::cli::{
     ProviderCommandArgs, ProviderInstallCommandArgs, ProviderPackage, ProviderSubcommand,
 };
 use crate::DynError;
@@ -75,7 +75,7 @@ fn execute_provider_install_command(args: ProviderInstallCommandArgs) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Cli, KapslCommand};
+    use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
 
     #[test]

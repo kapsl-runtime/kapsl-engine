@@ -7,7 +7,7 @@
 
 use super::request_profile::RequestProfile;
 use super::{BackendExecutionMode, BackendPackManifest};
-use crate::runtime::RuntimeResources;
+use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::{
