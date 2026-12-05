@@ -26,7 +26,7 @@ require_literal "$manager" 'pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str
 require_literal "$loader" 'KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV'
 require_literal "$loader" 'preliminary memory admission rejected llama.cpp/'
 require_literal "$manifest" 'kapsl-engine-api = "0.3.0"'
-require_literal "$manifest" 'kapsl-llm = { version = "0.3.4"'
+require_literal "$manifest" 'kapsl-llm = { version = "0.4.0"'
 require_literal "$packager" 'package_profile cpu cpu cpu'
 require_literal "$packager" 'package_profile cuda12 cuda cuda12-shared-pool "${KAPSL_LLAMA_CUDA_LIBRARY:-}" shared_pool'
 require_literal "$packager" '--locked'
@@ -37,6 +37,9 @@ require_literal "$packager" 'NVIDIA-CONTAINER-LICENSE'
 require_literal "$packager" 'nvidia_license="${nvidia_license:-/NGC-DL-CONTAINER-LICENSE}"'
 require_literal "$packager" 'NVIDIA driver libraries must not be bundled'
 require_literal "$packager" '"execution_mode": "native"'
+require_literal "$packager" '"adapter_abi": "kapsl-backend-v1"'
+require_literal "$packager" 'kapsl_backend_v1 for pooled GGUF tasks'
+require_literal "$loader" 'validate_llama_cpp_pooled_contract'
 require_literal "$packager" '"entrypoint": "lib/libkapsl_backend_llama_cpp.so"'
 
 for workflow in \
