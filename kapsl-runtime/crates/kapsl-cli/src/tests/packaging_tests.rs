@@ -4,9 +4,8 @@ use crate::features::packaging::{
     create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
     prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
     prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
-    PackageKapslRequest,
+    PackageKapslRequest, TempDirGuard,
 };
-use crate::TempDirGuard;
 use clap::Parser;
 use kapsl_core::EngineKind;
 use std::fs;
