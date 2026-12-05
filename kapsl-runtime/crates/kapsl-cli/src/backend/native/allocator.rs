@@ -1,13 +1,20 @@
 //! Engine-owned allocation governance. Only the physical pool is replaceable
 //! in host-only tests; ABI validation, attribution and lifecycle are shared.
 
-use super::*;
+use crate::backend::native::host_log;
+use crate::backend::request_profile::RequestProfile;
 use crate::runtime::{
     GovernedHostLease, MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
+    RuntimeResources,
 };
+use kapsl_backend_abi::*;
+use kapsl_engine_api::{CancellationToken, EngineError, MemoryReport};
 use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 // Allocation handles must not alias across instances, even if a pool later
 // reuses the same address and size for another model or replica.

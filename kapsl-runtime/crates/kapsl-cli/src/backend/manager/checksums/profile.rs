@@ -2,9 +2,14 @@
 //! necessarily physical disk I/O. Per-worker intervals overlap and must not be
 //! added to the validation critical path.
 
-use super::*;
+// Relative on purpose: the pack-verification benchmark compiles this file
+// under its own crate root.
+use super::{hash_file_measured, verify_using, Algorithm};
 use serde::Serialize;
-use std::sync::atomic::AtomicU64;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -132,6 +137,7 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{hash_file, MAX_CHECKSUM_WORKERS};
 
     #[test]
     fn profiling_preserves_digests_and_accounts_for_all_bytes() {
