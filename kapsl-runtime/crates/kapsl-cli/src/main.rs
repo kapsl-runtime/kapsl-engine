@@ -11,9 +11,7 @@ use kapsl_communication::shm::memory::ShmManager;
 use kapsl_communication::shm::{SchedulerSnapshot, ShmServer};
 use kapsl_communication::transport::TransportServer;
 use kapsl_core::loader::Manifest;
-use kapsl_core::{
-    AutoScaler, EngineKind, ModelInfo, ModelRegistry, ModelStatus, PackageLoader, ScalingPolicy,
-};
+use kapsl_core::{AutoScaler, EngineKind, ModelInfo, ModelRegistry, ModelStatus, PackageLoader};
 use kapsl_engine_api::{
     BatchingPolicy, BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics,
     EngineModelInfo, InferenceRequest, TensorDtype,
@@ -44,8 +42,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, System};
 use tar::{Archive, Builder};
 use tokio::sync::Mutex as AsyncMutex;
-#[cfg(test)]
-use warp::Filter;
 
 mod app;
 mod backend;

@@ -1,7 +1,9 @@
 //! Resolution of CLI performance profiles.
 
-use super::*;
-use clap::{parser::ValueSource, ArgMatches};
+use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
+use crate::runtime::config::auto_tune_policy;
+use clap::parser::ValueSource;
+use clap::ArgMatches;
 
 fn arg_user_supplied(matches: &ArgMatches, arg: &str) -> bool {
     !matches!(

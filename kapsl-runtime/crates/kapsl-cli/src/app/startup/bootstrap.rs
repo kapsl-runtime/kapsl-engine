@@ -1,8 +1,49 @@
 //! Ordered construction and execution of worker and server runtime modes.
 
-use super::super::*;
+use crate::app::config::constants::MODEL_LOAD_PARALLELISM_ENV;
+use crate::app::config::ResolvedRuntimeConfig;
+use crate::app::terminal::{print_startup_ready, run_with_loading_async};
+use crate::backend::{BackendManager, BackendTarget};
 use crate::http::server::{start_http_server, HttpServerConfig, HttpServerDependencies};
+use crate::runtime::config::{
+    export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
+};
+use crate::runtime::managed::{
+    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+    CertifiedManagedVllmSource, ManagedVllmDeployment,
+};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::memory::install_cuda_ordinal_map;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+use crate::runtime::model::load_plan::{
+    count_cpu_startup_replicas, ModelLoadPlan, ModelLoadPlanner,
+};
+use crate::runtime::model::{
+    run_worker, spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
+    AutoScalerTaskConfig, IdleReloader, IdleUnloadTaskConfig, MemoryReclaimTaskConfig,
+    ModelManager, ModelRuntime, WorkerRunConfig,
+};
+use crate::runtime::resources::{
+    cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
+};
+#[cfg(feature = "mcp-server")]
+use crate::runtime::serving::start_runtime_mcp_server;
+use crate::runtime::serving::{
+    preflight_http_bind, InferenceService, RuntimeSupervisor, RuntimeTransport,
+};
+#[cfg(feature = "grpc-server")]
+use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
+use crate::DynError;
 use futures::{stream, StreamExt};
+use kapsl_core::{AutoScaler, ModelRegistry, ScalingPolicy};
+use kapsl_hal::device::DeviceInfo;
+use parking_lot::RwLock;
+use prometheus::Registry;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// Application bootstrap with hardware supplied by the composition root.
 /// Tests can inject a deterministic snapshot without mocking global probing.

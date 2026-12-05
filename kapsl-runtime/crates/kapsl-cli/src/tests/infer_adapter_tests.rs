@@ -1,4 +1,8 @@
-use super::*;
+use crate::features::infer_adapter::error::InferResult;
+use crate::features::infer_adapter::registry::{
+    default_request_adapter_registry, RequestAdapterRegistry,
+};
+use crate::features::infer_adapter::{parse_inference_request_with_registry, ModelRequestAdapter};
 use base64::Engine as _;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest, TensorDtype};

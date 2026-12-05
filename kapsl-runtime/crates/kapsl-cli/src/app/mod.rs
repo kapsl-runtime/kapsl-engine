@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) mod cli;
 pub(crate) mod config;
 mod error;
