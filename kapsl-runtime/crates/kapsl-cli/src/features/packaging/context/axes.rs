@@ -1,4 +1,4 @@
-use super::*;
+use std::path::Path;
 
 pub(crate) const FORMAT_OPTIONS: &[(&str, &str)] = &[
     ("onnx", "ONNX graph"),

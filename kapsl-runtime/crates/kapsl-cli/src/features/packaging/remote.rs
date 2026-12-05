@@ -1,4 +1,15 @@
-use super::*;
+use crate::features::packaging::auth::{
+    maybe_auto_login_for_remote, resolved_remote_token, resolved_remote_url,
+};
+use crate::features::packaging::target::parse_model_target;
+use crate::features::packaging::transfer::{
+    artifact_url_for_remote, ArtifactTransport, HttpArtifactTransport, RemoteHttpRequestError,
+};
+use crate::features::packaging::types::{
+    PullKapslRequest, PullKapslResponse, PushKapslRequest, PushKapslResponse,
+};
+use std::fs;
+use std::path::PathBuf;
 
 pub(crate) fn push_kapsl_to_remote(
     request: &PushKapslRequest,
@@ -148,6 +159,9 @@ fn pull_kapsl_from_remote_with_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::packaging::temp::TempDirGuard;
+    use crate::features::packaging::types::RemoteArtifactInventoryResponse;
+    use std::path::Path;
     use std::sync::Mutex;
 
     #[derive(Default)]
