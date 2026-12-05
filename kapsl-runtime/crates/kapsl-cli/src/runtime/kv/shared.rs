@@ -1,6 +1,17 @@
 //! In-process KV allocation and live ceiling coordination.
 
-use super::*;
+#[cfg(test)]
+use crate::runtime::memory::CeilingSample;
+use crate::runtime::memory::{
+    MemoryAllocationClass, MemoryAuthority, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+};
+use kapsl_engine_api::InferenceRequest;
+use kapsl_llm::block_manager::{new_shared_allocator, SharedBlockAllocator};
+use kapsl_llm::global_scheduler::{EngineHandle as KvEngineHandle, GlobalKvScheduler};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 struct KvEngineRecord {
     model_id: u32,

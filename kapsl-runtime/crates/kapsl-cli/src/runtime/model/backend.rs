@@ -1,9 +1,35 @@
-use super::*;
-use kapsl_backends::OnnxRuntimeTuning;
-use kapsl_engine_api::{
-    EngineStream, ExternalDeviceMemoryReport, MemoryReport, OpenAiWireRequest, OpenAiWireResponse,
-    OpenAiWireStreamResponse, RequestMemoryAdmission,
+use crate::backend::{
+    create_llama_cpp_pack_engine, create_native_backend_pack_engine, onnx_adapter_options,
+    OnnxBackendRoute,
 };
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::memory::MemorySwapLease;
+#[cfg(any(feature = "gpu-device-pool", test))]
+use crate::runtime::memory::PoolClientLease;
+use crate::runtime::memory::{
+    MemoryAdmissionFailure, MemoryAllocationClass, MemoryDomain, MemoryLease, MemoryOwner,
+    MemoryPlan, ModelPriorityLease,
+};
+use crate::runtime::model::load_plan::{
+    onnx_arena_claims_held, onnx_arena_workspace_per_session_bytes, raise_onnx_arena_claims_to_peak,
+};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::load_plan::{onnx_cuda_pool_opt_in, ort_pool_registration_wanted};
+use crate::runtime::resources::RuntimeResources;
+use crate::DynError;
+use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
+use kapsl_core::loader::Manifest;
+use kapsl_core::EngineKind;
+use kapsl_engine_api::{
+    BatchingPolicy, BinaryTensorPacket, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,
+    EngineStream, ExternalDeviceMemoryReport, InferenceRequest, MemoryReport, OpenAiWireRequest,
+    OpenAiWireResponse, OpenAiWireStreamResponse, RequestMemoryAdmission,
+};
+use kapsl_hal::device::DeviceInfo;
+use kapsl_llm::llm_backend::LLMBackend;
+use kapsl_monitor::middleware::MonitoringMiddleware;
+use std::path::Path;
+use std::sync::Arc;
 
 /// A backend and the pool registrations it needs from planning through final
 /// destruction. Drop the engine before releasing allocator callback storage.
@@ -1217,12 +1243,19 @@ pub(super) fn monitor_runtime_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::stream;
+    use crate::runtime::memory::{MemoryClaim, PoolClients};
+    use crate::runtime::model::load_plan::onnx_arena_peak_bytes;
+    use futures::{stream, StreamExt};
     use kapsl_engine_api::{
-        MemoryAllocation, MemoryAllocationClass as EngineMemoryClass, MemoryAllocationSource,
-        MemoryDomain as EngineMemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat,
-        OpenAiWireResponseHead,
+        Engine, MemoryAllocation, MemoryAllocationClass as EngineMemoryClass,
+        MemoryAllocationSource, MemoryDomain as EngineMemoryDomain, OpenAiWireEndpoint,
+        OpenAiWireFormat, OpenAiWireResponseHead, TensorDtype,
     };
+    #[cfg(feature = "gpu-device-pool")]
+    use std::path::PathBuf;
+    #[cfg(feature = "gpu-device-pool")]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MIB: usize = 1024 * 1024;
 

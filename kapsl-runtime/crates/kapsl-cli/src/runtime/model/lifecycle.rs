@@ -1,4 +1,7 @@
-use super::*;
+use crate::runtime::memory::{MemorySnapshot, MemorySnapshotRow};
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::resources::RuntimeResources;
+use kapsl_core::{ModelInfo, ModelStatus};
 
 pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
     snapshot
@@ -112,6 +115,21 @@ pub(crate) fn stop_model_and_replicas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::memory::{
+        MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryLease,
+        MemoryOwner, MemoryPlan, ModelPriorityLease,
+    };
+    use crate::runtime::model::manager::MemoryReclaimConfig;
+    use crate::runtime::model::reclaim::{reclaim_for_admission, AdmissionReclaim};
+    use kapsl_core::ModelRegistry;
+    use kapsl_engine_api::{
+        BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
+    };
+    use kapsl_hal::device::DeviceInfo;
+    use kapsl_scheduler::{ReplicaPool, Scheduler};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     struct LeasedTestEngine {
         lease: std::sync::Mutex<Option<MemoryLease>>,

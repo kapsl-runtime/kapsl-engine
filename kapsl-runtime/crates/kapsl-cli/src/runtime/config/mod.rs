@@ -1,6 +1,20 @@
 //! Runtime configuration resolved independently of the CLI surface.
 
-use super::*;
+use crate::app::config::constants::{
+    DEFAULT_AUTH_STORE_FILENAME, EXTENSIONS_ROOT_ENV, EXT_CONFIG_ROOT_ENV, GGUF_MAX_CONCURRENT_ENV,
+    GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV, LLM_ALLOW_SCHEDULER_MICROBATCH_ENV,
+    LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV, MODEL_PRIORITY_WEIGHTS_ENV,
+    RAG_STORAGE_ROOT_ENV, SCHEDULER_QUEUE_OVERFLOW_POLICY_ENV,
+};
+use crate::features::auth::resolve_auth_store_path;
+use crate::runtime::resources::GGUF_THREADS_ENV;
+use crate::runtime::serving::{env_flag, provider_policy};
+use kapsl_core::loader::Manifest;
+use kapsl_core::EngineKind;
+use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
+use kapsl_hal::device::DeviceInfo;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 mod auto_sizing;
 mod environment;

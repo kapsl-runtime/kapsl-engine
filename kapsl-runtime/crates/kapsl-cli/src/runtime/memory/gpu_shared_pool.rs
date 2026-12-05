@@ -14,9 +14,6 @@ use super::{
     MemoryLease, MemoryOwner, MemoryPlan,
 };
 use crate::runtime::kv::{ProvisionedSharedPools, SharedPoolBacking, SharedPoolProvisioner};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
-use cudarc::driver::CudaDevice;
 use kapsl_kv_abi::{
     KvContractError, KvElasticPoolDescriptor, KvFeature, KvMemoryDomain, KvParticipantRegistration,
     KvSharedPoolAllocationMode, KvSharedPoolDescriptor, KvTransport, KvVmmSegmentDescriptor,

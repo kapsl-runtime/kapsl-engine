@@ -1,10 +1,22 @@
 //! In-process inference dispatch and scheduler adaptation.
 
-use super::*;
+use crate::app::config::constants::ALLOW_CLIENT_FORCE_CPU_ENV;
+use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
+use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
+use crate::runtime::serving::support::{
+    scheduler_priority_for_openai_wire_parts, scheduler_priority_for_request,
+};
 use futures::StreamExt;
-use kapsl_engine_api::{OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse};
-use kapsl_scheduler::Priority;
+use kapsl_engine_api::{
+    BinaryTensorPacket, EngineError, EngineMetrics, EngineModelInfo, InferenceRequest,
+    OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse,
+};
+use kapsl_scheduler::{Priority, ReplicaPool, ReplicaScheduler, Scheduler};
+use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type InferenceStream =
     Pin<Box<dyn futures::Stream<Item = Result<BinaryTensorPacket, EngineError>> + Send>>;
@@ -564,7 +576,15 @@ impl ReplicaScheduler for InferenceServiceScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kapsl_engine_api::{OpenAiWireEndpoint, OpenAiWireFormat};
+    use crate::runtime::model::{IdleUnloadConfig, LoadedModel};
+    use crate::runtime::resources::RuntimePressureConfig;
+    use kapsl_core::{ModelInfo, ModelRegistry};
+    use kapsl_engine_api::{
+        Engine, EngineHandle, OpenAiWireEndpoint, OpenAiWireFormat, TensorDtype,
+    };
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
 
     const MODEL_ID: u32 = 7;
 

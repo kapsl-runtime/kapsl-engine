@@ -12,7 +12,7 @@
 //! `gpu_shared_pool` adapts isolated exported leases to the external KV protocol.
 //! Authority grants cover physical backing until fenced retirement succeeds.
 
-use super::*;
+use std::time::{Duration, Instant};
 
 mod arena_hold;
 #[cfg(feature = "gpu-device-pool")]
@@ -43,7 +43,9 @@ pub(crate) use gpu_shared_pool::GpuSharedPoolProvisioner;
 #[cfg(feature = "gpu-device-pool")]
 pub(crate) use pool_clients::PoolClientCleanup;
 #[cfg(any(feature = "gpu-device-pool", test))]
-pub(crate) use pool_clients::{PoolClientLease, PoolClients};
+pub(crate) use pool_clients::PoolClientLease;
+#[cfg(test)]
+pub(crate) use pool_clients::PoolClients;
 pub(crate) use priority::*;
 pub(crate) use reclaim::*;
 
@@ -4020,6 +4022,7 @@ impl MemorySwapLease {
 mod tests {
     use super::*;
     use crate::runtime::memory::host::HostMemoryBudget;
+    use crate::runtime::resources::{evaluate_authority_pressure_state, RuntimePressureConfig};
     use kapsl_hal::device::{Device, DeviceBackend};
 
     const MIB: usize = 1024 * 1024;

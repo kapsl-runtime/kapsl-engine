@@ -1,6 +1,17 @@
 //! Construction and lifecycle state for the native inference transport.
 
-use super::*;
+use crate::features::auth::validate_native_tcp_exposure;
+use crate::runtime::serving::inference::InferenceService;
+use crate::runtime::serving::support::{parse_bind_ip, preflight_ipc_socket};
+use crate::DynError;
+use kapsl_communication::ipc::{IpcServer, TcpServer};
+use kapsl_communication::shm::memory::ShmManager;
+use kapsl_communication::shm::{SchedulerSnapshot, ShmServer};
+use kapsl_communication::transport::TransportServer;
+use kapsl_scheduler::ReplicaScheduler;
+use prometheus::Registry;
+use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Supported native inference transports after CLI parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

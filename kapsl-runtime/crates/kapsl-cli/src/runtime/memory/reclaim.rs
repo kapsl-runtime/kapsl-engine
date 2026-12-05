@@ -6,9 +6,10 @@
 //! lifecycle code carries the plan out. See
 //! `docs/MEMORY_RELEASE_LEVELS_DESIGN.md`.
 
-use super::*;
+use crate::runtime::memory::MemoryDomain;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 /// How much of one replica is released, from least to most. Each level frees

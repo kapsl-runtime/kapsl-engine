@@ -1,4 +1,27 @@
-use super::*;
+use crate::backend::{ensure_llama_cpp_backend_pack, ensure_onnx_backend_pack, OnnxBackendRoute};
+use crate::runtime::config::select_mesh_devices;
+use crate::runtime::memory::MemoryDomain;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::backend::{
+    acquire_embedded_ort_pool_clients, planned_gguf_report_for_worker,
+};
+use crate::runtime::model::backend::{
+    create_runtime_backend_for_device, load_runtime_backend, monitor_runtime_backend,
+    reserve_isolated_worker_memory, PreparedBackend,
+};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::load_plan::onnx_cuda_pool_opt_in;
+use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
+use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::resources::RuntimeResources;
+use crate::runtime::serving::{provider_policy, RemoteEngine};
+use crate::DynError;
+use kapsl_core::{EngineKind, ModelInfo};
+use kapsl_engine_api::EngineHandle;
+use kapsl_hal::device::DeviceInfo;
+use kapsl_llm::llm_backend::LLMBackend;
+use kapsl_scheduler::Scheduler;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReplicaLoadRole {
@@ -545,6 +568,10 @@ fn log_package_plan(plan: &ModelLoadPlan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{ResolvedServingBackend, ServingBackendDecision};
+    use crate::runtime::model::load_plan::BackendLoadTuning;
+    use kapsl_core::PackageLoader;
+    use std::path::PathBuf;
 
     fn test_plan() -> ModelLoadPlan {
         let model_path = std::env::temp_dir().join("selected-provider-model.onnx");

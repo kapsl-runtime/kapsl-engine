@@ -14,7 +14,20 @@
 //! target the host, a raw model file or a directory (nothing to unpack) are not
 //! checked.
 
-use super::*;
+use crate::backend::inspect_package_header;
+use crate::runtime::config::{
+    manifest_llm_pipeline_stages, resolve_model_priority_weight, select_mesh_devices,
+};
+use crate::runtime::memory::{
+    CudaSamplingState, MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain,
+    MemoryOwner, MemoryPlan,
+};
+use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::model::ModelRuntime;
+use crate::DynError;
+use kapsl_hal::device::DeviceInfo;
+use std::path::Path;
+use std::time::Instant;
 
 /// Budget and room of one CUDA device under the memory authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,8 +230,11 @@ impl ModelRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kapsl_core::PackageLoader;
     use kapsl_hal::device::{Device, DeviceBackend};
     use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 

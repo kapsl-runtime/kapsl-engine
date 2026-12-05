@@ -3,8 +3,26 @@ use super::device_budget::{
 };
 use super::gpu_pool::{GpuDevicePool, GpuRegionLease};
 use super::gpu_regions::{GpuRegionOwnerUsage, GpuRegionSource, GpuRegionUsage};
-use super::*;
+use crate::app::config::constants::{
+    CUDA_DEVICE_MEMORY_LIMIT_ENV, GPU_DEVICE_POOL_BYTES_ENV, GPU_DEVICE_POOL_DISABLED_ENV,
+    GPU_DEVICE_POOL_MODE_ENV, GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES_ENV,
+    GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV, GPU_NATIVE_GUARANTEED_BYTES_ENV,
+    GPU_NATIVE_MAX_BYTES_ENV, GPU_ONNX_GUARANTEED_BYTES_ENV, GPU_ONNX_MAX_BYTES_ENV,
+    KAPSL_GPU_MEMORY_LIMIT_MB_ENV,
+};
+use crate::runtime::config::optional_env_var;
+use crate::runtime::memory::device_limits::{effective_ceiling_bytes, parse_cuda_memory_limit};
+use crate::runtime::memory::gpu_regions::GpuRegionSnapshot;
+use crate::runtime::memory::pool_clients::{PoolClientCleanup, PoolClientLease, PoolClients};
+use crate::runtime::memory::{
+    classify_external_allocation, DevicePoolError, MemoryAllocationClass, MemoryClaim,
+    MemoryClaimSource, MemoryDomain, MemoryOwner,
+};
+use crate::runtime::serving::env_flag;
 use cudarc::driver::{result as cuda_result, CudaDevice};
+use kapsl_core::EngineKind;
+use kapsl_engine_api::{ExternalDeviceMemory, ExternalDeviceMemoryReport};
+use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 use kapsl_llm::cuda_ordinal::CudaMatch;

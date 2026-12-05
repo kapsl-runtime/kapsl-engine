@@ -6,7 +6,6 @@ pub(crate) mod packaging;
 pub(crate) mod providers;
 pub(crate) mod rag;
 
-pub(crate) use auth::*;
 pub(crate) use extensions::*;
 #[allow(unused_imports)]
 pub(crate) use infer_adapter::*;

@@ -2,8 +2,11 @@
 //! device. No GPU: the CUDA runtime's view is the `ordinal_pci` list handed to
 //! `CudaOrdinalMap::build`, exactly what the engine enumerates at startup.
 
-use super::*;
-use kapsl_hal::device::{Device, DeviceBackend};
+use crate::runtime::config::{
+    check_requested_device_usable, select_mesh_devices_with, MeshDeviceSelection,
+};
+use kapsl_backends::BackendFactory;
+use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
 use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
 const PCI_0: &str = "00000000:02:00.0";

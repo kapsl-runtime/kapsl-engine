@@ -1,7 +1,5 @@
 //! Inference serving, transport, worker, and process supervision.
 
-use super::*;
-
 #[cfg(feature = "grpc-server")]
 mod grpc;
 mod inference;

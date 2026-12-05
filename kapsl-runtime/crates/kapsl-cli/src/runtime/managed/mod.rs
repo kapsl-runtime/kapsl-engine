@@ -1,13 +1,37 @@
 //! Managed vLLM lifecycle, admission, and engine integration.
 
-use super::*;
+use crate::backend::{backend_cache_root, runtime_release_version, MANAGED_VLLM_PACK_PROFILE};
+use crate::runtime::kv::{
+    ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
+    ProvisionalKvCandidate, ProvisionalKvGrant, ProvisionalKvGrantRequest,
+};
+use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+#[cfg(test)]
+use crate::runtime::model::BackendLoadFailure;
+#[cfg(test)]
+use crate::DynError;
+use futures::{stream, StreamExt};
+use kapsl_core::loader::Manifest;
+use kapsl_engine_api::{
+    BatchingPolicy, BinaryTensorPacket, Engine, EngineError, EngineMetrics, InferenceRequest,
+    TensorDtype,
+};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod bridge;
 mod server;
 mod sglang;
 
 use self::server::managed_kv_participant_config;
-pub(crate) use self::server::{ManagedServerDeployment, PreparedManagedServerDeployment};
+pub(crate) use self::server::ManagedServerDeployment;
 pub(crate) use self::sglang::{
     certified_managed_sglang_source, create_managed_sglang_engine, prepare_managed_sglang,
     validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
@@ -5862,6 +5886,8 @@ pub(crate) fn managed_vllm_chat_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(unix, feature = "gpu-device-pool"))]
+    use crate::runtime::memory::MemoryAuthority;
     use futures::StreamExt;
 
     // Frozen output emitted by kapsl_vllm_connector.planning 0.7.3. Keeping

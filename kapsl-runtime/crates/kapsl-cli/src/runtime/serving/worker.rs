@@ -1,11 +1,35 @@
 //! Isolated worker process construction and remote engine transport.
 
-use super::*;
+use crate::app::config::constants::{
+    CUDA_DEVICE_MEMORY_LIMIT_ENV, ISOLATED_WORKER_GPU_POOL_ENV, KAPSL_GPU_MEMORY_LIMIT_MB_ENV,
+};
+#[cfg(unix)]
+use crate::app::config::constants::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
+use crate::backend::backend_packs_are_offline;
+use crate::runtime::memory::parse_cuda_memory_limit;
+use futures::stream;
 use kapsl_backends::OnnxRuntimeTuning;
 #[cfg(unix)]
 use kapsl_communication::transport::protocol::{
     blocking as wire, CodecError, StreamResponse, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, OP_INFER_STREAM,
 };
+use kapsl_engine_api::{
+    BatchingPolicy, BinaryTensorPacket, Engine, EngineError, EngineMetrics, InferenceRequest,
+};
+use parking_lot::Mutex;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+#[cfg(unix)]
+use sysinfo::{Pid, System};
 
 fn is_explicit_worker_gpu_boundary(name: &str, value: &str) -> bool {
     let is_positive_mb = || value.trim().parse::<usize>().is_ok_and(|mb| mb > 0);
@@ -576,6 +600,10 @@ impl Engine for RemoteEngine {
 #[cfg(test)]
 mod remote_engine_tests {
     use super::*;
+    #[cfg(feature = "gpu-device-pool")]
+    use crate::app::config::constants::{
+        GPU_DEVICE_POOL_MODE_ENV, GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES_ENV,
+    };
     #[cfg(unix)]
     use kapsl_communication::transport::protocol::{
         blocking as test_wire, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, STATUS_OK, STATUS_STREAM_CHUNK,

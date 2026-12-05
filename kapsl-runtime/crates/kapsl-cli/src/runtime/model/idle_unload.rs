@@ -9,7 +9,13 @@
 //! API, or by the next request when idle reload is enabled.
 
 use super::lifecycle::model_authority_bytes;
-use super::*;
+use crate::runtime::model::lifecycle::stop_model_and_replicas;
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::ModelRuntime;
+use crate::runtime::resources::RuntimeResources;
+use kapsl_scheduler::ReplicaScheduler;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(crate) struct IdleUnloadTaskConfig {
     pub(crate) model_runtime: Arc<ModelRuntime>,
@@ -120,6 +126,12 @@ pub(crate) fn unload_idle_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::model::manager::IdleUnloadConfig;
+    use kapsl_core::{ModelInfo, ModelRegistry, ModelStatus};
+    use kapsl_hal::device::DeviceInfo;
+    use kapsl_scheduler::ReplicaPool;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
     const MODEL_ID: u32 = 7;
     const TIMEOUT: Duration = Duration::from_secs(60);

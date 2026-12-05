@@ -1,13 +1,20 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
-use super::*;
-use crate::features::infer_adapter::{
-    default_request_adapter_registry, parse_inference_request_with_registry,
+use crate::features::auth::{
+    authorize_api_request, ApiAuthState, ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope,
 };
+use crate::features::infer_adapter::{
+    default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
+};
+use crate::runtime::model::{IdleReloadError, ModelManager};
+use crate::runtime::serving::inference::InferenceService;
 use kapsl_mcp::{
     AuthorizationError as McpAuthorizationError, EngineFacade, McpServerConfig, McpServerHandle,
     Principal, RequestAuthorizer,
 };
+use parking_lot::RwLock;
+use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Scopes an MCP client's session id to the principal issued by
 /// [`RuntimeMcpAuthorizer`], using the same derivation as HTTP and gRPC.

@@ -12,7 +12,21 @@
 //! A model unloaded here is marked like an idle-unloaded one, so with
 //! `--idle-reload` the next request for it loads it again.
 
-use super::*;
+use crate::runtime::memory::{
+    add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
+    MemoryDomain, MemoryDomainSnapshot, MemorySnapshot, ReclaimAction, ReclaimModel, ReclaimPlan,
+    ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
+};
+use crate::runtime::model::lifecycle::stop_model_and_replicas;
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::scaling::scale_down_model;
+use crate::runtime::model::ModelRuntime;
+use crate::runtime::resources::RuntimeResources;
+use kapsl_core::ModelStatus;
+use kapsl_scheduler::ReplicaScheduler;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How long a KV trim may take before it is given up.
 const KV_TRIM_TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,12 +1,20 @@
 //! KV descriptor adapters over backend-neutral HAL physical regions.
 
-use super::*;
 use crate::runtime::memory::gpu_pool::{
     ExportCapacity, GpuDevicePool, GpuRegionLease, GpuRegionRequest,
 };
+use crate::runtime::memory::gpu_regions::GpuRegionIsolation;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use cudarc::driver::CudaDevice;
 use kapsl_hal::gpu_ipc_region::GpuIpcRegion;
 use kapsl_hal::gpu_region::{GpuRegion, GpuRegionError};
 use kapsl_hal::gpu_vmm_region::{GpuVmmRegion, GpuVmmSegment};
+use kapsl_kv_abi::{KvContractError, KvVmmSegmentDescriptor};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 fn region_error(message: String) -> KvContractError {
     KvContractError::Internal { message }

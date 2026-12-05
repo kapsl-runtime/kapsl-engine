@@ -1,7 +1,16 @@
 use super::super::MemoryOwner;
-use super::*;
-use kapsl_hal::gpu_arena::PoolAllocationClass;
-use std::collections::HashMap;
+use crate::runtime::memory::gpu_pool::{
+    exported_usage, AllocationStorage, ExportCapacity, GpuDevicePool, GpuRegionLease,
+    GpuRegionRequest, RegionStorage,
+};
+use crate::runtime::memory::gpu_regions::{
+    GpuRegionIsolation, GpuRegionKind, GpuRegionRegistry, GpuRegionSource, GpuRegionUsage,
+};
+use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner, PoolWorkload};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct State {
