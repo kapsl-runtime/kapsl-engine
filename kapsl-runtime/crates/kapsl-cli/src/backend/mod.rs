@@ -1,7 +1,5 @@
 //! Backend selection, signed pack management, and offline bundle support.
 
-use super::*;
-
 mod bundle;
 mod llama_cpp;
 mod manager;

@@ -1,10 +1,22 @@
 //! Load a real cdylib built against the published ABI. The only substitution
 //! is the physical pool; loading, initialization, callbacks and dispatch are
 //! the production host path. No CUDA driver, GPU or performance gates.
-use super::*;
+use crate::backend::native::{
+    allocator, load_native_backend_pack, pack_capabilities_from_abi, tests,
+    validate_native_backend_api, validate_native_backend_descriptor, ActiveNativePack,
+    NativePackInstance, NativePackedEngine,
+};
 use allocator::tests::FakePool;
 use futures::StreamExt;
-use kapsl_engine_api::{MemoryAllocationSource, MemoryDomain};
+use kapsl_backend_abi::*;
+use kapsl_core::Manifest;
+use kapsl_engine_api::{
+    BatchingMode, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineMetrics,
+    InferenceRequest, MemoryAllocationSource, MemoryDomain, TensorDtype,
+};
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 fn pack() -> Arc<ActiveNativePack> {
     static PACK: OnceLock<Arc<ActiveNativePack>> = OnceLock::new();
