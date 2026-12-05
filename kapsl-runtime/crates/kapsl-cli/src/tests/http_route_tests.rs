@@ -1,4 +1,9 @@
-use super::*;
+#[cfg(feature = "grpc-server")]
+use crate::features::auth::scope_session_id_for_authorization;
+use crate::features::auth::{
+    now_unix_seconds, sha256_hex, ApiAuthKey, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
+    ApiRoleTokenConfig, ApiScope, ApiUserStatus,
+};
 use crate::features::rag::RagService;
 use crate::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::http::engine::build_engine_routes;
@@ -11,12 +16,43 @@ use crate::http::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::http::rag::build_rag_routes;
 use crate::http::static_files::build_static_routes;
 use crate::http::system::build_system_routes;
+use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
+use crate::runtime::memory::{
+    DevicePoolError, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+};
+use crate::runtime::model::{
+    IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
+};
+use crate::runtime::resources::{
+    ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
+    RuntimeResources, RuntimeSamples,
+};
+use crate::runtime::serving::InferenceService;
+#[cfg(feature = "grpc-server")]
+use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
+use crate::DynError;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use kapsl_core::{ModelInfo, ModelRegistry};
+use kapsl_engine_api::{
+    BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,
+    InferenceRequest, TensorDtype,
+};
+use kapsl_hal::device::DeviceInfo;
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::FsDocStore;
+use kapsl_scheduler::{ReplicaPool, Scheduler};
+use parking_lot::{Mutex, RwLock};
+use prometheus::Registry;
+use std::collections::HashMap;
+use std::fs;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use warp::http::StatusCode;
-use warp::Reply;
+use warp::{Filter, Reply};
 
 fn test_device_info() -> Arc<DeviceInfo> {
     Arc::new(DeviceInfo {

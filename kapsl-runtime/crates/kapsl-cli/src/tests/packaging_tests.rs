@@ -1,5 +1,16 @@
-use super::*;
+use crate::app::cli::{Cli, KapslCommand};
+use crate::backend::{inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy};
+use crate::features::packaging::{
+    create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
+    prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
+    prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
+    PackageKapslRequest, TempDirGuard,
+};
+use clap::Parser;
+use kapsl_core::EngineKind;
+use std::fs;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 fn file_build_request(model_path: &Path, output_path: &Path) -> PackageKapslRequest {
     PackageKapslRequest {
