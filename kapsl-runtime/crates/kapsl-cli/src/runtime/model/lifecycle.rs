@@ -186,8 +186,7 @@ mod tests {
         ));
 
         let models = ModelManager::new(registry.clone());
-        let pool: Arc<ReplicaPool<Scheduler>> =
-            Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded));
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
         models.install_loaded(7, PathBuf::from("/tmp/model.aimod"), pool, Vec::new());
         let resources = RuntimeResources::new(&test_device_info()).expect("runtime resources");
         let _lifecycle_guard = models.lock_lifecycle(7).await;
@@ -239,7 +238,7 @@ mod tests {
             priority: std::sync::Mutex::new(Some(priority)),
         });
         let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         models.install_loaded(
             model_id,

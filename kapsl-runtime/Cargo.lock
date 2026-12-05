@@ -2657,9 +2657,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-scheduler"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "122b53d4652de415ca98663c33e5d16679acafcf27a2303e2ff1b8dd1a21e6d8"
+checksum = "834735301072d1ea694fe10e2eb571af41133ec205505deaeb7dcae2ff33ef43"
 dependencies = [
  "async-trait",
  "chrono",

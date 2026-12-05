@@ -292,7 +292,7 @@ impl ModelRuntime {
         .await?;
         self.models.registry().upsert(model_info);
 
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         log::info!("✓ Scheduler started for Model ID {}\n", model_id);
 

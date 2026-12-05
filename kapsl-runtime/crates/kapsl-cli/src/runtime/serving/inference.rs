@@ -690,7 +690,7 @@ mod tests {
             max_new_tokens: seen_cap.clone(),
         });
         let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         models.install_loaded(
             MODEL_ID,
@@ -711,7 +711,7 @@ mod tests {
             entered: entered.clone(),
         });
         let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         models.install_loaded(
             MODEL_ID,
@@ -843,7 +843,7 @@ mod tests {
             ran_on_cpu_pool: ran_on_cpu_pool.clone(),
         });
         let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         models.install_loaded(
             MODEL_ID,
@@ -957,7 +957,7 @@ mod tests {
         models.install_loaded(
             MODEL_ID,
             PathBuf::from("/test/model"),
-            Arc::new(ReplicaPool::new(PoolStrategy::LeastLoaded)),
+            Arc::new(ReplicaPool::new()),
             vec![],
         );
         models.begin_idle_unload(MODEL_ID);
@@ -976,7 +976,7 @@ mod tests {
                         });
                         let scheduler =
                             Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-                        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+                        let pool = ReplicaPool::new();
                         pool.add_replica(0, scheduler);
                         (Arc::new(pool), Vec::new())
                     })
@@ -1087,7 +1087,7 @@ mod tests {
             max_new_tokens: Arc::new(Mutex::new(None)),
         });
         let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
-        let pool = ReplicaPool::new(PoolStrategy::LeastLoaded);
+        let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         models.install_loaded(
             MODEL_ID,
