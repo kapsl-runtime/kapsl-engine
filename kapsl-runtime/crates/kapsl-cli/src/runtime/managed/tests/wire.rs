@@ -6,8 +6,8 @@ use crate::runtime::managed::tests::test_managed_process;
 use crate::runtime::managed::{
     bridge_error_is_transport_failure, managed_vllm_chat_input, managed_vllm_request_timeouts,
     managed_vllm_wire_request_timeouts, managed_vllm_wire_response_head,
-    translate_managed_vllm_stream, BRIDGE_HEADER_TIMEOUT, BRIDGE_IDLE_BODY_TIMEOUT,
-    DEFAULT_REQUEST_TIMEOUT, MANAGED_VLLM_CHAT_MARKER,
+    translate_managed_vllm_stream, ManagedChatMessage, BRIDGE_HEADER_TIMEOUT,
+    BRIDGE_IDLE_BODY_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MANAGED_VLLM_CHAT_MARKER,
 };
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
@@ -178,9 +178,10 @@ async fn translated_stream_accepts_done_and_surfaces_upstream_error_events() {
 
 #[test]
 fn chat_envelope_uses_the_internal_marker() {
-    let messages = vec![crate::transport::http::openai::types::ChatMessage {
-        role: "user".to_string(),
-        content: serde_json::json!("hello"),
+    let content = serde_json::json!("hello");
+    let messages = [ManagedChatMessage {
+        role: "user",
+        content: &content,
     }];
     let encoded = managed_vllm_chat_input(&messages, &["stop".to_string()]).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();

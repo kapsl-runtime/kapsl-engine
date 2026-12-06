@@ -19,8 +19,15 @@ pub(super) fn estimate_vllm_tokens(text: &str) -> u64 {
     }
 }
 
+/// One chat message as the managed server's chat envelope carries it. The
+/// transport that received the request borrows its own message type into this.
+pub(crate) struct ManagedChatMessage<'a> {
+    pub(crate) role: &'a str,
+    pub(crate) content: &'a serde_json::Value,
+}
+
 pub(crate) fn managed_vllm_chat_input(
-    messages: &[crate::transport::http::openai::types::ChatMessage],
+    messages: &[ManagedChatMessage<'_>],
     stops: &[String],
 ) -> Result<Vec<u8>, String> {
     if messages.is_empty() {

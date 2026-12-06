@@ -1,7 +1,7 @@
 //! `POST /v1/chat/completions`.
 
 use super::types::*;
-use crate::runtime::managed::managed_vllm_chat_input;
+use crate::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::api_principal;
@@ -281,7 +281,15 @@ async fn handle_chat_completion(
     // A UTF-8 prompt tensor is shaped `[1, byte_len]`, matching the RAG and
     // native inference path. `[1]` only validates for a one-byte prompt.
     let data = if is_managed_server {
-        match managed_vllm_chat_input(&chat.messages, &stops) {
+        let messages = chat
+            .messages
+            .iter()
+            .map(|message| ManagedChatMessage {
+                role: &message.role,
+                content: &message.content,
+            })
+            .collect::<Vec<_>>();
+        match managed_vllm_chat_input(&messages, &stops) {
             Ok(data) => data,
             Err(error) => {
                 return openai_error(StatusCode::BAD_REQUEST, error, "invalid_request_error");
