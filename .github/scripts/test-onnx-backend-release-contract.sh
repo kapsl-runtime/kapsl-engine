@@ -11,6 +11,9 @@ require_literal() {
 }
 
 manager="kapsl-runtime/crates/kapsl-cli/src/backend/manager.rs"
+manager_manifest="kapsl-runtime/crates/kapsl-cli/src/backend/manager/manifest.rs"
+manager_select="kapsl-runtime/crates/kapsl-cli/src/backend/manager/select.rs"
+manager_command="kapsl-runtime/crates/kapsl-cli/src/backend/manager/command.rs"
 activator="kapsl-runtime/crates/kapsl-cli/src/backend/onnx.rs"
 packager=".github/scripts/package-linux-onnx-backend-packs.sh"
 cpu_packager=".github/scripts/package-linux-ort-cpu-backend.sh"
@@ -32,6 +35,8 @@ release_workflow=".github/workflows/release-runtime-installers.yml"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
 runtime_backend="kapsl-runtime/crates/kapsl-cli/src/runtime/model/backend.rs"
 native_host="kapsl-runtime/crates/kapsl-cli/src/backend/native.rs"
+native_host_dir="kapsl-runtime/crates/kapsl-cli/src/backend/native"
+native_instance="$native_host_dir/instance.rs"
 native_allocator="kapsl-runtime/crates/kapsl-cli/src/backend/native/allocator.rs"
 bundle="kapsl-runtime/crates/kapsl-cli/src/backend/bundle.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
@@ -62,15 +67,21 @@ require_literal "$native_host" 'mod allocator;'
 require_literal "$native_allocator" 'GpuDevicePool'
 require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
-require_literal "$native_host" '"pack_root": pack.root'
+require_literal "$native_instance" '"pack_root": pack.root'
 require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
 require_literal "$runtime_backend" '&onnx_adapter_options(tuning)'
-if grep -Eq 'kapsl_backends|OnnxRuntimeTuning|onnx_tuning' "$native_host"; then
-  echo "$native_host must not depend on ONNX configuration types or translation" >&2
-  exit 1
-fi
+for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
+  if [ ! -f "$native_source" ]; then
+    echo "$native_source is missing from the native host sources" >&2
+    exit 1
+  fi
+  if grep -Eq 'kapsl_backends|OnnxRuntimeTuning|onnx_tuning' "$native_source"; then
+    echo "$native_source must not depend on ONNX configuration types or translation" >&2
+    exit 1
+  fi
+done
 require_literal "$native_host" 'pointer.cast::<KapslBackendApiPrefixV1>().read()'
-require_literal "$native_host" 'pack.api.shutdown'
+require_literal "$native_instance" 'pack.api.shutdown'
 require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
 require_literal "$packager" 'package_profile cuda12 cuda 2'
 require_literal "$packager" 'package_profile tensorrt10 tensorrt 3'
@@ -104,13 +115,13 @@ require_literal "$release_importer" 'signature does not match a trusted release 
 require_literal "$index_generator" 'adapter_abi != "kapsl-backend-v1"'
 require_literal "$index_generator" 'validate_standard_native_contract(template, source)'
 require_literal "$index_generator" 'standard native packs must explicitly disable implicit CPU fallback'
-require_literal "$manager" 'pub(crate) fn select_compatible_pack('
-require_literal "$manager" 'backend selection is ambiguous between equally ranked signed packs'
-require_literal "$manager" 'execution_provider: Option<String>'
-require_literal "$manager" 'synchronize_before_free: bool'
+require_literal "$manager_select" 'pub(crate) fn select_compatible_pack('
+require_literal "$manager_select" 'backend selection is ambiguous between equally ranked signed packs'
+require_literal "$manager_manifest" 'execution_provider: Option<String>'
+require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle" 'manager.verify_pack_archive(pack, &candidate)?;'
-require_literal "$manager" 'let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;'
+require_literal "$manager_command" 'let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;'
 require_literal "$parity_certifier" '--target linux-x86_64-cpu'
 require_literal "$parity_certifier" 'KAPSL_GENERIC_NATIVE_PACKS=1'
 require_literal "$parity_certifier" 'PYTHONDONTWRITEBYTECODE=1'

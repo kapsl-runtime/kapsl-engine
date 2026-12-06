@@ -39,6 +39,9 @@ pub(crate) struct ModelEntry {
     /// How long the model's last successful load (or replica load) took.
     /// The reclaim planner prices an unload with it.
     last_load: Option<Duration>,
+    /// Why the last load of this model failed. A later successful load or
+    /// the removal of the model clears it.
+    load_error: Option<String>,
 }
 
 impl ModelEntry {
@@ -54,6 +57,7 @@ impl ModelEntry {
             idle_unload_pending: false,
             idle_timeout_override: None,
             last_load: None,
+            load_error: None,
         }
     }
 
@@ -111,6 +115,7 @@ impl MemoryReclaimConfig {
             equal_weight_idle_floor: self.equal_weight_idle_floor,
             pressure_may_unload: self.on_pressure,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
+            ..ReclaimPolicy::default()
         }
     }
 }
@@ -425,6 +430,26 @@ impl ModelManager {
         entry.activity = Some(ModelActivity::new());
         entry.idle_unloaded = None;
         entry.idle_unload_pending = false;
+        entry.load_error = None;
+    }
+
+    /// Keep a model whose load failed as a stopped model. With its package
+    /// path known it can be started again, and the reason is reported with the
+    /// model until a load succeeds.
+    pub(crate) fn record_load_failure(&self, model_id: u32, path: Option<PathBuf>, error: String) {
+        let mut entries = self.entries.write();
+        let entry = entries.entry(model_id).or_insert_with(ModelEntry::empty);
+        if path.is_some() {
+            entry.path = path;
+        }
+        entry.load_error = Some(error);
+    }
+
+    pub(crate) fn load_error(&self, model_id: u32) -> Option<String> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .and_then(|entry| entry.load_error.clone())
     }
 
     pub(crate) fn add_swap_handle(&self, model_id: u32, handle: EngineHandle) {
@@ -492,6 +517,7 @@ impl ModelManager {
             entry.placement = None;
             entry.idle_timeout_override = None;
             entry.last_load = None;
+            entry.load_error = None;
         }
         entry.pool = None;
         entry.swap_handles.clear();
@@ -545,6 +571,33 @@ mod tests {
         // A removal drops it: a recycled ID is a different model.
         manager.remove(2);
         assert_eq!(manager.last_load_duration(2), None);
+    }
+
+    #[test]
+    fn a_failed_load_is_remembered_until_the_model_loads_or_is_removed() {
+        let manager = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let package = PathBuf::from("/models/coder15.aimod");
+        assert_eq!(manager.load_error(2), None);
+
+        manager.record_load_failure(2, Some(package.clone()), "does not fit".to_string());
+        assert_eq!(manager.load_error(2).as_deref(), Some("does not fit"));
+        // The package path is kept, so the model can be started again.
+        assert_eq!(manager.model_path(2), Some(package.clone()));
+        assert!(!manager.contains_pool(2));
+
+        // A stop is not a successful load, and a failure that names no path
+        // keeps the one already known.
+        manager.stop_runtime(2);
+        manager.record_load_failure(2, None, "still does not fit".to_string());
+        assert_eq!(manager.load_error(2).as_deref(), Some("still does not fit"));
+        assert_eq!(manager.model_path(2), Some(package.clone()));
+
+        manager.install_loaded(2, package, Arc::new(ReplicaPool::new()), Vec::new());
+        assert_eq!(manager.load_error(2), None);
+
+        manager.record_load_failure(2, None, "reload failed".to_string());
+        manager.remove(2);
+        assert_eq!(manager.load_error(2), None);
     }
 
     #[test]
