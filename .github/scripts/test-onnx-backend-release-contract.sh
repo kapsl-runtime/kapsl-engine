@@ -11,6 +11,9 @@ require_literal() {
 }
 
 manager="kapsl-runtime/crates/kapsl-cli/src/backend/manager.rs"
+manager_manifest="kapsl-runtime/crates/kapsl-cli/src/backend/manager/manifest.rs"
+manager_select="kapsl-runtime/crates/kapsl-cli/src/backend/manager/select.rs"
+manager_command="kapsl-runtime/crates/kapsl-cli/src/backend/manager/command.rs"
 activator="kapsl-runtime/crates/kapsl-cli/src/backend/onnx.rs"
 packager=".github/scripts/package-linux-onnx-backend-packs.sh"
 cpu_packager=".github/scripts/package-linux-ort-cpu-backend.sh"
@@ -104,13 +107,13 @@ require_literal "$release_importer" 'signature does not match a trusted release 
 require_literal "$index_generator" 'adapter_abi != "kapsl-backend-v1"'
 require_literal "$index_generator" 'validate_standard_native_contract(template, source)'
 require_literal "$index_generator" 'standard native packs must explicitly disable implicit CPU fallback'
-require_literal "$manager" 'pub(crate) fn select_compatible_pack('
-require_literal "$manager" 'backend selection is ambiguous between equally ranked signed packs'
-require_literal "$manager" 'execution_provider: Option<String>'
-require_literal "$manager" 'synchronize_before_free: bool'
+require_literal "$manager_select" 'pub(crate) fn select_compatible_pack('
+require_literal "$manager_select" 'backend selection is ambiguous between equally ranked signed packs'
+require_literal "$manager_manifest" 'execution_provider: Option<String>'
+require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle" 'manager.verify_pack_archive(pack, &candidate)?;'
-require_literal "$manager" 'let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;'
+require_literal "$manager_command" 'let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;'
 require_literal "$parity_certifier" '--target linux-x86_64-cpu'
 require_literal "$parity_certifier" 'KAPSL_GENERIC_NATIVE_PACKS=1'
 require_literal "$parity_certifier" 'PYTHONDONTWRITEBYTECODE=1'
