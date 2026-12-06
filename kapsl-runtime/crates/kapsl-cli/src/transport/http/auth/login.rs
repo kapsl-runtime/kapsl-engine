@@ -1,16 +1,14 @@
 //! Public authentication login route.
 
 use crate::features::auth::{
-    authorize_api_request, normalize_optional_text, ApiAuthLoginAccess, ApiAuthLoginRequest,
-    ApiAuthLoginResponse, ApiAuthState, ApiAuthorizationError, ApiRole, ApiScope,
+    normalize_optional_text, ApiAuthLoginAccess, ApiAuthLoginRequest, ApiAuthLoginResponse,
+    ApiAuthorizationError, ApiRole, ApiScope, AuthService,
 };
 use crate::transport::http::reply::reply_into_response;
-use parking_lot::RwLock;
-use std::sync::Arc;
 use warp::Filter;
 
 pub(super) fn build_login_route(
-    auth_state: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     warp::path!("api" / "auth" / "login")
         .and(warp::post())
@@ -31,8 +29,7 @@ pub(super) fn build_login_route(
                     .map(str::to_string)
                     .or(token_from_body);
 
-                let access = match authorize_api_request(
-                    &auth_state,
+                let access = match auth.authorize(
                     ApiRole::Reader,
                     ApiScope::Read,
                     normalized_authorization.as_deref(),
@@ -51,7 +48,7 @@ pub(super) fn build_login_route(
                         );
                     }
                 };
-                let status = auth_state.read().status_response();
+                let status = auth.status();
                 let write_allowed = access.grant.allows(ApiRole::Writer, ApiScope::Write);
                 let admin_allowed = access.grant.allows(ApiRole::Admin, ApiScope::Admin);
 

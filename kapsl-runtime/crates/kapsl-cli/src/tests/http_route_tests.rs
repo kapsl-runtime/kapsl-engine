@@ -2,7 +2,7 @@
 use crate::features::auth::scope_session_id_for_authorization;
 use crate::features::auth::{
     now_unix_seconds, sha256_hex, ApiAuthKey, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
-    ApiRoleTokenConfig, ApiScope, ApiUserStatus,
+    ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
 };
 use crate::features::rag::RagService;
 use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
@@ -128,7 +128,7 @@ async fn grpc_uses_shared_scheduler_pressure_and_session_isolation() {
         Arc::new(ModelTelemetry::default()),
     );
     let dir = tempfile::tempdir().unwrap();
-    let auth = Arc::new(RwLock::new(ApiAuthState {
+    let auth = AuthService::from_state(ApiAuthState {
         role_tokens: ApiRoleTokenConfig {
             reader_token: Some("reader-token".into()),
             writer_token: None,
@@ -137,7 +137,7 @@ async fn grpc_uses_shared_scheduler_pressure_and_session_isolation() {
         store_path: dir.path().join("auth.json"),
         store: ApiAuthStoreFile::default(),
         key_hash_index: HashMap::new(),
-    }));
+    });
     let mut server = kapsl_grpc::start_server(
         kapsl_grpc::GrpcServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -206,7 +206,7 @@ async fn grpc_uses_shared_scheduler_pressure_and_session_isolation() {
     let error = client.infer_stream(request).await.unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted);
     assert_eq!(captured.lock().len(), 2);
-    auth.write().role_tokens.reader_token = None;
+    auth.state().write().role_tokens.reader_token = None;
     let mut request = Request::new(wire());
     request
         .metadata_mut()
@@ -379,13 +379,13 @@ async fn test_system_routes_report_health_and_pressure_state() {
 
 #[tokio::test]
 async fn test_auth_login_route_allows_local_loopback_when_auth_disabled() {
-    let auth_state = Arc::new(RwLock::new(ApiAuthState {
+    let auth = AuthService::from_state(ApiAuthState {
         role_tokens: ApiRoleTokenConfig::default(),
         store_path: unique_temp_path("auth-store").join("auth-store.json"),
         store: ApiAuthStoreFile::default(),
         key_hash_index: HashMap::new(),
-    }));
-    let routes = build_auth_routes(auth_state).login;
+    });
+    let routes = build_auth_routes(auth).login;
 
     let response = warp::test::request()
         .method("POST")
@@ -442,27 +442,26 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
             })
             .collect(),
     };
-    let auth_state = Arc::new(RwLock::new(ApiAuthState {
+    let auth = AuthService::from_state(ApiAuthState {
         role_tokens: ApiRoleTokenConfig::default(),
         store_path: unique_temp_path("role-route-auth-store").join("auth-store.json"),
         key_hash_index: ApiAuthState::build_key_hash_index(&store),
         store,
-    }));
+    });
     let resources = RuntimeResources::new(test_device_info().as_ref()).expect("runtime resources");
-    let metrics_route =
-        build_metrics_route(Arc::new(Registry::new()), auth_state.clone(), resources);
-    let login_route = build_auth_routes(auth_state.clone()).login;
+    let metrics_route = build_metrics_route(Arc::new(Registry::new()), auth.clone(), resources);
+    let login_route = build_auth_routes(auth.clone()).login;
 
     let reader_route = warp::path!("api" / "reader-probe")
         .and(warp::get())
         .map(|| warp::reply::json(&serde_json::json!({ "role": "reader" })).into_response());
-    let reader_route = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth_state.clone())
+    let reader_route = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth.clone())
         .and(reader_route)
         .map(|response: warp::reply::Response| response);
     let writer_route = warp::path!("api" / "writer-probe")
         .and(warp::post())
         .map(|| warp::reply::json(&serde_json::json!({ "role": "writer" })).into_response());
-    let writer_route = api_auth_filter(ApiRole::Writer, ApiScope::Write, auth_state)
+    let writer_route = api_auth_filter(ApiRole::Writer, ApiScope::Write, auth)
         .and(writer_route)
         .map(|response: warp::reply::Response| response);
     let api_routes = reader_route
@@ -1727,7 +1726,7 @@ async fn test_openai_embeddings_base64_encodes_requested_dimensions() {
 
 #[tokio::test]
 async fn test_role_token_routes_never_return_token_values() {
-    let auth_state = Arc::new(RwLock::new(ApiAuthState {
+    let auth = AuthService::from_state(ApiAuthState {
         role_tokens: ApiRoleTokenConfig {
             reader_token: Some("reader-secret-value".into()),
             writer_token: None,
@@ -1736,8 +1735,8 @@ async fn test_role_token_routes_never_return_token_values() {
         store_path: unique_temp_path("role-token-redaction").join("auth-store.json"),
         store: ApiAuthStoreFile::default(),
         key_hash_index: HashMap::new(),
-    }));
-    let routes = build_auth_routes(auth_state).admin;
+    });
+    let routes = build_auth_routes(auth).admin;
 
     let read = warp::test::request()
         .method("GET")

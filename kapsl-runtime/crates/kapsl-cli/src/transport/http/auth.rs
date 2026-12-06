@@ -1,8 +1,6 @@
 //! Authentication HTTP facade and route composition.
 
-use crate::features::auth::ApiAuthState;
-use parking_lot::RwLock;
-use std::sync::Arc;
+use crate::features::auth::AuthService;
 use warp::Filter;
 
 mod access;
@@ -20,10 +18,10 @@ pub(crate) struct AuthRoutes {
     pub(crate) admin: warp::filters::BoxedFilter<(warp::reply::Response,)>,
 }
 
-pub(crate) fn build_auth_routes(auth_state: Arc<RwLock<ApiAuthState>>) -> AuthRoutes {
-    let login = build_login_route(auth_state.clone());
-    let admin = build_role_token_routes(auth_state.clone())
-        .or(build_access_routes(auth_state))
+pub(crate) fn build_auth_routes(auth: AuthService) -> AuthRoutes {
+    let login = build_login_route(auth.clone());
+    let admin = build_role_token_routes(auth.clone())
+        .or(build_access_routes(auth))
         .unify()
         .boxed();
 

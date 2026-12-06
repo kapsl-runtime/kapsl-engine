@@ -1,0 +1,189 @@
+//! The one entry point to authentication and access management.
+//!
+//! [`AuthService`] owns the shared auth state and its lock. A protocol
+//! adapter (HTTP, gRPC, MCP) holds a clone, passes in the credential and the
+//! peer address it extracted, and maps the result to its own protocol. No
+//! code outside this module locks the state.
+
+use crate::features::auth::contracts::{
+    ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
+    CreateApiKeyResponse, CreateAuthUserRequest, UpdateAuthUserRequest,
+};
+use crate::features::auth::model::{
+    ApiAuthGrant, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiRoleTokenStatus, ApiScope,
+    AuthorizedAccess,
+};
+use crate::features::auth::session::ApiPrincipal;
+use crate::features::auth::state::{now_unix_seconds, ApiAuthState};
+use parking_lot::RwLock;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Shared handle to the auth state. Cloning it is cheap, and every clone
+/// sees the same users, API keys and role tokens.
+#[derive(Clone)]
+pub(crate) struct AuthService {
+    state: Arc<RwLock<ApiAuthState>>,
+}
+
+impl AuthService {
+    /// Loads the auth store at `store_path` and reads the role tokens from
+    /// the environment.
+    pub(crate) fn from_store_path(store_path: PathBuf) -> Self {
+        Self::from_state(ApiAuthState::from_store_path(store_path))
+    }
+
+    pub(crate) fn from_state(state: ApiAuthState) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(state)),
+        }
+    }
+
+    /// The live state, for tests that set up or inspect users, keys and role
+    /// tokens directly.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &RwLock<ApiAuthState> {
+        &self.state
+    }
+
+    /// Apply the shared API authorization policy for any northbound protocol.
+    ///
+    /// Protocol adapters extract credentials and the peer address; this method
+    /// owns the loopback fallback, role hierarchy, API-key scopes, and usage touch,
+    /// and issues the [`ApiPrincipal`] for the credential it just evaluated.
+    pub(crate) fn authorize(
+        &self,
+        required_role: ApiRole,
+        required_scope: ApiScope,
+        authorization: Option<&str>,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<AuthorizedAccess, ApiAuthorizationError> {
+        let result =
+            self.evaluate_api_access(required_role, required_scope, authorization, remote_ip);
+        // Warp can evaluate more than one role group before selecting a route.
+        // These are policy evaluations, not completed request audit records.
+        tracing::debug!(
+            target: "kapsl::authorization",
+            ?required_role,
+            ?required_scope,
+            outcome = match &result {
+                Ok(_) => "allowed",
+                Err(ApiAuthorizationError::Unauthorized) => "unauthorized",
+                Err(ApiAuthorizationError::Forbidden) => "forbidden",
+                Err(ApiAuthorizationError::LocalOnly) => "local_only",
+            },
+            "authorization evaluated"
+        );
+        result
+    }
+
+    fn evaluate_api_access(
+        &self,
+        required_role: ApiRole,
+        required_scope: ApiScope,
+        authorization: Option<&str>,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<AuthorizedAccess, ApiAuthorizationError> {
+        let auth_state = &self.state;
+        let grant_match = {
+            let state = auth_state.read();
+            if !state.auth_enabled() {
+                return if remote_ip.is_some_and(|ip| ip.is_loopback()) {
+                    Ok(AuthorizedAccess {
+                        grant: ApiAuthGrant {
+                            role: ApiRole::Admin,
+                            scopes: None,
+                        },
+                        mode: "local-loopback",
+                        principal: ApiPrincipal::from_authorization(authorization),
+                    })
+                } else {
+                    Err(ApiAuthorizationError::LocalOnly)
+                };
+            }
+            state.grant_from_authorization_header_read(authorization)
+        };
+
+        let Some(grant_match) = grant_match else {
+            return Err(ApiAuthorizationError::Unauthorized);
+        };
+        if !grant_match.grant.allows(required_role, required_scope) {
+            return Err(ApiAuthorizationError::Forbidden);
+        }
+        if let Some(key_index) = grant_match.matched_key_index {
+            if let Some(mut state) = auth_state.try_write() {
+                state.touch_key_last_used_by_index(key_index, now_unix_seconds());
+            }
+        }
+        Ok(AuthorizedAccess {
+            mode: if grant_match.matched_key_index.is_some() {
+                "api-key"
+            } else {
+                "role-token"
+            },
+            grant: grant_match.grant,
+            principal: ApiPrincipal::from_authorization(authorization),
+        })
+    }
+
+    /// Whether a role token or an active API key exists. Without one the API
+    /// is open to loopback clients only.
+    pub(crate) fn auth_enabled(&self) -> bool {
+        self.state.read().auth_enabled()
+    }
+
+    pub(crate) fn status(&self) -> ApiAuthStatusResponse {
+        self.state.read().status_response()
+    }
+
+    pub(crate) fn role_summaries(&self) -> Vec<ApiRoleSummary> {
+        self.state.read().role_summaries()
+    }
+
+    pub(crate) fn role_token_status(&self) -> ApiRoleTokenStatus {
+        self.state.read().role_token_status()
+    }
+
+    pub(crate) fn update_role_token_config(
+        &self,
+        payload: ApiRoleTokenConfig,
+    ) -> Result<ApiRoleTokenStatus, String> {
+        self.state.write().update_role_token_config(payload)
+    }
+
+    pub(crate) fn list_users(&self) -> Vec<ApiAuthUserView> {
+        self.state.read().list_users()
+    }
+
+    pub(crate) fn create_user(
+        &self,
+        request: CreateAuthUserRequest,
+    ) -> Result<ApiAuthUserView, String> {
+        self.state.write().create_user(request)
+    }
+
+    pub(crate) fn update_user(
+        &self,
+        user_id: &str,
+        request: UpdateAuthUserRequest,
+    ) -> Result<ApiAuthUserView, String> {
+        self.state.write().update_user(user_id, request)
+    }
+
+    pub(crate) fn list_keys(&self, user_id: Option<&str>) -> Vec<ApiAuthKeyView> {
+        self.state.read().list_keys(user_id)
+    }
+
+    pub(crate) fn create_api_key(
+        &self,
+        user_id: &str,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, String> {
+        self.state.write().create_api_key(user_id, request)
+    }
+
+    pub(crate) fn revoke_api_key(&self, key_id: &str) -> Result<ApiAuthKeyView, String> {
+        self.state.write().revoke_api_key(key_id)
+    }
+}
