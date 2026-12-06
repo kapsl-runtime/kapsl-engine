@@ -340,6 +340,51 @@ struct SystemStatsResponse {
     memory_reclaim: MemoryReclaimResponse,
 }
 
+/// Model counts behind `/api/health`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelHealthCounts {
+    total: usize,
+    healthy: usize,
+    /// Models with an unhealthy worker pool, plus the `failed` ones.
+    unhealthy: usize,
+    /// Models without a worker pool whose last load failed (`load_error`).
+    failed: usize,
+}
+
+impl ModelHealthCounts {
+    fn collect(models: &ModelManager) -> Self {
+        let mut counts = Self {
+            total: models.registry().count(),
+            healthy: 0,
+            unhealthy: 0,
+            failed: 0,
+        };
+        for model in models.registry().list() {
+            match models.pool(model.id) {
+                Some(pool) if pool.is_healthy() => counts.healthy += 1,
+                Some(_) => counts.unhealthy += 1,
+                // A model whose load failed stays registered without a pool
+                // (#344) and cannot serve until it is started again.
+                None if models.load_error(model.base_model_id).is_some() => {
+                    counts.unhealthy += 1;
+                    counts.failed += 1;
+                }
+                // Stopped or idle-unloaded: it starts on demand or on request.
+                None => counts.healthy += 1,
+            }
+        }
+        counts
+    }
+
+    fn status(&self) -> &'static str {
+        if self.unhealthy == 0 {
+            "healthy"
+        } else {
+            "degraded"
+        }
+    }
+}
+
 pub(crate) fn build_system_routes(
     models: Arc<ModelManager>,
     device_info_for_api: Arc<DeviceInfo>,
@@ -349,32 +394,13 @@ pub(crate) fn build_system_routes(
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     let models_for_health = models.clone();
     let health = warp::path!("api" / "health").and(warp::get()).map(move || {
-        let total = models_for_health.registry().count();
-        let mut healthy = 0;
-        let mut unhealthy = 0;
-
-        for model in models_for_health.registry().list() {
-            if let Some(pool) = models_for_health.pool(model.id) {
-                if pool.is_healthy() {
-                    healthy += 1;
-                } else {
-                    unhealthy += 1;
-                }
-            } else {
-                healthy += 1;
-            }
-        }
-
-        let overall_status = if unhealthy == 0 {
-            "healthy"
-        } else {
-            "degraded"
-        };
+        let counts = ModelHealthCounts::collect(&models_for_health);
         let response = json!({
-            "status": overall_status.to_string(),
-            "total_models": total,
-            "healthy_models": healthy,
-            "unhealthy_models": unhealthy,
+            "status": counts.status(),
+            "total_models": counts.total,
+            "healthy_models": counts.healthy,
+            "unhealthy_models": counts.unhealthy,
+            "failed_models": counts.failed,
         });
         warp::reply::json(&response)
     });
