@@ -17,9 +17,11 @@
 //! keeps its reported bytes; any shortfall to the floor goes on the
 //! transient-workspace row.
 
-use super::{
-    BackendMemoryAllocationClass, BackendMemoryAllocationSource, BackendMemoryDomain,
-    BackendMemoryReport, MemoryClaim, MemoryClaimSource, MemoryDomain,
+use super::{MemoryClaim, MemoryClaimSource, MemoryDomain};
+use kapsl_engine_api::{
+    MemoryAllocationClass as BackendMemoryAllocationClass,
+    MemoryAllocationSource as BackendMemoryAllocationSource, MemoryDomain as BackendMemoryDomain,
+    MemoryReport as BackendMemoryReport,
 };
 use std::collections::HashMap;
 
