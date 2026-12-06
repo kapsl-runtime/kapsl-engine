@@ -4,6 +4,33 @@ use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 
+use crate::backend::{BackendCommand, BackendPlanRequest};
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct BackendPlanCommandArgs {
+    /// Model package or raw model path to inspect.
+    #[arg(value_name = "MODEL")]
+    pub(crate) model: PathBuf,
+
+    /// Override detected CUDA availability when planning for another host.
+    #[arg(long, value_name = "BOOL")]
+    pub(crate) cuda: Option<bool>,
+
+    /// Do not fetch a backend index; use only a previously verified cached copy.
+    #[arg(long)]
+    pub(crate) offline: bool,
+}
+
+impl From<BackendPlanCommandArgs> for BackendPlanRequest {
+    fn from(args: BackendPlanCommandArgs) -> Self {
+        Self {
+            model: args.model,
+            cuda: args.cuda,
+            offline: args.offline,
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 pub(crate) struct BackendCommandArgs {
     #[command(subcommand)]
@@ -49,6 +76,22 @@ pub(crate) struct BackendPruneCommandArgs {
     /// Also remove caches belonging to Kapsl runtime versions other than this one
     #[arg(long)]
     pub(crate) old_versions: bool,
+}
+
+impl From<BackendCommandArgs> for BackendCommand {
+    fn from(args: BackendCommandArgs) -> Self {
+        match args.command {
+            BackendSubcommand::Ensure(args) => Self::Ensure {
+                model: args.model,
+                offline: args.offline,
+                target: args.target,
+            },
+            BackendSubcommand::List(args) => Self::List { json: args.json },
+            BackendSubcommand::Prune(args) => Self::Prune {
+                old_versions: args.old_versions,
+            },
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]

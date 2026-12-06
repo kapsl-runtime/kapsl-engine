@@ -2,8 +2,6 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::backend::BackendPlanCommandArgs;
-
 mod commands;
 mod help;
 mod invocation;

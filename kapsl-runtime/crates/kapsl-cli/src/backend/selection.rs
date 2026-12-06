@@ -23,18 +23,15 @@ const BACKEND_METADATA_KEY: &str = "backend";
 const BACKEND_PACK_METADATA_KEY: &str = "backend_pack";
 const BACKEND_PLAN_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 
-#[derive(clap::Args, Debug)]
-pub(crate) struct BackendPlanCommandArgs {
+/// What `kapsl backend-plan` asks for. The command line's own argument type
+/// is in `app/cli`, which converts it into this.
+#[derive(Debug)]
+pub(crate) struct BackendPlanRequest {
     /// Model package or raw model path to inspect.
-    #[arg(value_name = "MODEL")]
     pub(crate) model: PathBuf,
-
     /// Override detected CUDA availability when planning for another host.
-    #[arg(long, value_name = "BOOL")]
     pub(crate) cuda: Option<bool>,
-
     /// Do not fetch a backend index; use only a previously verified cached copy.
-    #[arg(long)]
     pub(crate) offline: bool,
 }
 
@@ -751,7 +748,7 @@ fn sum_safetensors_in_directory(path: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
-pub(crate) fn execute_backend_plan_command(args: BackendPlanCommandArgs) -> Result<(), DynError> {
+pub(crate) fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynError> {
     let absolute_path = args.model.canonicalize().map_err(|error| {
         format!(
             "Invalid model path {}: {error}",

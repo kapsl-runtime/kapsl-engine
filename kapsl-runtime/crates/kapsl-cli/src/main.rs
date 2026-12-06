@@ -40,9 +40,9 @@ async fn main() -> Result<(), DynError> {
     }
     match command {
         Some(KapslCommand::Build(args)) => return execute_build_command(args),
-        Some(KapslCommand::Bundle(args)) => return execute_bundle_command(args),
-        Some(KapslCommand::BackendPlan(args)) => return execute_backend_plan_command(args),
-        Some(KapslCommand::Backend(args)) => return execute_backend_command(args),
+        Some(KapslCommand::Bundle(args)) => return execute_bundle_command(args.into()),
+        Some(KapslCommand::BackendPlan(args)) => return execute_backend_plan_command(args.into()),
+        Some(KapslCommand::Backend(args)) => return execute_backend_command(args.into()),
         Some(KapslCommand::Push(args)) => return execute_push_command(args),
         Some(KapslCommand::Pull(args)) => return execute_pull_command(args),
         Some(KapslCommand::Login(args)) => return execute_login_command(args),

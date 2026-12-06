@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
-use crate::backend::ServingBackendPolicy;
+use crate::backend::{BundleRequest, ServingBackendPolicy};
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]
@@ -75,6 +75,17 @@ pub(crate) struct BundleCommandArgs {
     /// Resolve signed backend archives from this local directory instead of downloading them
     #[arg(long, value_name = "DIR")]
     pub(crate) backend_artifacts_dir: Option<PathBuf>,
+}
+
+impl From<BundleCommandArgs> for BundleRequest {
+    fn from(args: BundleCommandArgs) -> Self {
+        Self {
+            model: args.model,
+            output: args.output,
+            target: args.target,
+            backend_artifacts_dir: args.backend_artifacts_dir,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
