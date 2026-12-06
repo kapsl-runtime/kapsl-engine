@@ -1,13 +1,9 @@
 //! Core authentication and authorization types.
 
-use crate::app::config::constants::{
-    API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
-};
 use crate::features::auth::credentials::constant_time_eq;
 use crate::features::auth::error::AuthError;
 use crate::features::auth::policy::{key_scopes_allow, normalize_optional_text};
 use crate::features::auth::session::ApiPrincipal;
-use crate::runtime::config::optional_env_var;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,14 +70,6 @@ pub(crate) struct ApiRoleTokenConfig {
 }
 
 impl ApiRoleTokenConfig {
-    pub(crate) fn from_env() -> Self {
-        Self {
-            reader_token: optional_env_var(API_READER_TOKEN_ENV),
-            writer_token: optional_env_var(API_WRITER_TOKEN_ENV),
-            admin_token: optional_env_var(API_ADMIN_TOKEN_ENV),
-        }
-    }
-
     pub(crate) fn has_configured_tokens(&self) -> bool {
         self.reader_token.is_some() || self.writer_token.is_some() || self.admin_token.is_some()
     }

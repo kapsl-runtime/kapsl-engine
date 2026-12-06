@@ -13,7 +13,7 @@ use crate::app::terminal::print_startup_banner;
 use crate::backend::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
-use crate::features::auth::AuthService;
+use crate::features::auth::{ApiRoleTokenConfig, AuthService};
 use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
 use crate::runtime::kv::KvControlConfig;
 use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
@@ -215,7 +215,8 @@ pub(crate) fn resolve_runtime_config(
     propagate_kv_compression_bits(args.kv_compression_bits);
 
     let state_layout = resolve_runtime_state_layout(args.state_dir.as_deref());
-    let auth = AuthService::from_store_path(state_layout.auth_store_path.clone());
+    let auth =
+        AuthService::from_store_path(state_layout.auth_store_path.clone(), role_tokens_from_env());
     let log_sensitive_ids = env_flag(LOG_SENSITIVE_IDS_ENV);
     let allow_client_force_cpu = env_flag(ALLOW_CLIENT_FORCE_CPU_ENV);
     let http_bind_addr = parse_bind_ip(&args.http_bind, IpAddr::from([127, 0, 0, 1]), "http_bind");
@@ -408,6 +409,15 @@ fn propagate_kv_compression_bits(bits: Option<u8>) {
         eprintln!(
             "Warning: --kv-compression-bits {bits} is invalid (must be 2, 3, or 4); ignoring"
         );
+    }
+}
+
+/// The role tokens the operator set in the environment.
+fn role_tokens_from_env() -> ApiRoleTokenConfig {
+    ApiRoleTokenConfig {
+        reader_token: optional_env_var(API_READER_TOKEN_ENV),
+        writer_token: optional_env_var(API_WRITER_TOKEN_ENV),
+        admin_token: optional_env_var(API_ADMIN_TOKEN_ENV),
     }
 }
 
