@@ -4,6 +4,7 @@ mod bundle;
 pub(crate) mod http_client;
 mod llama_cpp;
 mod manager;
+mod model_path;
 mod native;
 #[cfg(test)]
 pub(crate) use native::status_engine_error;
@@ -14,6 +15,7 @@ mod selection;
 pub(crate) use bundle::*;
 pub(crate) use llama_cpp::*;
 pub(crate) use manager::*;
+pub(crate) use model_path::*;
 pub(crate) use native::*;
 pub(crate) use onnx::*;
 pub(crate) use selection::*;

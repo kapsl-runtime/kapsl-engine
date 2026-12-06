@@ -18,9 +18,9 @@ pub(crate) use auth::{
 pub(crate) use auth::{
     is_likely_headless_session, perform_device_code_login_flow, resolved_login_remote_url,
 };
+pub(crate) use build::create_kapsl_package;
 #[cfg(test)]
 pub(crate) use build::find_model_file_in_context;
-pub(crate) use build::{create_kapsl_package, looks_like_model_file_path, resolve_package_loader};
 pub(crate) use commands::{
     execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
 };

@@ -4,7 +4,7 @@ use crate::backend::manager::{
     BackendAccelerator, BackendManager, BackendTarget, LlamaCppBackendPackProfile,
     OnnxBackendPackProfile,
 };
-use crate::features::packaging::looks_like_model_file_path;
+use crate::backend::model_path::looks_like_model_file_path;
 use crate::runtime::config::check_requested_device_usable;
 use crate::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use crate::DynError;
