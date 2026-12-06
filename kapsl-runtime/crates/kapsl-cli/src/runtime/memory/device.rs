@@ -23,7 +23,9 @@ use cudarc::driver::{result as cuda_result, CudaDevice};
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{ExternalDeviceMemory, ExternalDeviceMemoryReport};
 use kapsl_hal::device::DeviceInfo;
-use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
+use kapsl_hal::gpu_arena::{
+    ArenaError, GpuDevicePoolSnapshot, PoolAllocationClass, PoolBackend, PoolOwner,
+};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 use kapsl_llm::cuda_ordinal::CudaMatch;
 use std::collections::HashMap;
@@ -1446,25 +1448,65 @@ impl DeviceMemoryManager {
         let Some(pool) = self.pools.lock().unwrap().get(&device_id).cloned() else {
             return Ok(());
         };
-        let (guaranteed, max) = configured_quota(&pool, owner, device_id)?;
+        let quota = configured_quota(&pool, owner, device_id)?;
         let key = (device_id, owner);
         let mut refs = self.admission_refs.lock().unwrap();
         let count = refs.entry(key).or_default();
         if *count == 0 {
-            pool.set_owner_quota(owner, guaranteed, max)
-                .map_err(|error| format!("device-pool quota for {owner:?}: {error}"))?;
+            let guaranteed = match quota.guaranteed {
+                Some(guaranteed) => guaranteed,
+                None => {
+                    let share = default_guarantee_share(pool.capacity_bytes(), quota.max);
+                    let guaranteed = default_guarantee(
+                        pool.capacity_bytes(),
+                        quota.max,
+                        &pool.snapshot(),
+                        owner,
+                    );
+                    if guaranteed < share {
+                        log::warn!(
+                            "[device-memory] {} on CUDA device {} gets a pool guarantee of {} bytes, not the default {}: the rest of the free pool is held for other workloads' guarantees. Set {} to choose the guarantee",
+                            pool_workload_label(owner),
+                            device_id,
+                            guaranteed,
+                            share,
+                            quota.guarantee_setting
+                        );
+                    }
+                    guaranteed
+                }
+            };
+            // The pool reports a guarantee it cannot protect as "requested
+            // {guarantee}, {free} available", which reads as a contradiction
+            // whenever the free bytes are held for other workloads (#250).
+            let refused = |step: &str, error: ArenaError| match error {
+                ArenaError::QuotaExceeded { requested, .. }
+                    if guaranteed > 0 && requested == guaranteed =>
+                {
+                    pool_admission_refusal(
+                        owner,
+                        device_id,
+                        guaranteed,
+                        quota.guarantee_setting,
+                        &pool.snapshot(),
+                    )
+                }
+                error => format!("device-pool {step} for {owner:?}: {error}"),
+            };
+            pool.set_owner_quota(owner, guaranteed, quota.max)
+                .map_err(|error| refused("quota", error))?;
             pool.set_owner_admitted(owner, true)
-                .map_err(|error| format!("device-pool admission for {owner:?}: {error}"))?;
+                .map_err(|error| refused("admission", error))?;
+            log::info!(
+                "[device-memory] elastic quota for {:?} on CUDA device {}: guaranteed={} max={} currently_allocatable={} bytes",
+                owner,
+                device_id,
+                guaranteed,
+                quota.max,
+                pool.max_allocatable(owner, 1, 1)
+            );
         }
         *count += 1;
-        log::info!(
-            "[device-memory] elastic quota for {:?} on CUDA device {}: guaranteed={} max={} currently_allocatable={} bytes",
-            owner,
-            device_id,
-            guaranteed,
-            max,
-            pool.max_allocatable(owner, 1, 1)
-        );
         Ok(())
     }
 
@@ -2198,29 +2240,149 @@ fn pool_snapshot_metrics(
     }
 }
 
+/// The pool quota an operator configured for a workload's backend.
+struct ConfiguredQuota {
+    /// `None` when the operator set no guarantee; admission then picks the
+    /// default, which depends on what the pool can still protect.
+    guaranteed: Option<usize>,
+    max: usize,
+    /// The setting that controls the guarantee, for messages.
+    guarantee_setting: &'static str,
+}
+
 fn configured_quota(
     pool: &GpuArenaRegion,
     owner: PoolOwner,
     device_id: usize,
-) -> Result<(usize, usize), String> {
+) -> Result<ConfiguredQuota, String> {
     let (guaranteed_name, max_name) = match owner.backend() {
         PoolBackend::Onnx => (GPU_ONNX_GUARANTEED_BYTES_ENV, GPU_ONNX_MAX_BYTES_ENV),
         PoolBackend::Gguf => (GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV),
         PoolBackend::Native => (GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV),
     };
-    let max = configured_bytes(max_name, device_id)?.unwrap_or(pool.capacity_bytes());
-    // Protect a useful share for each admitted backend by default. Four-way
-    // sharing covers backend sessions plus multiple KV owners while
-    // explicit per-owner settings retain full control (including zero).
-    let guaranteed = configured_bytes(guaranteed_name, device_id)?
-        .unwrap_or_else(|| (pool.capacity_bytes() / 4).min(max));
-    if guaranteed > max || max > pool.capacity_bytes() {
+    let capacity = pool.capacity_bytes();
+    let max = configured_bytes(max_name, device_id)?.unwrap_or(capacity);
+    // Explicit per-owner settings retain full control (including zero).
+    let guaranteed = configured_bytes(guaranteed_name, device_id)?;
+    if guaranteed.is_some_and(|guaranteed| guaranteed > max) || max > capacity {
         return Err(format!(
-            "invalid quota for {owner:?} on device {device_id}: guaranteed={guaranteed}, max={max}, pool_capacity={}",
-            pool.capacity_bytes()
+            "invalid quota for {owner:?} on device {device_id}: guaranteed={}, max={max}, pool_capacity={capacity}",
+            guaranteed.unwrap_or_else(|| default_guarantee_share(capacity, max))
         ));
     }
-    Ok((guaranteed, max))
+    Ok(ConfiguredQuota {
+        guaranteed,
+        max,
+        guarantee_setting: guaranteed_name,
+    })
+}
+
+/// The share of a pool a workload is guaranteed when its operator set none.
+/// Protect a useful share for each admitted backend by default. Four-way
+/// sharing covers backend sessions plus multiple KV owners.
+fn default_guarantee_share(capacity: usize, max: usize) -> usize {
+    (capacity / 4).min(max)
+}
+
+/// The guarantee of a workload whose operator set none: its share of the
+/// pool, or as much of that share as the pool can still protect.
+///
+/// The pool refuses a guarantee that does not fit beside the unused guarantees
+/// of the workloads already admitted. With the full share that turned away a
+/// new workload as soon as a resident had grown past its own quarter, however
+/// much of the pool was free (#250). A default is not worth a refused load, so
+/// it shrinks to what is left. A guarantee the operator set is never changed.
+fn default_guarantee(
+    capacity: usize,
+    max: usize,
+    snapshot: &GpuDevicePoolSnapshot,
+    owner: PoolOwner,
+) -> usize {
+    default_guarantee_share(capacity, max).min(unprotected_free_bytes(snapshot, owner))
+}
+
+/// The unused part of every other admitted workload's guarantee: bytes that
+/// are free in the pool but that only that workload may take. Each workload is
+/// named by one of its owners.
+fn guarantees_held_for_others(
+    snapshot: &GpuDevicePoolSnapshot,
+    owner: PoolOwner,
+) -> Vec<(PoolOwner, usize)> {
+    let workload = owner.workload();
+    // A workload appears once per allocation class it uses. Its guarantee is
+    // repeated on each entry, and its usage is the sum of them.
+    let mut workloads: Vec<(PoolOwner, usize, usize)> = Vec::new();
+    for entry in &snapshot.owners {
+        let other = entry.owner.workload();
+        if !entry.admitted || other == workload {
+            continue;
+        }
+        match workloads
+            .iter_mut()
+            .find(|(named, ..)| named.workload() == other)
+        {
+            Some((_, _, usage)) => *usage = usage.saturating_add(entry.usage_bytes),
+            None => workloads.push((entry.owner, entry.guaranteed_bytes, entry.usage_bytes)),
+        }
+    }
+    workloads
+        .into_iter()
+        .map(|(named, guaranteed, usage)| (named, guaranteed.saturating_sub(usage)))
+        .filter(|(_, held)| *held > 0)
+        .collect()
+}
+
+/// Free pool bytes that no other admitted workload holds a guarantee on.
+fn unprotected_free_bytes(snapshot: &GpuDevicePoolSnapshot, owner: PoolOwner) -> usize {
+    let held = guarantees_held_for_others(snapshot, owner)
+        .iter()
+        .fold(0usize, |total, (_, held)| total.saturating_add(*held));
+    snapshot.free_bytes.saturating_sub(held)
+}
+
+fn pool_workload_label(owner: PoolOwner) -> String {
+    let backend = match owner.backend() {
+        PoolBackend::Onnx => "ONNX",
+        PoolBackend::Gguf => "GGUF",
+        PoolBackend::Native => "native",
+    };
+    match (owner.model_id(), owner.replica_id()) {
+        (Some(model_id), Some(replica_id)) => {
+            format!("{backend} model {model_id} replica {replica_id}")
+        }
+        _ => format!("{backend} (unattributed)"),
+    }
+}
+
+/// Why the pool would not protect a workload's guarantee, with the numbers
+/// that decide it: the free bytes, and who the rest of them are held for.
+fn pool_admission_refusal(
+    owner: PoolOwner,
+    device_id: usize,
+    guaranteed: usize,
+    guarantee_setting: &str,
+    snapshot: &GpuDevicePoolSnapshot,
+) -> String {
+    let held = guarantees_held_for_others(snapshot, owner);
+    let held_bytes = held
+        .iter()
+        .fold(0usize, |total, (_, held)| total.saturating_add(*held));
+    let holders = if held.is_empty() {
+        String::new()
+    } else {
+        let holders: Vec<_> = held
+            .iter()
+            .map(|(other, held)| format!("{} holds {held}", pool_workload_label(*other)))
+            .collect();
+        format!(": {}", holders.join(", "))
+    };
+    format!(
+        "device-pool admission for {} on CUDA device {device_id} was refused: its guarantee of {guaranteed} bytes does not fit in the {} bytes of the pool that are free and not held for another workload (pool capacity {}, free {}, held for unused guarantees {held_bytes}{holders}). Lower {guarantee_setting} or the other workloads' guarantees, or give the pool more memory ({GPU_DEVICE_POOL_BYTES_ENV})",
+        pool_workload_label(owner),
+        snapshot.free_bytes.saturating_sub(held_bytes),
+        snapshot.capacity_bytes,
+        snapshot.free_bytes,
+    )
 }
 
 fn configured_bytes(name: &str, device_id: usize) -> Result<Option<usize>, String> {
@@ -2480,6 +2642,130 @@ impl DeviceMemoryLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kapsl_hal::gpu_arena::PoolOwnerSnapshot;
+
+    fn admitted(
+        owner: PoolOwner,
+        usage_bytes: usize,
+        guaranteed_bytes: usize,
+    ) -> PoolOwnerSnapshot {
+        PoolOwnerSnapshot {
+            owner,
+            usage_bytes,
+            guaranteed_bytes,
+            max_bytes: 2_400,
+            admitted: true,
+            allocatable_bytes: 0,
+        }
+    }
+
+    fn pool_snapshot(
+        capacity_bytes: usize,
+        owners: Vec<PoolOwnerSnapshot>,
+    ) -> GpuDevicePoolSnapshot {
+        let allocated_bytes = owners.iter().map(|owner| owner.usage_bytes).sum();
+        GpuDevicePoolSnapshot {
+            capacity_bytes,
+            allocated_bytes,
+            live_allocation_count: owners.len(),
+            free_bytes: capacity_bytes - allocated_bytes,
+            free_range_count: 1,
+            largest_free_range_bytes: capacity_bytes - allocated_bytes,
+            fragmentation_ratio: 0.0,
+            owners,
+        }
+    }
+
+    const STT: PoolOwner = PoolOwner::onnx(1, 0, PoolAllocationClass::PersistentWeights);
+    const LLM: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::PersistentWeights);
+    const LLM_KV: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::KvCache);
+    const TTS: PoolOwner = PoolOwner::onnx(3, 0, PoolAllocationClass::PersistentWeights);
+    const DETECTOR: PoolOwner = PoolOwner::onnx(4, 0, PoolAllocationClass::PersistentWeights);
+
+    /// The pool of #250 scaled to 2,400 bytes: three residents with the default
+    /// guarantee of a quarter (600). The GGUF one has grown past its quarter,
+    /// across two allocation classes. 900 bytes are in use and 1,500 are free.
+    fn pool_with_a_resident_above_its_share() -> GpuDevicePoolSnapshot {
+        pool_snapshot(
+            2_400,
+            vec![
+                admitted(STT, 100, 600),
+                admitted(LLM, 500, 600),
+                admitted(LLM_KV, 200, 600),
+                admitted(TTS, 100, 600),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
+        let snapshot = pool_with_a_resident_above_its_share();
+        // The GGUF workload uses 700 of its 600, so it holds nothing back.
+        assert_eq!(
+            guarantees_held_for_others(&snapshot, DETECTOR),
+            vec![(STT, 500), (TTS, 500)]
+        );
+        assert_eq!(unprotected_free_bytes(&snapshot, DETECTOR), 500);
+
+        // Admission used to ask for the full quarter. The pool refuses a
+        // guarantee that does not fit beside the 1,000 bytes already held.
+        let share = default_guarantee_share(2_400, 2_400);
+        assert_eq!(share, 600);
+        assert!(1_000 + share > snapshot.free_bytes);
+        // The default now asks for what is left, which the pool accepts.
+        let guaranteed = default_guarantee(2_400, 2_400, &snapshot, DETECTOR);
+        assert_eq!(guaranteed, 500);
+        assert!(1_000 + guaranteed <= snapshot.free_bytes);
+
+        // A workload's own guarantee is not held against it.
+        assert_eq!(unprotected_free_bytes(&snapshot, STT), 1_000);
+        // An emptier pool still gives the full quarter, capped by the maximum.
+        let quiet = pool_snapshot(2_400, vec![admitted(STT, 100, 600)]);
+        assert_eq!(default_guarantee(2_400, 2_400, &quiet, DETECTOR), 600);
+        assert_eq!(default_guarantee(2_400, 256, &quiet, DETECTOR), 256);
+        // Nothing left to protect is a guarantee of zero, not a refusal.
+        let full = pool_snapshot(
+            2_400,
+            vec![
+                admitted(STT, 0, 600),
+                admitted(LLM, 0, 600),
+                admitted(TTS, 0, 600),
+                admitted(
+                    PoolOwner::native(5, 0, PoolAllocationClass::KvCache),
+                    0,
+                    600,
+                ),
+            ],
+        );
+        assert_eq!(default_guarantee(2_400, 2_400, &full, DETECTOR), 0);
+    }
+
+    #[test]
+    fn a_workload_that_is_not_admitted_holds_no_guarantee() {
+        let mut leaving = admitted(TTS, 0, 600);
+        leaving.admitted = false;
+        let snapshot = pool_snapshot(2_400, vec![admitted(STT, 100, 600), leaving]);
+        assert_eq!(
+            guarantees_held_for_others(&snapshot, DETECTOR),
+            vec![(STT, 500)]
+        );
+    }
+
+    #[test]
+    fn a_refused_pool_admission_says_who_the_free_bytes_are_held_for() {
+        let snapshot = pool_with_a_resident_above_its_share();
+        let message =
+            pool_admission_refusal(DETECTOR, 0, 600, GPU_ONNX_GUARANTEED_BYTES_ENV, &snapshot);
+        assert_eq!(
+            message,
+            "device-pool admission for ONNX model 4 replica 0 on CUDA device 0 was refused: \
+             its guarantee of 600 bytes does not fit in the 500 bytes of the pool that are free \
+             and not held for another workload (pool capacity 2400, free 1500, held for unused \
+             guarantees 1000: ONNX model 1 replica 0 holds 500, ONNX model 3 replica 0 holds 500). \
+             Lower KAPSL_GPU_ONNX_GUARANTEED_BYTES or the other workloads' guarantees, or give \
+             the pool more memory (KAPSL_GPU_DEVICE_POOL_BYTES)"
+        );
+    }
 
     #[test]
     fn a_process_that_sees_no_device_gets_an_empty_enumeration_that_hides_every_device() {
