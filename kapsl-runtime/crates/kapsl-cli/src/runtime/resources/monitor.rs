@@ -861,7 +861,12 @@ impl RuntimeMonitor {
                 };
                 *samples_for_task.write() = snapshot.clone();
 
-                memory.observe_process_memory(process_memory_bytes);
+                // Admission sees the memory the kernel cannot drop; mapped model
+                // files are page cache (#360). Stats and pressure keep RSS.
+                memory.observe_process_memory(
+                    crate::runtime::memory::host::process_unreclaimable_bytes()
+                        .unwrap_or(process_memory_bytes),
+                );
                 if let Some(sample) = &device_memory {
                     // This process's own bytes on each device when NVML lists it,
                     // otherwise the device's used bytes minus other processes.

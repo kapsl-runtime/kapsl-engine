@@ -476,8 +476,8 @@ pub(crate) async fn run_worker(
             for handle in &handles {
                 let _ = handle.actual_memory();
             }
-            if let Some(rss) = super::memory::host::process_rss_bytes() {
-                memory_for_reconciliation.observe_process_memory(rss);
+            if let Some(bytes) = super::memory::host::process_unreclaimable_bytes() {
+                memory_for_reconciliation.observe_process_memory(bytes);
             }
         }
     });
