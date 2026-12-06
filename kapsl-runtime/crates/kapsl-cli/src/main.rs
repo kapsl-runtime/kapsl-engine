@@ -11,12 +11,11 @@ use crate::features::packaging::{
     execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
 };
 use crate::features::providers::execute_provider_command;
-use crate::runtime::resources::{fill_cuda_versions, nvml_cuda_version};
+use crate::runtime::resources::probe_devices;
 use crate::runtime::serving::{
     execute_add_model_command, execute_list_command, execute_remove_model_command,
 };
 use clap::Parser;
-use kapsl_hal::device::DeviceInfo;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -64,19 +63,7 @@ async fn main() -> Result<(), DynError> {
     observability::init()?;
     config.validate_and_log()?;
 
-    let mut device_info = DeviceInfo::probe();
-    // kapsl-hal reads the CUDA version from `nvidia-smi`, which can exceed its
-    // probe timeout (Cloud Run L4: 1.4 s). Without a version, manifests with
-    // `min_cuda_version` reject the device, so fill it from NVML.
-    fill_cuda_versions(
-        device_info
-            .devices
-            .iter_mut()
-            .filter(|device| matches!(device.backend, kapsl_hal::device::DeviceBackend::Cuda))
-            .map(|device| &mut device.cuda_version),
-        nvml_cuda_version,
-    );
-    let device_info = Arc::new(device_info);
+    let device_info = Arc::new(probe_devices());
     RuntimeBootstrap::new(config, device_info)
         .prepare()
         .await?

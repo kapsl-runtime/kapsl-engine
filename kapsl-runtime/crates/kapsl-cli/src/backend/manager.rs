@@ -2165,7 +2165,7 @@ pub(crate) fn execute_backend_command(
 ) -> Result<(), crate::DynError> {
     match args.command {
         crate::app::cli::BackendSubcommand::Ensure(args) => {
-            let device_info = DeviceInfo::probe();
+            let device_info = crate::runtime::resources::probe_devices();
             let requested = args
                 .target
                 .as_deref()

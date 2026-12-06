@@ -6,6 +6,7 @@ use crate::backend::manager::{
 };
 use crate::features::packaging::looks_like_model_file_path;
 use crate::runtime::config::check_requested_device_usable;
+use crate::runtime::resources::probe_devices;
 use crate::DynError;
 use clap::ValueEnum;
 use flate2::read::GzDecoder;
@@ -757,12 +758,12 @@ pub(crate) fn execute_backend_plan_command(args: BackendPlanCommandArgs) -> Resu
     })?;
     let manifest = inspect_serving_manifest(&absolute_path)?;
     validate_model_contract(&manifest)?;
+    let mut planned_device_info = probe_devices();
     let (has_cuda, cuda_source) = match args.cuda {
         Some(value) => (value, "override"),
-        None => (DeviceInfo::probe().has_cuda, "detected"),
+        None => (planned_device_info.has_cuda, "detected"),
     };
     let decision = resolve_serving_backend(&manifest, has_cuda)?;
-    let mut planned_device_info = DeviceInfo::probe();
     planned_device_info.has_cuda = has_cuda;
     let mut memory =
         preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;

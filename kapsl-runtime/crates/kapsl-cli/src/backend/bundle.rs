@@ -28,6 +28,7 @@ use crate::backend::{
     BackendAcceleratorRequirements, BackendMemoryBehavior, BackendPackCapabilities,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
+use crate::runtime::resources::probe_devices;
 use crate::DynError;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -101,7 +102,7 @@ struct PreparedPack {
 }
 
 pub(crate) fn execute_bundle_command(args: BundleCommandArgs) -> Result<(), DynError> {
-    let detected = DeviceInfo::probe();
+    let detected = probe_devices();
     let manager = BackendManager::from_env(false)?;
     create_bundle(&args, &detected, &manager)
 }
