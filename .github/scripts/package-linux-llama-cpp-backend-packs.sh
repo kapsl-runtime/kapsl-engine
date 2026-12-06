@@ -48,6 +48,61 @@ verify_integrations_checkout() {
   "$verifier" "$integrations_dir" "$KAPSL_LLAMA_INTEGRATIONS_REF"
 }
 
+# The pack label names what the pack was built from: the llama.cpp fork release
+# vendored by the `kapsl-llama-cpp-sys-2` crate that the pinned checkout locks,
+# plus that checkout's commit. A caller-supplied library carries no such
+# record, so its caller must state the label.
+llama_sys_crate="kapsl-llama-cpp-sys-2"
+
+resolve_pack_version() {
+  override="$1"
+  # This function runs in a command substitution, where errexit is cleared, so
+  # every failure stops explicitly.
+  if [ -n "$override" ]; then
+    label="${KAPSL_LLAMA_PACK_VERSION:-}"
+    if [ -z "$label" ]; then
+      echo "KAPSL_LLAMA_PACK_VERSION is required to label a caller-supplied llama.cpp library." >&2
+      exit 1
+    fi
+  else
+    if [ -n "${KAPSL_LLAMA_PACK_VERSION:-}" ]; then
+      echo "KAPSL_LLAMA_PACK_VERSION must not override the label of a pack built from the pinned checkout." >&2
+      exit 1
+    fi
+    : "${KAPSL_LLAMA_INTEGRATIONS_REF:?KAPSL_LLAMA_INTEGRATIONS_REF is required to build llama.cpp packs}"
+    lockfile="$integrations_dir/Cargo.lock"
+    if [ ! -f "$lockfile" ]; then
+      echo "Pinned kapsl-integrations checkout has no Cargo.lock: $lockfile" >&2
+      exit 1
+    fi
+    sys_versions="$(awk -v crate="$llama_sys_crate" '
+      { sub(/\r$/, "") }
+      /^\[\[package\]\]$/ { named = 0; next }
+      $0 == "name = \"" crate "\"" { named = 1; next }
+      named && /^version = "/ {
+        sub(/^version = "/, ""); sub(/"$/, ""); print; named = 0
+      }
+    ' "$lockfile")" || exit 1
+    if [ -z "$sys_versions" ] || [ "$(printf '%s\n' "$sys_versions" | wc -l | tr -d ' ')" != "1" ]; then
+      echo "Pinned kapsl-integrations checkout must lock exactly one $llama_sys_crate version, found: ${sys_versions:-none}" >&2
+      exit 1
+    fi
+    # A version that already carries build metadata takes the commit as one
+    # more dot-separated metadata field.
+    case "$sys_versions" in
+      *+*) separator="." ;;
+      *) separator="+" ;;
+    esac
+    label="llama.cpp-${sys_versions}${separator}$(printf '%s' "$KAPSL_LLAMA_INTEGRATIONS_REF" | cut -c1-12)"
+  fi
+  # The engine uses the label as a cache path component.
+  if ! printf '%s\n' "$label" | grep -Eq '^llama\.cpp-[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+_-]*$'; then
+    echo "Invalid llama.cpp pack version label: $label" >&2
+    exit 1
+  fi
+  printf '%s\n' "$label"
+}
+
 work_parent="${RUNNER_TEMP:-/tmp}"
 work_root="$(mktemp -d "${work_parent%/}/kapsl-llama-packs.XXXXXX")"
 cleanup() {
@@ -166,6 +221,8 @@ package_profile() {
   if [ -z "$override" ]; then
     verify_integrations_checkout
   fi
+  # Resolve the label before the build so an unlabelled source fails early.
+  pack_version="$(resolve_pack_version "$override")" || exit 1
   library="$(build_profile "$profile" "$feature" "$override" "$kv_mode")"
   if [ -z "$override" ]; then
     # The build must not modify the certified source checkout.
@@ -264,7 +321,7 @@ package_profile() {
   "schema_version": 1,
   "backend": "llama-cpp",
   "profile": "$profile",
-  "pack_version": "llama.cpp-0.1.146-kapsl.1",
+  "pack_version": "$pack_version",
   "runtime_abi": 1,
 ${adapter_abi_line}
   "platform": "linux-x86_64",
@@ -276,7 +333,8 @@ EOF
 
   archive="dist/kapsl-backend-llama-cpp-${profile}-${KAPSL_VERSION}-linux-x86_64.tar.gz"
   template="${archive}.manifest.json"
-  python3 - "$root" "$template" "$profile" "$accelerator" "$KAPSL_VERSION" "$kv_mode" <<'PY'
+  python3 - "$root" "$template" "$profile" "$accelerator" "$KAPSL_VERSION" "$kv_mode" \
+    "$pack_version" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -288,6 +346,7 @@ profile = sys.argv[3]
 accelerator = sys.argv[4]
 version = sys.argv[5]
 kv_mode = sys.argv[6]
+pack_version = sys.argv[7]
 
 files = {}
 installed_bytes = 0
@@ -304,7 +363,7 @@ template = {
     "schema_version": 1,
     "backend": "llama-cpp",
     "profile": profile,
-    "pack_version": "llama.cpp-0.1.146-kapsl.1",
+    "pack_version": pack_version,
     "runtime_abi": 1,
     "compatible_kapsl": f"={version}",
     "platform": "linux-x86_64",

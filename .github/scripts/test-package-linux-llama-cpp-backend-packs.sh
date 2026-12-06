@@ -104,6 +104,7 @@ chmod +x "$test_root/bin/patchelf"
   KAPSL_CUDA_RUNTIME_ROOT="$test_root" \
   KAPSL_LLAMA_CPU_LIBRARY="$test_root/libllama-cpu.so" \
   KAPSL_LLAMA_CUDA_LIBRARY="$test_root/libllama-cuda.so" \
+  KAPSL_LLAMA_PACK_VERSION="llama.cpp-1.2.3-fixture.4+0123456789ab" \
   .github/scripts/package-linux-llama-cpp-backend-packs.sh
 )
 
@@ -132,6 +133,10 @@ assert {(pack["backend"], pack["profile"]) for pack in index["packs"]} == {
     ("llama-cpp", "cpu"),
     ("llama-cpp", "cuda12"),
 }
+# The label is the one the caller stated for its prebuilt libraries, in the
+# index, the signed manifest and the payload alike.
+stated_label = "llama.cpp-1.2.3-fixture.4+0123456789ab"
+assert {pack["pack_version"] for pack in index["packs"]} == {stated_label}
 
 class ApiPrefix(ctypes.Structure):
     _fields_ = [
@@ -155,6 +160,7 @@ for profile, accelerator, capability, kv_mode, kv_capability in (
     assert template["kv_mode"] == kv_mode
     assert template["entrypoint"] == "lib/libkapsl_backend_llama_cpp.so"
     assert template["compatible_kapsl"] == "=1.2.3"
+    assert template["pack_version"] == stated_label
     assert len(template["licenses"]) == (3 if profile == "cpu" else 4)
     root = extracted / profile
     root.mkdir(parents=True)
@@ -162,6 +168,7 @@ for profile, accelerator, capability, kv_mode, kv_capability in (
         bundle.extractall(root)
     payload = json.loads((root / "backend-pack.json").read_text())
     assert payload["profile"] == profile
+    assert payload["pack_version"] == stated_label
     assert payload["kv_mode"] == kv_mode
     if profile == "cpu":
         # The CPU pack also exports the pooled-task table on the standard ABI.
