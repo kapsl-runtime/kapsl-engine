@@ -264,7 +264,7 @@ impl PreparedServerRuntime {
                 config.http_bind_addr,
                 port,
                 config.mcp_allowed_hosts.clone(),
-                config.auth_state.clone(),
+                config.auth.clone(),
             )
         });
 
@@ -287,7 +287,7 @@ impl PreparedServerRuntime {
                         models: model_runtime.models().clone(),
                         inference: inference.clone(),
                     }),
-                    Arc::new(GrpcAuthorizer(config.auth_state.clone())),
+                    Arc::new(GrpcAuthorizer(config.auth.clone())),
                 )
                 .await?,
             ),
@@ -298,7 +298,7 @@ impl PreparedServerRuntime {
                 bind_addr: config.http_bind_addr,
                 port: config.http_port,
                 state_layout: config.state_layout,
-                auth_state: config.auth_state,
+                auth: config.auth,
                 log_sensitive_ids: config.log_sensitive_ids,
             },
             HttpServerDependencies {
@@ -314,14 +314,14 @@ impl PreparedServerRuntime {
         )?;
         #[cfg(feature = "mcp-server")]
         let mcp_server = match mcp_settings {
-            Some((bind_addr, port, allowed_hosts, auth_state)) => {
+            Some((bind_addr, port, allowed_hosts, auth)) => {
                 let handle = start_runtime_mcp_server(
                     bind_addr,
                     port,
                     allowed_hosts,
                     model_runtime.models().clone(),
                     inference.clone(),
-                    auth_state,
+                    auth,
                 )
                 .await
                 .map_err(|error| {

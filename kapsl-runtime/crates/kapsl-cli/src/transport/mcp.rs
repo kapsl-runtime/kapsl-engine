@@ -1,8 +1,6 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
-use crate::features::auth::{
-    authorize_api_request, ApiAuthState, ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope,
-};
+use crate::features::auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use crate::features::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
 };
@@ -12,7 +10,6 @@ use kapsl_mcp::{
     AuthorizationError as McpAuthorizationError, EngineFacade, McpServerConfig, McpServerHandle,
     Principal, RequestAuthorizer,
 };
-use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -101,12 +98,12 @@ impl EngineFacade for RuntimeMcpEngine {
 }
 
 pub(crate) struct RuntimeMcpAuthorizer {
-    auth_state: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
 }
 
 impl RuntimeMcpAuthorizer {
-    pub(crate) fn new(auth_state: Arc<RwLock<ApiAuthState>>) -> Self {
-        Self { auth_state }
+    pub(crate) fn new(auth: AuthService) -> Self {
+        Self { auth }
     }
 }
 
@@ -116,19 +113,19 @@ impl RequestAuthorizer for RuntimeMcpAuthorizer {
         authorization: Option<&str>,
         remote_ip: IpAddr,
     ) -> Result<Principal, McpAuthorizationError> {
-        authorize_api_request(
-            &self.auth_state,
-            ApiRole::Reader,
-            ApiScope::Read,
-            authorization,
-            Some(remote_ip),
-        )
-        .map(|access| Principal::new(access.principal))
-        .map_err(|error| match error {
-            ApiAuthorizationError::Unauthorized => McpAuthorizationError::Unauthorized,
-            ApiAuthorizationError::Forbidden => McpAuthorizationError::Forbidden,
-            ApiAuthorizationError::LocalOnly => McpAuthorizationError::LocalOnly,
-        })
+        self.auth
+            .authorize(
+                ApiRole::Reader,
+                ApiScope::Read,
+                authorization,
+                Some(remote_ip),
+            )
+            .map(|access| Principal::new(access.principal))
+            .map_err(|error| match error {
+                ApiAuthorizationError::Unauthorized => McpAuthorizationError::Unauthorized,
+                ApiAuthorizationError::Forbidden => McpAuthorizationError::Forbidden,
+                ApiAuthorizationError::LocalOnly => McpAuthorizationError::LocalOnly,
+            })
     }
 }
 
@@ -138,12 +135,12 @@ pub(crate) async fn start_runtime_mcp_server(
     allowed_hosts: Vec<String>,
     models: Arc<ModelManager>,
     inference: Arc<InferenceService>,
-    auth_state: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
 ) -> Result<McpServerHandle, std::io::Error> {
     kapsl_mcp::start_mcp_server(
         McpServerConfig::new(bind_addr, port).with_allowed_hosts(allowed_hosts),
         Arc::new(RuntimeMcpEngine::new(models, inference)),
-        Arc::new(RuntimeMcpAuthorizer::new(auth_state)),
+        Arc::new(RuntimeMcpAuthorizer::new(auth)),
     )
     .await
 }

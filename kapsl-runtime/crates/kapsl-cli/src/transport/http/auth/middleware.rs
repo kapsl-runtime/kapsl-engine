@@ -1,11 +1,7 @@
 //! Warp authentication middleware and rejection mapping.
 
-use crate::features::auth::{
-    authorize_api_request, ApiAuthState, ApiAuthorizationError, ApiRole, ApiScope,
-};
-use parking_lot::RwLock;
+use crate::features::auth::{ApiAuthorizationError, ApiRole, ApiScope, AuthService};
 use serde_json::json;
-use std::sync::Arc;
 use warp::{Filter, Reply};
 
 #[derive(Debug)]
@@ -26,16 +22,15 @@ impl warp::reject::Reject for ApiLocalOnly {}
 pub(crate) fn api_auth_filter(
     required_role: ApiRole,
     required_scope: ApiScope,
-    auth_state: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
 ) -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
     warp::header::optional::<String>("authorization")
         .and(warp::addr::remote())
         .and_then(
             move |authorization: Option<String>, remote: Option<std::net::SocketAddr>| {
-                let auth_state = auth_state.clone();
+                let auth = auth.clone();
                 async move {
-                    authorize_api_request(
-                        &auth_state,
+                    auth.authorize(
                         required_role,
                         required_scope,
                         authorization.as_deref(),
