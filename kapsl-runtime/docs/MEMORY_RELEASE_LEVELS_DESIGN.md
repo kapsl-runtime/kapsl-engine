@@ -431,3 +431,23 @@ Limits:
   processes only once the GPU's last pooled model stops.
 - Not GPU-verified. The check to run: two models plus an outside allocator
   on one GPU, covering a refused load, refused KV growth, and pressure.
+
+Changed for issues #326 and #327 (unit-tested, not GPU-verified):
+
+- A KV trim releases only the blocks the need calls for, rounded to the
+  pool's alignment, not everything above the floor. A pool gives up whole
+  mapped segments, so it can end below the planned target; the log line
+  reports the size reached.
+- A refused KV growth is its own trigger (`ReclaimTrigger::KvGrowth`). It
+  may take what a refused load may, except KV from a pool of its own weight
+  that grew in the last 30 seconds. Without that, two busy models of one
+  weight trimmed each other in the instants between requests, and the same
+  1.9 GB changed hands every few seconds.
+- Live resize grows by one full-length sequence, or a quarter of the pool
+  when that is more, instead of sequence blocks × target concurrency, and
+  shrinks to what is leased plus room (`runtime/managed/kv_sizing.rs`). A
+  growth refused for memory is tried again for only the blocks the waiting
+  reservation needs, and only that much is asked of reclaim. Growth at the
+  utilization threshold, with no reservation waiting, asks reclaim for
+  nothing.
+- L1 is still tail-only: a pool is trimmed only while it holds no sequence.

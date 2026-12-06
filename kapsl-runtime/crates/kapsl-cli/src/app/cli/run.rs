@@ -161,6 +161,14 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) idle_reload: bool,
 
+    /// Stop the runtime when any model given on the command line fails to
+    /// load. Without it the runtime serves the models that did load, and
+    /// lists a failed one as inactive with the reason in GET /api/models; it
+    /// can be started again with POST /api/models/start. The runtime always
+    /// stops when no model loads. Also read from KAPSL_FAIL_FAST.
+    #[arg(long)]
+    pub(crate) fail_fast: bool,
+
     /// When a model cannot load, or a managed vLLM KV pool cannot grow, for
     /// lack of memory, Kapsl first trims idle KV pools, then unloads idle
     /// models with a lower priority weight. A model with the same weight is

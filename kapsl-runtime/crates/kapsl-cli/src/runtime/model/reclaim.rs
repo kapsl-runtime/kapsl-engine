@@ -250,13 +250,18 @@ fn domain_used_bytes(snapshot: &MemorySnapshot, domains: &[(MemoryDomain, usize)
         .fold(0usize, usize::saturating_add)
 }
 
-fn describe(step: &ReclaimStep) -> String {
+/// What a step did. `kv_blocks_reached` is the size a trim left the pool at,
+/// which can be below the step's target: the pool gives up whole segments.
+fn describe(step: &ReclaimStep, kv_blocks_reached: Option<u64>) -> String {
     match &step.action {
         ReclaimAction::TrimKv {
             replica_id,
             target_block_count,
             ..
-        } => format!("trimmed replica {replica_id}'s KV pool to {target_block_count} blocks"),
+        } => format!(
+            "trimmed replica {replica_id}'s KV pool to {} blocks",
+            kv_blocks_reached.unwrap_or(*target_block_count)
+        ),
         ReclaimAction::RemoveReplica { replica_id, .. } => {
             format!("removed replica {replica_id}")
         }
@@ -266,12 +271,13 @@ fn describe(step: &ReclaimStep) -> String {
 
 /// Run one step. Each victim is checked again under its lifecycle lock; a
 /// model that became busy, or that a load, stop, swap, or scale holds, is
-/// skipped rather than waited for.
+/// skipped rather than waited for. A KV trim returns the block count it left
+/// the pool at.
 async fn run_step(
     step: &ReclaimStep,
     models: &ModelManager,
     resources: &RuntimeResources,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let model_id = step.model_id;
     match &step.action {
         ReclaimAction::TrimKv {
@@ -285,7 +291,7 @@ async fn run_step(
             deployment
                 .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
                 .await
-                .map(|_| ())
+                .map(Some)
         }
         ReclaimAction::RemoveReplica {
             replica_id,
@@ -311,6 +317,7 @@ async fn run_step(
             }
             scale_down_model(model_id, *replica_id, *unique_id, models)
                 .await
+                .map(|_| None)
                 .map_err(|error| error.to_string())
         }
         ReclaimAction::StopModel => {
@@ -333,7 +340,7 @@ async fn run_step(
             }
             models.begin_idle_unload(model_id);
             match stop_model_and_replicas(model_id, models, resources) {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(None),
                 Err(error) => {
                     models.cancel_idle_unload(model_id);
                     activity.release_idle_claim();
@@ -384,14 +391,17 @@ pub(crate) async fn execute_reclaim_plan(
             break;
         }
         let used_before = domain_used_bytes(&before, &step.bytes);
-        if let Err(error) = run_step(step, models, resources).await {
-            log::info!(
-                "[memory-reclaim] skipped {} for model {} ({reason}): {error}",
-                step.level,
-                step.model_id,
-            );
-            continue;
-        }
+        let kv_blocks_reached = match run_step(step, models, resources).await {
+            Ok(reached) => reached,
+            Err(error) => {
+                log::info!(
+                    "[memory-reclaim] skipped {} for model {} ({reason}): {error}",
+                    step.level,
+                    step.model_id,
+                );
+                continue;
+            }
+        };
         // An unloaded engine is dropped when its scheduler's queue drains,
         // shortly after the stop returns, and its leases go one by one (the
         // KV pool first, the weights later). Wait for most of what the plan
@@ -409,7 +419,7 @@ pub(crate) async fn execute_reclaim_plan(
             step.level,
             step.model_id,
             step.priority_weight,
-            describe(step),
+            describe(step, kv_blocks_reached),
             released_bytes,
         );
         outcomes.push(ReclaimOutcome {
@@ -470,7 +480,9 @@ pub(crate) async fn reclaim_for_admission(
 }
 
 /// Free memory for a KV pool that could not grow. The supervisor grows it
-/// on its next attempt.
+/// on its next attempt. An idle pool of another model gives only the blocks
+/// the growth needs, and not at all, to a model of its own weight, in the
+/// moments after it grew itself.
 pub(crate) async fn reclaim_for_kv_growth(
     demand: &KvGrowthDemand,
     models: &ModelManager,
@@ -489,7 +501,7 @@ pub(crate) async fn reclaim_for_kv_growth(
     if need.is_empty() {
         return Vec::new();
     }
-    let trigger = ReclaimTrigger::Demand {
+    let trigger = ReclaimTrigger::KvGrowth {
         model_id: demand.model_id,
         priority_weight,
     };

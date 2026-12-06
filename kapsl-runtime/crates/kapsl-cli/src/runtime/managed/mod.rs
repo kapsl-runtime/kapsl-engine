@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod bridge;
+mod kv_sizing;
 mod server;
 mod sglang;
 
@@ -87,6 +88,18 @@ const CUDA_GRAPH_BYTES_PER_LAYER: usize = 24 * 1024 * 1024;
 const CUDA_GRAPH_MIN_BYTES: usize = 512 * 1024 * 1024;
 /// Charge used when config.json does not say how many layers the model has.
 const CUDA_GRAPH_UNKNOWN_DEPTH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// GPU memory a vLLM process holds on each of its devices beyond weights, KV
+/// cache, workspace and CUDA graphs: the CUDA context with the libraries
+/// loaded into it, the allocator's reserve, and what `torch.compile` keeps.
+/// With pinned vLLM on an RTX 4060 Ti, a 24-layer 0.5B model and a 28-layer
+/// 1.5B model each used 0.66 to 0.68 GiB more than those four charges add up
+/// to, so the amount does not follow the model size. Three such processes put
+/// a 16 GB card 0.55 GB over its budget after admission had passed (#324).
+/// The charge keeps about a tenth on top.
+const PROCESS_OVERHEAD_BYTES: usize = 768 * 1024 * 1024;
+/// Overrides `PROCESS_OVERHEAD_BYTES`: a byte count, or one with a k/m/g
+/// suffix. `0` removes the charge.
+const MANAGED_VLLM_PROCESS_OVERHEAD_ENV: &str = "KAPSL_VLLM_PROCESS_OVERHEAD_BYTES";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(2);
@@ -457,9 +470,10 @@ impl ManagedVllmDeployment {
             .collect()
     }
 
-    /// KV pools of this model's replicas that can be trimmed to their floor
-    /// right now, by replica ID. A pool qualifies while its participant
-    /// holds no sequence: only then is the tail known to be free.
+    /// KV pools of this model's replicas that can be trimmed right now, by
+    /// replica ID, each with the floor it may be trimmed to. A pool
+    /// qualifies while its participant holds no sequence: only then is the
+    /// tail known to be free.
     pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
         let Ok(coordinator) = self.coordinator() else {
             return Vec::new();
@@ -485,9 +499,10 @@ impl ManagedVllmDeployment {
 
     /// Shrink one replica's KV pool to `target_block_count` and wait until the
     /// pages are unmapped and their charge is released. Returns the block
-    /// count reached. Fails when a sequence started in the meantime: a trim
-    /// goes to the floor, so it is never asked to drain a busy tail, even
-    /// from a connector that could.
+    /// count reached, which is below the target when the target lies inside
+    /// a mapped segment: a segment is released whole. Fails when a sequence
+    /// started in the meantime: a trim is never asked to drain a busy tail,
+    /// even from a connector that could.
     pub(crate) async fn trim_kv(
         &self,
         participant_id: &str,
@@ -639,8 +654,9 @@ fn kv_block_bytes(
         .collect()
 }
 
-/// Whether a pool can be trimmed now, and to what. The target is the floor
-/// rounded up to the resize alignment, as the coordinator requires.
+/// Whether a pool can be trimmed now, and how far: to the floor rounded up
+/// to the resize alignment, as the coordinator requires. The planner trims
+/// it no further than the need calls for.
 fn kv_trim_candidate(
     participant_id: &str,
     resize: &ManagedVllmKvResizeSnapshot,
@@ -667,6 +683,8 @@ fn kv_trim_candidate(
         participant_id: participant_id.to_string(),
         current_block_count: resize.current_block_count,
         target_block_count: target,
+        alignment_blocks: alignment,
+        grew_ago: resize.since_last_growth,
         bytes,
     })
 }
@@ -3426,6 +3444,19 @@ impl ManagedVllmTelemetry {
                 .planning_reductions_total
                 .with_label_values(&[self.model.as_str(), self.replica.as_str(), "concurrency"])
                 .inc();
+            log::warn!(
+                "{}",
+                reduced_kv_grant_notice(
+                    &self.model,
+                    plan.target_concurrency,
+                    grant.selected_candidate.effective_target_concurrency,
+                    grant
+                        .selected_candidate
+                        .block_count
+                        .saturating_mul(grant.selected_candidate.bytes_per_block),
+                    plan.requested_bytes_per_rank,
+                )
+            );
         }
         self.set_reservation_state("reserved", Some(std::time::Instant::now()));
     }
@@ -4794,98 +4825,104 @@ async fn supervise_managed_vllm_live_resize(
         .lock()
         .clone()
         .ok_or_else(|| "live KV resize has no certified exact plan".to_string())?;
-    let step = template
-        .sequence_blocks
-        .checked_mul(template.target_concurrency)
-        .ok_or_else(|| "live KV resize step overflowed".to_string())?
-        .max(resize.resize_alignment_blocks);
-    let aligned_up = |value: u64| {
-        value
-            .checked_add(resize.resize_alignment_blocks - 1)
-            .map(|value| value / resize.resize_alignment_blocks * resize.resize_alignment_blocks)
-            .ok_or_else(|| "live KV resize target overflowed".to_string())
+    let reading = kv_sizing::PoolReading {
+        current: resize.current_block_count,
+        floor: resize.minimum_block_count,
+        maximum: resize.maximum_block_count,
+        alignment: resize.resize_alignment_blocks,
+        active: devices
+            .iter()
+            .map(|device| device.active_blocks)
+            .max()
+            .unwrap_or_default(),
+        unmet: resize.unmet_demand_blocks,
+        sequence_blocks: template.sequence_blocks,
     };
 
     // A reservation the pool turned away is demand that leased utilization
     // does not show: two requests can fill 70% of a small pool and leave no
     // room for a third. Grow for it without waiting for the threshold.
-    let target = if (utilization_percent >= policy.grow_utilization_percent as u64
+    let targets = if (utilization_percent >= policy.grow_utilization_percent as u64
         || resize.unmet_demand_blocks != 0)
         && resize.current_block_count < resize.maximum_block_count
     {
         *low_utilization_since = None;
-        Some(
-            aligned_up(
-                resize
-                    .current_block_count
-                    .saturating_add(step.max(resize.unmet_demand_blocks)),
-            )?
-            .min(resize.maximum_block_count),
-        )
+        reading.growth_targets()
     } else if utilization_percent <= policy.shrink_utilization_percent as u64 {
         let since = low_utilization_since.get_or_insert_with(Instant::now);
-        let floor = resize.minimum_block_count;
-        if since.elapsed() >= policy.shrink_idle && resize.current_block_count > floor {
-            let raw = resize.current_block_count.saturating_sub(step).max(floor);
-            let aligned = raw / resize.resize_alignment_blocks * resize.resize_alignment_blocks;
+        if since.elapsed() >= policy.shrink_idle
+            && resize.current_block_count > resize.minimum_block_count
+        {
             // The idle timer is cleared once the shrink is admitted. A shrink
             // that is not admitted (a connector that cannot drain its tail
             // while a sequence runs, or leases that do not fit the target) is
             // retried every tick.
-            Some(aligned.max(floor))
+            let target = reading.shrink_target(
+                policy.grow_utilization_percent as u64,
+                policy.shrink_utilization_percent as u64,
+            );
+            if target.is_none() {
+                // The pool already holds no more than it should keep; start
+                // a fresh idle window.
+                *low_utilization_since = None;
+            }
+            target.into_iter().collect()
         } else {
-            None
+            Vec::new()
         }
     } else {
         *low_utilization_since = None;
-        None
+        Vec::new()
     };
-    let Some(target) = target.filter(|target| *target != resize.current_block_count) else {
-        if target.is_some() {
-            // Alignment left nothing to release; start a fresh idle window.
-            *low_utilization_since = None;
-        }
-        return Ok(());
-    };
-    let resize_coordinator = coordinator.clone();
-    let resize_participant = participant_base.to_string();
+
     let drain_tail = process.spec.connector_capabilities.live_resize_drains_tail;
-    let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
-    })
-    .await
-    .map_err(|error| format!("live KV resize task failed: {error}"))?;
-    let generation = match requested {
-        Ok(generation) => {
-            *low_utilization_since = None;
-            generation
-        }
-        Err(error) if error.contains("resize was not admitted") => {
-            if target > resize.current_block_count {
-                deployment.report_kv_growth_refused(
-                    participant_base,
-                    &devices,
-                    target - resize.current_block_count,
+    let mut refused_target = None;
+    for target in targets {
+        let resize_coordinator = coordinator.clone();
+        let resize_participant = participant_base.to_string();
+        let requested = tokio::task::spawn_blocking(move || {
+            resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
+        })
+        .await
+        .map_err(|error| format!("live KV resize task failed: {error}"))?;
+        match requested {
+            Ok(generation) => {
+                *low_utilization_since = None;
+                log::info!(
+                    "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={} unmet_demand_blocks={}",
+                    process.spec.served_model_name,
+                    generation,
+                    target,
+                    utilization_percent,
+                    resize.unmet_demand_blocks,
                 );
+                return Ok(());
             }
-            log::debug!(
-                "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
-                process.spec.served_model_name,
-                target,
-                error,
-            );
-            return Ok(());
+            Err(error) if error.contains("resize was not admitted") => {
+                log::debug!(
+                    "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
+                    process.spec.served_model_name,
+                    target,
+                    error,
+                );
+                refused_target = Some(target);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
-    };
-    log::info!(
-        "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={} unmet_demand_blocks={}",
-        process.spec.served_model_name,
-        generation,
-        target,
-        utilization_percent,
-        resize.unmet_demand_blocks,
-    );
+    }
+    // Every growth target was refused, the last being the least a waiting
+    // reservation needs. Ask the reclaim task for that much, and only when a
+    // reservation is in fact waiting: room for requests that may come is not
+    // worth another model's KV.
+    if let Some(target) = refused_target.filter(|target| *target > resize.current_block_count) {
+        if resize.unmet_demand_blocks != 0 {
+            deployment.report_kv_growth_refused(
+                participant_base,
+                &devices,
+                target - resize.current_block_count,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -5769,15 +5806,69 @@ fn build_kv_transfer_config(
     .map_err(|error| format!("serialize managed vLLM KV transfer config: {error}"))
 }
 
-/// Weights, workspace and, for a compiled launch (`cuda_graphs`), the CUDA
-/// graph memory vLLM keeps on each device. The KV cache is charged separately
-/// by its exact grant.
+/// A KV grant below the package's target concurrency used to show only in a
+/// counter. In #324 a model started with room for 1 of its 16 target requests
+/// and nothing said so.
+fn reduced_kv_grant_notice(
+    model: &str,
+    target_concurrency: u64,
+    effective_concurrency: u64,
+    granted_bytes: u64,
+    requested_bytes: u64,
+) -> String {
+    format!(
+        "managed vLLM model `{model}` starts with {granted_bytes} bytes of KV cache per device, room for {effective_concurrency} of its target {target_concurrency} concurrent max_model_len requests. It asked for {requested_bytes} bytes and the device's KV budget had no room for more. Set kv_cache.strict in the package to refuse the model instead of starting it with a smaller cache"
+    )
+}
+
+/// Weights, workspace, the process's own overhead and, for a compiled launch
+/// (`cuda_graphs`), the CUDA graph memory vLLM keeps on each device. The KV
+/// cache is charged separately by its exact grant.
 pub(crate) fn managed_vllm_memory_report(
     model_path: &Path,
     device_ids: &[usize],
     model_id: u32,
     replica_id: u32,
     cuda_graphs: bool,
+) -> Result<MemoryReport, String> {
+    let process_overhead_bytes = managed_vllm_process_overhead_bytes(
+        std::env::var(MANAGED_VLLM_PROCESS_OVERHEAD_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    managed_vllm_memory_report_with_overhead(
+        model_path,
+        device_ids,
+        model_id,
+        replica_id,
+        cuda_graphs,
+        process_overhead_bytes,
+    )
+}
+
+/// The per-device process charge: `PROCESS_OVERHEAD_BYTES` unless the operator
+/// set another amount.
+fn managed_vllm_process_overhead_bytes(configured: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(PROCESS_OVERHEAD_BYTES);
+    };
+    if raw == "0" {
+        return Ok(0);
+    }
+    crate::runtime::memory::parse_cuda_memory_limit(raw).ok_or_else(|| {
+        format!(
+            "invalid byte size `{raw}` for {MANAGED_VLLM_PROCESS_OVERHEAD_ENV}; use a byte count or a k/m/g suffix"
+        )
+    })
+}
+
+fn managed_vllm_memory_report_with_overhead(
+    model_path: &Path,
+    device_ids: &[usize],
+    model_id: u32,
+    replica_id: u32,
+    cuda_graphs: bool,
+    process_overhead_bytes: usize,
 ) -> Result<MemoryReport, String> {
     if device_ids.is_empty() {
         return Err("managed vLLM memory reporting requires at least one CUDA device".to_string());
@@ -5832,7 +5923,7 @@ pub(crate) fn managed_vllm_memory_report(
         / device_ids.len();
     let workspace_bytes = (per_device_weights / 8).max(256 * 1024 * 1024);
     let cuda_graph_bytes = cuda_graphs.then(|| managed_vllm_cuda_graph_bytes(model_root));
-    let mut allocations = Vec::with_capacity(device_ids.len() * 3);
+    let mut allocations = Vec::with_capacity(device_ids.len() * 4);
     for &device_id in device_ids {
         allocations.push(MemoryAllocation {
             allocation_id: format!("managed-vllm:{model_id}:{replica_id}:weights:{device_id}"),
@@ -5858,6 +5949,17 @@ pub(crate) fn managed_vllm_memory_report(
                 class: MemoryAllocationClass::ModelSession,
                 source: MemoryAllocationSource::BackendManaged,
                 bytes,
+            });
+        }
+        if process_overhead_bytes > 0 {
+            // Every tensor-parallel rank is a process with a CUDA context of
+            // its own on its device.
+            allocations.push(MemoryAllocation {
+                allocation_id: format!("managed-vllm:{model_id}:{replica_id}:process:{device_id}"),
+                domain: MemoryDomain::Cuda { device_id },
+                class: MemoryAllocationClass::ModelSession,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: process_overhead_bytes,
             });
         }
     }
@@ -6002,6 +6104,8 @@ mod tests {
         let candidate =
             kv_trim_candidate("p", &resize_shape(30, 100, 16), &devices).expect("trimmable");
         assert_eq!(candidate.target_block_count, 32);
+        assert_eq!(candidate.alignment_blocks, 16);
+        assert_eq!(candidate.grew_ago, None);
         assert_eq!(
             candidate.bytes,
             [(
@@ -6029,6 +6133,17 @@ mod tests {
         // 32 mapped is already the aligned floor.
         assert!(kv_trim_candidate("p", &resize_shape(30, 32, 16), &idle).is_none());
         assert!(kv_trim_candidate("p", &shape, &[]).is_none());
+    }
+
+    #[test]
+    fn a_trim_candidate_says_when_its_pool_last_grew() {
+        let grew = ManagedVllmKvResizeSnapshot {
+            since_last_growth: Some(Duration::from_secs(2)),
+            ..resize_shape(30, 100, 16)
+        };
+        let candidate =
+            kv_trim_candidate("p", &grew, &[kv_snapshot(100 * 196_608)]).expect("trimmable");
+        assert_eq!(candidate.grew_ago, Some(Duration::from_secs(2)));
     }
 
     fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
@@ -7235,6 +7350,124 @@ serving:
         assert_eq!(from_model_file.allocations, from_directory.allocations);
         assert_eq!(from_model_file.allocations[0].bytes, 123);
         assert!(managed_vllm_memory_report(&model_file, &[], 7, 0, false).is_err());
+    }
+
+    #[test]
+    fn a_kv_grant_below_the_target_concurrency_is_spelled_out() {
+        // Model 2 of #324: a target of 16, granted 4,944 tokens of a 4,096
+        // max_model_len.
+        let notice = reduced_kv_grant_notice("coder15", 16, 1, 141_754_368, 2_255_683_584);
+        assert!(notice.contains("`coder15`"));
+        assert!(notice.contains("room for 1 of its target 16 concurrent"));
+        assert!(notice.contains("141754368 bytes of KV cache"));
+        assert!(notice.contains("asked for 2255683584 bytes"));
+        assert!(notice.contains("kv_cache.strict"));
+    }
+
+    #[test]
+    fn every_vllm_process_is_charged_its_own_overhead_on_its_device() {
+        const MIB: usize = 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("model.safetensors"), vec![0_u8; 64]).unwrap();
+        let process_charges = |report: &MemoryReport| {
+            report
+                .allocations
+                .iter()
+                .filter(|allocation| allocation.allocation_id.contains(":process:"))
+                .map(|allocation| {
+                    (
+                        allocation.domain.clone(),
+                        allocation.class,
+                        allocation.bytes,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Two tensor-parallel ranks are two processes.
+        let report = managed_vllm_memory_report_with_overhead(
+            directory.path(),
+            &[0, 1],
+            7,
+            0,
+            false,
+            PROCESS_OVERHEAD_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            process_charges(&report),
+            vec![
+                (
+                    MemoryDomain::Cuda { device_id: 0 },
+                    MemoryAllocationClass::ModelSession,
+                    768 * MIB
+                ),
+                (
+                    MemoryDomain::Cuda { device_id: 1 },
+                    MemoryAllocationClass::ModelSession,
+                    768 * MIB
+                ),
+            ]
+        );
+        // Above the 0.68 GiB measured for the 0.5B and 1.5B models of #324.
+        assert!(PROCESS_OVERHEAD_BYTES > 697 * MIB);
+
+        // The 1.5B model of #324: its request was weights, an eighth of them
+        // as workspace, and 28 layers of CUDA graphs. The process then used
+        // 0.66 GiB more than that.
+        let qwen15 = tempfile::tempdir().unwrap();
+        let weights = std::fs::File::create(qwen15.path().join("model.safetensors")).unwrap();
+        weights.set_len(3_087_467_144).unwrap();
+        std::fs::write(
+            qwen15.path().join("config.json"),
+            r#"{"model_type": "qwen2", "num_hidden_layers": 28}"#,
+        )
+        .unwrap();
+        let total = |report: &MemoryReport| {
+            report
+                .allocations
+                .iter()
+                .map(|allocation| allocation.bytes)
+                .sum::<usize>()
+        };
+        let before =
+            managed_vllm_memory_report_with_overhead(qwen15.path(), &[0], 2, 0, true, 0).unwrap();
+        assert_eq!(total(&before), 4_178_043_609);
+        assert!(process_charges(&before).is_empty());
+        let after = managed_vllm_memory_report_with_overhead(
+            qwen15.path(),
+            &[0],
+            2,
+            0,
+            true,
+            PROCESS_OVERHEAD_BYTES,
+        )
+        .unwrap();
+        assert_eq!(total(&after), 4_178_043_609 + 768 * MIB);
+    }
+
+    #[test]
+    fn the_process_overhead_charge_can_be_set_by_the_operator() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(
+            managed_vllm_process_overhead_bytes(None).unwrap(),
+            PROCESS_OVERHEAD_BYTES
+        );
+        assert_eq!(
+            managed_vllm_process_overhead_bytes(Some("  ")).unwrap(),
+            PROCESS_OVERHEAD_BYTES
+        );
+        assert_eq!(
+            managed_vllm_process_overhead_bytes(Some("1g")).unwrap(),
+            1024 * MIB
+        );
+        assert_eq!(
+            managed_vllm_process_overhead_bytes(Some("536870912")).unwrap(),
+            512 * MIB
+        );
+        assert_eq!(managed_vllm_process_overhead_bytes(Some("0")).unwrap(), 0);
+        let error = managed_vllm_process_overhead_bytes(Some("lots")).unwrap_err();
+        assert!(error.contains("KAPSL_VLLM_PROCESS_OVERHEAD_BYTES"));
     }
 
     #[test]

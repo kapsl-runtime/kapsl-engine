@@ -25,6 +25,7 @@ Options:
   --idle-unload-model <MODEL_ID=SECONDS>
                               Idle timeout for one model; 0 keeps it loaded (repeatable)
   --idle-reload               Reload an idle-unloaded model on its next request (default: off)
+  --fail-fast                 Stop when any model given at startup fails to load (default: off)
   --reclaim-idle-floor-seconds <SECONDS>
                               Idle time before a model may be unloaded for one of equal weight (default: 300)
   --reclaim-on-pressure       Release memory when a GPU is nearly full or squeezed (default: off)
@@ -86,6 +87,7 @@ Options:
 | `KAPSL_LLM_ISOLATE_PROCESS` | Set to `1` to run LLM backends in a subprocess for isolation |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Disable automatic image/video-to-tensor preprocessing |
 | `KAPSL_ALLOW_CLIENT_FORCE_CPU` | Set to `1` to honour a client's `metadata.force_cpu`. Off by default: such requests skip GPU queueing, so the runtime ignores the flag unless the operator opts in. |
+| `KAPSL_FAIL_FAST` | Set to `1` (or pass `--fail-fast`) to stop the runtime when any model given at startup fails to load. See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `KAPSL_BACKEND_CACHE_DIR` | Override the runtime-versioned lazy backend cache root |
 | `KAPSL_BUNDLE_CACHE_DIR` | Override the verified offline-bundle extraction cache |
 | `KAPSL_OFFLINE` | Set to `1` to forbid backend-index and artifact network access |
@@ -97,6 +99,22 @@ Options:
 | `KAPSL_BACKEND_INDEX_URL` | Override the signed backend index URL |
 | `KAPSL_BACKEND_INDEX_PATH` | Use a local signed index and adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Additional trusted raw Ed25519 public keys for development or controlled rotation |
+
+### When a startup model does not load
+
+`kapsl run a.aimod b.aimod c.aimod` loads every package before it serves. If
+one of them fails to load, for example because it does not fit in GPU memory
+beside the others, Kapsl logs the reason and serves the models that did load.
+
+The failed model stays in `GET /api/models` with `"status": "inactive"` and the
+reason in `load_error`. It keeps its model ID, so you can load it later with
+`POST /api/models/start` (give the same `model_id` and the package path) once
+there is room. That request can also free memory for it, as described in
+[Releasing memory when it is short](#releasing-memory-when-it-is-short).
+
+Kapsl still exits with the error when no model loads. Pass `--fail-fast` or
+set `KAPSL_FAIL_FAST=1` to exit whenever any startup model fails, which is
+what a deployment that must have every model should use.
 
 ### CPU threads
 
@@ -247,7 +265,7 @@ levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle managed vLLM replica's KV pool, down to its smallest size. Needs live resizing (`kv_cache.mode: auto`). | Keeps serving; its pool grows again when requests return. |
+| `kv` | The unused part of an idle managed vLLM replica's KV pool: as much as is needed, down to its smallest size at most. Needs live resizing (`kv_cache.mode: auto`). | Keeps serving; its pool grows again when requests return. |
 | `unload` | The whole replica: extra replicas first, then the model itself. | Stopped, as by idle unloading. |
 
 Levels that keep weights in host RAM, or keep the process while dropping its
@@ -263,7 +281,11 @@ metadata as `scheduling.priority_weight`, or with
 
 For a model of weight W that needs memory:
 
-- KV pools are trimmed on models of weight W or lower.
+- KV pools are trimmed on models of weight W or lower. A pool gives up only
+  as much as is needed. When the need is KV growth, a pool of another model
+  of weight W that itself grew in the last 30 seconds is left alone, so two
+  busy models of one weight do not take the same memory from each other
+  every few seconds.
 - Idle models of a lower weight may be unloaded.
 - Idle models of weight W may be unloaded once they have been idle for
   `--reclaim-idle-floor-seconds` (300 by default). Set it to `0` to allow only
@@ -386,6 +408,7 @@ own arena and does not create a pool.
 | `KAPSL_VLLM_PYTHON` | Development override pointing at the exact certified managed-vLLM Python executable. Packaged installs discover the verified lazy cache and legacy beside-binary bundle automatically. |
 | `KAPSL_VLLM_BUNDLE` | Development/package-layout override pointing at a bundle root containing `bin/python`. |
 | `KAPSL_VLLM_MEMORY_MODE` | Managed-vLLM KV policy override. Omitted, `exact`, or `auto` preserves the package's exact policy; `legacy-fraction` (also `legacy`/`legacy_fraction`) is the explicit compatibility rollback. Exact cannot override an explicitly authored legacy policy. |
+| `KAPSL_VLLM_PROCESS_OVERHEAD_BYTES` | GPU memory charged for each managed-vLLM process on each of its devices, on top of weights, KV cache, workspace and CUDA graphs. It covers the CUDA context and what the process keeps outside those. Default `768m`; accepts a byte count or a `k`/`m`/`g` suffix, and `0` removes the charge. Raise it if a model is admitted and then fails with `exceeded its safe memory budget after backend load`. |
 | `KAPSL_VLLM_BRIDGE_MODE` | Managed OpenAI bridge mode. Omitted or `wire` uses the typed byte relay; `async-translated`, `translated`, or `legacy` retains response translation for rollback. |
 | `KAPSL_SGLANG_PYTHON` | Override pointing at the Python executable of an operator-provided managed-SGLang environment (SGLang `0.5.23` with `kapsl-sglang-adapter` `0.2.0`). When set, Kapsl validates and uses it instead of the signed `sglang/cu130` pack and never installs that pack. Packaged installs discover the verified lazy cache automatically. |
 | `KAPSL_SGLANG_BUNDLE` | Package-layout override pointing at an unpacked managed-SGLang backend root containing `bin/python`. |
@@ -536,6 +559,23 @@ a connector that does not, Kapsl starts vLLM with `--no-async-scheduling`,
 which keeps one batch in flight and on an RTX 3090 costs about 30% of output
 throughput. The planner resolves cache geometry for the same scheduling mode
 as the launch. Fixed pools always run with vLLM's default scheduling.
+
+A growth adds room for one more request of `max_model_len` tokens, or a
+quarter of the pool when that is more. A reservation that needs more than that
+gets what it needs. If the GPU has no room for that step, Kapsl grows by only
+what the waiting reservation needs, and if that does not fit either, asks for
+that much from other models (see "Releasing memory when it is short"). Growth
+at the grow threshold, with no reservation waiting, never takes memory from
+another model.
+
+A shrink takes the pool to what its running requests hold plus room: enough
+that use sits halfway between the two thresholds, and at least one more
+request of `max_model_len` tokens. A pool with no running request shrinks to
+its smallest size. Memory is mapped one segment per growth and released in
+whole segments, so a shrink ends at the end of a segment at or below that
+size. The segment mapped at startup covers the whole initial grant above the
+smallest size and is released in one piece, once what the running requests
+hold fits in the smallest size.
 
 The defaults are 80% grow utilization, 25% shrink utilization, and 60 seconds
 of low utilization before shrink. `maximum_concurrency` is required and cannot

@@ -435,70 +435,82 @@ class AssemblyTests(TestCase):
 
 
 class NativeCacheTests(TestCase):
-    def test_cpu_and_cuda_build_targets_survive_packaging_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            repo = root / "repo"
-            for relative in (".github/scripts", ".github/licenses", "kapsl-runtime/include"):
-                (repo / relative).mkdir(parents=True, exist_ok=True)
-            for relative in (".github/scripts/package-linux-llama-cpp-backend-packs.sh",
-                             ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE",
-                             "kapsl-runtime/include/kapsl_llama_cpp_backend.h"):
-                shutil.copyfile(ROOT / relative, repo / relative)
-            verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
-            shutil.copyfile(ROOT / verifier, repo / verifier)
-            (repo / verifier).chmod(0o755)
-            # The pack source is an exact, clean kapsl-integrations checkout.
-            integrations = repo / "kapsl-integrations-llama"
-            integrations.mkdir()
-            (integrations / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.92.0"\n')
-            git = ["git", "-C", str(integrations), "-c", "user.name=Kapsl test",
-                   "-c", "user.email=test@example.invalid"]
-            subprocess.run(git + ["init", "-q"], check=True)
-            subprocess.run(git + ["add", "rust-toolchain.toml"], check=True)
-            subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
-            integrations_ref = subprocess.run(git + ["rev-parse", "HEAD"], check=True,
-                                              capture_output=True, text=True).stdout.strip()
-            binary = root / "bin"
-            binary.mkdir()
-            for name in ("file", "ldd", "nm", "patchelf", "sha256sum", "tar"):
-                stub = binary / name
-                stub.write_text("#!/bin/sh\nexit 0\n")
-                stub.chmod(0o755)
-            cargo = binary / "cargo"
-            cargo.write_text(f"#!{sys.executable}\n" + '''import json, os, pathlib, sys
+    PACKAGER = ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+    SYS_LOCK = ('version = 4\n\n[[package]]\nname = "kapsl-llama-cpp-2"\nversion = "0.1.146-kapsl.3"\n\n'
+                '[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.146-kapsl.2"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+
+    def fixture(self, root, lock, stubs):
+        """A packager repo beside an exact, clean kapsl-integrations checkout."""
+        repo = root / "repo"
+        for relative in (".github/scripts", ".github/licenses", "kapsl-runtime/include"):
+            (repo / relative).mkdir(parents=True, exist_ok=True)
+        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE",
+                         "kapsl-runtime/include/kapsl_llama_cpp_backend.h"):
+            shutil.copyfile(ROOT / relative, repo / relative)
+        verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
+        shutil.copyfile(ROOT / verifier, repo / verifier)
+        (repo / verifier).chmod(0o755)
+        integrations = repo / "kapsl-integrations-llama"
+        integrations.mkdir()
+        (integrations / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.92.0"\n')
+        if lock is not None:
+            (integrations / "Cargo.lock").write_text(lock)
+        git = ["git", "-C", str(integrations), "-c", "user.name=Kapsl test",
+               "-c", "user.email=test@example.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
+        integrations_ref = subprocess.run(git + ["rev-parse", "HEAD"], check=True,
+                                          capture_output=True, text=True).stdout.strip()
+        binary = root / "bin"
+        binary.mkdir()
+        for name, body in stubs.items():
+            stub = binary / name
+            stub.write_text(f"#!/bin/sh\n{body}\nexit 0\n")
+            stub.chmod(0o755)
+        cargo = binary / "cargo"
+        cargo.write_text(f"#!{sys.executable}\n" + '''import json, os, pathlib, sys
 target = pathlib.Path(sys.argv[sys.argv.index("--target-dir") + 1])
 (target / "release").mkdir(parents=True, exist_ok=True)
-(target / "release/libkapsl_backend_llama_cpp.so").write_bytes(b"fixture")
+(target / "release/libkapsl_backend_llama_cpp.so").write_bytes(b"fixture KAPSL_LLAMA_CPP_KV_MODE=native")
 with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
     stream.write(json.dumps({"args": sys.argv[1:], "pic": os.environ.get("CMAKE_POSITION_INDEPENDENT_CODE"),
                              "toolchain": os.environ.get("RUSTUP_TOOLCHAIN")}) + "\\n")
 ''')
-            cargo.chmod(0o755)
-            scratch = root / "scratch"
-            scratch.mkdir()
+        cargo.chmod(0o755)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        log = root / "cargo.jsonl"
+        values = os.environ | {
+            "PATH": str(binary) + os.pathsep + os.environ["PATH"],
+            "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "RUNNER_TEMP": str(scratch),
+            "KAPSL_VERSION": "0.2.7", "CARGO_FIXTURE_LOG": str(log),
+            "KAPSL_LLAMA_CPU_LIBRARY": "", "KAPSL_LLAMA_CUDA_LIBRARY": "",
+            "KAPSL_LLAMA_INTEGRATIONS_REF": integrations_ref,
+        }
+        values.pop("KAPSL_LLAMA_PACK_VERSION", None)
+        return repo, integrations_ref, values, log, scratch
+
+    def package(self, repo, environment):
+        return subprocess.run(["bash", self.PACKAGER], cwd=repo, env=environment,
+                              capture_output=True, text=True, check=False)
+
+    def test_cpu_and_cuda_build_targets_survive_packaging_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stubs = dict.fromkeys(("file", "ldd", "nm", "patchelf", "sha256sum", "tar"), "")
+            repo, _, values, log, scratch = self.fixture(root, self.SYS_LOCK, stubs)
             cache = root / "cache"
-            log = root / "cargo.jsonl"
-            values = os.environ | {
-                "PATH": str(binary) + os.pathsep + os.environ["PATH"],
-                "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "RUNNER_TEMP": str(scratch),
-                "KAPSL_VERSION": "0.2.7", "KAPSL_LLAMA_BUILD_ONLY": "true",
-                "KAPSL_LLAMA_TARGET_ROOT": str(cache), "CARGO_FIXTURE_LOG": str(log),
-                "KAPSL_LLAMA_CPU_LIBRARY": "", "KAPSL_LLAMA_CUDA_LIBRARY": "",
-                "KAPSL_LLAMA_INTEGRATIONS_REF": integrations_ref,
-            }
+            values |= {"KAPSL_LLAMA_BUILD_ONLY": "true", "KAPSL_LLAMA_TARGET_ROOT": str(cache)}
             unpinned = values.copy()
             del unpinned["KAPSL_LLAMA_INTEGRATIONS_REF"]
             for environment in (unpinned, values | {"KAPSL_LLAMA_INTEGRATIONS_REF": "0" * 40}):
-                result = subprocess.run(["bash", ".github/scripts/package-linux-llama-cpp-backend-packs.sh"],
-                                        cwd=repo, env=environment | {"KAPSL_LLAMA_PACK_PROFILE": "cpu"},
-                                        capture_output=True, text=True, check=False)
+                result = self.package(repo, environment | {"KAPSL_LLAMA_PACK_PROFILE": "cpu"})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(log.exists())
             for profile in ("cpu", "cuda12"):
-                result = subprocess.run(["bash", ".github/scripts/package-linux-llama-cpp-backend-packs.sh"],
-                                        cwd=repo, env=values | {"KAPSL_LLAMA_PACK_PROFILE": profile},
-                                        capture_output=True, text=True, check=False)
+                result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": profile})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((cache / profile / "release/libkapsl_backend_llama_cpp.so").is_file())
                 self.assertEqual(list(scratch.iterdir()), [])
@@ -512,6 +524,65 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
                 self.assertEqual(manifest, "kapsl-integrations-llama/Cargo.toml")
             self.assertIn("cuda12-shared-pool", calls[1]["args"])
             self.assertEqual(list((repo / "dist").iterdir()), [])
+
+    def test_pack_version_names_the_locked_llama_cpp_and_the_pinned_commit(self):
+        # Stand in for the ELF tools only; tar and sha256sum are the real ones.
+        stubs = {
+            "file": "echo 'fixture: ELF 64-bit LSB shared object, x86-64'",
+            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
+                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "ldd": "", "patchelf": "",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, integrations_ref, values, log, _ = self.fixture(root, self.SYS_LOCK, stubs)
+            values |= {"KAPSL_LLAMA_PACK_PROFILE": "cpu"}
+            # A build from the pinned checkout cannot be given another label.
+            result = self.package(repo, values | {"KAPSL_LLAMA_PACK_VERSION": "llama.cpp-9.9.9"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("KAPSL_LLAMA_PACK_VERSION must not override", result.stderr)
+            self.assertFalse(log.exists())
+            result = self.package(repo, values)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = f"llama.cpp-0.1.146-kapsl.2+{integrations_ref[:12]}"
+            archive = repo / "dist/kapsl-backend-llama-cpp-cpu-0.2.7-linux-x86_64.tar.gz"
+            template = json.loads(Path(str(archive) + ".manifest.json").read_text())
+            self.assertEqual(template["pack_version"], expected)
+            with tarfile.open(archive, "r:gz") as bundle:
+                payload = json.loads(bundle.extractfile("./backend-pack.json").read())
+            self.assertEqual(payload["pack_version"], expected)
+            # The engine stores the label as one cache path component.
+            self.assertRegex(expected, r"^[A-Za-z0-9._+-]+$")
+        packager = (ROOT / self.PACKAGER).read_text()
+        self.assertNotRegex(packager, r'"pack_version":\s*"llama\.cpp-')
+
+    def test_a_checkout_that_does_not_lock_one_llama_cpp_fails_before_the_build(self):
+        ambiguous = self.SYS_LOCK + '\n[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.147"\n'
+        absent = 'version = 4\n\n[[package]]\nname = "kapsl-llama-cpp-2"\nversion = "0.1.146-kapsl.3"\n'
+        for lock, message in ((None, "has no Cargo.lock"), (absent, "found: none"),
+                              (ambiguous, "exactly one kapsl-llama-cpp-sys-2 version")):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                repo, _, values, log, _ = self.fixture(Path(directory), lock, {"patchelf": ""})
+                result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cpu"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(log.exists())
+
+    def test_a_caller_supplied_library_needs_a_stated_label(self):
+        stubs = {"file": "", "ldd": "", "nm": "", "patchelf": ""}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, _, values, log, _ = self.fixture(root, self.SYS_LOCK, stubs)
+            library = root / "libsupplied.so"
+            library.write_bytes(b"fixture")
+            values |= {"KAPSL_LLAMA_PACK_PROFILE": "cpu", "KAPSL_LLAMA_CPU_LIBRARY": str(library)}
+            for environment, message in (
+                    (values, "KAPSL_LLAMA_PACK_VERSION is required"),
+                    (values | {"KAPSL_LLAMA_PACK_VERSION": "../escape"}, "Invalid llama.cpp pack version label")):
+                result = self.package(repo, environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+            self.assertFalse(log.exists())
 
 
 class WorkflowTests(TestCase):
