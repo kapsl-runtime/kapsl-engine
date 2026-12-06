@@ -1,4 +1,5 @@
 use crate::app::cli::{
+    execute_add_model_command, execute_list_command, execute_remove_model_command,
     parse_runtime_args_and_matches, runtime_argv_from_invocation, Cli, KapslCommand,
 };
 use crate::app::config::resolve_runtime_config;
@@ -12,9 +13,6 @@ use crate::features::packaging::{
 };
 use crate::features::providers::execute_provider_command;
 use crate::runtime::resources::probe_devices;
-use crate::runtime::serving::{
-    execute_add_model_command, execute_list_command, execute_remove_model_command,
-};
 use clap::Parser;
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,9 +20,9 @@ use std::time::Instant;
 mod app;
 mod backend;
 mod features;
-mod http;
 mod observability;
 mod runtime;
+mod transport;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(test)]
