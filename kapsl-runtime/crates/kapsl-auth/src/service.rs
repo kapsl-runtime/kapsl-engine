@@ -42,14 +42,14 @@ impl AuthService {
     }
 
     /// A service over a state built by hand, for tests.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn from_state(state: ApiAuthState) -> Self {
         Self::new(state)
     }
 
     /// The live state, for tests that set up or inspect users, keys and role
     /// tokens directly.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn state(&self) -> &RwLock<ApiAuthState> {
         &self.state
     }
