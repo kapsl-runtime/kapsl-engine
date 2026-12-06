@@ -1,11 +1,11 @@
 //! Isolated worker process construction and remote engine transport.
 
-use crate::app::config::constants::{
+use crate::backend::backend_packs_are_offline;
+use crate::runtime::env::{
     CUDA_DEVICE_MEMORY_LIMIT_ENV, ISOLATED_WORKER_GPU_POOL_ENV, KAPSL_GPU_MEMORY_LIMIT_MB_ENV,
 };
 #[cfg(unix)]
-use crate::app::config::constants::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
-use crate::backend::backend_packs_are_offline;
+use crate::runtime::env::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
 use crate::runtime::memory::parse_cuda_memory_limit;
 use futures::stream;
 use kapsl_backends::OnnxRuntimeTuning;
@@ -601,7 +601,7 @@ impl Engine for RemoteEngine {
 mod remote_engine_tests {
     use super::*;
     #[cfg(feature = "gpu-device-pool")]
-    use crate::app::config::constants::{
+    use crate::runtime::env::{
         GPU_DEVICE_POOL_MODE_ENV, GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES_ENV,
     };
     #[cfg(unix)]

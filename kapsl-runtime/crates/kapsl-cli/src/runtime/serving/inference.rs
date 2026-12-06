@@ -1,6 +1,6 @@
 //! In-process inference dispatch and scheduler adaptation.
 
-use crate::app::config::constants::ALLOW_CLIENT_FORCE_CPU_ENV;
+use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
 use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
 use crate::runtime::serving::support::{

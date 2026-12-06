@@ -1,7 +1,7 @@
 use super::device_budget::DeviceBudgetLedger;
 use super::gpu_pool::{GpuDevicePool, GpuRegionLease};
 use super::gpu_regions::{GpuRegionOwnerUsage, GpuRegionSource, GpuRegionUsage};
-use crate::app::config::constants::{
+use crate::runtime::env::{
     GPU_DEVICE_POOL_DISABLED_ENV, GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES_ENV,
 };
 use crate::runtime::memory::device_limits::effective_ceiling_bytes;

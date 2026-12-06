@@ -1,6 +1,6 @@
 use crate::app::cli::{Args, PerformanceProfile};
-use crate::app::config::constants::DEFAULT_AUTH_STORE_FILENAME;
 use crate::runtime::config::resolve_runtime_state_layout;
+use crate::runtime::env::DEFAULT_AUTH_STORE_FILENAME;
 use std::path::PathBuf;
 
 #[test]

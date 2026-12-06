@@ -379,7 +379,7 @@ impl KvCoordinatorInner {
 #[cfg(test)]
 mod vram_clamp_tests {
     use super::KvCoordinatorInner;
-    use crate::app::config::constants::CUDA_DEVICE_MEMORY_LIMIT_ENV;
+    use crate::runtime::env::CUDA_DEVICE_MEMORY_LIMIT_ENV;
     use crate::runtime::memory::effective_ceiling_bytes;
     use crate::runtime::memory::{
         MemoryAllocationClass, MemoryAuthority, MemoryClaim, MemoryDomain,

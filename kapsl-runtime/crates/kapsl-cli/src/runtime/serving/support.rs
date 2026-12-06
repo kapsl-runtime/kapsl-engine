@@ -1,7 +1,7 @@
 //! Shared serving-boundary helpers.
 
-use crate::app::config::constants::PROVIDER_POLICY_ENV;
 use crate::runtime::config::optional_env_var;
+use crate::runtime::env::PROVIDER_POLICY_ENV;
 use crate::DynError;
 use kapsl_engine_api::InferenceRequest;
 use kapsl_scheduler::{determine_priority, RequestMetadata as SchedulerRequestMetadata};

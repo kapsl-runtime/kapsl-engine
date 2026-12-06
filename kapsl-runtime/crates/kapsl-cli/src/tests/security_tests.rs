@@ -3,9 +3,9 @@ use crate::app::cli::{
     PerformanceProfile,
 };
 use crate::app::config::constants::{
-    DEFAULT_REMOTE_URL, GGUF_PREFILL_CHUNK_SIZE_ENV, MODEL_PEAK_CONCURRENCY_ENV,
-    ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV, ORT_DISABLE_CPU_MEM_ARENA_ENV,
-    ORT_MEMORY_PATTERN_ENV, ORT_SESSION_BUCKETS_ENV, REMOTE_URL_ENV,
+    DEFAULT_REMOTE_URL, MODEL_PEAK_CONCURRENCY_ENV, ORT_BUCKET_DIM_GRANULARITY_ENV,
+    ORT_BUCKET_MAX_DIMS_ENV, ORT_DISABLE_CPU_MEM_ARENA_ENV, ORT_MEMORY_PATTERN_ENV,
+    ORT_SESSION_BUCKETS_ENV, REMOTE_URL_ENV,
 };
 use crate::app::config::onnx_session::{
     auto_onnx_runtime_tuning, build_onnx_session_config_profile,
@@ -21,6 +21,7 @@ use crate::runtime::config::{
     resolve_effective_topology_choice, select_mesh_devices,
     validate_inference_request_against_model_info,
 };
+use crate::runtime::env::GGUF_PREFILL_CHUNK_SIZE_ENV;
 use crate::runtime::memory::{MemoryDomain, MemoryDomainSnapshot, MemorySnapshot};
 use crate::runtime::resources::{
     evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,

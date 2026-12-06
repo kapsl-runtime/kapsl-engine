@@ -1,12 +1,12 @@
 //! Runtime telemetry sampling, pressure evaluation, and metrics export.
 
-use crate::app::config::constants::{
+use crate::runtime::config::optional_env_var;
+use crate::runtime::env::{
     COTENANCY_GUARD_ENV, PRESSURE_CONSERVE_MAX_TOKENS_ENV, PRESSURE_EMERGENCY_MAX_TOKENS_ENV,
     PRESSURE_GPU_MEM_CONSERVE_PCT_ENV, PRESSURE_GPU_MEM_EMERGENCY_PCT_ENV,
     PRESSURE_GPU_UTIL_CONSERVE_PCT_ENV, PRESSURE_GPU_UTIL_EMERGENCY_PCT_ENV,
     PRESSURE_MEMORY_CONSERVE_PCT_ENV, PRESSURE_MEMORY_EMERGENCY_PCT_ENV,
 };
-use crate::runtime::config::optional_env_var;
 use crate::runtime::memory::{
     device_vram_cap_bytes, CeilingSample, GpuRegionMetrics, MemorySnapshot,
 };

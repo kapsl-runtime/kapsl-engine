@@ -1,7 +1,7 @@
 //! Process-level model loading policy.
 
 use super::optional_env_var;
-use crate::app::config::constants::MODEL_LOAD_PARALLELISM_ENV;
+use crate::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
 
 /// Resolve how many startup models may load concurrently.
 pub(crate) fn resolve_model_load_parallelism(model_count: usize) -> usize {

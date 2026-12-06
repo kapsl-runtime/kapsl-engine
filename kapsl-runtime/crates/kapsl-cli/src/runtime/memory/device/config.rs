@@ -1,11 +1,11 @@
 //! Device memory configuration from the environment: byte values, the
 //! pool mode and the safe budget.
 
-use crate::app::config::constants::{
+use crate::runtime::config::optional_env_var;
+use crate::runtime::env::{
     CUDA_DEVICE_MEMORY_LIMIT_ENV, GPU_DEVICE_POOL_BYTES_ENV, GPU_DEVICE_POOL_MODE_ENV,
     KAPSL_GPU_MEMORY_LIMIT_MB_ENV,
 };
-use crate::runtime::config::optional_env_var;
 use crate::runtime::memory::device::DevicePoolMode;
 use crate::runtime::memory::device_limits::parse_cuda_memory_limit;
 use cudarc::driver::{result as cuda_result, CudaDevice};

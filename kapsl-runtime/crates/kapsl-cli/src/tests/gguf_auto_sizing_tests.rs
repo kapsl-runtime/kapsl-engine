@@ -1,10 +1,10 @@
-use crate::app::config::constants::{
-    GGUF_MAX_CONCURRENT_ENV, GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV,
-    LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV,
-};
 use crate::runtime::config::{
     export_gguf_auto_sizing_hint, resolve_isolate_process, seal_env_auto_sizing,
     unseal_env_auto_sizing,
+};
+use crate::runtime::env::{
+    GGUF_MAX_CONCURRENT_ENV, GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV,
+    LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV,
 };
 use kapsl_auth::now_unix_seconds;
 use kapsl_core::loader::Manifest;
