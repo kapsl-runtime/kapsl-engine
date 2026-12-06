@@ -791,6 +791,26 @@ fn usable_device_info(
     usable
 }
 
+/// The inventory to plan from when the CUDA mapping shows that this process can
+/// use none of the host's CUDA devices (for example `CUDA_VISIBLE_DEVICES=""`):
+/// `has_cuda` is cleared, so serving-backend policy, backend packs and provider
+/// selection plan for the CPU-only host this process actually has. The devices
+/// stay listed, so a request that names one is still denied with the reason.
+/// `None` when a CUDA device is usable, or when there is no mapping to judge by.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn without_cuda_when_none_usable(
+    device_info: &DeviceInfo,
+    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+) -> Option<DeviceInfo> {
+    map?;
+    if !device_info.has_cuda || usable_device_info(device_info, map).has_cuda {
+        return None;
+    }
+    let mut cpu_only = device_info.clone();
+    cpu_only.has_cuda = false;
+    Some(cpu_only)
+}
+
 /// Parse a dotted CUDA version ("12.4", "13", "12.4.1") into numeric parts.
 fn parse_cuda_version(version: &str) -> Option<Vec<u64>> {
     let parts: Vec<u64> = version
