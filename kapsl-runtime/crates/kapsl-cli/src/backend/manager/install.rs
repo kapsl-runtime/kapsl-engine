@@ -249,12 +249,12 @@ impl BackendManager {
                     pack.artifact
                 )));
             }
-            let agent = crate::features::http_client::http_agent_for_transfer();
+            let agent = crate::backend::http_client::http_agent_for_transfer();
             let mut response = agent.get(&pack.artifact).call().map_err(|error| {
                 BackendManagerError::new(format!(
                     "download backend artifact {}: {}",
                     pack.artifact,
-                    crate::features::http_client::format_remote_http_error(error)
+                    crate::backend::http_client::format_remote_http_error(error)
                 ))
             })?;
             let file = File::create(destination)?;

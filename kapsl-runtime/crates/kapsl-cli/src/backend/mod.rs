@@ -1,6 +1,7 @@
 //! Backend selection, signed pack management, and offline bundle support.
 
 mod bundle;
+pub(crate) mod http_client;
 mod llama_cpp;
 mod manager;
 mod native;

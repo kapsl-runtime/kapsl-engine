@@ -1,6 +1,6 @@
 use super::staged_upload::{self, StagedUploadError};
 use crate::app::terminal::Ansi;
-use crate::features::http_client::{
+use crate::backend::http_client::{
     format_remote_http_error, http_agent_for_transfer, native_tls_http_agent,
 };
 use crate::features::packaging::auth::{resolved_login_remote_url, resolved_remote_token};

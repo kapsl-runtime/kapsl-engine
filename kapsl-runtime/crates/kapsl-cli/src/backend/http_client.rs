@@ -2,7 +2,8 @@
 //!
 //! This module is intentionally independent from individual CLI features so
 //! packaging, extensions, providers, and runtime support can use the same TLS
-//! and error-handling policy without depending on one another.
+//! and error-handling policy without depending on one another. It lives in
+//! `backend/` because pack downloads, which sit below the CLI features, use it.
 
 /// Formats an outbound HTTP error without exposing `ureq` details to callers.
 pub(crate) fn format_remote_http_error(error: ureq::Error) -> String {
