@@ -29,10 +29,10 @@ pub(crate) struct AuthService {
 }
 
 impl AuthService {
-    /// Loads the auth store at `store_path` and reads the role tokens from
-    /// the environment.
-    pub(crate) fn from_store_path(store_path: PathBuf) -> Self {
-        Self::from_state(ApiAuthState::from_store_path(store_path))
+    /// Loads the auth store at `store_path` and starts with the role tokens
+    /// the operator configured.
+    pub(crate) fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
+        Self::from_state(ApiAuthState::from_store_path(store_path, role_tokens))
     }
 
     pub(crate) fn from_state(state: ApiAuthState) -> Self {

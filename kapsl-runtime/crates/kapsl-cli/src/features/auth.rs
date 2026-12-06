@@ -23,7 +23,9 @@ pub(crate) use policy::*;
 pub(crate) use service::*;
 pub(crate) use session::*;
 pub(crate) use state::now_unix_seconds;
-// The state behind `AuthService`. Only tests build or edit it directly.
+// The state behind `AuthService` and its store file. Only tests build or
+// edit them directly.
 #[cfg(test)]
 pub(crate) use state::ApiAuthState;
-pub(crate) use store::*;
+#[cfg(test)]
+pub(crate) use store::ApiAuthStoreFile;

@@ -1,11 +1,9 @@
-//! Filesystem representation and location of the authentication store.
+//! The authentication store file: its format, and reading and writing it.
 
-use crate::app::config::constants::{AUTH_STORE_PATH_ENV, DEFAULT_AUTH_STORE_FILENAME};
 use crate::features::auth::model::{ApiAuthKey, ApiAuthUser};
-use crate::runtime::config::optional_env_var;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct ApiAuthStoreFile {
@@ -32,21 +30,44 @@ impl ApiAuthStoreFile {
             }
         }
     }
-}
 
-pub(crate) fn resolve_auth_store_path() -> PathBuf {
-    if let Some(path) = optional_env_var(AUTH_STORE_PATH_ENV) {
-        return PathBuf::from(path);
+    /// Writes the store to `path` through a temporary file beside it.
+    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "failed to create auth store directory {}: {}",
+                    parent.display(),
+                    error
+                )
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("failed to serialize auth store: {}", error))?;
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, serialized).map_err(|error| {
+            format!(
+                "failed to write auth store temp file {}: {}",
+                tmp_path.display(),
+                error
+            )
+        })?;
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| {
+                format!(
+                    "failed to replace existing auth store file {}: {}",
+                    path.display(),
+                    error
+                )
+            })?;
+        }
+        fs::rename(&tmp_path, path).map_err(|error| {
+            format!(
+                "failed to replace auth store file {}: {}",
+                path.display(),
+                error
+            )
+        })?;
+        Ok(())
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".kapsl")
-            .join(DEFAULT_AUTH_STORE_FILENAME);
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(profile)
-            .join(".kapsl")
-            .join(DEFAULT_AUTH_STORE_FILENAME);
-    }
-    PathBuf::from(format!(".{}", DEFAULT_AUTH_STORE_FILENAME))
 }

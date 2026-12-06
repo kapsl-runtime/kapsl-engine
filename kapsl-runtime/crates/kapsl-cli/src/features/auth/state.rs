@@ -17,7 +17,6 @@ use crate::features::auth::policy::{
 };
 use crate::features::auth::store::ApiAuthStoreFile;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,8 +29,7 @@ pub(crate) struct ApiAuthState {
 }
 
 impl ApiAuthState {
-    pub(crate) fn from_store_path(store_path: PathBuf) -> Self {
-        let role_tokens = ApiRoleTokenConfig::from_env();
+    pub(crate) fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
         let store = ApiAuthStoreFile::load(&store_path);
         let mut state = Self {
             role_tokens,
@@ -61,46 +59,7 @@ impl ApiAuthState {
     }
 
     pub(crate) fn save_store(&self) -> Result<(), AuthError> {
-        self.write_store().map_err(AuthError::Failed)
-    }
-
-    fn write_store(&self) -> Result<(), String> {
-        if let Some(parent) = self.store_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "failed to create auth store directory {}: {}",
-                    parent.display(),
-                    error
-                )
-            })?;
-        }
-        let serialized = serde_json::to_string_pretty(&self.store)
-            .map_err(|error| format!("failed to serialize auth store: {}", error))?;
-        let tmp_path = self.store_path.with_extension("tmp");
-        fs::write(&tmp_path, serialized).map_err(|error| {
-            format!(
-                "failed to write auth store temp file {}: {}",
-                tmp_path.display(),
-                error
-            )
-        })?;
-        if self.store_path.exists() {
-            fs::remove_file(&self.store_path).map_err(|error| {
-                format!(
-                    "failed to replace existing auth store file {}: {}",
-                    self.store_path.display(),
-                    error
-                )
-            })?;
-        }
-        fs::rename(&tmp_path, &self.store_path).map_err(|error| {
-            format!(
-                "failed to replace auth store file {}: {}",
-                self.store_path.display(),
-                error
-            )
-        })?;
-        Ok(())
+        self.store.save(&self.store_path).map_err(AuthError::Failed)
     }
 
     pub(crate) fn seed_default_users(&mut self) {
