@@ -358,6 +358,26 @@ fn test_api_role_update_requires_admin_token_when_enabled() {
 }
 
 #[test]
+fn test_refused_role_token_update_leaves_the_stored_tokens_unchanged() {
+    let mut config = ApiRoleTokenConfig {
+        reader_token: Some("reader-token".to_string()),
+        writer_token: None,
+        admin_token: Some("admin-token".to_string()),
+    };
+
+    let result = config.update_from_payload(ApiRoleTokenConfig {
+        reader_token: Some("other-reader".to_string()),
+        writer_token: Some("other-writer".to_string()),
+        admin_token: None,
+    });
+
+    assert!(result.is_err());
+    assert_eq!(config.reader_token.as_deref(), Some("reader-token"));
+    assert_eq!(config.writer_token, None);
+    assert_eq!(config.admin_token.as_deref(), Some("admin-token"));
+}
+
+#[test]
 fn test_redact_identifier_for_logs() {
     assert_eq!(
         redact_identifier_for_logs("request-abcde", false),

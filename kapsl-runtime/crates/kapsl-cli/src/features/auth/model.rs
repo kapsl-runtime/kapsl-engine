@@ -90,18 +90,23 @@ impl ApiRoleTokenConfig {
         })
     }
 
+    /// Replaces the three tokens with the payload's, or changes nothing when
+    /// the payload is refused.
     pub(crate) fn update_from_payload(
         &mut self,
         payload: ApiRoleTokenConfig,
     ) -> Result<(), AuthError> {
-        self.reader_token = normalize_optional_text(payload.reader_token);
-        self.writer_token = normalize_optional_text(payload.writer_token);
-        self.admin_token = normalize_optional_text(payload.admin_token);
-        if self.has_configured_tokens() && self.admin_token.is_none() {
+        let updated = ApiRoleTokenConfig {
+            reader_token: normalize_optional_text(payload.reader_token),
+            writer_token: normalize_optional_text(payload.writer_token),
+            admin_token: normalize_optional_text(payload.admin_token),
+        };
+        if updated.has_configured_tokens() && updated.admin_token.is_none() {
             return Err(AuthError::rejected(
                 "admin_token is required when role auth is enabled",
             ));
         }
+        *self = updated;
         Ok(())
     }
 }
