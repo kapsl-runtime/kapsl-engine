@@ -2451,9 +2451,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-grpc"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b69fddae193507761852d4a130fc62ec2e63c6b3514198b702924477c9e6db1f"
+checksum = "0d4ccf954622df698eceec5a016c3e5b402a029c511750f1721cc166ba611c39"
 dependencies = [
  "async-trait",
  "futures",
