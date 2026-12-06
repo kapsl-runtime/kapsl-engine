@@ -626,6 +626,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
                     manifest.project_name,
                     reason
                 );
+                let adapter_options = onnx_adapter_options(&identity.profile, tuning);
                 return create_native_backend_pack_engine(
                     identity,
                     manifest,
@@ -633,7 +634,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
                     device_id,
                     model_id,
                     replica_id,
-                    &onnx_adapter_options(tuning),
+                    &adapter_options,
                 )
                 .map(PreparedBackend::from);
             }
