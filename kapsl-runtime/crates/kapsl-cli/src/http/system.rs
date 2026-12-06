@@ -1,3 +1,4 @@
+use crate::http::reply::reply_into_response;
 use crate::runtime::memory::{
     MemoryDomain, MemoryOwner, MemorySnapshot, ReclaimModel, ReleaseLevel,
 };
@@ -5,7 +6,6 @@ use crate::runtime::model::{reclaim_models, MemoryReclaimConfig, ModelManager};
 use crate::runtime::resources::{
     cuda_versions, CudaVersions, RuntimePressureState, RuntimeResources, RuntimeSamples,
 };
-use crate::runtime::serving::reply_into_response;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;

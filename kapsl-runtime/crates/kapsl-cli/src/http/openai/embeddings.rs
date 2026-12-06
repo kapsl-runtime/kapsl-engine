@@ -13,10 +13,9 @@
 use crate::features::auth::scope_session_id_for_authorization;
 use crate::http::openai::types::openai_error;
 use crate::http::openai::{ensure_model_loaded, resolve_model, ResolvedModel};
+use crate::http::reply::{reply_into_response, status_code_for_engine_error};
 use crate::runtime::model::ModelManager;
-use crate::runtime::serving::{
-    reply_into_response, status_code_for_engine_error, InferenceService,
-};
+use crate::runtime::serving::InferenceService;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use kapsl_core::ModelInfo;

@@ -1,4 +1,4 @@
-use crate::runtime::serving::reply_into_response;
+use crate::http::reply::reply_into_response;
 use kapsl_core::{AutoScaler, ScalingPolicy};
 use parking_lot::RwLock;
 use std::sync::Arc;
