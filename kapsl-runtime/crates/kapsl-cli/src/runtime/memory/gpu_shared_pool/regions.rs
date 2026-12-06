@@ -106,6 +106,8 @@ pub(super) struct GpuVmmPoolAllocation {
     region: GpuRegionLease,
     minimum_bytes: usize,
     pub(super) granularity: usize,
+    /// Stripe of its binding this region backs; 0 for an unstriped binding.
+    stripe: u32,
     descriptors: Mutex<HashMap<String, GpuVmmSegment>>,
 }
 
@@ -119,6 +121,7 @@ impl GpuVmmPoolAllocation {
         isolation: GpuRegionIsolation,
         virtual_bytes: usize,
         minimum_bytes: usize,
+        stripe: u32,
     ) -> Result<Self, KvContractError> {
         let granularity = Self::granularity(pool.device())?;
         if minimum_bytes == 0
@@ -141,6 +144,7 @@ impl GpuVmmPoolAllocation {
             region,
             minimum_bytes,
             granularity,
+            stripe,
             descriptors: Mutex::new(HashMap::new()),
         })
     }
@@ -181,7 +185,7 @@ impl GpuVmmPoolAllocation {
             ));
         }
         let segment = self.backing()?.grow_to(target_bytes).map_err(hal_error)?;
-        let descriptor = wire_segment(&segment_id, segment);
+        let descriptor = wire_segment(&segment_id, segment, self.stripe);
         descriptors.insert(segment_id, segment);
         Ok(descriptor)
     }
@@ -191,7 +195,7 @@ impl GpuVmmPoolAllocation {
             .descriptors
             .lock()
             .iter()
-            .map(|(id, segment)| wire_segment(id, *segment))
+            .map(|(id, segment)| wire_segment(id, *segment, self.stripe))
             .collect::<Vec<_>>();
         result.sort_by_key(|segment| segment.offset_bytes);
         result
@@ -215,7 +219,7 @@ impl GpuVmmPoolAllocation {
                 descriptors
                     .iter()
                     .find(|(_, candidate)| candidate.id == segment.id)
-                    .map(|(id, _)| wire_segment(id, segment))
+                    .map(|(id, _)| wire_segment(id, segment, self.stripe))
                     .ok_or_else(|| KvContractError::invalid_request("VMM cleanup is incomplete"))
             })
             .collect()
@@ -277,11 +281,13 @@ impl GpuVmmPoolAllocation {
     }
 }
 
-fn wire_segment(id: &str, segment: GpuVmmSegment) -> KvVmmSegmentDescriptor {
+/// Offsets are relative to the region, which is the stripe's own range.
+fn wire_segment(id: &str, segment: GpuVmmSegment, stripe: u32) -> KvVmmSegmentDescriptor {
     KvVmmSegmentDescriptor {
         segment_id: id.to_owned(),
         offset_bytes: segment.offset_bytes as u64,
         length_bytes: segment.length_bytes as u64,
         handle_index: 0,
+        stripe,
     }
 }
