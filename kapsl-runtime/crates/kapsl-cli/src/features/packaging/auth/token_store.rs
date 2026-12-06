@@ -1,7 +1,7 @@
 use super::auth_base_url_from_remote_url;
 use crate::app::config::constants::{REMOTE_TOKEN_ENV, REMOTE_TOKEN_STORE_PATH_ENV};
-use crate::features::auth::format_authorization_header;
 use crate::runtime::config::optional_env_var;
+use kapsl_auth::format_authorization_header;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;

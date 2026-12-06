@@ -11,15 +11,6 @@ use crate::app::config::onnx_session::{
     auto_onnx_runtime_tuning, build_onnx_session_config_profile,
 };
 use crate::app::config::performance::apply_performance_profile;
-#[cfg(feature = "mcp-server")]
-use crate::features::auth::ApiPrincipal;
-use crate::features::auth::{
-    format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
-    parse_authorization_token, scope_session_id_for_authorization, validate_native_tcp_exposure,
-    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile, ApiAuthUser,
-    ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
-    CreateApiKeyRequest,
-};
 use crate::features::packaging::{
     auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
     resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
@@ -42,6 +33,15 @@ use crate::transport::http::auth::{api_auth_filter, build_auth_routes};
 use crate::transport::http::reply::status_code_for_engine_error;
 #[cfg(feature = "mcp-server")]
 use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+#[cfg(feature = "mcp-server")]
+use kapsl_auth::ApiPrincipal;
+use kapsl_auth::{
+    format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
+    parse_authorization_token, scope_session_id_for_authorization, validate_native_tcp_exposure,
+    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile, ApiAuthUser,
+    ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
+    CreateApiKeyRequest,
+};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,

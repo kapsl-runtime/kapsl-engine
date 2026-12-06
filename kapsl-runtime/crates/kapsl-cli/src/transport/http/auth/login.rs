@@ -1,10 +1,10 @@
 //! Public authentication login route.
 
-use crate::features::auth::{
+use crate::transport::http::reply::reply_into_response;
+use kapsl_auth::{
     normalize_optional_text, ApiAuthLoginAccess, ApiAuthLoginRequest, ApiAuthLoginResponse,
     ApiAuthorizationError, ApiRole, ApiScope, AuthService,
 };
-use crate::transport::http::reply::reply_into_response;
 use warp::Filter;
 
 pub(super) fn build_login_route(
