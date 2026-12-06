@@ -33,8 +33,10 @@ pub(crate) struct AuthorizedAccess {
     pub(crate) grant: ApiAuthGrant,
     pub(crate) mode: &'static str,
     /// Hashed identity of the authorizing credential, for session scoping.
-    /// Only the MCP adapter consumes it so far; HTTP and gRPC routes still
-    /// derive it from the raw header via `scope_session_id_for_authorization`.
+    /// The MCP adapter carries it to its tools. An HTTP route gets the same
+    /// principal for the same header from the `api_principal` filter, and gRPC
+    /// scopes through `scope_session_id_for_authorization`, because the SDK's
+    /// authorizer trait hands it the raw header.
     #[cfg_attr(not(feature = "mcp-server"), allow(dead_code))]
     pub(crate) principal: ApiPrincipal,
 }

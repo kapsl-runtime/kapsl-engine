@@ -7,10 +7,10 @@ const LOCAL_LOOPBACK_PRINCIPAL: &str = "local-loopback";
 /// Stable, non-secret identity of the credential that authenticated a request.
 ///
 /// Only this module derives it from a credential. Protocol adapters receive it
-/// from the authorization evaluator (or, for routes that still pass the raw
-/// header, through [`scope_session_id_for_authorization`]) and carry it
-/// opaquely, so every northbound protocol maps the same credential to the same
-/// session namespace.
+/// from the authorization evaluator or from [`ApiPrincipal::from_authorization`]
+/// (gRPC, which holds the raw header, goes through
+/// `scope_session_id_for_authorization`) and carry it opaquely, so every
+/// northbound protocol maps the same credential to the same session namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApiPrincipal(String);
 
@@ -43,8 +43,10 @@ impl ApiPrincipal {
     }
 }
 
-/// Scopes a client session id for adapters that hold the raw `Authorization`
-/// value rather than an evaluated [`AuthorizedAccess`].
+/// Scopes a client session id for an adapter that holds the raw
+/// `Authorization` value rather than an [`ApiPrincipal`]. Only the gRPC
+/// adapter does, so the function exists with that feature and in tests.
+#[cfg(any(test, feature = "grpc-server"))]
 pub(crate) fn scope_session_id_for_authorization(
     session_id: Option<&str>,
     authorization: Option<&str>,

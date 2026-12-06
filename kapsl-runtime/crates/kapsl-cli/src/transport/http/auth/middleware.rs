@@ -1,6 +1,6 @@
 //! Warp authentication middleware and rejection mapping.
 
-use crate::features::auth::{ApiAuthorizationError, ApiRole, ApiScope, AuthService};
+use crate::features::auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use serde_json::json;
 use warp::{Filter, Reply};
 
@@ -48,6 +48,19 @@ pub(crate) fn api_auth_filter(
             },
         )
         .untuple_one()
+}
+
+/// The principal of the request's credential, for a route that scopes a
+/// client session id.
+///
+/// The handler receives this in place of the `Authorization` header, so the
+/// credential itself does not travel into route code. The auth filter of the
+/// route's group has authorized the same header.
+pub(crate) fn api_principal(
+) -> impl Filter<Extract = (ApiPrincipal,), Error = warp::Rejection> + Clone {
+    warp::header::optional::<String>("authorization").map(|authorization: Option<String>| {
+        ApiPrincipal::from_authorization(authorization.as_deref())
+    })
 }
 
 pub(crate) async fn map_api_auth_rejection(
