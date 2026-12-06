@@ -644,9 +644,16 @@ curl http://localhost:9095/api/health
   "status": "healthy",
   "total_models": 3,
   "healthy_models": 3,
-  "unhealthy_models": 0
+  "unhealthy_models": 0,
+  "failed_models": 0
 }
 ```
+
+`status` is `degraded` when `unhealthy_models` is not zero. `unhealthy_models`
+counts models whose worker pool is unhealthy plus the `failed_models`: models
+that stay registered after a failed load (they show a `load_error` in
+`/api/models`) and cannot serve until they are started again. A stopped or
+idle-unloaded model counts as healthy.
 
 ---
 
