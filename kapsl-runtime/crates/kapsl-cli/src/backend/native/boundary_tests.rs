@@ -100,36 +100,27 @@ async fn wait_started(instance: &NativePackInstance, count: u64) {
 
 #[tokio::test]
 async fn packaged_assets_reach_the_adapter_after_source_and_extraction_cleanup() {
-    use crate::features::packaging::{
-        create_kapsl_package_from_context, ContextPackageRequest, TempDirGuard,
-    };
+    use crate::backend::test_package::write_test_package;
     use kapsl_core::PackageLoader;
 
-    let temp = TempDirGuard::new("native-package-assets").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let context = temp.path().join("source");
     std::fs::create_dir_all(context.join("graphs")).unwrap();
     std::fs::create_dir_all(context.join("assets")).unwrap();
-    for (relative, contents) in [
+    let files = [
         ("graphs/model.onnx", "fake model"),
         ("vocab.json", "root vocabulary"),
         ("graphs/vocab.json", "graph vocabulary"),
         ("assets/config.json", "model configuration"),
-    ] {
+    ];
+    for (relative, contents) in files {
         std::fs::write(context.join(relative), contents).unwrap();
     }
     let mut manifest = model("package-assets");
     manifest.model_file = "graphs/model.onnx".into();
-    std::fs::write(
-        context.join("metadata.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
     let package = temp.path().join("model.aimod");
-    create_kapsl_package_from_context(ContextPackageRequest {
-        output_override: Some(&package),
-        ..ContextPackageRequest::new(&context)
-    })
-    .unwrap();
+    let entries = files.map(|(relative, _)| (context.join(relative), relative));
+    write_test_package(&package, &manifest, &entries);
     let loader = PackageLoader::load(&package).unwrap();
     let model_path = loader.get_model_path();
     let extracted = loader.extracted_path.clone();

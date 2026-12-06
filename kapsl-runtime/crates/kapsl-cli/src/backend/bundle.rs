@@ -1185,12 +1185,12 @@ fn bundle_process_path_lock(path: &Path) -> Arc<Mutex<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::ServingBackendPolicy;
+    use crate::backend::test_package::write_test_package;
+    use crate::backend::{apply_serving_backend_override, ServingBackendPolicy};
     use crate::backend::{
         BackendExecutionMode, BackendInstaller, BackendMemoryManifest,
         BACKEND_INDEX_SCHEMA_VERSION, BACKEND_PACK_SCHEMA_VERSION, BACKEND_RUNTIME_ABI,
     };
-    use crate::features::packaging::{create_kapsl_package, PackageKapslRequest};
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use ed25519_dalek::{Signer, SigningKey};
@@ -1459,6 +1459,47 @@ mod tests {
         (root, manager)
     }
 
+    /// Writes `<name>.<extension>` and packages it as `<name>.aimod` with the
+    /// manifest `kapsl build` writes for such a file: the framework is the
+    /// extension, and a generative model also declares its `format`,
+    /// `model_type` and `task`.
+    fn write_model_package(
+        root: &Path,
+        name: &str,
+        extension: &str,
+        weights: String,
+        generative: bool,
+        serving_backend: Option<ServingBackendPolicy>,
+    ) -> PathBuf {
+        let model_file = format!("{name}.{extension}");
+        let model = root.join(&model_file);
+        let package = root.join(format!("{name}.aimod"));
+        fs::write(&model, weights).unwrap();
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let metadata = apply_serving_backend_override(None, serving_backend)
+            .unwrap()
+            .map(|metadata| serde_yaml::to_value(metadata).unwrap());
+        let manifest = kapsl_core::Manifest {
+            project_name: name.to_string(),
+            framework: extension.to_string(),
+            version: "1.0.0".to_string(),
+            created_at,
+            model_file: model_file.clone(),
+            format: generative.then(|| extension.to_string()),
+            model_type: generative.then(|| "causal-lm".to_string()),
+            task: generative.then(|| "generate".to_string()),
+            metadata,
+            hardware_requirements: kapsl_core::HardwareRequirements::default(),
+            cron_jobs: Vec::new(),
+        };
+        write_test_package(&package, &manifest, &[(model, model_file.as_str())]);
+        package
+    }
+
     fn package_model(
         root: &Path,
         name: &str,
@@ -1466,49 +1507,14 @@ mod tests {
         serving_backend: Option<ServingBackendPolicy>,
     ) -> PathBuf {
         let extension = if safetensors { "safetensors" } else { "onnx" };
-        let model = root.join(format!("{name}.{extension}"));
-        let package = root.join(format!("{name}.aimod"));
-        fs::write(&model, format!("dummy {name} weights")).unwrap();
-        create_kapsl_package(
-            &PackageKapslRequest {
-                model_path: model.to_string_lossy().to_string(),
-                output_path: Some(package.to_string_lossy().to_string()),
-                project_name: Some(name.to_string()),
-                framework: None,
-                format: safetensors.then(|| "safetensors".to_string()),
-                model_type: safetensors.then(|| "causal-lm".to_string()),
-                task: safetensors.then(|| "generate".to_string()),
-                serving_backend,
-                version: Some("1.0.0".to_string()),
-                metadata: None,
-            },
-            false,
-        )
-        .unwrap();
-        package
+        let weights = format!("dummy {name} weights");
+        write_model_package(root, name, extension, weights, safetensors, serving_backend)
     }
 
     fn package_gguf_model(root: &Path, name: &str) -> PathBuf {
-        let model = root.join(format!("{name}.gguf"));
-        let package = root.join(format!("{name}.aimod"));
-        fs::write(&model, format!("dummy {name} GGUF weights")).unwrap();
-        create_kapsl_package(
-            &PackageKapslRequest {
-                model_path: model.to_string_lossy().to_string(),
-                output_path: Some(package.to_string_lossy().to_string()),
-                project_name: Some(name.to_string()),
-                framework: None,
-                format: Some("gguf".to_string()),
-                model_type: Some("causal-lm".to_string()),
-                task: Some("generate".to_string()),
-                serving_backend: Some(ServingBackendPolicy::LlamaCpp),
-                version: Some("1.0.0".to_string()),
-                metadata: None,
-            },
-            false,
-        )
-        .unwrap();
-        package
+        let weights = format!("dummy {name} GGUF weights");
+        let serving_backend = Some(ServingBackendPolicy::LlamaCpp);
+        write_model_package(root, name, "gguf", weights, true, serving_backend)
     }
 
     #[test]
