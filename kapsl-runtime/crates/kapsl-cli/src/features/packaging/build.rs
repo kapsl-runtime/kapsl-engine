@@ -9,7 +9,6 @@ use crate::features::packaging::context::{
 };
 use crate::features::packaging::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
-use kapsl_core::PackageLoader;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -29,40 +28,6 @@ pub(crate) fn infer_framework_from_model_path(model_path: &Path) -> String {
         "pb" => "tensorflow".to_string(),
         _ => "onnx".to_string(),
     }
-}
-
-pub(crate) fn looks_like_model_file_path(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "onnx" | "gguf" | "safetensors" | "pt" | "pth" | "pb"
-    )
-}
-
-/// Resolve a model path to a `PackageLoader`.
-///
-/// Priority:
-/// 1. Known single-file extension (`.gguf`, `.onnx`, `.safetensors` …) →
-///    `from_raw_file`
-/// 2. Directory with safetensors shards → `from_directory`
-/// 3. `.aimod` archive → `PackageLoader::load`
-pub(crate) fn resolve_package_loader(
-    path: &Path,
-    model_id: impl std::fmt::Display,
-) -> Result<PackageLoader, Box<dyn std::error::Error + Send + Sync>> {
-    if looks_like_model_file_path(path) {
-        return PackageLoader::from_raw_file(path)
-            .map_err(|e| format!("Failed to load raw model {model_id}: {e}").into());
-    }
-    if path.is_dir() {
-        return PackageLoader::from_directory(path)
-            .map_err(|e| format!("Failed to load model directory {model_id}: {e}").into());
-    }
-    PackageLoader::load(path).map_err(|e| format!("Failed to load model {model_id}: {e}").into())
 }
 
 pub(crate) fn create_kapsl_package(

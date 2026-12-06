@@ -1,8 +1,8 @@
 use crate::backend::{
-    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_runtime_serving_backend, ResolvedServingBackend, ServingBackendDecision,
+    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
+    validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
+    ServingBackendDecision,
 };
-use crate::features::packaging::resolve_package_loader;
 use crate::runtime::config::{
     check_requested_device_usable, export_gguf_auto_sizing_hint, log_queue_policy_caveat,
     manifest_llm_pipeline_stages, pin_default_cuda_device, resolve_effective_topology_choice,
