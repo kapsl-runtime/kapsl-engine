@@ -20,6 +20,8 @@ mod service;
 mod session;
 mod state;
 mod store;
+#[cfg(test)]
+mod tests;
 
 pub use contracts::*;
 pub use credentials::*;
