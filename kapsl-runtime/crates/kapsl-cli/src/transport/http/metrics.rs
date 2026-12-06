@@ -1,6 +1,6 @@
-use crate::features::auth::{ApiRole, ApiScope, AuthService};
 use crate::runtime::resources::RuntimeResources;
 use crate::transport::http::auth::{api_auth_filter, map_api_auth_rejection};
+use kapsl_auth::{ApiRole, ApiScope, AuthService};
 use prometheus::{Encoder, Registry, TextEncoder};
 use std::sync::Arc;
 use warp::Filter;

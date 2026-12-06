@@ -1,9 +1,3 @@
-#[cfg(feature = "grpc-server")]
-use crate::features::auth::scope_session_id_for_authorization;
-use crate::features::auth::{
-    now_unix_seconds, sha256_hex, ApiAuthKey, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
-    ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
-};
 use crate::features::rag::RagService;
 use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
 use crate::runtime::memory::{
@@ -33,6 +27,12 @@ use crate::transport::http::system::build_system_routes;
 use crate::DynError;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+#[cfg(feature = "grpc-server")]
+use kapsl_auth::scope_session_id_for_authorization;
+use kapsl_auth::{
+    now_unix_seconds, sha256_hex, ApiAuthKey, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
+    ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
+};
 use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,

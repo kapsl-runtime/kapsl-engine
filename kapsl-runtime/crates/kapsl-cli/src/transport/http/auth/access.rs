@@ -1,10 +1,8 @@
 //! Administrative user and API-key management routes.
 
-use crate::features::auth::{
-    AuthService, CreateApiKeyRequest, CreateAuthUserRequest, UpdateAuthUserRequest,
-};
 use crate::transport::http::auth::auth_error_reply;
 use crate::transport::http::reply::reply_into_response;
+use kapsl_auth::{AuthService, CreateApiKeyRequest, CreateAuthUserRequest, UpdateAuthUserRequest};
 use std::collections::HashMap;
 use warp::Filter;
 

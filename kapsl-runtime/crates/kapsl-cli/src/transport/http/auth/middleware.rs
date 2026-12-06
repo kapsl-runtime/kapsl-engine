@@ -1,6 +1,6 @@
 //! Warp authentication middleware and rejection mapping.
 
-use crate::features::auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
+use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use serde_json::json;
 use warp::{Filter, Reply};
 
