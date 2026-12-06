@@ -3,6 +3,7 @@
 use crate::features::auth::{
     AuthService, CreateApiKeyRequest, CreateAuthUserRequest, UpdateAuthUserRequest,
 };
+use crate::transport::http::auth::auth_error_reply;
 use crate::transport::http::reply::reply_into_response;
 use std::collections::HashMap;
 use warp::Filter;
@@ -48,10 +49,7 @@ pub(super) fn build_access_routes(
             use warp::http::StatusCode;
             match auth_for_create_user.create_user(payload) {
                 Ok(user) => warp::reply::with_status(warp::reply::json(&user), StatusCode::CREATED),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 
@@ -63,14 +61,7 @@ pub(super) fn build_access_routes(
             use warp::http::StatusCode;
             match auth_for_update_user.update_user(&user_id, payload) {
                 Ok(user) => warp::reply::with_status(warp::reply::json(&user), StatusCode::OK),
-                Err(error) if error.contains("not found") => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::NOT_FOUND,
-                ),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 
@@ -97,14 +88,7 @@ pub(super) fn build_access_routes(
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::CREATED)
                 }
-                Err(error) if error.contains("not found") => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::NOT_FOUND,
-                ),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 
@@ -117,14 +101,7 @@ pub(super) fn build_access_routes(
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
                 }
-                Err(error) if error.contains("not found") => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::NOT_FOUND,
-                ),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 

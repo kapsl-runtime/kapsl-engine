@@ -1,6 +1,7 @@
 //! Administrative routes for the legacy role-token configuration.
 
 use crate::features::auth::{ApiRoleTokenConfig, AuthService};
+use crate::transport::http::auth::auth_error_reply;
 use crate::transport::http::reply::reply_into_response;
 use warp::Filter;
 
@@ -24,10 +25,7 @@ pub(super) fn build_role_token_routes(
 
             match auth.update_role_token_config(payload) {
                 Ok(status) => warp::reply::with_status(warp::reply::json(&status), StatusCode::OK),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 

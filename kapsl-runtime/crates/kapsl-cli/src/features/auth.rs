@@ -7,6 +7,7 @@
 
 mod contracts;
 mod credentials;
+mod error;
 mod model;
 mod policy;
 mod service;
@@ -16,6 +17,7 @@ mod store;
 
 pub(crate) use contracts::*;
 pub(crate) use credentials::*;
+pub(crate) use error::*;
 pub(crate) use model::*;
 pub(crate) use policy::*;
 pub(crate) use service::*;

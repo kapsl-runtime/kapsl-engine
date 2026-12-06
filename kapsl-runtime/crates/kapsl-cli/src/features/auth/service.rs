@@ -9,6 +9,7 @@ use crate::features::auth::contracts::{
     ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
     CreateApiKeyResponse, CreateAuthUserRequest, UpdateAuthUserRequest,
 };
+use crate::features::auth::error::AuthError;
 use crate::features::auth::model::{
     ApiAuthGrant, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiRoleTokenStatus, ApiScope,
     AuthorizedAccess,
@@ -148,7 +149,7 @@ impl AuthService {
     pub(crate) fn update_role_token_config(
         &self,
         payload: ApiRoleTokenConfig,
-    ) -> Result<ApiRoleTokenStatus, String> {
+    ) -> Result<ApiRoleTokenStatus, AuthError> {
         self.state.write().update_role_token_config(payload)
     }
 
@@ -159,7 +160,7 @@ impl AuthService {
     pub(crate) fn create_user(
         &self,
         request: CreateAuthUserRequest,
-    ) -> Result<ApiAuthUserView, String> {
+    ) -> Result<ApiAuthUserView, AuthError> {
         self.state.write().create_user(request)
     }
 
@@ -167,7 +168,7 @@ impl AuthService {
         &self,
         user_id: &str,
         request: UpdateAuthUserRequest,
-    ) -> Result<ApiAuthUserView, String> {
+    ) -> Result<ApiAuthUserView, AuthError> {
         self.state.write().update_user(user_id, request)
     }
 
@@ -179,11 +180,11 @@ impl AuthService {
         &self,
         user_id: &str,
         request: CreateApiKeyRequest,
-    ) -> Result<CreateApiKeyResponse, String> {
+    ) -> Result<CreateApiKeyResponse, AuthError> {
         self.state.write().create_api_key(user_id, request)
     }
 
-    pub(crate) fn revoke_api_key(&self, key_id: &str) -> Result<ApiAuthKeyView, String> {
+    pub(crate) fn revoke_api_key(&self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
         self.state.write().revoke_api_key(key_id)
     }
 }
