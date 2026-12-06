@@ -1,5 +1,5 @@
 use crate::app::config::constants::{EXTENSION_MARKETPLACE_URL, EXTENSION_MARKETPLACE_URL_ENV};
-use crate::features::http_client::{format_remote_http_error, native_tls_http_agent};
+use crate::backend::http_client::{format_remote_http_error, native_tls_http_agent};
 use crate::runtime::config::optional_env_var;
 use sha2::{Digest, Sha256};
 
