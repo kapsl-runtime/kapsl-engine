@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod bridge;
+mod kv_sizing;
 mod server;
 mod sglang;
 
@@ -469,9 +470,10 @@ impl ManagedVllmDeployment {
             .collect()
     }
 
-    /// KV pools of this model's replicas that can be trimmed to their floor
-    /// right now, by replica ID. A pool qualifies while its participant
-    /// holds no sequence: only then is the tail known to be free.
+    /// KV pools of this model's replicas that can be trimmed right now, by
+    /// replica ID, each with the floor it may be trimmed to. A pool
+    /// qualifies while its participant holds no sequence: only then is the
+    /// tail known to be free.
     pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
         let Ok(coordinator) = self.coordinator() else {
             return Vec::new();
@@ -497,9 +499,10 @@ impl ManagedVllmDeployment {
 
     /// Shrink one replica's KV pool to `target_block_count` and wait until the
     /// pages are unmapped and their charge is released. Returns the block
-    /// count reached. Fails when a sequence started in the meantime: a trim
-    /// goes to the floor, so it is never asked to drain a busy tail, even
-    /// from a connector that could.
+    /// count reached, which is below the target when the target lies inside
+    /// a mapped segment: a segment is released whole. Fails when a sequence
+    /// started in the meantime: a trim is never asked to drain a busy tail,
+    /// even from a connector that could.
     pub(crate) async fn trim_kv(
         &self,
         participant_id: &str,
@@ -651,8 +654,9 @@ fn kv_block_bytes(
         .collect()
 }
 
-/// Whether a pool can be trimmed now, and to what. The target is the floor
-/// rounded up to the resize alignment, as the coordinator requires.
+/// Whether a pool can be trimmed now, and how far: to the floor rounded up
+/// to the resize alignment, as the coordinator requires. The planner trims
+/// it no further than the need calls for.
 fn kv_trim_candidate(
     participant_id: &str,
     resize: &ManagedVllmKvResizeSnapshot,
@@ -679,6 +683,8 @@ fn kv_trim_candidate(
         participant_id: participant_id.to_string(),
         current_block_count: resize.current_block_count,
         target_block_count: target,
+        alignment_blocks: alignment,
+        grew_ago: resize.since_last_growth,
         bytes,
     })
 }
@@ -4819,98 +4825,104 @@ async fn supervise_managed_vllm_live_resize(
         .lock()
         .clone()
         .ok_or_else(|| "live KV resize has no certified exact plan".to_string())?;
-    let step = template
-        .sequence_blocks
-        .checked_mul(template.target_concurrency)
-        .ok_or_else(|| "live KV resize step overflowed".to_string())?
-        .max(resize.resize_alignment_blocks);
-    let aligned_up = |value: u64| {
-        value
-            .checked_add(resize.resize_alignment_blocks - 1)
-            .map(|value| value / resize.resize_alignment_blocks * resize.resize_alignment_blocks)
-            .ok_or_else(|| "live KV resize target overflowed".to_string())
+    let reading = kv_sizing::PoolReading {
+        current: resize.current_block_count,
+        floor: resize.minimum_block_count,
+        maximum: resize.maximum_block_count,
+        alignment: resize.resize_alignment_blocks,
+        active: devices
+            .iter()
+            .map(|device| device.active_blocks)
+            .max()
+            .unwrap_or_default(),
+        unmet: resize.unmet_demand_blocks,
+        sequence_blocks: template.sequence_blocks,
     };
 
     // A reservation the pool turned away is demand that leased utilization
     // does not show: two requests can fill 70% of a small pool and leave no
     // room for a third. Grow for it without waiting for the threshold.
-    let target = if (utilization_percent >= policy.grow_utilization_percent as u64
+    let targets = if (utilization_percent >= policy.grow_utilization_percent as u64
         || resize.unmet_demand_blocks != 0)
         && resize.current_block_count < resize.maximum_block_count
     {
         *low_utilization_since = None;
-        Some(
-            aligned_up(
-                resize
-                    .current_block_count
-                    .saturating_add(step.max(resize.unmet_demand_blocks)),
-            )?
-            .min(resize.maximum_block_count),
-        )
+        reading.growth_targets()
     } else if utilization_percent <= policy.shrink_utilization_percent as u64 {
         let since = low_utilization_since.get_or_insert_with(Instant::now);
-        let floor = resize.minimum_block_count;
-        if since.elapsed() >= policy.shrink_idle && resize.current_block_count > floor {
-            let raw = resize.current_block_count.saturating_sub(step).max(floor);
-            let aligned = raw / resize.resize_alignment_blocks * resize.resize_alignment_blocks;
+        if since.elapsed() >= policy.shrink_idle
+            && resize.current_block_count > resize.minimum_block_count
+        {
             // The idle timer is cleared once the shrink is admitted. A shrink
             // that is not admitted (a connector that cannot drain its tail
             // while a sequence runs, or leases that do not fit the target) is
             // retried every tick.
-            Some(aligned.max(floor))
+            let target = reading.shrink_target(
+                policy.grow_utilization_percent as u64,
+                policy.shrink_utilization_percent as u64,
+            );
+            if target.is_none() {
+                // The pool already holds no more than it should keep; start
+                // a fresh idle window.
+                *low_utilization_since = None;
+            }
+            target.into_iter().collect()
         } else {
-            None
+            Vec::new()
         }
     } else {
         *low_utilization_since = None;
-        None
+        Vec::new()
     };
-    let Some(target) = target.filter(|target| *target != resize.current_block_count) else {
-        if target.is_some() {
-            // Alignment left nothing to release; start a fresh idle window.
-            *low_utilization_since = None;
-        }
-        return Ok(());
-    };
-    let resize_coordinator = coordinator.clone();
-    let resize_participant = participant_base.to_string();
+
     let drain_tail = process.spec.connector_capabilities.live_resize_drains_tail;
-    let requested = tokio::task::spawn_blocking(move || {
-        resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
-    })
-    .await
-    .map_err(|error| format!("live KV resize task failed: {error}"))?;
-    let generation = match requested {
-        Ok(generation) => {
-            *low_utilization_since = None;
-            generation
-        }
-        Err(error) if error.contains("resize was not admitted") => {
-            if target > resize.current_block_count {
-                deployment.report_kv_growth_refused(
-                    participant_base,
-                    &devices,
-                    target - resize.current_block_count,
+    let mut refused_target = None;
+    for target in targets {
+        let resize_coordinator = coordinator.clone();
+        let resize_participant = participant_base.to_string();
+        let requested = tokio::task::spawn_blocking(move || {
+            resize_coordinator.request_managed_vllm_resize(&resize_participant, target, drain_tail)
+        })
+        .await
+        .map_err(|error| format!("live KV resize task failed: {error}"))?;
+        match requested {
+            Ok(generation) => {
+                *low_utilization_since = None;
+                log::info!(
+                    "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={} unmet_demand_blocks={}",
+                    process.spec.served_model_name,
+                    generation,
+                    target,
+                    utilization_percent,
+                    resize.unmet_demand_blocks,
                 );
+                return Ok(());
             }
-            log::debug!(
-                "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
-                process.spec.served_model_name,
-                target,
-                error,
-            );
-            return Ok(());
+            Err(error) if error.contains("resize was not admitted") => {
+                log::debug!(
+                    "[vllm-supervisor] deferred live KV resize model={} target_blocks={}: {}",
+                    process.spec.served_model_name,
+                    target,
+                    error,
+                );
+                refused_target = Some(target);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
-    };
-    log::info!(
-        "[vllm-supervisor] requested live KV resize model={} generation={} target_blocks={} utilization_percent={} unmet_demand_blocks={}",
-        process.spec.served_model_name,
-        generation,
-        target,
-        utilization_percent,
-        resize.unmet_demand_blocks,
-    );
+    }
+    // Every growth target was refused, the last being the least a waiting
+    // reservation needs. Ask the reclaim task for that much, and only when a
+    // reservation is in fact waiting: room for requests that may come is not
+    // worth another model's KV.
+    if let Some(target) = refused_target.filter(|target| *target > resize.current_block_count) {
+        if resize.unmet_demand_blocks != 0 {
+            deployment.report_kv_growth_refused(
+                participant_base,
+                &devices,
+                target - resize.current_block_count,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -6092,6 +6104,8 @@ mod tests {
         let candidate =
             kv_trim_candidate("p", &resize_shape(30, 100, 16), &devices).expect("trimmable");
         assert_eq!(candidate.target_block_count, 32);
+        assert_eq!(candidate.alignment_blocks, 16);
+        assert_eq!(candidate.grew_ago, None);
         assert_eq!(
             candidate.bytes,
             [(
@@ -6119,6 +6133,17 @@ mod tests {
         // 32 mapped is already the aligned floor.
         assert!(kv_trim_candidate("p", &resize_shape(30, 32, 16), &idle).is_none());
         assert!(kv_trim_candidate("p", &shape, &[]).is_none());
+    }
+
+    #[test]
+    fn a_trim_candidate_says_when_its_pool_last_grew() {
+        let grew = ManagedVllmKvResizeSnapshot {
+            since_last_growth: Some(Duration::from_secs(2)),
+            ..resize_shape(30, 100, 16)
+        };
+        let candidate =
+            kv_trim_candidate("p", &grew, &[kv_snapshot(100 * 196_608)]).expect("trimmable");
+        assert_eq!(candidate.grew_ago, Some(Duration::from_secs(2)));
     }
 
     fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
