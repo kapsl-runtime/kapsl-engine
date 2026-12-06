@@ -39,9 +39,9 @@ use crate::runtime::resources::{
 };
 use crate::runtime::serving::redact_identifier_for_logs;
 #[cfg(feature = "grpc-server")]
-use crate::runtime::serving::GrpcAuthorizer;
+use crate::transport::grpc::GrpcAuthorizer;
 #[cfg(feature = "mcp-server")]
-use crate::runtime::serving::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,

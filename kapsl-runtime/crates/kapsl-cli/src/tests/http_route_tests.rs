@@ -29,7 +29,7 @@ use crate::runtime::resources::{
 };
 use crate::runtime::serving::InferenceService;
 #[cfg(feature = "grpc-server")]
-use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
+use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 use crate::DynError;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;

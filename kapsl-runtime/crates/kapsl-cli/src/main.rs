@@ -23,6 +23,7 @@ mod features;
 mod http;
 mod observability;
 mod runtime;
+mod transport;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(test)]
