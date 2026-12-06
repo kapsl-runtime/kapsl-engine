@@ -98,6 +98,11 @@ impl RuntimeBootstrap {
                     std::env::var("CUDA_VISIBLE_DEVICES").ok()
                 );
                 self.device_info = Arc::new(cpu_only);
+                // The compiled-in llama.cpp would still target a CUDA device.
+                crate::backend::serve_gguf_without_cuda();
+                if crate::backend::lazy_llama_cpp_packs_enabled() {
+                    log::info!("GGUF models load through the signed llama.cpp CPU pack");
+                }
             }
         }
         log_hardware(&self.device_info);
