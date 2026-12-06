@@ -179,15 +179,15 @@ impl HostMemoryManager {
         self.reservations.lock().total_bytes()
     }
 
-    /// Serialize host model loads so a before/after process-RSS delta can be
-    /// attributed to one load transaction. Existing inference may still move
+    /// Serialize host model loads so a before/after delta of the process's
+    /// unreclaimable memory can be attributed to one load transaction. Existing inference may still move
     /// RSS while the sample is open, so reconciliation only raises the planned
     /// reservation; it never weakens a conservative estimate.
     pub(crate) async fn begin_load_reconciliation(self: &Arc<Self>) -> HostMemoryLoadAdmission {
         let guard = Arc::clone(&self.load_lock).lock_owned().await;
         HostMemoryLoadAdmission {
             manager: Arc::clone(self),
-            rss_before: process_rss_bytes(),
+            rss_before: process_unreclaimable_bytes(),
             governed_before: self.governed_bytes(),
             _guard: Some(guard),
         }
@@ -287,8 +287,11 @@ impl HostMemoryLoadAdmission {
             .manager
             .governed_bytes()
             .saturating_sub(self.governed_before);
-        let observed_delta =
-            attributable_rss_delta(self.rss_before, process_rss_bytes(), governed_growth);
+        let observed_delta = attributable_rss_delta(
+            self.rss_before,
+            process_unreclaimable_bytes(),
+            governed_growth,
+        );
         let target_total = observed_delta.map_or(planned_total, |bytes| bytes.max(planned_total));
 
         if target_total > planned_total {
@@ -335,6 +338,39 @@ pub(crate) fn process_rss_bytes() -> Option<usize> {
     let pid = Pid::from_u32(std::process::id());
     system.refresh_process(pid);
     system.process(pid).map(|process| process.memory() as usize)
+}
+
+/// Resident memory of this process that the kernel cannot drop: anonymous and
+/// shared-memory pages, without the file-backed pages RSS also counts. Those
+/// are page cache. llama.cpp keeps a GGUF file mapped after it copies (CPU
+/// repack) most weights into anonymous buffers, so RSS counted a 4.37 GB
+/// Mistral 7B Q4_K_M at about 8.6 GB and a 16 GB host refused it (#360).
+/// RSS where `/proc/self/status` does not report the split.
+pub(crate) fn process_unreclaimable_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(unreclaimable_bytes_from_status)
+    {
+        return Some(bytes);
+    }
+    process_rss_bytes()
+}
+
+/// `RssAnon` + `RssShmem` from a `/proc/<pid>/status` text, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unreclaimable_bytes_from_status(status: &str) -> Option<usize> {
+    let kib = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.trim().strip_suffix("kB"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    };
+    let anonymous = kib("RssAnon:")?;
+    let shared = kib("RssShmem:").unwrap_or(0);
+    Some(anonymous.saturating_add(shared).saturating_mul(1024))
 }
 
 impl Drop for HostMemoryLease {
@@ -412,7 +448,10 @@ fn cgroup_memory_limit_bytes() -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attributable_rss_delta, HostMemoryBudget, HostMemoryManager, HostReservations};
+    use super::{
+        attributable_rss_delta, unreclaimable_bytes_from_status, HostMemoryBudget,
+        HostMemoryManager, HostReservations,
+    };
     use crate::runtime::memory::{MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner};
     use parking_lot::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -495,6 +534,74 @@ mod tests {
         assert_eq!(manager.reserved_bytes(), 3 * GIB);
         drop(lease);
         assert_eq!(manager.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn unreclaimable_memory_leaves_out_file_backed_pages() {
+        // #360: the Mistral 7B Q4_K_M load through the llama.cpp CPU pack. RSS
+        // holds the repacked weights (anonymous) and the still-mapped GGUF
+        // pages (file-backed page cache) at once.
+        let status = "Name:\tkapsl\nVmRSS:\t 8388608 kB\nRssAnon:\t 3932160 kB\n\
+                      RssFile:\t 4423680 kB\nRssShmem:\t   32768 kB\nVmSwap:\t       0 kB\n";
+        assert_eq!(
+            unreclaimable_bytes_from_status(status),
+            Some((3_932_160 + 32_768) * 1024)
+        );
+        // RssShmem missing (very old kernels): anonymous pages alone.
+        assert_eq!(
+            unreclaimable_bytes_from_status("RssAnon:\t 1024 kB\n"),
+            Some(1024 * 1024)
+        );
+        // No split reported: the caller falls back to RSS.
+        assert_eq!(unreclaimable_bytes_from_status("VmRSS:\t 1024 kB\n"), None);
+        assert_eq!(unreclaimable_bytes_from_status("RssAnon:\t lots\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapped_and_read_file_does_not_count_as_unreclaimable() {
+        use std::io::Write;
+        const SIZE: usize = 64 * 1024 * 1024;
+        let mut file = tempfile::tempfile().expect("temp file");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // SAFETY: fstatfs fills the struct for an open descriptor.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstatfs(fd, &mut fs) }, 0);
+        if fs.f_type as i64 == libc::TMPFS_MAGIC as i64 {
+            // Pages of a tmpfs file are shared memory, which does count.
+            eprintln!("skipped: the temp directory is on tmpfs");
+            return;
+        }
+        file.write_all(&vec![7u8; SIZE]).expect("fill temp file");
+        let before_rss = super::process_rss_bytes().expect("rss");
+        let before = super::process_unreclaimable_bytes().expect("unreclaimable");
+        // SAFETY: a private read-only mapping of a file this test owns.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, SIZE) };
+        // Touch every page, as llama.cpp does when it repacks mapped weights.
+        let sum: u64 = bytes.iter().step_by(4096).map(|&b| u64::from(b)).sum();
+        assert_eq!(sum, 7 * (SIZE / 4096) as u64);
+        let after_rss = super::process_rss_bytes().expect("rss");
+        let after = super::process_unreclaimable_bytes().expect("unreclaimable");
+        unsafe { libc::munmap(mapped, SIZE) };
+        // Allocations of tests running alongside move both measures alike;
+        // the mapped file pages move only RSS.
+        let rss_growth = after_rss as i128 - before_rss as i128;
+        let unreclaimable_growth = after as i128 - before as i128;
+        assert!(
+            rss_growth - unreclaimable_growth >= (SIZE / 2) as i128,
+            "RSS {before_rss} -> {after_rss}, unreclaimable {before} -> {after}"
+        );
     }
 
     #[test]
