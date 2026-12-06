@@ -5,17 +5,6 @@ use crate::features::auth::{
     ApiRoleTokenConfig, ApiScope, ApiUserStatus,
 };
 use crate::features::rag::RagService;
-use crate::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
-use crate::http::engine::build_engine_routes;
-use crate::http::metrics::build_metrics_route;
-use crate::http::models::{
-    build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
-    ModelInferStreamRouteConfig,
-};
-use crate::http::openai::{build_openai_routes, OpenAiRoutesConfig};
-use crate::http::rag::build_rag_routes;
-use crate::http::static_files::build_static_routes;
-use crate::http::system::build_system_routes;
 use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
 use crate::runtime::memory::{
     DevicePoolError, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
@@ -29,7 +18,18 @@ use crate::runtime::resources::{
 };
 use crate::runtime::serving::InferenceService;
 #[cfg(feature = "grpc-server")]
-use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
+use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
+use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
+use crate::transport::http::engine::build_engine_routes;
+use crate::transport::http::metrics::build_metrics_route;
+use crate::transport::http::models::{
+    build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
+    ModelInferStreamRouteConfig,
+};
+use crate::transport::http::openai::{build_openai_routes, OpenAiRoutesConfig};
+use crate::transport::http::rag::build_rag_routes;
+use crate::transport::http::static_files::build_static_routes;
+use crate::transport::http::system::build_system_routes;
 use crate::DynError;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
