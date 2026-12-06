@@ -1,9 +1,12 @@
 # SGLang shared pool and pool topology: design
 
-Status: proposal. Nothing here is implemented. SGLang runs under Kapsl only as
-an opaque KV participant (kapsl-engine #273, kapsl-integrations #44,
-kapsl-sdk #223). Phases 0 and 1 ran on an RTX 3090 on 2026-11-26; their
-results are under "Phases".
+Status: phases 2 to 4 implemented, not yet run on a GPU. The striped
+descriptor is KV ABI 1.6 (kapsl-sdk #228), the adapter's shared-pool tier is
+kapsl-sglang-adapter 0.3.0 (kapsl-integrations #55), and the engine provisions
+striped pools and resizes them for managed SGLang under
+`metadata.serving.sglang.live_resize` (see "Elastic SGLang KV pool" in
+`configuration.md`). The opaque tier stays the default. Phases 0 and 1 ran on
+an RTX 3090 on 2026-11-26; their results are under "Phases".
 
 Date: 2026-11-26
 
@@ -321,10 +324,10 @@ documentation comments, not from tracing an allocation.
 |---|---|---|
 | 0 | Opaque tier on a real server (#273, #44): hooks fire, leases are taken, admission holds. **Passed 2026-11-26.** | yes |
 | 1 | Probe, no Kapsl changes: both layouts on the pinned build, growth and tail retirement on a live server, attention output unchanged. **Passed 2026-11-26.** | yes |
-| 2 | SGLang profile and the striped pool descriptor in the KV ABI | no |
-| 3 | Adapter: import and map exported segments, growth | yes |
-| 4 | Engine: profile-keyed grants, shared supervision, load plan without the KV pool | partly |
-| 5 | Shrink when idle, with radix eviction | yes |
+| 2 | SGLang profile and the striped pool descriptor in the KV ABI. **Done: KV ABI 1.6.** | no |
+| 3 | Adapter: import and map exported segments, growth. **Done in adapter 0.3.0; GPU checks not run.** | yes |
+| 4 | Engine: profile-keyed grants, shared supervision, load plan without the KV pool. **Done; GPU checks not run.** | partly |
+| 5 | Shrink when idle, with radix eviction. Shrink when the server holds no lease is done; eviction to make room is not. | yes |
 | 6 | Mapping by page, for SGLang and vLLM | yes |
 
 ### Setup of the runs

@@ -28,7 +28,7 @@
 #   KAPSL_SGLANG_QUAL_TARGET               bundle target (linux-x86_64-cuda)
 #   KAPSL_SGLANG_QUAL_PROFILE              pack profile (cu130)
 #   KAPSL_SGLANG_QUAL_SGLANG_VERSION       pinned SGLang (0.5.23)
-#   KAPSL_SGLANG_QUAL_ADAPTER_VERSION      pinned adapter (0.2.0)
+#   KAPSL_SGLANG_QUAL_ADAPTER_VERSION      pinned adapter (0.3.0)
 set -Eeuo pipefail
 
 die() {
@@ -54,7 +54,7 @@ load_timeout="${KAPSL_SGLANG_QUAL_LOAD_TIMEOUT_SECONDS:-1800}"
 target="${KAPSL_SGLANG_QUAL_TARGET:-linux-x86_64-cuda}"
 profile="${KAPSL_SGLANG_QUAL_PROFILE:-cu130}"
 expected_sglang="${KAPSL_SGLANG_QUAL_SGLANG_VERSION:-0.5.23}"
-expected_adapter="${KAPSL_SGLANG_QUAL_ADAPTER_VERSION:-0.2.0}"
+expected_adapter="${KAPSL_SGLANG_QUAL_ADAPTER_VERSION:-0.3.0}"
 model_name="sglang-qualification"
 api="http://127.0.0.1:$port"
 baseline_api="http://127.0.0.1:$baseline_port"
