@@ -35,6 +35,8 @@ release_workflow=".github/workflows/release-runtime-installers.yml"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
 runtime_backend="kapsl-runtime/crates/kapsl-cli/src/runtime/model/backend.rs"
 native_host="kapsl-runtime/crates/kapsl-cli/src/backend/native.rs"
+native_host_dir="kapsl-runtime/crates/kapsl-cli/src/backend/native"
+native_instance="$native_host_dir/instance.rs"
 native_allocator="kapsl-runtime/crates/kapsl-cli/src/backend/native/allocator.rs"
 bundle="kapsl-runtime/crates/kapsl-cli/src/backend/bundle.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
@@ -65,15 +67,21 @@ require_literal "$native_host" 'mod allocator;'
 require_literal "$native_allocator" 'GpuDevicePool'
 require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
-require_literal "$native_host" '"pack_root": pack.root'
+require_literal "$native_instance" '"pack_root": pack.root'
 require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
 require_literal "$runtime_backend" '&onnx_adapter_options(tuning)'
-if grep -Eq 'kapsl_backends|OnnxRuntimeTuning|onnx_tuning' "$native_host"; then
-  echo "$native_host must not depend on ONNX configuration types or translation" >&2
-  exit 1
-fi
+for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
+  if [ ! -f "$native_source" ]; then
+    echo "$native_source is missing from the native host sources" >&2
+    exit 1
+  fi
+  if grep -Eq 'kapsl_backends|OnnxRuntimeTuning|onnx_tuning' "$native_source"; then
+    echo "$native_source must not depend on ONNX configuration types or translation" >&2
+    exit 1
+  fi
+done
 require_literal "$native_host" 'pointer.cast::<KapslBackendApiPrefixV1>().read()'
-require_literal "$native_host" 'pack.api.shutdown'
+require_literal "$native_instance" 'pack.api.shutdown'
 require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
 require_literal "$packager" 'package_profile cuda12 cuda 2'
 require_literal "$packager" 'package_profile tensorrt10 tensorrt 3'
