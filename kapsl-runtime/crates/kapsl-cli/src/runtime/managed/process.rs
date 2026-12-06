@@ -211,7 +211,7 @@ impl ManagedVllmProcess {
                 return Err(error);
             }
         };
-        let child = match crate::observability::spawn_logged_child(
+        let child = match crate::runtime::managed::child_output::spawn_logged_child(
             &mut command,
             &self.spec.log_path,
             "vllm",
