@@ -4,7 +4,6 @@
 //! preparation machine. The offline runtime feeds those artifacts back through
 //! `BackendManager`; there is no weaker import-only verification path.
 
-use crate::app::cli::BundleCommandArgs;
 use crate::backend::{
     backend_cache_root, current_platform, runtime_release_version, safe_extract_tar_gz,
     sha256_file, BackendAccelerator, BackendIndex, BackendManager, BackendPackManifest,
@@ -101,14 +100,29 @@ struct PreparedPack {
     bundle_path: String,
 }
 
-pub(crate) fn execute_bundle_command(args: BundleCommandArgs) -> Result<(), DynError> {
+/// What `kapsl bundle` asks for. The command line's own argument type is in
+/// `app/cli`, which converts it into this.
+#[derive(Debug)]
+pub(crate) struct BundleRequest {
+    /// The .aimod packages to include.
+    pub(crate) model: Vec<PathBuf>,
+    /// Output .kapsl-bundle path.
+    pub(crate) output: PathBuf,
+    /// Target host, for example linux-x86_64-cuda or linux-x86_64-cpu.
+    pub(crate) target: Option<String>,
+    /// Resolve signed backend archives from this local directory instead of
+    /// downloading them.
+    pub(crate) backend_artifacts_dir: Option<PathBuf>,
+}
+
+pub(crate) fn execute_bundle_command(args: BundleRequest) -> Result<(), DynError> {
     let detected = probe_devices();
     let manager = BackendManager::from_env(false)?;
     create_bundle(&args, &detected, &manager)
 }
 
 fn create_bundle(
-    args: &BundleCommandArgs,
+    args: &BundleRequest,
     detected: &DeviceInfo,
     manager: &BackendManager,
 ) -> Result<(), DynError> {
@@ -1570,7 +1584,7 @@ mod tests {
         let model = package_model(root.path(), "model", true, None);
         let output = root.path().join("model.kapsl-bundle");
         let info = DeviceInfo::probe();
-        let args = BundleCommandArgs {
+        let args = BundleRequest {
             model: vec![model],
             output: output.clone(),
             target: Some(format!("{}-cpu", current_platform())),
@@ -1597,7 +1611,7 @@ mod tests {
         let model_b = package_model(root.path(), "onnx-b", false, None);
         let output = root.path().join("onnx-production.kapsl-bundle");
         create_bundle(
-            &BundleCommandArgs {
+            &BundleRequest {
                 model: vec![model_a, model_b],
                 output: output.clone(),
                 target: Some("linux-x86_64-cpu".to_string()),
@@ -1625,7 +1639,7 @@ mod tests {
         let model_b = package_gguf_model(root.path(), "gguf-b");
         let output = root.path().join("gguf-production.kapsl-bundle");
         create_bundle(
-            &BundleCommandArgs {
+            &BundleRequest {
                 model: vec![model_a, model_b],
                 output: output.clone(),
                 target: Some("linux-x86_64-cpu".to_string()),
@@ -1654,7 +1668,7 @@ mod tests {
         let output = root.path().join("offline-gguf.kapsl-bundle");
         let info = DeviceInfo::probe();
         create_bundle(
-            &BundleCommandArgs {
+            &BundleRequest {
                 model: vec![model],
                 output: output.clone(),
                 target: Some("linux-x86_64-cpu".to_string()),
@@ -1699,7 +1713,7 @@ mod tests {
             Some(ServingBackendPolicy::Vllm),
         );
         let output = root.path().join("production.kapsl-bundle");
-        let args = BundleCommandArgs {
+        let args = BundleRequest {
             model: vec![model_a, model_b],
             output: output.clone(),
             target: Some("linux-x86_64-cuda".to_string()),
@@ -1721,7 +1735,7 @@ mod tests {
         let output = root.path().join("concurrent.kapsl-bundle");
         let info = DeviceInfo::probe();
         create_bundle(
-            &BundleCommandArgs {
+            &BundleRequest {
                 model: vec![model],
                 output: output.clone(),
                 target: Some(format!("{}-cpu", current_platform())),

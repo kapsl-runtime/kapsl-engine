@@ -6,12 +6,45 @@ use crate::backend::manager::{
     OnnxBackendPackProfile, MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
 };
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-pub(crate) fn execute_backend_command(
-    args: crate::app::cli::BackendCommandArgs,
-) -> Result<(), crate::DynError> {
-    match args.command {
-        crate::app::cli::BackendSubcommand::Ensure(args) => {
+/// What `kapsl backend` asks for. The command line's own argument types are
+/// in `app/cli`, which converts them into this.
+#[derive(Debug)]
+pub(crate) enum BackendCommand {
+    /// Resolve, verify, and cache every backend required by a model.
+    Ensure(BackendEnsureRequest),
+    /// List installed backend packs.
+    List(BackendListRequest),
+    /// Remove interrupted staging data and, optionally, old runtime caches.
+    Prune(BackendPruneRequest),
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendEnsureRequest {
+    /// Model packages or offline bundles whose backends should be prepared.
+    pub(crate) model: Vec<PathBuf>,
+    /// Refuse network access and report any missing pack.
+    pub(crate) offline: bool,
+    /// Install the pack for this target without probing hardware.
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendListRequest {
+    /// Emit a JSON array instead of a table.
+    pub(crate) json: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendPruneRequest {
+    /// Also remove caches that belong to other Kapsl runtime versions.
+    pub(crate) old_versions: bool,
+}
+
+pub(crate) fn execute_backend_command(command: BackendCommand) -> Result<(), crate::DynError> {
+    match command {
+        BackendCommand::Ensure(args) => {
             let device_info = crate::runtime::resources::probe_devices();
             let requested = args
                 .target
@@ -195,7 +228,7 @@ pub(crate) fn execute_backend_command(
             }
             Ok(())
         }
-        crate::app::cli::BackendSubcommand::List(args) => {
+        BackendCommand::List(args) => {
             let manager = BackendManager::from_env(true)?;
             let entries = manager.list()?;
             if args.json {
@@ -220,7 +253,7 @@ pub(crate) fn execute_backend_command(
             }
             Ok(())
         }
-        crate::app::cli::BackendSubcommand::Prune(args) => {
+        BackendCommand::Prune(args) => {
             let manager = BackendManager::from_env(true)?;
             let (bytes, entries) = manager.prune(args.old_versions)?;
             println!("Pruned {entries} backend cache item(s), reclaiming {bytes} bytes.");
