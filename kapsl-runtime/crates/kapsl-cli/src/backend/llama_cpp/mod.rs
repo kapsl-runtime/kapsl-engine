@@ -41,6 +41,8 @@ const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
 const MINIMUM_LLAMA_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+/// Set at startup when this process can use none of the host's CUDA devices.
+static NO_USABLE_CUDA_DEVICE: AtomicBool = AtomicBool::new(false);
 
 struct ActiveLlamaPack {
     identity: (String, String, String),
@@ -105,15 +107,38 @@ fn eager_llama_backend_compiled() -> bool {
     ))
 }
 
+/// Called at startup when this process can use none of the host's CUDA
+/// devices (for example `CUDA_VISIBLE_DEVICES=""`). The llama.cpp compiled into
+/// a CUDA build places every GGUF model on a CUDA device, so GGUF models then
+/// load through the signed llama.cpp CPU pack instead, as on a portable build.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn serve_gguf_without_cuda() {
+    NO_USABLE_CUDA_DEVICE.store(true, Ordering::Release);
+}
+
 pub(crate) fn lazy_llama_cpp_packs_enabled() -> bool {
     if !env_switch(LAZY_BACKENDS_ENV, true) {
         return false;
     }
     env_switch(
         LAZY_LLAMA_PACKS_ENV,
-        llama_cpp_lazy_packs_supported_for_platform(&super::current_platform())
-            && !eager_llama_backend_compiled(),
+        lazy_llama_cpp_packs_by_default(
+            llama_cpp_lazy_packs_supported_for_platform(&super::current_platform()),
+            eager_llama_backend_compiled(),
+            NO_USABLE_CUDA_DEVICE.load(Ordering::Acquire),
+        ),
     )
+}
+
+/// Default for `KAPSL_LAZY_LLAMA_CPP_PACKS`: on where the signed packs exist,
+/// unless the build carries its own llama.cpp and this process can use it.
+/// The compiled-in llama.cpp of a CUDA build needs a usable CUDA device.
+fn lazy_llama_cpp_packs_by_default(
+    platform_supported: bool,
+    eager_backend_compiled: bool,
+    no_usable_cuda_device: bool,
+) -> bool {
+    platform_supported && (!eager_backend_compiled || no_usable_cuda_device)
 }
 
 pub(crate) fn llama_cpp_pack_profile_for_target(
@@ -1201,6 +1226,21 @@ fn status_engine_error(status: i32, message: String) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cuda_build_without_a_usable_cuda_device_uses_the_cpu_pack() {
+        // #329: a CUDA build with every GPU hidden fell back to the CPU in the
+        // planner, but its compiled-in llama.cpp still targeted CUDA device 0.
+        assert!(lazy_llama_cpp_packs_by_default(true, true, true));
+        // With a usable CUDA device the certified compiled-in path stays.
+        assert!(!lazy_llama_cpp_packs_by_default(true, true, false));
+        // Builds without their own llama.cpp always use the packs.
+        assert!(lazy_llama_cpp_packs_by_default(true, false, false));
+        assert!(lazy_llama_cpp_packs_by_default(true, false, true));
+        // No signed packs for this platform: nothing to switch to.
+        assert!(!lazy_llama_cpp_packs_by_default(false, true, true));
+        assert!(!lazy_llama_cpp_packs_by_default(false, false, false));
+    }
 
     fn manifest(framework: &str) -> Manifest {
         Manifest {

@@ -7,7 +7,7 @@ use std::fmt;
 /// The message is what the HTTP API returns in its `error` field. The variant
 /// tells a protocol adapter how to report it, so no adapter reads the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AuthError {
+pub enum AuthError {
     /// The user or API key named in the request does not exist.
     NotFound(String),
     /// The request is not valid, or it would break an access rule.
@@ -18,15 +18,15 @@ pub(crate) enum AuthError {
 }
 
 impl AuthError {
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+    pub fn not_found(message: impl Into<String>) -> Self {
         Self::NotFound(message.into())
     }
 
-    pub(crate) fn rejected(message: impl Into<String>) -> Self {
+    pub fn rejected(message: impl Into<String>) -> Self {
         Self::Rejected(message.into())
     }
 
-    pub(crate) fn failed(message: impl Into<String>) -> Self {
+    pub fn failed(message: impl Into<String>) -> Self {
         Self::Failed(message.into())
     }
 

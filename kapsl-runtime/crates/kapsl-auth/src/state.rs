@@ -1,35 +1,35 @@
 //! Authentication state and user/API-key lifecycle operations.
 
-use crate::features::auth::contracts::{
+use crate::contracts::{
     ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
     CreateApiKeyResponse, CreateAuthUserRequest, UpdateAuthUserRequest,
 };
-use crate::features::auth::credentials::{
+use crate::credentials::{
     constant_time_eq, generate_api_key, generate_random_id, parse_authorization_token, sha256_hex,
 };
-use crate::features::auth::error::AuthError;
-use crate::features::auth::model::{
+use crate::error::AuthError;
+use crate::model::{
     role_description, ApiAuthGrant, ApiAuthGrantMatch, ApiAuthKey, ApiAuthUser, ApiRole,
     ApiRoleTokenConfig, ApiRoleTokenStatus, ApiUserStatus,
 };
-use crate::features::auth::policy::{
+use crate::policy::{
     normalize_optional_text, normalize_required_text, normalize_scopes, normalize_username,
 };
-use crate::features::auth::store::ApiAuthStoreFile;
+use crate::store::ApiAuthStoreFile;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
-pub(crate) struct ApiAuthState {
-    pub(crate) role_tokens: ApiRoleTokenConfig,
-    pub(crate) store_path: PathBuf,
-    pub(crate) store: ApiAuthStoreFile,
-    pub(crate) key_hash_index: HashMap<String, usize>,
+pub struct ApiAuthState {
+    pub role_tokens: ApiRoleTokenConfig,
+    pub store_path: PathBuf,
+    pub store: ApiAuthStoreFile,
+    pub key_hash_index: HashMap<String, usize>,
 }
 
 impl ApiAuthState {
-    pub(crate) fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
+    pub fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
         let store = ApiAuthStoreFile::load(&store_path);
         let mut state = Self {
             role_tokens,
@@ -46,7 +46,7 @@ impl ApiAuthState {
         state
     }
 
-    pub(crate) fn build_key_hash_index(store: &ApiAuthStoreFile) -> HashMap<String, usize> {
+    pub fn build_key_hash_index(store: &ApiAuthStoreFile) -> HashMap<String, usize> {
         let mut index = HashMap::with_capacity(store.api_keys.len());
         for (position, key) in store.api_keys.iter().enumerate() {
             if index.insert(key.key_hash.clone(), position).is_some() {
@@ -58,11 +58,11 @@ impl ApiAuthState {
         index
     }
 
-    pub(crate) fn save_store(&self) -> Result<(), AuthError> {
+    pub fn save_store(&self) -> Result<(), AuthError> {
         self.store.save(&self.store_path).map_err(AuthError::Failed)
     }
 
-    pub(crate) fn seed_default_users(&mut self) {
+    pub fn seed_default_users(&mut self) {
         let now = now_unix_seconds();
         self.store.users = vec![
             ApiAuthUser {
@@ -95,19 +95,19 @@ impl ApiAuthState {
         ];
     }
 
-    pub(crate) fn auth_enabled(&self) -> bool {
+    pub fn auth_enabled(&self) -> bool {
         self.role_tokens.has_configured_tokens() || self.active_key_count() > 0
     }
 
-    pub(crate) fn active_key_count(&self) -> usize {
+    pub fn active_key_count(&self) -> usize {
         self.active_key_count_matching(|_, _| true)
     }
 
-    pub(crate) fn active_admin_key_count(&self) -> usize {
+    pub fn active_admin_key_count(&self) -> usize {
         self.active_key_count_matching(|_, user| user.role == ApiRole::Admin)
     }
 
-    pub(crate) fn active_key_count_for_user(&self, user_id: &str) -> usize {
+    pub fn active_key_count_for_user(&self, user_id: &str) -> usize {
         self.active_key_count_matching(|key, _| key.user_id == user_id)
     }
 
@@ -127,18 +127,18 @@ impl ApiAuthState {
         })
     }
 
-    pub(crate) fn is_key_active_for_user(key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> bool {
+    pub fn is_key_active_for_user(key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> bool {
         if !user.status.is_active() || key.revoked_at.is_some() {
             return false;
         }
         key.expires_at.is_none_or(|expiry| expiry > now)
     }
 
-    pub(crate) fn user_by_id(&self, user_id: &str) -> Option<&ApiAuthUser> {
+    pub fn user_by_id(&self, user_id: &str) -> Option<&ApiAuthUser> {
         self.store.users.iter().find(|user| user.id == user_id)
     }
 
-    pub(crate) fn grant_from_authorization_header_read(
+    pub fn grant_from_authorization_header_read(
         &self,
         authorization: Option<&str>,
     ) -> Option<ApiAuthGrantMatch> {
@@ -160,7 +160,7 @@ impl ApiAuthState {
             })
     }
 
-    pub(crate) fn grant_for_api_key_token_read(
+    pub fn grant_for_api_key_token_read(
         &self,
         presented_token: &str,
     ) -> Option<(ApiRole, Vec<String>, usize)> {
@@ -182,7 +182,7 @@ impl ApiAuthState {
         Some((role, scopes, key_index))
     }
 
-    pub(crate) fn touch_key_last_used_by_index(&mut self, key_index: usize, now: u64) {
+    pub fn touch_key_last_used_by_index(&mut self, key_index: usize, now: u64) {
         if let Some(key) = self.store.api_keys.get_mut(key_index) {
             if key.last_used_at != Some(now) {
                 key.last_used_at = Some(now);
@@ -190,11 +190,11 @@ impl ApiAuthState {
         }
     }
 
-    pub(crate) fn role_token_status(&self) -> ApiRoleTokenStatus {
+    pub fn role_token_status(&self) -> ApiRoleTokenStatus {
         self.role_tokens.status()
     }
 
-    pub(crate) fn update_role_token_config(
+    pub fn update_role_token_config(
         &mut self,
         payload: ApiRoleTokenConfig,
     ) -> Result<ApiRoleTokenStatus, AuthError> {
@@ -202,7 +202,7 @@ impl ApiAuthState {
         Ok(self.role_tokens.status())
     }
 
-    pub(crate) fn status_response(&self) -> ApiAuthStatusResponse {
+    pub fn status_response(&self) -> ApiAuthStatusResponse {
         ApiAuthStatusResponse {
             auth_enabled: self.auth_enabled(),
             role_token_auth_enabled: self.role_tokens.has_configured_tokens(),
@@ -214,7 +214,7 @@ impl ApiAuthState {
         }
     }
 
-    pub(crate) fn role_summaries(&self) -> Vec<ApiRoleSummary> {
+    pub fn role_summaries(&self) -> Vec<ApiRoleSummary> {
         let now = now_unix_seconds();
         [ApiRole::Admin, ApiRole::Writer, ApiRole::Reader]
             .iter()
@@ -240,7 +240,7 @@ impl ApiAuthState {
             .collect()
     }
 
-    pub(crate) fn list_users(&self) -> Vec<ApiAuthUserView> {
+    pub fn list_users(&self) -> Vec<ApiAuthUserView> {
         self.store
             .users
             .iter()
@@ -248,7 +248,7 @@ impl ApiAuthState {
             .collect()
     }
 
-    pub(crate) fn user_view(&self, user: &ApiAuthUser) -> ApiAuthUserView {
+    pub fn user_view(&self, user: &ApiAuthUser) -> ApiAuthUserView {
         let key_count = self
             .store
             .api_keys
@@ -269,7 +269,7 @@ impl ApiAuthState {
         }
     }
 
-    pub(crate) fn list_keys(&self, user_id: Option<&str>) -> Vec<ApiAuthKeyView> {
+    pub fn list_keys(&self, user_id: Option<&str>) -> Vec<ApiAuthKeyView> {
         let now = now_unix_seconds();
         let mut keys = self
             .store
@@ -285,12 +285,7 @@ impl ApiAuthState {
         keys
     }
 
-    pub(crate) fn key_view(
-        &self,
-        key: &ApiAuthKey,
-        user: &ApiAuthUser,
-        now: u64,
-    ) -> ApiAuthKeyView {
+    pub fn key_view(&self, key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> ApiAuthKeyView {
         ApiAuthKeyView {
             id: key.id.clone(),
             user_id: key.user_id.clone(),
@@ -308,7 +303,7 @@ impl ApiAuthState {
         }
     }
 
-    pub(crate) fn create_user(
+    pub fn create_user(
         &mut self,
         request: CreateAuthUserRequest,
     ) -> Result<ApiAuthUserView, AuthError> {
@@ -347,7 +342,7 @@ impl ApiAuthState {
         Ok(self.user_view(created))
     }
 
-    pub(crate) fn update_user(
+    pub fn update_user(
         &mut self,
         user_id: &str,
         request: UpdateAuthUserRequest,
@@ -386,7 +381,7 @@ impl ApiAuthState {
         Ok(self.user_view(&updated_user))
     }
 
-    pub(crate) fn create_api_key(
+    pub fn create_api_key(
         &mut self,
         user_id: &str,
         request: CreateApiKeyRequest,
@@ -457,7 +452,7 @@ impl ApiAuthState {
         })
     }
 
-    pub(crate) fn revoke_api_key(&mut self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
+    pub fn revoke_api_key(&mut self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
         let key_index = self
             .store
             .api_keys
@@ -489,7 +484,7 @@ impl ApiAuthState {
     }
 }
 
-pub(crate) fn now_unix_seconds() -> u64 {
+pub fn now_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

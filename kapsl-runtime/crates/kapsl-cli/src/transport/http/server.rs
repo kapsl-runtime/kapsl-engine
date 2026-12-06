@@ -4,7 +4,6 @@ use crate::app::config::constants::{
     API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV, DEFAULT_REMOTE_URL,
     EXTENSION_MARKETPLACE_URL,
 };
-use crate::features::auth::{ApiRole, ApiScope, AuthService};
 use crate::features::rag::RagService;
 use crate::runtime::config::RuntimeStateLayout;
 use crate::runtime::model::ModelRuntime;
@@ -21,6 +20,7 @@ use crate::transport::http::reply::reply_into_response;
 use crate::transport::http::static_files::build_static_routes;
 use crate::transport::http::system::build_system_routes;
 use crate::DynError;
+use kapsl_auth::{ApiRole, ApiScope, AuthService};
 use kapsl_core::AutoScaler;
 use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
 use kapsl_rag::vector::SqliteVectorStore;

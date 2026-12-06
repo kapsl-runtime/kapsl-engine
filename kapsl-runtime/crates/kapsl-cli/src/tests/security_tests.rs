@@ -5,21 +5,12 @@ use crate::app::cli::{
 use crate::app::config::constants::{
     DEFAULT_REMOTE_URL, GGUF_PREFILL_CHUNK_SIZE_ENV, MODEL_PEAK_CONCURRENCY_ENV,
     ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV, ORT_DISABLE_CPU_MEM_ARENA_ENV,
-    ORT_MEMORY_PATTERN_ENV, ORT_SESSION_BUCKETS_ENV, REMOTE_URL_ENV, TCP_AUTH_TOKEN_ENV,
+    ORT_MEMORY_PATTERN_ENV, ORT_SESSION_BUCKETS_ENV, REMOTE_URL_ENV,
 };
 use crate::app::config::onnx_session::{
     auto_onnx_runtime_tuning, build_onnx_session_config_profile,
 };
 use crate::app::config::performance::apply_performance_profile;
-#[cfg(feature = "mcp-server")]
-use crate::features::auth::ApiPrincipal;
-use crate::features::auth::{
-    format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
-    parse_authorization_token, scope_session_id_for_authorization, validate_native_tcp_exposure,
-    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile, ApiAuthUser,
-    ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
-    CreateApiKeyRequest,
-};
 use crate::features::packaging::{
     auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
     resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
@@ -42,6 +33,12 @@ use crate::transport::http::auth::{api_auth_filter, build_auth_routes};
 use crate::transport::http::reply::status_code_for_engine_error;
 #[cfg(feature = "mcp-server")]
 use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+use kapsl_auth::{
+    generate_random_id, now_unix_seconds, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
+    ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService, CreateApiKeyRequest,
+};
+#[cfg(feature = "mcp-server")]
+use kapsl_auth::{scope_session_id_for_authorization, ApiPrincipal};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,
@@ -49,7 +46,6 @@ use kapsl_engine_api::{
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::net::IpAddr;
 
 #[cfg(target_pointer_width = "64")]
 #[test]
@@ -58,81 +54,6 @@ fn test_sysinfo_total_memory_is_already_reported_in_bytes() {
     assert_eq!(
         system_memory_bytes_from_sysinfo(sixteen_gib),
         Some(sixteen_gib as usize)
-    );
-}
-
-#[test]
-fn test_parse_authorization_token_plain_and_bearer() {
-    assert_eq!(
-        parse_authorization_token(Some("token123")),
-        Some("token123")
-    );
-    assert_eq!(
-        parse_authorization_token(Some("Bearer token123")),
-        Some("token123")
-    );
-    assert_eq!(
-        parse_authorization_token(Some("bearer\ttoken123")),
-        Some("token123")
-    );
-    assert_eq!(parse_authorization_token(Some("Bearer  ")), None);
-    assert_eq!(parse_authorization_token(Some("  ")), None);
-    assert_eq!(parse_authorization_token(None), None);
-}
-
-#[test]
-fn test_session_scope_is_stable_and_normalizes_bearer_authorization() {
-    let plain = scope_session_id_for_authorization(Some(" session-1 "), Some("token123"));
-    let bearer = scope_session_id_for_authorization(Some("session-1"), Some("Bearer token123"));
-
-    assert_eq!(plain, bearer);
-    assert!(plain.as_deref().is_some_and(|id| id.starts_with("ks1_")));
-}
-
-#[test]
-fn test_session_scope_prevents_cross_credential_collisions() {
-    let first = scope_session_id_for_authorization(Some("shared-session"), Some("Bearer key-a"));
-    let second = scope_session_id_for_authorization(Some("shared-session"), Some("Bearer key-b"));
-
-    assert_ne!(first, second);
-}
-
-#[test]
-fn test_session_scope_separates_session_ids_and_hides_source_values() {
-    let first = scope_session_id_for_authorization(Some("session-a"), Some("secret-key"))
-        .expect("scoped session");
-    let second = scope_session_id_for_authorization(Some("session-b"), Some("secret-key"))
-        .expect("scoped session");
-
-    assert_ne!(first, second);
-    assert!(!first.contains("session-a"));
-    assert!(!first.contains("secret-key"));
-    assert_eq!(first.len(), 68);
-}
-
-#[test]
-fn test_session_scope_ignores_empty_session_ids() {
-    assert_eq!(
-        scope_session_id_for_authorization(Some("  "), Some("token123")),
-        None
-    );
-    assert_eq!(
-        scope_session_id_for_authorization(None, Some("token123")),
-        None
-    );
-}
-
-#[test]
-fn test_session_scope_derivation_is_pinned() {
-    // HTTP, gRPC, and MCP must agree on this derivation, and changing it
-    // silently re-keys every existing session. Values computed independently.
-    assert_eq!(
-        scope_session_id_for_authorization(Some("session-1"), Some("Bearer token123")).as_deref(),
-        Some("ks1_08907f28bfd280fc97054a9e8d7efd625ca6a09463ffed3ff2b4e4d0e5f6ab00")
-    );
-    assert_eq!(
-        scope_session_id_for_authorization(Some("session-1"), None).as_deref(),
-        Some("ks1_efb8e5379f8b1c98f411c20b73e944034d42be6d6d0f5fa8c7e8ad0752fe3498")
     );
 }
 
@@ -151,18 +72,6 @@ fn test_mcp_session_scope_requires_engine_issued_principal() {
 
     let foreign = kapsl_mcp::Principal::new("Bearer key-a".to_string());
     assert!(scope_mcp_session_id(&foreign, Some("session-1")).is_err());
-}
-
-#[test]
-fn test_format_authorization_header_from_remote_token() {
-    assert_eq!(
-        format_authorization_header(Some("abc123")),
-        Some("Bearer abc123".to_string())
-    );
-    assert_eq!(
-        format_authorization_header(Some("Bearer abc123")),
-        Some("Bearer abc123".to_string())
-    );
 }
 
 #[test]
@@ -257,104 +166,6 @@ fn test_device_code_login_rejects_non_github_provider() {
     )
     .expect_err("expected provider restriction error");
     assert!(error.contains("supports only --provider github"));
-}
-
-#[test]
-fn test_api_role_resolution_and_hierarchy() {
-    let mut state = make_test_auth_state();
-    state.role_tokens = ApiRoleTokenConfig {
-        reader_token: Some("reader-token".to_string()),
-        writer_token: Some("writer-token".to_string()),
-        admin_token: Some("admin-token".to_string()),
-    };
-
-    let resolve_role = |authorization| {
-        state
-            .grant_from_authorization_header_read(authorization)
-            .map(|matched| matched.grant.role)
-    };
-    assert_eq!(
-        resolve_role(Some("Bearer reader-token")),
-        Some(ApiRole::Reader)
-    );
-    assert_eq!(resolve_role(Some("writer-token")), Some(ApiRole::Writer));
-    assert_eq!(
-        resolve_role(Some("Bearer admin-token")),
-        Some(ApiRole::Admin)
-    );
-    assert_eq!(resolve_role(Some("invalid")), None);
-
-    assert!(ApiRole::Admin.allows(ApiRole::Admin));
-    assert!(ApiRole::Admin.allows(ApiRole::Writer));
-    assert!(ApiRole::Admin.allows(ApiRole::Reader));
-    assert!(ApiRole::Writer.allows(ApiRole::Writer));
-    assert!(ApiRole::Writer.allows(ApiRole::Reader));
-    assert!(!ApiRole::Writer.allows(ApiRole::Admin));
-    assert!(!ApiRole::Reader.allows(ApiRole::Writer));
-}
-
-#[test]
-fn test_api_key_scope_hierarchy_and_wildcards() {
-    assert!(key_scopes_allow(&["*:*".to_string()], ApiScope::Admin));
-    assert!(key_scopes_allow(&["api:*".to_string()], ApiScope::Write));
-    assert!(key_scopes_allow(&["api:admin".to_string()], ApiScope::Read));
-    assert!(key_scopes_allow(&["write".to_string()], ApiScope::Read));
-    assert!(!key_scopes_allow(
-        &["api:read".to_string()],
-        ApiScope::Write
-    ));
-    assert!(!key_scopes_allow(&["read".to_string()], ApiScope::Admin));
-    assert!(key_scopes_allow(&[], ApiScope::Admin));
-}
-
-#[test]
-fn test_loopback_remote_detection() {
-    let auth = AuthService::from_state(make_test_auth_state());
-    for (peer, expected) in [
-        (Some("127.0.0.1"), true),
-        (Some("::1"), true),
-        (Some("10.1.2.3"), false),
-        (None, false),
-    ] {
-        let result = auth.authorize(
-            ApiRole::Reader,
-            ApiScope::Read,
-            None,
-            peer.map(|ip| ip.parse().unwrap()),
-        );
-        assert_eq!(result.is_ok(), expected);
-    }
-}
-
-#[test]
-fn test_native_tcp_non_loopback_requires_authentication() {
-    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-    let wildcard: IpAddr = "0.0.0.0".parse().unwrap();
-
-    assert!(validate_native_tcp_exposure(loopback, None).is_ok());
-    assert!(validate_native_tcp_exposure(wildcard, Some("native-secret")).is_ok());
-    let error = validate_native_tcp_exposure(wildcard, None).unwrap_err();
-    assert!(error.contains(TCP_AUTH_TOKEN_ENV));
-}
-
-#[test]
-fn test_api_role_update_requires_admin_token_when_enabled() {
-    let mut config = ApiRoleTokenConfig::default();
-
-    let result = config.update_from_payload(ApiRoleTokenConfig {
-        reader_token: Some("reader-token".to_string()),
-        writer_token: None,
-        admin_token: None,
-    });
-    assert!(result.is_err());
-
-    let result = config.update_from_payload(ApiRoleTokenConfig {
-        reader_token: Some("reader-token".to_string()),
-        writer_token: Some("writer-token".to_string()),
-        admin_token: Some("admin-token".to_string()),
-    });
-    assert!(result.is_ok());
-    assert!(config.has_configured_tokens());
 }
 
 #[test]
@@ -499,72 +310,6 @@ async fn grpc_http_and_login_share_live_key_scope_expiry_and_revocation() {
     }
 }
 
-#[test]
-fn test_shared_authorization_enforces_loopback_role_and_scope_policy() {
-    let auth = AuthService::from_state(make_test_auth_state());
-    assert_eq!(
-        auth.authorize(
-            ApiRole::Reader,
-            ApiScope::Read,
-            None,
-            Some(IpAddr::from([127, 0, 0, 1])),
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-    assert_eq!(
-        auth.authorize(
-            ApiRole::Reader,
-            ApiScope::Read,
-            None,
-            Some(IpAddr::from([10, 0, 0, 1])),
-        )
-        .map(|_| ()),
-        Err(ApiAuthorizationError::LocalOnly)
-    );
-
-    auth.state().write().role_tokens = ApiRoleTokenConfig {
-        reader_token: Some("reader-token".to_string()),
-        writer_token: None,
-        admin_token: Some("admin-token".to_string()),
-    };
-    assert_eq!(
-        auth.authorize(
-            ApiRole::Reader,
-            ApiScope::Read,
-            Some("Bearer reader-token"),
-            Some(IpAddr::from([10, 0, 0, 1])),
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-    assert_eq!(
-        auth.authorize(
-            ApiRole::Admin,
-            ApiScope::Admin,
-            Some("Bearer reader-token"),
-            Some(IpAddr::from([10, 0, 0, 1])),
-        )
-        .map(|_| ()),
-        Err(ApiAuthorizationError::Forbidden)
-    );
-}
-
-#[test]
-fn test_first_api_key_must_be_admin() {
-    let mut state = make_test_auth_state();
-    let result = state.create_api_key(
-        "user-reader",
-        CreateApiKeyRequest {
-            name: "reader-key".to_string(),
-            scopes: None,
-            expires_in_days: None,
-        },
-    );
-    assert!(result.is_err());
-    let _ = fs::remove_file(&state.store_path);
-}
-
 #[tokio::test]
 async fn test_shared_authorization_and_login_track_live_key_policy() {
     let mut initial = make_test_auth_state();
@@ -665,56 +410,6 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
         }
     }
     let _ = fs::remove_file(&auth.state().read().store_path);
-}
-
-#[test]
-fn test_generated_api_key_authenticates_user_role() {
-    let mut state = make_test_auth_state();
-    let created = state
-        .create_api_key(
-            "user-admin",
-            CreateApiKeyRequest {
-                name: "admin-key".to_string(),
-                scopes: Some(vec!["*:*".to_string()]),
-                expires_in_days: Some(30),
-            },
-        )
-        .expect("create key");
-    let role = state
-        .grant_from_authorization_header_read(Some(&format!("Bearer {}", created.raw_key)))
-        .map(|matched| matched.grant.role);
-    assert_eq!(role, Some(ApiRole::Admin));
-    let _ = fs::remove_file(&state.store_path);
-}
-
-#[test]
-fn test_generated_api_key_preserves_scopes_for_authorization() {
-    let mut state = make_test_auth_state();
-    let created = state
-        .create_api_key(
-            "user-admin",
-            CreateApiKeyRequest {
-                name: "scoped-admin-key".to_string(),
-                scopes: Some(vec!["api:read".to_string()]),
-                expires_in_days: Some(30),
-            },
-        )
-        .expect("create key");
-
-    let grant = state
-        .grant_from_authorization_header_read(Some(&format!("Bearer {}", created.raw_key)))
-        .expect("grant");
-    let ApiAuthGrantMatch {
-        grant: ApiAuthGrant { role, scopes },
-        matched_key_index,
-    } = grant;
-    assert!(matched_key_index.is_some());
-    let scopes = scopes.expect("scopes");
-    assert_eq!(role, ApiRole::Admin);
-    assert!(key_scopes_allow(&scopes, ApiScope::Read));
-    assert!(!key_scopes_allow(&scopes, ApiScope::Write));
-    assert!(!key_scopes_allow(&scopes, ApiScope::Admin));
-    let _ = fs::remove_file(&state.store_path);
 }
 
 fn parse_and_tune(argv: &[&str]) -> (Args, AppliedPerformanceTuning) {

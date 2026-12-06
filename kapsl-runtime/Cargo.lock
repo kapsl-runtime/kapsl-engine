@@ -2300,6 +2300,7 @@ dependencies = [
  "futures",
  "hyper 0.14.32",
  "image",
+ "kapsl-auth",
  "kapsl-backend-abi",
  "kapsl-backends",
  "kapsl-communication",
@@ -2341,6 +2342,20 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "warp",
+]
+
+[[package]]
+name = "kapsl-auth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
