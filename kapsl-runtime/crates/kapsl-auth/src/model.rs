@@ -1,48 +1,47 @@
 //! Core authentication and authorization types.
 
-use crate::features::auth::credentials::constant_time_eq;
-use crate::features::auth::error::AuthError;
-use crate::features::auth::policy::{key_scopes_allow, normalize_optional_text};
-use crate::features::auth::session::ApiPrincipal;
+use crate::credentials::constant_time_eq;
+use crate::error::AuthError;
+use crate::policy::{key_scopes_allow, normalize_optional_text};
+use crate::session::ApiPrincipal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ApiRole {
+pub enum ApiRole {
     Reader,
     Writer,
     Admin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApiScope {
+pub enum ApiScope {
     Read,
     Write,
     Admin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApiAuthorizationError {
+pub enum ApiAuthorizationError {
     Unauthorized,
     Forbidden,
     LocalOnly,
 }
 
 /// Granted access contains policy metadata only, never the presented token.
-pub(crate) struct AuthorizedAccess {
-    pub(crate) grant: ApiAuthGrant,
-    pub(crate) mode: &'static str,
+pub struct AuthorizedAccess {
+    pub grant: ApiAuthGrant,
+    pub mode: &'static str,
     /// Hashed identity of the authorizing credential, for session scoping.
     /// The MCP adapter carries it to its tools. An HTTP route gets the same
     /// principal for the same header from the `api_principal` filter, and gRPC
     /// scopes through `scope_session_id_for_authorization`, because the SDK's
     /// authorizer trait hands it the raw header.
-    #[cfg_attr(not(feature = "mcp-server"), allow(dead_code))]
-    pub(crate) principal: ApiPrincipal,
+    pub principal: ApiPrincipal,
 }
 
 impl ApiAuthGrant {
-    pub(crate) fn allows(&self, role: ApiRole, scope: ApiScope) -> bool {
+    pub fn allows(&self, role: ApiRole, scope: ApiScope) -> bool {
         self.role.allows(role)
             && self
                 .scopes
@@ -52,7 +51,7 @@ impl ApiAuthGrant {
 }
 
 impl ApiRole {
-    pub(crate) fn allows(self, required: ApiRole) -> bool {
+    pub fn allows(self, required: ApiRole) -> bool {
         use ApiRole::{Admin, Reader, Writer};
         matches!(
             (self, required),
@@ -62,17 +61,17 @@ impl ApiRole {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct ApiRoleTokenConfig {
+pub struct ApiRoleTokenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) reader_token: Option<String>,
+    pub reader_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) writer_token: Option<String>,
+    pub writer_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) admin_token: Option<String>,
+    pub admin_token: Option<String>,
 }
 
 impl ApiRoleTokenConfig {
-    pub(crate) fn has_configured_tokens(&self) -> bool {
+    pub fn has_configured_tokens(&self) -> bool {
         self.reader_token.is_some() || self.writer_token.is_some() || self.admin_token.is_some()
     }
 
@@ -90,18 +89,20 @@ impl ApiRoleTokenConfig {
         })
     }
 
-    pub(crate) fn update_from_payload(
-        &mut self,
-        payload: ApiRoleTokenConfig,
-    ) -> Result<(), AuthError> {
-        self.reader_token = normalize_optional_text(payload.reader_token);
-        self.writer_token = normalize_optional_text(payload.writer_token);
-        self.admin_token = normalize_optional_text(payload.admin_token);
-        if self.has_configured_tokens() && self.admin_token.is_none() {
+    /// Replaces the three tokens with the payload's, or changes nothing when
+    /// the payload is refused.
+    pub fn update_from_payload(&mut self, payload: ApiRoleTokenConfig) -> Result<(), AuthError> {
+        let updated = ApiRoleTokenConfig {
+            reader_token: normalize_optional_text(payload.reader_token),
+            writer_token: normalize_optional_text(payload.writer_token),
+            admin_token: normalize_optional_text(payload.admin_token),
+        };
+        if updated.has_configured_tokens() && updated.admin_token.is_none() {
             return Err(AuthError::rejected(
                 "admin_token is required when role auth is enabled",
             ));
         }
+        *self = updated;
         Ok(())
     }
 }
@@ -109,21 +110,21 @@ impl ApiRoleTokenConfig {
 /// Whether one role has a token configured. Responses carry this instead of
 /// the token, so reading the role configuration never reveals a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct ApiRoleTokenState {
-    pub(crate) configured: bool,
+pub struct ApiRoleTokenState {
+    pub configured: bool,
 }
 
 /// What `GET` and `POST /api/auth/roles` return. Token values are accepted on
 /// `POST` through [`ApiRoleTokenConfig`] and are never serialized back out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct ApiRoleTokenStatus {
-    pub(crate) reader: ApiRoleTokenState,
-    pub(crate) writer: ApiRoleTokenState,
-    pub(crate) admin: ApiRoleTokenState,
+pub struct ApiRoleTokenStatus {
+    pub reader: ApiRoleTokenState,
+    pub writer: ApiRoleTokenState,
+    pub admin: ApiRoleTokenState,
 }
 
 impl ApiRoleTokenConfig {
-    pub(crate) fn status(&self) -> ApiRoleTokenStatus {
+    pub fn status(&self) -> ApiRoleTokenStatus {
         ApiRoleTokenStatus {
             reader: ApiRoleTokenState {
                 configured: self.reader_token.is_some(),
@@ -140,64 +141,64 @@ impl ApiRoleTokenConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ApiUserStatus {
+pub enum ApiUserStatus {
     #[default]
     Active,
     Suspended,
 }
 
 impl ApiUserStatus {
-    pub(crate) fn is_active(self) -> bool {
+    pub fn is_active(self) -> bool {
         matches!(self, Self::Active)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ApiAuthUser {
-    pub(crate) id: String,
-    pub(crate) username: String,
+pub struct ApiAuthUser {
+    pub id: String,
+    pub username: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) display_name: Option<String>,
-    pub(crate) role: ApiRole,
+    pub display_name: Option<String>,
+    pub role: ApiRole,
     #[serde(default)]
-    pub(crate) status: ApiUserStatus,
-    pub(crate) created_at: u64,
-    pub(crate) updated_at: u64,
+    pub status: ApiUserStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ApiAuthKey {
-    pub(crate) id: String,
-    pub(crate) user_id: String,
-    pub(crate) name: String,
-    pub(crate) key_prefix: String,
-    pub(crate) key_hash: String,
+pub struct ApiAuthKey {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub key_hash: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) scopes: Vec<String>,
-    pub(crate) created_at: u64,
+    pub scopes: Vec<String>,
+    pub created_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) created_by: Option<String>,
+    pub created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_used_at: Option<u64>,
+    pub last_used_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) expires_at: Option<u64>,
+    pub expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) revoked_at: Option<u64>,
+    pub revoked_at: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ApiAuthGrant {
-    pub(crate) role: ApiRole,
-    pub(crate) scopes: Option<Vec<String>>,
+pub struct ApiAuthGrant {
+    pub role: ApiRole,
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ApiAuthGrantMatch {
-    pub(crate) grant: ApiAuthGrant,
-    pub(crate) matched_key_index: Option<usize>,
+pub struct ApiAuthGrantMatch {
+    pub grant: ApiAuthGrant,
+    pub matched_key_index: Option<usize>,
 }
 
-pub(crate) fn role_description(role: ApiRole) -> &'static str {
+pub fn role_description(role: ApiRole) -> &'static str {
     match role {
         ApiRole::Admin => "Full control of runtime and access management",
         ApiRole::Writer => "Can modify runtime state and extensions",

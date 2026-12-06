@@ -14,7 +14,8 @@ pub(crate) const DEFAULT_AUTH_STORE_FILENAME: &str = "auth-store.json";
 pub(crate) const LOG_SENSITIVE_IDS_ENV: &str = "KAPSL_LOG_SENSITIVE_IDS";
 pub(crate) const ALLOW_CLIENT_FORCE_CPU_ENV: &str = "KAPSL_ALLOW_CLIENT_FORCE_CPU";
 pub(crate) const ALLOW_INSECURE_HTTP_ENV: &str = "KAPSL_ALLOW_INSECURE_HTTP";
-pub(crate) const TCP_AUTH_TOKEN_ENV: &str = "KAPSL_TCP_AUTH_TOKEN";
+// Defined by the auth crate, which names it in an error message.
+pub(crate) use kapsl_auth::TCP_AUTH_TOKEN_ENV;
 
 // Runtime storage and external services.
 pub(crate) const RAG_STORAGE_ROOT_ENV: &str = "KAPSL_RAG_STORAGE_ROOT";

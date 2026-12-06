@@ -57,6 +57,7 @@ kapsl-loader = "0.3.2"
 kapsl-rag = "0.4.0"
 kapsl-rag-sdk = "0.4.0"
 kapsl-backend-abi = "=0.2.0"
+kapsl-auth = { path = "../kapsl-auth" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
 warp = "0.3"
 hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
@@ -96,4 +97,6 @@ libloading = "0.8"
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
 
 [dev-dependencies]
+# The engine's tests build and edit auth state by hand.
+kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
 kapsl-native-test-adapter = { path = "../../tests/native-adapter" }

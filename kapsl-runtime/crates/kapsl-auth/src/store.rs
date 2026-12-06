@@ -1,20 +1,20 @@
 //! The authentication store file: its format, and reading and writing it.
 
-use crate::features::auth::model::{ApiAuthKey, ApiAuthUser};
+use crate::model::{ApiAuthKey, ApiAuthUser};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub(crate) struct ApiAuthStoreFile {
+pub struct ApiAuthStoreFile {
     #[serde(default)]
-    pub(crate) users: Vec<ApiAuthUser>,
+    pub users: Vec<ApiAuthUser>,
     #[serde(default)]
-    pub(crate) api_keys: Vec<ApiAuthKey>,
+    pub api_keys: Vec<ApiAuthKey>,
 }
 
 impl ApiAuthStoreFile {
-    pub(crate) fn load(path: &Path) -> Self {
+    pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
@@ -32,7 +32,7 @@ impl ApiAuthStoreFile {
     }
 
     /// Writes the store to `path` through a temporary file beside it.
-    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+    pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 format!(

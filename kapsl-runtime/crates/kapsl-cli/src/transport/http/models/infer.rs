@@ -1,4 +1,3 @@
-use crate::features::auth::ApiPrincipal;
 use crate::features::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
 };
@@ -13,6 +12,7 @@ use crate::transport::http::auth::api_principal;
 use crate::transport::http::reply::{
     idle_reload_error_response, reply_into_response, status_code_for_engine_error,
 };
+use kapsl_auth::ApiPrincipal;
 use kapsl_engine_api::InferenceRequest;
 use kapsl_scheduler::ReplicaScheduler;
 use std::sync::Arc;

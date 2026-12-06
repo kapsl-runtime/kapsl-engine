@@ -1,6 +1,6 @@
 //! Authentication HTTP facade and route composition.
 
-use crate::features::auth::{AuthError, AuthService};
+use kapsl_auth::{AuthError, AuthService};
 use warp::Filter;
 
 mod access;

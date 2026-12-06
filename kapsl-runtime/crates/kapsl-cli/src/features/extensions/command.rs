@@ -2,9 +2,9 @@ use super::{is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResp
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::Ansi;
-use crate::features::auth::format_authorization_header;
 use crate::features::http_client::{format_remote_http_error, native_tls_http_agent_with_timeout};
 use crate::DynError;
+use kapsl_auth::format_authorization_header;
 use std::time::Duration;
 
 /// Dispatches extension subcommands while leaving room for future operations.

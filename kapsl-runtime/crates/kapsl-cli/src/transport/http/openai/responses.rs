@@ -6,7 +6,6 @@
 //! multimodal inputs until those semantics can be honoured end to end.
 
 use super::types::*;
-use crate::features::auth::{now_unix_seconds, ApiPrincipal};
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::api_principal;
@@ -15,6 +14,7 @@ use crate::transport::http::reply::{reply_into_response, status_code_for_engine_
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use futures::StreamExt;
+use kapsl_auth::{now_unix_seconds, ApiPrincipal};
 use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest};
 use rand::rngs::OsRng;
 use rand::RngCore;
