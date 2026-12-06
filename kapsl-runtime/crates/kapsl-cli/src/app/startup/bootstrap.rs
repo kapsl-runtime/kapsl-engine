@@ -1,6 +1,5 @@
 //! Ordered construction and execution of worker and server runtime modes.
 
-use crate::app::config::constants::MODEL_LOAD_PARALLELISM_ENV;
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
@@ -10,6 +9,7 @@ use crate::runtime::config::without_cuda_when_none_usable;
 use crate::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
+use crate::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
 use crate::runtime::managed::{
     certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
     validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,

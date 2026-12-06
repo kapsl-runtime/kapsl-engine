@@ -1,7 +1,7 @@
 //! Provider domains: the limits an operator sets per execution provider and
 //! the ledger that accounts allocations the provider itself owns.
 
-use crate::app::config::constants::PROVIDER_MEMORY_LIMITS_ENV;
+use crate::runtime::env::PROVIDER_MEMORY_LIMITS_ENV;
 use crate::runtime::memory::device_limits::parse_cuda_memory_limit;
 use crate::runtime::memory::{
     MemoryAllocationClass, MemoryClaim, MemoryClaimSource, MemoryDomain, MemoryOwner,

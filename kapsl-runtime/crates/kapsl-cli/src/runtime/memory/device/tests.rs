@@ -1,4 +1,4 @@
-use crate::app::config::constants::GPU_ONNX_GUARANTEED_BYTES_ENV;
+use crate::runtime::env::GPU_ONNX_GUARANTEED_BYTES_ENV;
 use crate::runtime::memory::device::{
     arena_region_usage, auto_pool_requires_rematerialization, auto_safe_budget_from_inputs,
     default_guarantee, default_guarantee_share, guarantees_held_for_others,

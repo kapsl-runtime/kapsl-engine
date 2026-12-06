@@ -1,7 +1,7 @@
 //! Pool quotas per workload: configured values, default guarantees and
 //! why an admission is refused.
 
-use crate::app::config::constants::{
+use crate::runtime::env::{
     GPU_DEVICE_POOL_BYTES_ENV, GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV,
     GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV, GPU_ONNX_GUARANTEED_BYTES_ENV,
     GPU_ONNX_MAX_BYTES_ENV,

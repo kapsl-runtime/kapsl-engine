@@ -2,10 +2,10 @@
 
 use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
 use crate::app::config::constants::{
-    ALLOW_CLIENT_FORCE_CPU_ENV, ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV,
-    API_WRITER_TOKEN_ENV, FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV,
-    LOG_SENSITIVE_IDS_ENV, MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV,
-    RECLAIM_ON_PRESSURE_ENV, TCP_AUTH_TOKEN_ENV,
+    ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
+    FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
+    MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV, RECLAIM_ON_PRESSURE_ENV,
+    TCP_AUTH_TOKEN_ENV,
 };
 use crate::app::config::model_loading::ModelLoadingConfig;
 use crate::app::config::performance::apply_performance_profile;
@@ -14,6 +14,7 @@ use crate::backend::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
 use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
+use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
 use crate::runtime::kv::KvControlConfig;
 use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
 use crate::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
