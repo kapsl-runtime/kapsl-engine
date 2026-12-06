@@ -442,54 +442,13 @@ jobs:
 
       - name: Package raw binary (Unix)
         if: runner.os != 'Windows'
-        run: |
-          arch_name="$(echo "${RUNNER_ARCH}" | tr '[:upper:]' '[:lower:]')"
-          case "${arch_name}" in
-            x64) arch_name="x86_64" ;;
-            arm64) arch_name="aarch64" ;;
-          esac
-          os_name="$(echo "${RUNNER_OS}" | tr '[:upper:]' '[:lower:]')"
-          bin_name="kapsl-${KAPSL_VERSION}-${os_name}-${arch_name}"
-          cp kapsl-runtime/target/release/kapsl "dist/${bin_name}"
-          chmod +x "dist/${bin_name}"
-          sha256sum "dist/${bin_name}" > "dist/${bin_name}.sha256" 2>/dev/null || shasum -a 256 "dist/${bin_name}" > "dist/${bin_name}.sha256"
-
-          bundle_root="dist/${bin_name}.bundle"
-          mkdir -p "${bundle_root}"
-          cp kapsl-runtime/target/release/kapsl "${bundle_root}/kapsl"
-          chmod +x "${bundle_root}/kapsl"
-          if [ -d ort-core-libs ]; then
-            cp -L ort-core-libs/* "${bundle_root}/" 2>/dev/null || true
-          fi
-          tar_path="dist/${bin_name}.tar.gz"
-          tar -C "${bundle_root}" -czf "${tar_path}" .
-          rm -rf "${bundle_root}"
-          sha256sum "${tar_path}" > "${tar_path}.sha256" 2>/dev/null || shasum -a 256 "${tar_path}" > "${tar_path}.sha256"
+        shell: bash
+        run: .github/scripts/package-portable-runtime.sh
 
       - name: Package raw binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $arch = $env:RUNNER_ARCH.ToLower()
-          if ($arch -eq "x64") { $arch = "x86_64" }
-          if ($arch -eq "arm64") { $arch = "aarch64" }
-          $binName = "kapsl-$($env:KAPSL_VERSION)-windows-$arch.exe"
-          Copy-Item "kapsl-runtime/target/release/kapsl.exe" "dist/$binName"
-          $hash = (Get-FileHash -Path "dist/$binName" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $binName" | Set-Content -Path "dist/$binName.sha256"
-
-          $bundleName = "kapsl-$($env:KAPSL_VERSION)-windows-$arch.zip"
-          $bundleRoot = "dist/kapsl-$($env:KAPSL_VERSION)-windows-$arch"
-          New-Item -ItemType Directory -Path $bundleRoot -Force | Out-Null
-          Copy-Item "wix/core/kapsl.exe" (Join-Path $bundleRoot "kapsl.exe") -Force
-          Copy-Item "wix/core/*.dll" $bundleRoot -Force
-          if (Test-Path "dist/$bundleName") {
-            Remove-Item "dist/$bundleName" -Force
-          }
-          Compress-Archive -Path (Join-Path $bundleRoot "*") -DestinationPath "dist/$bundleName"
-          Remove-Item $bundleRoot -Recurse -Force
-          $bundleHash = (Get-FileHash -Path "dist/$bundleName" -Algorithm SHA256).Hash.ToLower()
-          "$bundleHash  $bundleName" | Set-Content -Path "dist/$bundleName.sha256"
+        run: .github/scripts/package-windows-portable-runtime.ps1
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
@@ -608,6 +567,19 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # One platform per build-runtime-installers matrix entry. This runs
+      # before the upload, so a release whose install command cannot work is
+      # never published to the download host.
+      - name: Verify the installers' assets before publication
+        run: |
+          .github/scripts/verify-installer-assets.sh \
+            --version "${{ needs.prepare-version.outputs.version }}" \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-aarch64 \
+            --platform windows-x86_64 \
+            --assets-dir release-assets
+
       - name: Upload installers to R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -640,6 +612,14 @@ jobs:
           .github/scripts/verify-public-backend-release.sh \
             release-assets/backend-index.json \
             "$public_root"
+
+          .github/scripts/verify-installer-assets.sh \
+            --version "${{ needs.prepare-version.outputs.version }}" \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-aarch64 \
+            --platform windows-x86_64 \
+            --public-root "$public_root"
 
       - name: Upload Linux installer scripts to R2 (stable URLs)
         env:

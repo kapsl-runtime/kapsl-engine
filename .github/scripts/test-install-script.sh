@@ -377,6 +377,33 @@ expect_status 0
 expect_binary "single-exe"
 mv "${test_root}/held-portable.tar.gz" "${asset_dir}/${portable_asset}"
 
+echo "case: the release check covers every asset install.sh downloaded"
+checked="${test_root}/checked-assets"
+"${script_dir}/verify-installer-assets.sh" \
+    --version "${version}" --platform linux-x86_64 --list > "${checked}"
+# One download is not required of a release: the split provider pack, which
+# only releases older than the merged CUDA archive need.
+covered="${test_root}/covered-assets"
+cp "${checked}" "${covered}"
+echo "kapsl-provider-cuda12-${version}-linux-x86_64.tar.gz" >> "${covered}"
+requested="${test_root}/requested-assets"
+sed -n 's#.*"GET /runtime/\(beta/\)\{0,1\}v'"${version}"'/\([^ ]*\) HTTP.*#\2#p' "${server_log}" \
+    | sort -u > "${requested}"
+log_file="${requested}"
+if [ ! -s "${requested}" ]; then
+    fail "the fixture server recorded no asset downloads"
+fi
+while IFS= read -r asset; do
+    if ! grep -Fxq "${asset}" "${covered}"; then
+        fail "install.sh downloaded '${asset}', which verify-installer-assets.sh does not check"
+    fi
+done < "${requested}"
+while IFS= read -r asset; do
+    if ! grep -Fxq "${asset}" "${requested}"; then
+        fail "the release check requires '${asset}', which no case downloaded"
+    fi
+done < "${checked}"
+
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} install.sh case(s) failed." >&2
     exit 1

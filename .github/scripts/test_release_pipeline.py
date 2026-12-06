@@ -3,9 +3,10 @@
 
 import base64
 import fnmatch
+import functools
 import glob
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
@@ -967,6 +968,222 @@ class GithubPathFilterTests(TestCase):
         self.assertFalse(matches("kapsl-runtime/docs/a/b.md"))
         self.assertFalse(matches("docs/README.md"))
         self.assertFalse(github_path_filter(["*.md"])("docs/README.md"))
+
+
+class InstallerAssetTests(TestCase):
+    """Every channel packages, and checks, the assets its installers request."""
+
+    PLATFORMS = {"ubuntu-22.04": "linux-x86_64", "ubuntu-24.04-arm": "linux-aarch64",
+                 "macos-latest": "macos-aarch64", "windows-latest": "windows-x86_64"}
+    CHANNELS = (("release-runtime-installers", "upload-r2"),
+                ("beta-runtime-installers", "publish-beta-release"))
+    VERIFIER = ROOT / ".github/scripts/verify-installer-assets.sh"
+
+    def verify(self, *arguments, environment=None):
+        return subprocess.run(["bash", str(self.VERIFIER), "--version", "1.2.3", *arguments],
+                              env=environment, capture_output=True, text=True, check=False)
+
+    def listed(self, *platforms):
+        arguments = [argument for platform in platforms for argument in ("--platform", platform)]
+        result = self.verify("--list", *arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_every_channel_packages_the_portable_runtime_with_the_shared_scripts(self):
+        for name, _ in self.CHANNELS:
+            with self.subTest(workflow=name):
+                build = job(workflow(name), "build-runtime-installers")
+                unix = step(build, "Package raw binary (Unix)")
+                self.assertIn("if: runner.os != 'Windows'", unix)
+                self.assertIn("run: .github/scripts/package-portable-runtime.sh", unix)
+                windows = step(build, "Package raw binary (Windows)")
+                self.assertIn("if: runner.os == 'Windows'", windows)
+                self.assertIn("run: .github/scripts/package-windows-portable-runtime.ps1", windows)
+                # The bundles need the sidecars and the core files staged for the MSI.
+                self.assertLess(build.index("collect-ort-sidecars.sh"),
+                                build.index("Package raw binary (Unix)"))
+                self.assertLess(build.index("package-windows-runtime.ps1"),
+                                build.index("Package raw binary (Windows)"))
+                self.assertLess(build.index("Package raw binary (Windows)"),
+                                build.index("Upload installer artifacts"))
+                # One implementation: no channel keeps its own copy of the packaging.
+                self.assertNotIn("bin_name=", build)
+                self.assertNotIn("Compress-Archive", build)
+
+    def test_every_channel_checks_its_installer_assets_before_and_after_publication(self):
+        for name, publisher in self.CHANNELS:
+            with self.subTest(workflow=name):
+                source = workflow(name)
+                build = job(source, "build-runtime-installers")
+                runners = re.search(r"^        os: \[([^\]]+)\]$", build, re.MULTILINE)[1].split(", ")
+                platforms = [self.PLATFORMS[runner] for runner in runners]
+                publish = job(source, publisher)
+                calls = re.findall(r"verify-installer-assets\.sh \\\n((?: +--[^\n]+\n)+)", publish)
+                targets = ("--assets-dir release-assets", '--public-root "$public_root"')
+                self.assertEqual(len(calls), len(targets))
+                for call, target in zip(calls, targets):
+                    arguments = [line.strip().rstrip("\\").strip() for line in call.splitlines()]
+                    self.assertEqual(arguments, [
+                        '--version "${{ needs.prepare-version.outputs.version }}"',
+                        *[f"--platform {platform}" for platform in platforms], target])
+                local, public = (publish.index(target) for target in targets)
+                self.assertLess(publish.index("Download installer artifacts"), local)
+                # Nothing leaves the runner before the assembled assets pass.
+                for publication in ("softprops/action-gh-release", "aws s3 "):
+                    if publication in publish:
+                        self.assertLess(local, publish.index(publication))
+                self.assertLess(publish.index("aws s3 cp release-assets/"), public)
+
+    def test_the_asset_list_is_what_each_platform_installer_requests(self):
+        self.assertEqual(self.listed("linux-x86_64"), [
+            "kapsl-1.2.3-linux-x86_64.tar.gz", "kapsl-1.2.3-linux-x86_64",
+            "kapsl-1.2.3-linux-x86_64-cuda12.tar.gz",
+            "kapsl-provider-tensorrt10-1.2.3-linux-x86_64.tar.gz",
+            "kapsl-backend-vllm-1.2.3-linux-x86_64.tar.gz",
+            "kapsl-backend-vllm-1.2.3-linux-x86_64.tar.gz.sha256"])
+        for platform in ("linux-aarch64", "macos-aarch64", "macos-x86_64"):
+            self.assertEqual(self.listed(platform),
+                             [f"kapsl-1.2.3-{platform}.tar.gz", f"kapsl-1.2.3-{platform}"])
+        self.assertEqual(self.listed("windows-x86_64"), [
+            "kapsl-1.2.3-windows-x86_64.zip", "kapsl-1.2.3-windows-x86_64.exe",
+            "kapsl-provider-cuda12-1.2.3-windows-x86_64.zip",
+            "kapsl-provider-tensorrt10-1.2.3-windows-x86_64.zip"])
+        self.assertNotEqual(self.verify("--list", "--platform", "solaris-sparc").returncode, 0)
+        # The installers still build their download names this way.
+        shell = (ROOT / "installers/install.sh").read_text()
+        for literal in ('BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}.tar.gz"',
+                        'BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}-cuda12.tar.gz"',
+                        'BIN_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}"',
+                        'pack_file="kapsl-provider-${provider}${provider_version}-${VERSION}-${PLATFORM}.tar.gz"',
+                        'pack_file="kapsl-backend-vllm-${VERSION}-${PLATFORM}.tar.gz"',
+                        'download "${pack_url}.sha256" "$checksum_tmp"'):
+            self.assertIn(literal, shell)
+        powershell = (ROOT / "installers/install.ps1").read_text()
+        for literal in ('$BundleFile = "$BinName-$Version-$Platform.zip"',
+                        '$BinFile = "$BinName-$Version-$Platform.exe"',
+                        '$PackFile = "kapsl-provider-$Provider$ProviderVersion-$Version-$Platform.zip"'):
+            self.assertIn(literal, powershell)
+        packager = (ROOT / ".github/scripts/package-windows-portable-runtime.ps1").read_text()
+        for literal in ('$binName = "kapsl-$Version-windows-$arch.exe"',
+                        '$bundleName = "kapsl-$Version-windows-$arch.zip"'):
+            self.assertIn(literal, packager)
+
+    def test_a_release_without_a_requested_asset_is_refused(self):
+        platforms = ("--platform", "linux-x86_64", "--platform", "macos-aarch64",
+                     "--platform", "windows-x86_64")
+        with tempfile.TemporaryDirectory() as directory:
+            assets = Path(directory)
+            for name in self.listed("linux-x86_64", "macos-aarch64", "windows-x86_64"):
+                (assets / name).write_bytes(b"fixture")
+            result = self.verify(*platforms, "--assets-dir", str(assets))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("All 12 installer assets are present", result.stdout)
+            # A release with only the CUDA archive and the installers' packages.
+            (assets / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
+            (assets / "kapsl-1.2.3-linux-x86_64").unlink()
+            (assets / "kapsl-1.2.3-windows-x86_64.zip").write_bytes(b"")
+            result = self.verify(*platforms, "--assets-dir", str(assets))
+            self.assertNotEqual(result.returncode, 0)
+            for name in ("kapsl-1.2.3-linux-x86_64.tar.gz", "kapsl-1.2.3-linux-x86_64 ",
+                         "kapsl-1.2.3-windows-x86_64.zip"):
+                self.assertIn("Missing installer asset: " + name, result.stderr)
+            self.assertIn("3 asset(s)", result.stderr)
+            self.assertNotEqual(self.verify(*platforms, "--assets-dir", str(assets / "absent")).returncode, 0)
+        # A check with nothing to check against is a usage error, not a pass.
+        self.assertEqual(self.verify(*platforms).returncode, 2)
+
+    def test_the_public_check_requires_every_asset_on_the_download_host(self):
+        class Quiet(SimpleHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / "runtime/beta/v1.2.3"
+            release.mkdir(parents=True)
+            for name in self.listed("linux-x86_64"):
+                (release / name).write_bytes(b"fixture")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=directory))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                public = f"http://127.0.0.1:{server.server_address[1]}/runtime/beta/v1.2.3/"
+                environment = os.environ | {"KAPSL_INSTALLER_ASSET_ATTEMPTS": "2",
+                                            "KAPSL_INSTALLER_ASSET_RETRY_SECONDS": "0"}
+                arguments = ("--platform", "linux-x86_64", "--public-root", public)
+                result = self.verify(*arguments, environment=environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("All 6 installer assets are public", result.stdout)
+                (release / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
+                result = self.verify(*arguments, environment=environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Installer asset is not public: " + public
+                              + "kapsl-1.2.3-linux-x86_64.tar.gz (HTTP 404)", result.stderr)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_the_portable_packager_writes_the_names_install_sh_requests(self):
+        packager = str(ROOT / ".github/scripts/package-portable-runtime.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "kapsl"
+            binary.write_text("#!/bin/sh\necho fixture\n")
+            sidecars = root / "ort-core-libs"
+            sidecars.mkdir()
+            (sidecars / "libonnxruntime.so.1").write_bytes(b"core sidecar")
+            values = os.environ | {"KAPSL_VERSION": "1.2.3", "KAPSL_PORTABLE_BINARY": str(binary),
+                                   "KAPSL_PORTABLE_SIDECAR_DIR": str(sidecars)}
+            for runner_os, runner_arch, platform in (("Linux", "X64", "linux-x86_64"),
+                                                     ("Linux", "ARM64", "linux-aarch64"),
+                                                     ("macOS", "ARM64", "macos-aarch64")):
+                with self.subTest(platform=platform):
+                    dist = root / ("dist-" + platform)
+                    result = subprocess.run(
+                        ["bash", packager], capture_output=True, text=True, check=False,
+                        env=values | {"RUNNER_OS": runner_os, "RUNNER_ARCH": runner_arch,
+                                      "KAPSL_PORTABLE_OUTPUT_DIR": str(dist)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    stem = "kapsl-1.2.3-" + platform
+                    # Exactly the CPU install's two downloads, each with a checksum.
+                    self.assertEqual(self.listed(platform)[:2], [stem + ".tar.gz", stem])
+                    self.assertEqual(sorted(path.name for path in dist.iterdir()),
+                                     sorted([stem, stem + ".sha256", stem + ".tar.gz",
+                                             stem + ".tar.gz.sha256"]))
+                    self.assertEqual((dist / stem).read_bytes(), binary.read_bytes())
+                    self.assertTrue(os.access(dist / stem, os.X_OK))
+                    for name in (stem, stem + ".tar.gz"):
+                        digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+                        self.assertTrue((dist / (name + ".sha256")).read_text().startswith(digest + "  "))
+                    with tarfile.open(dist / (stem + ".tar.gz"), "r:gz") as bundle:
+                        self.assertEqual(sorted(bundle.getnames()),
+                                         [".", "./kapsl", "./libonnxruntime.so.1"])
+                        self.assertTrue(bundle.getmember("./kapsl").mode & 0o100)
+                    if platform != "linux-x86_64":
+                        # A CPU-only platform passes the publication check as packaged.
+                        check = self.verify("--platform", platform, "--assets-dir", str(dist))
+                        self.assertEqual(check.returncode, 0, check.stderr)
+            for change in ({"RUNNER_OS": "Windows", "RUNNER_ARCH": "X64"},
+                           {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
+                            "KAPSL_PORTABLE_BINARY": str(root / "absent")}):
+                result = subprocess.run(
+                    ["bash", packager], capture_output=True, text=True, check=False,
+                    env=values | change | {"KAPSL_PORTABLE_OUTPUT_DIR": str(root / "refused")})
+                self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "refused").exists())
+
+    def test_the_installer_smoke_job_runs_for_and_checks_the_shared_scripts(self):
+        triggers, steps = workflow("installer-smoke").split("\njobs:\n", 1)
+        matches = github_path_filter(re.findall(r'^      - "([^"]+)"', triggers, re.MULTILINE))
+        for path in (".github/scripts/package-portable-runtime.sh",
+                     ".github/scripts/package-windows-portable-runtime.ps1",
+                     ".github/scripts/verify-installer-assets.sh"):
+            self.assertTrue(matches(path), path)
+        for script in ("package-portable-runtime.sh", "verify-installer-assets.sh"):
+            self.assertIn("bash -n .github/scripts/" + script, steps)
+        # The installer test fails when install.sh downloads an unlisted asset.
+        smoke = (ROOT / ".github/scripts/test-install-script.sh").read_text()
+        self.assertIn("verify-installer-assets.sh", smoke)
 
 
 class ConformanceToolingTests(TestCase):

@@ -5,6 +5,9 @@ on:
     paths:
       - "installers/**"
       - ".github/scripts/test-install-script.sh"
+      - ".github/scripts/package-portable-runtime.sh"
+      - ".github/scripts/package-windows-portable-runtime.ps1"
+      - ".github/scripts/verify-installer-assets.sh"
       - ".github/scripts/package-linux-cuda-runtime.sh"
       - ".github/scripts/test-package-linux-cuda-runtime.sh"
       - ".github/scripts/package-linux-onnx-backend-packs.sh"
@@ -210,6 +213,8 @@ jobs:
           sh -n installers/install-beta-cuda.sh
           sh -n installers/install-beta.sh
           sh -n .github/scripts/test-install-script.sh
+          bash -n .github/scripts/package-portable-runtime.sh
+          bash -n .github/scripts/verify-installer-assets.sh
           bash -n .github/scripts/package-linux-cuda-runtime.sh
           bash -n .github/scripts/test-package-linux-cuda-runtime.sh
           bash -n .github/scripts/package-linux-onnx-backend-packs.sh
