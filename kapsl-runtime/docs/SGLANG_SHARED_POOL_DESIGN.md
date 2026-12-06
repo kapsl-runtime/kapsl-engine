@@ -251,15 +251,34 @@ of the test model, the floor of a striped replica.
 
 ### Engine
 
-- `runtime/kv/control.rs` checks provisioning grants against the literal backend
-  `vllm`. Key that on the certified profile instead.
-- Growth and shrink policy lives in the vLLM supervisor
-  (`start_managed_vllm_supervisor`). It moves to the shared managed-server
-  supervision so SGLang uses the same code. This is the second step of the
-  backend strategy refactor (#274 is the first).
-- At load, SGLang's static footprint stops including the KV pool: the server
-  starts with the address range reserved and the minimum mapped.
-- A certified profile id and allowlist entry for SGLang, as for vLLM.
+Done in phase 4 (#350), not yet run on a GPU:
+
+- **Grants keyed on the profile.** A provisioning grant records the backend
+  and the adapter profile it was planned for, and the participant that
+  registers with it has to match both. Before, registration accepted only the
+  literal backend `vllm`. A shared-pool registration also needs its profile on
+  the deployment allowlist. Managed SGLang adds its certified shared-pool
+  profile there (`certified_sglang_shared_pool_profile` in
+  `runtime/managed/sglang.rs`), as managed vLLM does for its own.
+- **Load plan without the KV pool.** With `live_resize`, the static footprint
+  SGLang reports at load is its weights and a workspace estimate. The KV pool
+  is charged through the provisioning grant instead. The grant covers the
+  minimum pool, one full context. The server starts with the address range
+  for the maximum reserved and that minimum mapped.
+- **Supervision.** SGLang's grow and shrink policy runs through the managed
+  server driver's KV hook (`supervises_kv` and `supervise_kv` on
+  `ManagedServerDriver` in `runtime/managed/server.rs`). The shared server
+  supervision calls it after every routable health probe and whenever a
+  reservation is turned away. Its sizing rules are the ones vLLM uses
+  (`runtime/managed/kv_sizing.rs`).
+
+Still open:
+
+- vLLM still runs its own loop (`start_managed_vllm_supervisor`). Moving it
+  onto the driver hook is the rest of the backend strategy refactor (#274 was
+  the first step).
+- A growth that does not fit is not reported to reclaim, so an SGLang replica
+  cannot take memory from other models the way a vLLM replica can.
 
 ### Later: mapping by page
 
