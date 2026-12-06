@@ -300,6 +300,10 @@ pub(crate) fn build_model_lifecycle_routes(
                                 if auto_assigned {
                                     model_registry.unregister(model_id);
                                     models.release_model_id(model_id);
+                                } else {
+                                    // The model stays listed as inactive;
+                                    // show why with it.
+                                    models.record_load_failure(model_id, None, e.to_string());
                                 }
                                 outcome
                             }
@@ -337,11 +341,12 @@ pub(crate) fn build_model_lifecycle_routes(
                 });
 
                 if query.wait {
-                    let outcome = load_task.await.unwrap_or_else(|join_err| {
-                        ModelLoadOutcome::Failed {
-                            message: format!("loader task failed: {join_err}"),
-                        }
-                    });
+                    let outcome =
+                        load_task
+                            .await
+                            .unwrap_or_else(|join_err| ModelLoadOutcome::Failed {
+                                message: format!("loader task failed: {join_err}"),
+                            });
                     let (status, body) = outcome.into_reply(model_id);
                     return warp::reply::with_status(warp::reply::json(&body), status);
                 }

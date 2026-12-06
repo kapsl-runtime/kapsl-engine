@@ -3,9 +3,9 @@
 use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
 use crate::app::config::constants::{
     ALLOW_CLIENT_FORCE_CPU_ENV, ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV,
-    API_WRITER_TOKEN_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
-    MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV, RECLAIM_ON_PRESSURE_ENV,
-    TCP_AUTH_TOKEN_ENV,
+    API_WRITER_TOKEN_ENV, FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV,
+    LOG_SENSITIVE_IDS_ENV, MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV,
+    RECLAIM_ON_PRESSURE_ENV, TCP_AUTH_TOKEN_ENV,
 };
 use crate::app::config::model_loading::ModelLoadingConfig;
 use crate::app::config::performance::apply_performance_profile;
@@ -55,6 +55,9 @@ pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) idle_unload: IdleUnloadConfig,
     /// What may be released when memory is short.
     pub(crate) reclaim: MemoryReclaimConfig,
+    /// Stop when any startup model fails to load. The default keeps serving
+    /// the models that loaded.
+    pub(crate) startup_fail_fast: bool,
     worker: bool,
     worker_model_id: Option<u32>,
     startup_summary: RuntimeStartupSummary,
@@ -277,6 +280,7 @@ pub(crate) fn resolve_runtime_config(
         )?,
         on_pressure: args.reclaim_on_pressure || env_flag(RECLAIM_ON_PRESSURE_ENV),
     };
+    let startup_fail_fast = args.fail_fast || env_flag(FAIL_FAST_ENV);
     let startup_summary = RuntimeStartupSummary {
         state_dir: args.state_dir.clone(),
         performance_profile: args.performance_profile,
@@ -312,6 +316,7 @@ pub(crate) fn resolve_runtime_config(
         model_loading,
         idle_unload,
         reclaim,
+        startup_fail_fast,
         worker: args.worker,
         worker_model_id: args.worker_model_id,
         startup_summary,
