@@ -15,9 +15,10 @@
 //! inputs, scores them in one call, and returns one score per document.
 
 use super::types::openai_error;
-use crate::features::auth::scope_session_id_for_authorization;
+use crate::features::auth::ApiPrincipal;
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
+use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -52,17 +53,16 @@ pub(crate) fn build_rerank_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
-        .and(warp::header::optional::<String>("authorization"))
+        .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  authorization: Option<String>| {
+                  principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
                     Ok::<_, warp::Rejection>(
-                        handle_rerank(body, session_header, authorization, &models, &inference)
-                            .await,
+                        handle_rerank(body, session_header, principal, &models, &inference).await,
                     )
                 }
             },
@@ -211,7 +211,7 @@ fn ranked_results(request: &RerankRequest, scores: &[f32]) -> Vec<serde_json::Va
 async fn handle_rerank(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
-    authorization: Option<String>,
+    principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -269,8 +269,7 @@ async fn handle_rerank(
     let client_session_id = session_header
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty());
-    let session_id =
-        scope_session_id_for_authorization(client_session_id.as_deref(), authorization.as_deref());
+    let session_id = principal.scope_session_id(client_session_id.as_deref());
     let inference_request = match build_rerank_request(&request, session_id) {
         Ok(inference_request) => inference_request,
         Err(message) => {

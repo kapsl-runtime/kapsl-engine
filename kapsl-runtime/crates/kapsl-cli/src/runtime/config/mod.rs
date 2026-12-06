@@ -1,12 +1,11 @@
 //! Runtime configuration resolved independently of the CLI surface.
 
 use crate::app::config::constants::{
-    DEFAULT_AUTH_STORE_FILENAME, EXTENSIONS_ROOT_ENV, EXT_CONFIG_ROOT_ENV, GGUF_MAX_CONCURRENT_ENV,
-    GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV, LLM_ALLOW_SCHEDULER_MICROBATCH_ENV,
-    LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV, MODEL_PRIORITY_WEIGHTS_ENV,
-    RAG_STORAGE_ROOT_ENV, SCHEDULER_QUEUE_OVERFLOW_POLICY_ENV,
+    AUTH_STORE_PATH_ENV, DEFAULT_AUTH_STORE_FILENAME, EXTENSIONS_ROOT_ENV, EXT_CONFIG_ROOT_ENV,
+    GGUF_MAX_CONCURRENT_ENV, GGUF_PREFILL_CHUNK_SIZE_ENV, GGUF_TARGET_CONCURRENCY_ENV,
+    LLM_ALLOW_SCHEDULER_MICROBATCH_ENV, LLM_ISOLATE_PROCESS_ENV, LLM_ISOLATE_PROCESS_STRICT_ENV,
+    MODEL_PRIORITY_WEIGHTS_ENV, RAG_STORAGE_ROOT_ENV, SCHEDULER_QUEUE_OVERFLOW_POLICY_ENV,
 };
-use crate::features::auth::resolve_auth_store_path;
 use crate::runtime::resources::GGUF_THREADS_ENV;
 use crate::runtime::serving::{env_flag, provider_policy};
 use kapsl_core::loader::Manifest;
@@ -107,6 +106,24 @@ pub(crate) fn resolve_runtime_state_layout(state_dir: Option<&Path>) -> RuntimeS
             auth_store_path: resolve_auth_store_path(),
         }
     }
+}
+
+/// Where the auth store lives when no state directory is set.
+fn resolve_auth_store_path() -> PathBuf {
+    if let Some(path) = optional_env_var(AUTH_STORE_PATH_ENV) {
+        return PathBuf::from(path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".kapsl")
+            .join(DEFAULT_AUTH_STORE_FILENAME);
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile)
+            .join(".kapsl")
+            .join(DEFAULT_AUTH_STORE_FILENAME);
+    }
+    PathBuf::from(format!(".{}", DEFAULT_AUTH_STORE_FILENAME))
 }
 
 pub(crate) fn parse_expected_dtype(value: Option<&String>) -> Option<TensorDtype> {

@@ -1,14 +1,13 @@
-use crate::features::auth::{ApiAuthState, ApiRole, ApiScope};
+use crate::features::auth::{ApiRole, ApiScope, AuthService};
 use crate::runtime::resources::RuntimeResources;
 use crate::transport::http::auth::{api_auth_filter, map_api_auth_rejection};
-use parking_lot::RwLock;
 use prometheus::{Encoder, Registry, TextEncoder};
 use std::sync::Arc;
 use warp::Filter;
 
 pub(crate) fn build_metrics_route(
     registry_arc: Arc<Registry>,
-    api_auth_state_for_api: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
     resources: Arc<RuntimeResources>,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     // Metrics endpoint (admin scope when auth is enabled; loopback only when disabled)
@@ -16,11 +15,7 @@ pub(crate) fn build_metrics_route(
     // branch can turn a reader/writer rejection into a 401/403 response for an
     // unrelated path (including the public login route), preventing Warp from
     // trying the route that actually owns the request.
-    let metrics_auth = api_auth_filter(
-        ApiRole::Admin,
-        ApiScope::Admin,
-        api_auth_state_for_api.clone(),
-    );
+    let metrics_auth = api_auth_filter(ApiRole::Admin, ApiScope::Admin, auth);
     let metrics_route = warp::path("metrics")
         .and(warp::path::end())
         .and(warp::get())

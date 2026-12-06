@@ -1,20 +1,19 @@
 //! Administrative routes for the legacy role-token configuration.
 
-use crate::features::auth::{ApiAuthState, ApiRoleTokenConfig};
+use crate::features::auth::{ApiRoleTokenConfig, AuthService};
+use crate::transport::http::auth::auth_error_reply;
 use crate::transport::http::reply::reply_into_response;
-use parking_lot::RwLock;
-use std::sync::Arc;
 use warp::Filter;
 
 pub(super) fn build_role_token_routes(
-    auth_state: Arc<RwLock<ApiAuthState>>,
+    auth: AuthService,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let auth_state_for_get = auth_state.clone();
+    let auth_for_get = auth.clone();
     let get_role_tokens = warp::path!("api" / "auth" / "roles")
         .and(warp::get())
         .map(move || {
             use warp::http::StatusCode;
-            let status = auth_state_for_get.read().role_token_status();
+            let status = auth_for_get.role_token_status();
             warp::reply::with_status(warp::reply::json(&status), StatusCode::OK)
         });
 
@@ -24,13 +23,9 @@ pub(super) fn build_role_token_routes(
         .map(move |payload: ApiRoleTokenConfig| {
             use warp::http::StatusCode;
 
-            let mut auth_state = auth_state.write();
-            match auth_state.update_role_token_config(payload) {
+            match auth.update_role_token_config(payload) {
                 Ok(status) => warp::reply::with_status(warp::reply::json(&status), StatusCode::OK),
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({ "error": error })),
-                    StatusCode::BAD_REQUEST,
-                ),
+                Err(error) => auth_error_reply(&error),
             }
         });
 

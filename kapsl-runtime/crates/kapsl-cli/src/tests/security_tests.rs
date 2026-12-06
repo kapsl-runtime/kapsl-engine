@@ -14,10 +14,10 @@ use crate::app::config::performance::apply_performance_profile;
 #[cfg(feature = "mcp-server")]
 use crate::features::auth::ApiPrincipal;
 use crate::features::auth::{
-    authorize_api_request, format_authorization_header, generate_random_id, key_scopes_allow,
-    now_unix_seconds, parse_authorization_token, scope_session_id_for_authorization,
-    validate_native_tcp_exposure, ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile,
-    ApiAuthUser, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus,
+    format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
+    parse_authorization_token, scope_session_id_for_authorization, validate_native_tcp_exposure,
+    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthState, ApiAuthStoreFile, ApiAuthUser,
+    ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
     CreateApiKeyRequest,
 };
 use crate::features::packaging::{
@@ -47,11 +47,9 @@ use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,
 };
 use kapsl_hal::device::DeviceInfo;
-use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::net::IpAddr;
-use std::sync::Arc;
 
 #[cfg(target_pointer_width = "64")]
 #[test]
@@ -311,15 +309,14 @@ fn test_api_key_scope_hierarchy_and_wildcards() {
 
 #[test]
 fn test_loopback_remote_detection() {
-    let state = RwLock::new(make_test_auth_state());
+    let auth = AuthService::from_state(make_test_auth_state());
     for (peer, expected) in [
         (Some("127.0.0.1"), true),
         (Some("::1"), true),
         (Some("10.1.2.3"), false),
         (None, false),
     ] {
-        let result = authorize_api_request(
-            &state,
+        let result = auth.authorize(
             ApiRole::Reader,
             ApiScope::Read,
             None,
@@ -434,14 +431,14 @@ async fn grpc_http_and_login_share_live_key_scope_expiry_and_revocation() {
         )
         .unwrap();
     let token = format!("Bearer {}", key.raw_key);
-    let state = Arc::new(RwLock::new(state));
-    let grpc = GrpcAuthorizer(state.clone());
-    let http = api_auth_filter(ApiRole::Reader, ApiScope::Read, state.clone());
-    let login = build_auth_routes(state.clone()).login;
+    let auth = AuthService::from_state(state);
+    let grpc = GrpcAuthorizer(auth.clone());
+    let http = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth.clone());
+    let login = build_auth_routes(auth.clone()).login;
     let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
     for scenario in ["allowed", "scope", "expired", "suspended", "revoked"] {
         {
-            let mut state = state.write();
+            let mut state = auth.state().write();
             let reader = state
                 .store
                 .api_keys
@@ -504,10 +501,9 @@ async fn grpc_http_and_login_share_live_key_scope_expiry_and_revocation() {
 
 #[test]
 fn test_shared_authorization_enforces_loopback_role_and_scope_policy() {
-    let state = RwLock::new(make_test_auth_state());
+    let auth = AuthService::from_state(make_test_auth_state());
     assert_eq!(
-        authorize_api_request(
-            &state,
+        auth.authorize(
             ApiRole::Reader,
             ApiScope::Read,
             None,
@@ -517,8 +513,7 @@ fn test_shared_authorization_enforces_loopback_role_and_scope_policy() {
         Ok(())
     );
     assert_eq!(
-        authorize_api_request(
-            &state,
+        auth.authorize(
             ApiRole::Reader,
             ApiScope::Read,
             None,
@@ -528,14 +523,13 @@ fn test_shared_authorization_enforces_loopback_role_and_scope_policy() {
         Err(ApiAuthorizationError::LocalOnly)
     );
 
-    state.write().role_tokens = ApiRoleTokenConfig {
+    auth.state().write().role_tokens = ApiRoleTokenConfig {
         reader_token: Some("reader-token".to_string()),
         writer_token: None,
         admin_token: Some("admin-token".to_string()),
     };
     assert_eq!(
-        authorize_api_request(
-            &state,
+        auth.authorize(
             ApiRole::Reader,
             ApiScope::Read,
             Some("Bearer reader-token"),
@@ -545,8 +539,7 @@ fn test_shared_authorization_enforces_loopback_role_and_scope_policy() {
         Ok(())
     );
     assert_eq!(
-        authorize_api_request(
-            &state,
+        auth.authorize(
             ApiRole::Admin,
             ApiScope::Admin,
             Some("Bearer reader-token"),
@@ -587,12 +580,12 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
         )
         .unwrap();
     let original_key = initial.store.api_keys[0].clone();
-    let state = Arc::new(RwLock::new(initial));
+    let auth = AuthService::from_state(initial);
     let authorization = format!("Bearer {}", created.raw_key);
-    let login = build_auth_routes(state.clone()).login;
-    let reader = api_auth_filter(ApiRole::Reader, ApiScope::Read, state.clone());
+    let login = build_auth_routes(auth.clone()).login;
+    let reader = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth.clone());
     #[cfg(feature = "mcp-server")]
-    let mcp = RuntimeMcpAuthorizer::new(state.clone());
+    let mcp = RuntimeMcpAuthorizer::new(auth.clone());
     for (case, expected_status) in [
         ("active", 200),
         ("scope", 403),
@@ -601,7 +594,7 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
         ("suspended", 401),
     ] {
         {
-            let mut state = state.write();
+            let mut state = auth.state().write();
             state.store.api_keys[0] = original_key.clone();
             state.store.users[0].status = ApiUserStatus::Active;
             match case {
@@ -613,8 +606,7 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
             }
         }
         let peer = "10.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap();
-        let direct = authorize_api_request(
-            &state,
+        let direct = auth.authorize(
             ApiRole::Reader,
             ApiScope::Read,
             Some(&authorization),
@@ -669,10 +661,10 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
                 payload["access"],
                 serde_json::json!({"read": true, "write": false, "admin": false})
             );
-            assert!(state.read().store.api_keys[0].last_used_at.is_some());
+            assert!(auth.state().read().store.api_keys[0].last_used_at.is_some());
         }
     }
-    let _ = fs::remove_file(&state.read().store_path);
+    let _ = fs::remove_file(&auth.state().read().store_path);
 }
 
 #[test]

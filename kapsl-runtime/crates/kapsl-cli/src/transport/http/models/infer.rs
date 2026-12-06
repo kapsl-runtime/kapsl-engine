@@ -1,4 +1,4 @@
-use crate::features::auth::scope_session_id_for_authorization;
+use crate::features::auth::ApiPrincipal;
 use crate::features::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
 };
@@ -9,6 +9,7 @@ use crate::features::rag::{
 use crate::runtime::config::validate_inference_request_against_model_info;
 use crate::runtime::model::{IdleReloadError, ModelManager};
 use crate::runtime::serving::{redact_identifier_for_logs, InferenceService};
+use crate::transport::http::auth::api_principal;
 use crate::transport::http::reply::{
     idle_reload_error_response, reply_into_response, status_code_for_engine_error,
 };
@@ -42,9 +43,9 @@ pub(crate) fn build_model_infer_route(
     let rag_for_infer = rag.clone();
     let infer_route = warp::path!("api" / "models" / u32 / "infer")
     .and(warp::post())
-    .and(warp::header::optional::<String>("authorization"))
+    .and(api_principal())
     .and(warp::body::bytes())
-    .and_then(move |model_id: u32, authorization: Option<String>, body: warp::hyper::body::Bytes| {
+    .and_then(move |model_id: u32, principal: ApiPrincipal, body: warp::hyper::body::Bytes| {
         let models = models_for_infer.clone();
         let inference = inference_for_infer.clone();
         let request_adapters = request_adapters_for_infer.clone();
@@ -247,10 +248,7 @@ pub(crate) fn build_model_infer_route(
                             }
                         }
                     }
-                    request.session_id = scope_session_id_for_authorization(
-                        request.session_id.as_deref(),
-                        authorization.as_deref(),
-                    );
+                    request.session_id = principal.scope_session_id(request.session_id.as_deref());
                     let request_id = request
                         .metadata
                         .as_ref()

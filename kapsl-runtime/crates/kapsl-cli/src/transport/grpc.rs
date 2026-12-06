@@ -1,8 +1,7 @@
 //! Compose the gRPC adapter with the runtime's policy and inference services.
 
 use crate::features::auth::{
-    authorize_api_request, scope_session_id_for_authorization, ApiAuthState, ApiAuthorizationError,
-    ApiRole, ApiScope,
+    scope_session_id_for_authorization, ApiAuthorizationError, ApiRole, ApiScope, AuthService,
 };
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
@@ -10,7 +9,6 @@ use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest};
 use kapsl_grpc::tonic::Status;
 use kapsl_grpc::{EngineFacade, EngineStream, RequestAuthorizer};
 use kapsl_scheduler::ReplicaScheduler;
-use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -63,7 +61,7 @@ impl EngineFacade for GrpcEngine {
     }
 }
 
-pub(crate) struct GrpcAuthorizer(pub(crate) Arc<RwLock<ApiAuthState>>);
+pub(crate) struct GrpcAuthorizer(pub(crate) AuthService);
 
 impl RequestAuthorizer for GrpcAuthorizer {
     fn authorize_reader(
@@ -71,25 +69,20 @@ impl RequestAuthorizer for GrpcAuthorizer {
         authorization: Option<&str>,
         remote_ip: Option<IpAddr>,
     ) -> Result<(), Status> {
-        authorize_api_request(
-            &self.0,
-            ApiRole::Reader,
-            ApiScope::Read,
-            authorization,
-            remote_ip,
-        )
-        .map(|_| ())
-        .map_err(|error| match error {
-            ApiAuthorizationError::Unauthorized => {
-                Status::unauthenticated("Invalid or missing API token")
-            }
-            ApiAuthorizationError::Forbidden => {
-                Status::permission_denied("Token does not grant reader access")
-            }
-            ApiAuthorizationError::LocalOnly => {
-                Status::permission_denied("Authentication is disabled; loopback clients only")
-            }
-        })
+        self.0
+            .authorize(ApiRole::Reader, ApiScope::Read, authorization, remote_ip)
+            .map(|_| ())
+            .map_err(|error| match error {
+                ApiAuthorizationError::Unauthorized => {
+                    Status::unauthenticated("Invalid or missing API token")
+                }
+                ApiAuthorizationError::Forbidden => {
+                    Status::permission_denied("Token does not grant reader access")
+                }
+                ApiAuthorizationError::LocalOnly => {
+                    Status::permission_denied("Authentication is disabled; loopback clients only")
+                }
+            })
     }
 
     fn scope_session_id(

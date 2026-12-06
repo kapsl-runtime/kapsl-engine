@@ -1,8 +1,6 @@
 //! Authentication HTTP facade and route composition.
 
-use crate::features::auth::ApiAuthState;
-use parking_lot::RwLock;
-use std::sync::Arc;
+use crate::features::auth::{AuthError, AuthService};
 use warp::Filter;
 
 mod access;
@@ -20,10 +18,25 @@ pub(crate) struct AuthRoutes {
     pub(crate) admin: warp::filters::BoxedFilter<(warp::reply::Response,)>,
 }
 
-pub(crate) fn build_auth_routes(auth_state: Arc<RwLock<ApiAuthState>>) -> AuthRoutes {
-    let login = build_login_route(auth_state.clone());
-    let admin = build_role_token_routes(auth_state.clone())
-        .or(build_access_routes(auth_state))
+/// Replies to an access-management request that did not go through: 404 when
+/// the user or API key it names does not exist, 400 otherwise. The message is
+/// in the `error` field.
+fn auth_error_reply(error: &AuthError) -> warp::reply::WithStatus<warp::reply::Json> {
+    use warp::http::StatusCode;
+    let status = match error {
+        AuthError::NotFound(_) => StatusCode::NOT_FOUND,
+        AuthError::Rejected(_) | AuthError::Failed(_) => StatusCode::BAD_REQUEST,
+    };
+    warp::reply::with_status(
+        warp::reply::json(&serde_json::json!({ "error": error.to_string() })),
+        status,
+    )
+}
+
+pub(crate) fn build_auth_routes(auth: AuthService) -> AuthRoutes {
+    let login = build_login_route(auth.clone());
+    let admin = build_role_token_routes(auth.clone())
+        .or(build_access_routes(auth))
         .unify()
         .boxed();
 

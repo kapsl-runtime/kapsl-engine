@@ -13,7 +13,7 @@ use crate::app::terminal::print_startup_banner;
 use crate::backend::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
-use crate::features::auth::ApiAuthState;
+use crate::features::auth::{ApiRoleTokenConfig, AuthService};
 use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
 use crate::runtime::kv::KvControlConfig;
 use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
@@ -24,11 +24,9 @@ use crate::runtime::serving::{
 use crate::DynError;
 use clap::ArgMatches;
 use kapsl_hal::device::DeviceInfo;
-use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) struct ResolvedRuntimeConfig {
@@ -36,7 +34,7 @@ pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) offline: bool,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) state_layout: RuntimeStateLayout,
-    pub(crate) auth_state: Arc<RwLock<ApiAuthState>>,
+    pub(crate) auth: AuthService,
     pub(crate) log_sensitive_ids: bool,
     pub(crate) allow_client_force_cpu: bool,
     pub(crate) http_bind_addr: IpAddr,
@@ -172,7 +170,7 @@ impl ResolvedRuntimeConfig {
                 "Idle reload enabled: a model stopped for being idle is loaded again by the next request for it"
             );
         }
-        log_auth_configuration(&self.auth_state);
+        log_auth_configuration(&self.auth);
         if !self.log_sensitive_ids {
             log::info!(
                 "Request identifiers are redacted in logs (set {}=1 to disable redaction); session identifiers are never logged",
@@ -217,9 +215,8 @@ pub(crate) fn resolve_runtime_config(
     propagate_kv_compression_bits(args.kv_compression_bits);
 
     let state_layout = resolve_runtime_state_layout(args.state_dir.as_deref());
-    let auth_state = Arc::new(RwLock::new(ApiAuthState::from_store_path(
-        state_layout.auth_store_path.clone(),
-    )));
+    let auth =
+        AuthService::from_store_path(state_layout.auth_store_path.clone(), role_tokens_from_env());
     let log_sensitive_ids = env_flag(LOG_SENSITIVE_IDS_ENV);
     let allow_client_force_cpu = env_flag(ALLOW_CLIENT_FORCE_CPU_ENV);
     let http_bind_addr = parse_bind_ip(&args.http_bind, IpAddr::from([127, 0, 0, 1]), "http_bind");
@@ -296,7 +293,7 @@ pub(crate) fn resolve_runtime_config(
         offline: args.offline,
         state_dir: args.state_dir,
         state_layout,
-        auth_state,
+        auth,
         log_sensitive_ids,
         allow_client_force_cpu,
         http_bind_addr,
@@ -415,8 +412,17 @@ fn propagate_kv_compression_bits(bits: Option<u8>) {
     }
 }
 
-fn log_auth_configuration(auth_state: &RwLock<ApiAuthState>) {
-    let auth_status = auth_state.read().status_response();
+/// The role tokens the operator set in the environment.
+fn role_tokens_from_env() -> ApiRoleTokenConfig {
+    ApiRoleTokenConfig {
+        reader_token: optional_env_var(API_READER_TOKEN_ENV),
+        writer_token: optional_env_var(API_WRITER_TOKEN_ENV),
+        admin_token: optional_env_var(API_ADMIN_TOKEN_ENV),
+    }
+}
+
+fn log_auth_configuration(auth: &AuthService) {
+    let auth_status = auth.status();
     if auth_status.auth_enabled {
         log::info!("API authentication is enabled for /api routes.");
         log::info!("   - Auth store: {}", auth_status.store_path);

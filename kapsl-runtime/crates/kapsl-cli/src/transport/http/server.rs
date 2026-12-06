@@ -4,7 +4,7 @@ use crate::app::config::constants::{
     API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV, DEFAULT_REMOTE_URL,
     EXTENSION_MARKETPLACE_URL,
 };
-use crate::features::auth::{ApiAuthState, ApiRole, ApiScope};
+use crate::features::auth::{ApiRole, ApiScope, AuthService};
 use crate::features::rag::RagService;
 use crate::runtime::config::RuntimeStateLayout;
 use crate::runtime::model::ModelRuntime;
@@ -40,7 +40,7 @@ pub(crate) struct HttpServerConfig {
     pub(crate) bind_addr: IpAddr,
     pub(crate) port: u16,
     pub(crate) state_layout: RuntimeStateLayout,
-    pub(crate) auth_state: Arc<RwLock<ApiAuthState>>,
+    pub(crate) auth: AuthService,
     pub(crate) log_sensitive_ids: bool,
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn start_http_server(
         bind_addr,
         port,
         state_layout,
-        auth_state,
+        auth,
         log_sensitive_ids,
     } = config;
     let HttpServerDependencies {
@@ -125,8 +125,7 @@ pub(crate) fn start_http_server(
         Arc::new(FsDocStore::new(&rag_docs_root)),
     );
 
-    let metrics_route =
-        build_metrics_route(registry.clone(), auth_state.clone(), resources.clone());
+    let metrics_route = build_metrics_route(registry.clone(), auth.clone(), resources.clone());
     let model_routes = build_model_routes(ModelRoutesConfig {
         model_runtime,
         inference: inference.clone(),
@@ -150,7 +149,7 @@ pub(crate) fn start_http_server(
     let extension_routes =
         build_extension_routes(extension_manager, running_connectors, rag.clone());
     let rag_routes = build_rag_routes(rag);
-    let auth_routes = build_auth_routes(auth_state.clone());
+    let auth_routes = build_auth_routes(auth.clone());
     let static_routes = build_static_routes();
 
     let reader_api_routes = model_routes
@@ -160,12 +159,12 @@ pub(crate) fn start_http_server(
         .or(rag_routes)
         .or(openai_routes)
         .map(reply_into_response);
-    let reader_api_routes = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth_state.clone())
+    let reader_api_routes = api_auth_filter(ApiRole::Reader, ApiScope::Read, auth.clone())
         .and(reader_api_routes)
         .map(|response: warp::reply::Response| response);
 
     let writer_api_routes = extension_routes.map(reply_into_response);
-    let writer_api_routes = api_auth_filter(ApiRole::Writer, ApiScope::Write, auth_state.clone())
+    let writer_api_routes = api_auth_filter(ApiRole::Writer, ApiScope::Write, auth.clone())
         .and(writer_api_routes)
         .map(|response: warp::reply::Response| response);
 
@@ -174,7 +173,7 @@ pub(crate) fn start_http_server(
         .or(model_routes.admin)
         .or(auth_routes.admin)
         .map(reply_into_response);
-    let admin_api_routes = api_auth_filter(ApiRole::Admin, ApiScope::Admin, auth_state.clone())
+    let admin_api_routes = api_auth_filter(ApiRole::Admin, ApiScope::Admin, auth.clone())
         .and(admin_api_routes)
         .map(|response: warp::reply::Response| response);
 
@@ -206,17 +205,17 @@ pub(crate) fn start_http_server(
                 bind_addr, port, error
             )
         })?;
-    log_http_endpoints(bound_addr, &auth_state);
+    log_http_endpoints(bound_addr, &auth);
     let task = tokio::spawn(server);
 
     Ok(HttpServerHandle { bound_addr, task })
 }
 
-fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth_state: &RwLock<ApiAuthState>) {
+fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth: &AuthService) {
     log::info!("🌐 Web UI available at http://{bound_addr}/");
     log::info!("📊 Metrics available at http://{bound_addr}/metrics");
     log::info!("🔌 API available at http://{bound_addr}/api/");
-    if auth_state.read().auth_enabled() {
+    if auth.auth_enabled() {
         log::info!(
             "   - API auth roles: reader={}, writer={}, admin={} (Authorization: Bearer <api-key>)",
             API_READER_TOKEN_ENV,

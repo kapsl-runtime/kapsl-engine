@@ -7,6 +7,7 @@ use crate::features::auth::contracts::{
 use crate::features::auth::credentials::{
     constant_time_eq, generate_api_key, generate_random_id, parse_authorization_token, sha256_hex,
 };
+use crate::features::auth::error::AuthError;
 use crate::features::auth::model::{
     role_description, ApiAuthGrant, ApiAuthGrantMatch, ApiAuthKey, ApiAuthUser, ApiRole,
     ApiRoleTokenConfig, ApiRoleTokenStatus, ApiUserStatus,
@@ -16,7 +17,6 @@ use crate::features::auth::policy::{
 };
 use crate::features::auth::store::ApiAuthStoreFile;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,8 +29,7 @@ pub(crate) struct ApiAuthState {
 }
 
 impl ApiAuthState {
-    pub(crate) fn from_store_path(store_path: PathBuf) -> Self {
-        let role_tokens = ApiRoleTokenConfig::from_env();
+    pub(crate) fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
         let store = ApiAuthStoreFile::load(&store_path);
         let mut state = Self {
             role_tokens,
@@ -59,43 +58,8 @@ impl ApiAuthState {
         index
     }
 
-    pub(crate) fn save_store(&self) -> Result<(), String> {
-        if let Some(parent) = self.store_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "failed to create auth store directory {}: {}",
-                    parent.display(),
-                    error
-                )
-            })?;
-        }
-        let serialized = serde_json::to_string_pretty(&self.store)
-            .map_err(|error| format!("failed to serialize auth store: {}", error))?;
-        let tmp_path = self.store_path.with_extension("tmp");
-        fs::write(&tmp_path, serialized).map_err(|error| {
-            format!(
-                "failed to write auth store temp file {}: {}",
-                tmp_path.display(),
-                error
-            )
-        })?;
-        if self.store_path.exists() {
-            fs::remove_file(&self.store_path).map_err(|error| {
-                format!(
-                    "failed to replace existing auth store file {}: {}",
-                    self.store_path.display(),
-                    error
-                )
-            })?;
-        }
-        fs::rename(&tmp_path, &self.store_path).map_err(|error| {
-            format!(
-                "failed to replace auth store file {}: {}",
-                self.store_path.display(),
-                error
-            )
-        })?;
-        Ok(())
+    pub(crate) fn save_store(&self) -> Result<(), AuthError> {
+        self.store.save(&self.store_path).map_err(AuthError::Failed)
     }
 
     pub(crate) fn seed_default_users(&mut self) {
@@ -233,7 +197,7 @@ impl ApiAuthState {
     pub(crate) fn update_role_token_config(
         &mut self,
         payload: ApiRoleTokenConfig,
-    ) -> Result<ApiRoleTokenStatus, String> {
+    ) -> Result<ApiRoleTokenStatus, AuthError> {
         self.role_tokens.update_from_payload(payload)?;
         Ok(self.role_tokens.status())
     }
@@ -347,15 +311,18 @@ impl ApiAuthState {
     pub(crate) fn create_user(
         &mut self,
         request: CreateAuthUserRequest,
-    ) -> Result<ApiAuthUserView, String> {
-        let username = normalize_username(&request.username)?;
+    ) -> Result<ApiAuthUserView, AuthError> {
+        let username = normalize_username(&request.username).map_err(AuthError::Rejected)?;
         if self
             .store
             .users
             .iter()
             .any(|user| user.username.eq_ignore_ascii_case(&username))
         {
-            return Err(format!("user `{}` already exists", username));
+            return Err(AuthError::rejected(format!(
+                "user `{}` already exists",
+                username
+            )));
         }
 
         let now = now_unix_seconds();
@@ -376,7 +343,7 @@ impl ApiAuthState {
             .users
             .iter()
             .find(|user| user.id == user_id)
-            .ok_or_else(|| "failed to load created user".to_string())?;
+            .ok_or_else(|| AuthError::failed("failed to load created user"))?;
         Ok(self.user_view(created))
     }
 
@@ -384,13 +351,13 @@ impl ApiAuthState {
         &mut self,
         user_id: &str,
         request: UpdateAuthUserRequest,
-    ) -> Result<ApiAuthUserView, String> {
+    ) -> Result<ApiAuthUserView, AuthError> {
         let user_index = self
             .store
             .users
             .iter()
             .position(|user| user.id == user_id)
-            .ok_or_else(|| format!("user `{}` not found", user_id))?;
+            .ok_or_else(|| AuthError::not_found(format!("user `{}` not found", user_id)))?;
 
         let mut updated_user = self.store.users[user_index].clone();
         if let Some(display_name) = request.display_name {
@@ -404,9 +371,9 @@ impl ApiAuthState {
                 && self.active_admin_key_count() <= active_user_key_count
                 && self.active_key_count() > active_user_key_count
             {
-                return Err(
-                    "cannot remove admin role from the last admin with active API keys".to_string(),
-                );
+                return Err(AuthError::rejected(
+                    "cannot remove admin role from the last admin with active API keys",
+                ));
             }
             updated_user.role = new_role;
         }
@@ -423,21 +390,29 @@ impl ApiAuthState {
         &mut self,
         user_id: &str,
         request: CreateApiKeyRequest,
-    ) -> Result<CreateApiKeyResponse, String> {
+    ) -> Result<CreateApiKeyResponse, AuthError> {
         let user = self
             .user_by_id(user_id)
             .cloned()
-            .ok_or_else(|| format!("user `{}` not found", user_id))?;
+            .ok_or_else(|| AuthError::not_found(format!("user `{}` not found", user_id)))?;
         if !user.status.is_active() {
-            return Err("cannot create API key for a suspended user".to_string());
+            return Err(AuthError::rejected(
+                "cannot create API key for a suspended user",
+            ));
         }
         if self.active_key_count() == 0 && user.role != ApiRole::Admin {
-            return Err("first API key must belong to an admin user".to_string());
+            return Err(AuthError::rejected(
+                "first API key must belong to an admin user",
+            ));
         }
 
-        let name = normalize_required_text(&request.name, "name")?;
+        let name = normalize_required_text(&request.name, "name").map_err(AuthError::Rejected)?;
         let expires_at = match request.expires_in_days {
-            Some(0) => return Err("expires_in_days must be greater than 0".to_string()),
+            Some(0) => {
+                return Err(AuthError::rejected(
+                    "expires_in_days must be greater than 0",
+                ))
+            }
             Some(days) => Some(now_unix_seconds() + (days as u64 * 86_400)),
             None => None,
         };
@@ -446,7 +421,7 @@ impl ApiAuthState {
         let key_hash = sha256_hex(&raw_key);
         let key_prefix: String = raw_key.chars().take(12).collect();
         if self.key_hash_index.contains_key(&key_hash) {
-            return Err("generated API key collided, retry".to_string());
+            return Err(AuthError::failed("generated API key collided, retry"));
         }
 
         let now = now_unix_seconds();
@@ -474,7 +449,7 @@ impl ApiAuthState {
             .api_keys
             .iter()
             .find(|existing| existing.id == key_id)
-            .ok_or_else(|| "failed to load created API key".to_string())?;
+            .ok_or_else(|| AuthError::failed("failed to load created API key"))?;
         let view = self.key_view(created_key, &user, now);
         Ok(CreateApiKeyResponse {
             api_key: view,
@@ -482,29 +457,27 @@ impl ApiAuthState {
         })
     }
 
-    pub(crate) fn revoke_api_key(&mut self, key_id: &str) -> Result<ApiAuthKeyView, String> {
+    pub(crate) fn revoke_api_key(&mut self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
         let key_index = self
             .store
             .api_keys
             .iter()
             .position(|key| key.id == key_id)
-            .ok_or_else(|| format!("api key `{}` not found", key_id))?;
+            .ok_or_else(|| AuthError::not_found(format!("api key `{}` not found", key_id)))?;
         let now = now_unix_seconds();
         let key = self.store.api_keys[key_index].clone();
-        let user = self
-            .user_by_id(&key.user_id)
-            .cloned()
-            .ok_or_else(|| format!("user `{}` not found for key", key.user_id))?;
+        let user = self.user_by_id(&key.user_id).cloned().ok_or_else(|| {
+            AuthError::not_found(format!("user `{}` not found for key", key.user_id))
+        })?;
         let key_active = Self::is_key_active_for_user(&key, &user, now);
         if key_active
             && user.role == ApiRole::Admin
             && self.active_admin_key_count() <= 1
             && self.active_key_count() > 1
         {
-            return Err(
-                "cannot revoke the last active admin key while other keys remain active"
-                    .to_string(),
-            );
+            return Err(AuthError::rejected(
+                "cannot revoke the last active admin key while other keys remain active",
+            ));
         }
 
         if self.store.api_keys[key_index].revoked_at.is_none() {
