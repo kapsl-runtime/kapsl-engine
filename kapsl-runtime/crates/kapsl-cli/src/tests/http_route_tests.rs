@@ -1770,6 +1770,57 @@ async fn test_role_token_routes_never_return_token_values() {
     assert_eq!(json["writer"]["configured"], true);
 }
 
+/// A refused update of the role tokens changes none of them: the admin token
+/// that was in force keeps working, and the refused token grants nothing.
+#[tokio::test]
+async fn test_refused_role_token_update_keeps_the_tokens_in_force() {
+    let auth = AuthService::from_state(ApiAuthState {
+        role_tokens: ApiRoleTokenConfig {
+            reader_token: Some("reader-token".into()),
+            writer_token: None,
+            admin_token: Some("admin-token".into()),
+        },
+        store_path: unique_temp_path("role-token-refused").join("auth-store.json"),
+        store: ApiAuthStoreFile::default(),
+        key_hash_index: HashMap::new(),
+    });
+    let routes = build_auth_routes(auth.clone()).admin;
+
+    let refused = warp::test::request()
+        .method("POST")
+        .path("/api/auth/roles")
+        .json(&serde_json::json!({ "reader_token": "new-reader" }))
+        .reply(&routes)
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+    let peer = Some(std::net::IpAddr::from([10, 0, 0, 1]));
+    assert!(auth
+        .authorize(
+            ApiRole::Admin,
+            ApiScope::Admin,
+            Some("Bearer admin-token"),
+            peer
+        )
+        .is_ok());
+    assert!(auth
+        .authorize(
+            ApiRole::Reader,
+            ApiScope::Read,
+            Some("Bearer reader-token"),
+            peer
+        )
+        .is_ok());
+    assert!(auth
+        .authorize(
+            ApiRole::Reader,
+            ApiScope::Read,
+            Some("Bearer new-reader"),
+            peer
+        )
+        .is_err());
+}
+
 /// The access-management routes answer 404 when the user or key named in the
 /// path does not exist, and 400 when the request itself is refused.
 #[tokio::test]
