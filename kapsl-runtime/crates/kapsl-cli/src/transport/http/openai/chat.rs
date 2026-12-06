@@ -1,10 +1,11 @@
 //! `POST /v1/chat/completions`.
 
 use super::types::*;
-use crate::features::auth::{now_unix_seconds, scope_session_id_for_authorization};
+use crate::features::auth::{now_unix_seconds, ApiPrincipal};
 use crate::runtime::managed::managed_vllm_chat_input;
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
+use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
 use futures::StreamExt;
@@ -109,12 +110,12 @@ pub(crate) fn build_chat_completions_route(
         .and(warp::any().map(std::time::Instant::now))
         .and(bounded_chat_body())
         .and(warp::header::optional::<String>("x-kapsl-session"))
-        .and(warp::header::optional::<String>("authorization"))
+        .and(api_principal())
         .and_then(
             move |ingress_started: std::time::Instant,
                   body: BoundedChatBody,
                   session_header: Option<String>,
-                  authorization: Option<String>| {
+                  principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
@@ -123,7 +124,7 @@ pub(crate) fn build_chat_completions_route(
                             body,
                             ingress_started,
                             session_header,
-                            authorization,
+                            principal,
                             &models,
                             &inference,
                             managed_vllm_mode,
@@ -141,7 +142,7 @@ async fn handle_chat_completion(
     body: BoundedChatBody,
     ingress_started: std::time::Instant,
     session_header: Option<String>,
-    authorization: Option<String>,
+    principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     managed_vllm_mode: ManagedVllmOpenAiMode,
@@ -242,8 +243,7 @@ async fn handle_chat_completion(
                 .map(|user| user.trim().to_string())
                 .filter(|user| !user.is_empty())
         });
-    let scoped_session_id =
-        scope_session_id_for_authorization(client_session_id.as_deref(), authorization.as_deref());
+    let scoped_session_id = principal.scope_session_id(client_session_id.as_deref());
 
     if is_managed_server && managed_vllm_mode == ManagedVllmOpenAiMode::Wire {
         if let Some(object) = normalized_body.as_object_mut() {

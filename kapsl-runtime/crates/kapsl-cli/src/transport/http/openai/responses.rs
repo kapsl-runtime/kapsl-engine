@@ -6,9 +6,10 @@
 //! multimodal inputs until those semantics can be honoured end to end.
 
 use super::types::*;
-use crate::features::auth::{now_unix_seconds, scope_session_id_for_authorization};
+use crate::features::auth::{now_unix_seconds, ApiPrincipal};
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
+use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
@@ -35,17 +36,16 @@ pub(crate) fn build_responses_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
-        .and(warp::header::optional::<String>("authorization"))
+        .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  authorization: Option<String>| {
+                  principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
                     Ok::<_, warp::Rejection>(
-                        handle_response(body, session_header, authorization, &models, &inference)
-                            .await,
+                        handle_response(body, session_header, principal, &models, &inference).await,
                     )
                 }
             },
@@ -256,7 +256,7 @@ struct ResponseContext {
 async fn handle_response(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
-    authorization: Option<String>,
+    principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -319,8 +319,7 @@ async fn handle_response(
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty())
         .or_else(|| response_request.session_key());
-    request.session_id =
-        scope_session_id_for_authorization(client_session_id.as_deref(), authorization.as_deref());
+    request.session_id = principal.scope_session_id(client_session_id.as_deref());
 
     let scheduler_priority = inference.priority_for_request(&request);
     let prompt_tokens = estimate_tokens(&prompt);

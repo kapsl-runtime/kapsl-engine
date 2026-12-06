@@ -10,9 +10,10 @@
 //! with their embedded vocabulary, and embed all inputs of a request in one
 //! call. Their usage counts only token-ID inputs.
 
-use crate::features::auth::scope_session_id_for_authorization;
+use crate::features::auth::ApiPrincipal;
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
+use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::types::openai_error;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model, ResolvedModel};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
@@ -56,11 +57,11 @@ pub(crate) fn build_embeddings_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
-        .and(warp::header::optional::<String>("authorization"))
+        .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  authorization: Option<String>| {
+                  principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 let tokenizer_cache = tokenizer_cache.clone();
@@ -69,7 +70,7 @@ pub(crate) fn build_embeddings_route(
                         handle_embeddings(
                             body,
                             session_header,
-                            authorization,
+                            principal,
                             &models,
                             &inference,
                             &tokenizer_cache,
@@ -827,7 +828,7 @@ fn supports_embeddings(model: &ModelInfo) -> bool {
 async fn handle_embeddings(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
-    authorization: Option<String>,
+    principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     tokenizer_cache: &Arc<TokenizerCache>,
@@ -913,7 +914,7 @@ async fn handle_embeddings(
         let session_id = embedding_session_id(
             session_header,
             embedding_request.user.as_deref(),
-            authorization.as_deref(),
+            &principal,
         );
         return embed_with_text_contract(
             parsed_input,
@@ -993,7 +994,7 @@ async fn handle_embeddings(
     let session_id = embedding_session_id(
         session_header,
         embedding_request.user.as_deref(),
-        authorization.as_deref(),
+        &principal,
     );
     let requests = match build_inference_requests(
         prepared.token_ids,
@@ -1040,7 +1041,7 @@ async fn handle_embeddings(
 fn embedding_session_id(
     session_header: Option<String>,
     user: Option<&str>,
-    authorization: Option<&str>,
+    principal: &ApiPrincipal,
 ) -> Option<String> {
     let client_session_id = session_header
         .map(|session| session.trim().to_string())
@@ -1049,7 +1050,7 @@ fn embedding_session_id(
             user.map(|user| user.trim().to_string())
                 .filter(|user| !user.is_empty())
         });
-    scope_session_id_for_authorization(client_session_id.as_deref(), authorization)
+    principal.scope_session_id(client_session_id.as_deref())
 }
 
 fn embedding_inference_error(model_id: u32, error: &EngineError) -> warp::reply::Response {
