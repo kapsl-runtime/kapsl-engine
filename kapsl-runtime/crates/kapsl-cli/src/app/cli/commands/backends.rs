@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 
-use crate::backend::{BackendCommand, BackendPlanRequest};
+use crate::backend::{
+    BackendCommand, BackendEnsureRequest, BackendListRequest, BackendPlanRequest,
+    BackendPruneRequest,
+};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct BackendPlanCommandArgs {
@@ -81,15 +84,15 @@ pub(crate) struct BackendPruneCommandArgs {
 impl From<BackendCommandArgs> for BackendCommand {
     fn from(args: BackendCommandArgs) -> Self {
         match args.command {
-            BackendSubcommand::Ensure(args) => Self::Ensure {
+            BackendSubcommand::Ensure(args) => Self::Ensure(BackendEnsureRequest {
                 model: args.model,
                 offline: args.offline,
                 target: args.target,
-            },
-            BackendSubcommand::List(args) => Self::List { json: args.json },
-            BackendSubcommand::Prune(args) => Self::Prune {
+            }),
+            BackendSubcommand::List(args) => Self::List(BackendListRequest { json: args.json }),
+            BackendSubcommand::Prune(args) => Self::Prune(BackendPruneRequest {
                 old_versions: args.old_versions,
-            },
+            }),
         }
     }
 }

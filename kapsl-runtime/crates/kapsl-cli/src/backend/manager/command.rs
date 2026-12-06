@@ -13,35 +13,41 @@ use std::path::PathBuf;
 #[derive(Debug)]
 pub(crate) enum BackendCommand {
     /// Resolve, verify, and cache every backend required by a model.
-    Ensure {
-        /// Model packages or offline bundles whose backends should be prepared.
-        model: Vec<PathBuf>,
-        /// Refuse network access and report any missing pack.
-        offline: bool,
-        /// Install the pack for this target without probing hardware.
-        target: Option<String>,
-    },
+    Ensure(BackendEnsureRequest),
     /// List installed backend packs.
-    List {
-        /// Emit a JSON array instead of a table.
-        json: bool,
-    },
+    List(BackendListRequest),
     /// Remove interrupted staging data and, optionally, old runtime caches.
-    Prune {
-        /// Also remove caches that belong to other Kapsl runtime versions.
-        old_versions: bool,
-    },
+    Prune(BackendPruneRequest),
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendEnsureRequest {
+    /// Model packages or offline bundles whose backends should be prepared.
+    pub(crate) model: Vec<PathBuf>,
+    /// Refuse network access and report any missing pack.
+    pub(crate) offline: bool,
+    /// Install the pack for this target without probing hardware.
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendListRequest {
+    /// Emit a JSON array instead of a table.
+    pub(crate) json: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendPruneRequest {
+    /// Also remove caches that belong to other Kapsl runtime versions.
+    pub(crate) old_versions: bool,
 }
 
 pub(crate) fn execute_backend_command(command: BackendCommand) -> Result<(), crate::DynError> {
     match command {
-        BackendCommand::Ensure {
-            model: models,
-            offline,
-            target: requested_target,
-        } => {
+        BackendCommand::Ensure(args) => {
             let device_info = crate::runtime::resources::probe_devices();
-            let requested = requested_target
+            let requested = args
+                .target
                 .as_deref()
                 .map(BackendTarget::from_triple)
                 .transpose()?;
@@ -49,8 +55,8 @@ pub(crate) fn execute_backend_command(command: BackendCommand) -> Result<(), cra
                 .clone()
                 .unwrap_or_else(|| BackendTarget::current(&device_info));
             let has_cuda = ensure_has_cuda(&device_info, requested.as_ref());
-            let model_paths = crate::backend::expand_run_bundles(&models, &device_info)?;
-            let manager = BackendManager::from_env(offline)?;
+            let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;
+            let manager = BackendManager::from_env(args.offline)?;
             let mut ensured = HashSet::<(String, String)>::new();
             for model in model_paths {
                 let absolute = model.canonicalize().map_err(|error| {
@@ -222,10 +228,10 @@ pub(crate) fn execute_backend_command(command: BackendCommand) -> Result<(), cra
             }
             Ok(())
         }
-        BackendCommand::List { json } => {
+        BackendCommand::List(args) => {
             let manager = BackendManager::from_env(true)?;
             let entries = manager.list()?;
-            if json {
+            if args.json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else if entries.is_empty() {
                 println!("No backend packs are installed.");
@@ -247,9 +253,9 @@ pub(crate) fn execute_backend_command(command: BackendCommand) -> Result<(), cra
             }
             Ok(())
         }
-        BackendCommand::Prune { old_versions } => {
+        BackendCommand::Prune(args) => {
             let manager = BackendManager::from_env(true)?;
-            let (bytes, entries) = manager.prune(old_versions)?;
+            let (bytes, entries) = manager.prune(args.old_versions)?;
             println!("Pruned {entries} backend cache item(s), reclaiming {bytes} bytes.");
             Ok(())
         }
