@@ -708,9 +708,15 @@ CPU memory governance:
   request-transient reservations share the complementary half, preventing a
   full logical KV cache from overcommitting host memory. Reservations are
   released with the model, replica, or request lease. Model loads are serialized
-  for a before/after process-RSS sample; reconciliation can raise (but never
-  lower) the conservative model reservation. This is accounting only: Kapsl
-  does not reserve a second physical CPU arena.
+  for a before/after sample of the process memory the kernel cannot drop
+  (anonymous and shared-memory pages; RSS where Linux `/proc` does not report
+  the split); reconciliation can raise (but never lower) the conservative model
+  reservation. File-backed pages of a mapped model file are page cache and are
+  covered by the model's planned weights: llama.cpp keeps a GGUF mapped after
+  repacking its weights for the CPU, so counting RSS charged them twice. The
+  admission authority observes the same measure; `/api/system/stats` still
+  reports RSS. This is accounting only: Kapsl does not reserve a second
+  physical CPU arena.
 
 Provider memory governance:
 

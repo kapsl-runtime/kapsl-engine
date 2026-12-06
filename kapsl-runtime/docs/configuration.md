@@ -410,7 +410,7 @@ own arena and does not create a pool.
 | `KAPSL_VLLM_MEMORY_MODE` | Managed-vLLM KV policy override. Omitted, `exact`, or `auto` preserves the package's exact policy; `legacy-fraction` (also `legacy`/`legacy_fraction`) is the explicit compatibility rollback. Exact cannot override an explicitly authored legacy policy. |
 | `KAPSL_VLLM_PROCESS_OVERHEAD_BYTES` | GPU memory charged for each managed-vLLM process on each of its devices, on top of weights, KV cache, workspace and CUDA graphs. It covers the CUDA context and what the process keeps outside those. Default `768m`; accepts a byte count or a `k`/`m`/`g` suffix, and `0` removes the charge. Raise it if a model is admitted and then fails with `exceeded its safe memory budget after backend load`. |
 | `KAPSL_VLLM_BRIDGE_MODE` | Managed OpenAI bridge mode. Omitted or `wire` uses the typed byte relay; `async-translated`, `translated`, or `legacy` retains response translation for rollback. |
-| `KAPSL_SGLANG_PYTHON` | Override pointing at the Python executable of an operator-provided managed-SGLang environment (SGLang `0.5.23` with `kapsl-sglang-adapter` `0.2.0`). When set, Kapsl validates and uses it instead of the signed `sglang/cu130` pack and never installs that pack. Packaged installs discover the verified lazy cache automatically. |
+| `KAPSL_SGLANG_PYTHON` | Override pointing at the Python executable of an operator-provided managed-SGLang environment (SGLang `0.5.23` with `kapsl-sglang-adapter` `0.3.0`). When set, Kapsl validates and uses it instead of the signed `sglang/cu130` pack and never installs that pack. Packaged installs discover the verified lazy cache automatically. |
 | `KAPSL_SGLANG_BUNDLE` | Package-layout override pointing at an unpacked managed-SGLang backend root containing `bin/python`. |
 | `KAPSL_GPU_DEVICE_POOL_DISABLED` | Internal process override. It has highest precedence and keeps admission accounting active without a physical pool. |
 | `KAPSL_ISOLATED_WORKER_GPU_POOL` | `true` attests that each isolated worker owns an exclusive GPU/MIG boundary. |
@@ -633,8 +633,9 @@ Kapsl launches it the way it launches vLLM: a supervised child on a loopback
 port, reached through the same Kapsl and OpenAI-compatible APIs, restarted
 within bounds, and stopped as a process group when the model is unloaded.
 
-SGLang joins as an **opaque** KV participant. It keeps its own KV pool and
-allocates all of it at startup, so the accounting differs from managed vLLM:
+By default SGLang joins as an **opaque** KV participant. It keeps its own KV
+pool and allocates all of it at startup, so the accounting differs from
+managed vLLM (`live_resize` below selects an elastic pool Kapsl owns instead):
 
 - Kapsl bounds the pool with `--max-total-tokens` and admits the server's
   whole static footprint at model load: SafeTensors weights, a workspace
@@ -654,9 +655,10 @@ signed backend index on first use if it is not cached, and the backend manager
 re-validates a cached pack on every start, as for managed vLLM. The pack
 carries Python `3.12.3`, PyTorch `2.14.1`, torchvision `0.29.2`, torchaudio
 `2.11.0` (CUDA `13.0` wheels), SGLang `0.5.23`, and `kapsl-sglang-adapter`
-`0.2.0` with KV ABI `1.5`. Before starting SGLang, Kapsl checks the SGLang and
-adapter versions, the adapter's KV ABI, and its configuration variable; any
-other version fails at startup. `kapsl backend ensure` and `kapsl bundle`
+`0.3.0`, whose opaque tier speaks KV ABI `1.5` and whose shared-pool tier
+speaks `1.6`. Before starting SGLang, Kapsl checks the SGLang and adapter
+versions, both KV ABIs, the shared-pool profile, and the configuration
+variable; any other version fails at startup. `kapsl backend ensure` and `kapsl bundle`
 prepare the pack ahead of time, and with `--offline` or
 `KAPSL_LAZY_BACKENDS=0` it must already be installed. To use an environment
 of your own instead, set `KAPSL_SGLANG_PYTHON` to its Python executable; Kapsl
@@ -681,6 +683,7 @@ metadata:
       context_length: 8192          # passed as --context-length
       kv_pool_bytes: 268435456      # admit this instead of the estimate
       startup_timeout_seconds: 300  # 30 to 1800
+      live_resize: false            # true, or an object (below)
 ```
 
 `max_total_tokens` defaults to 4096 tokens for each unit of `--batch-size`.
@@ -689,6 +692,59 @@ Set `kv_pool_bytes` when the model's KV geometry cannot be read from
 the child: SGLang's default health probe generates a token, which needs a lease
 like any request, so an exhausted device budget would otherwise look like a
 dead server.
+
+#### Elastic SGLang KV pool
+
+`live_resize` runs the adapter's shared-pool tier: Kapsl owns SGLang's KV
+memory as a CUDA VMM pool and resizes it while the server runs, as it does for
+managed vLLM with `kv_cache.live_resize`.
+
+```yaml
+metadata:
+  serving:
+    backend: sglang
+    sglang:
+      context_length: 8191          # longest request; sets the smallest pool
+      max_total_tokens: 65535       # the most the pool may grow to
+      live_resize:
+        grow_utilization_percent: 80    # default 80
+        shrink_utilization_percent: 25  # default 25
+        shrink_idle_seconds: 60         # default 60, at most 3600
+```
+
+`live_resize: true` uses the defaults. In this mode:
+
+- Model load admits only the weights and workspace. Before each start, Kapsl
+  reserves a provisioning grant for the smallest pool, one full context plus
+  SGLang's padding token, and provisions it when the adapter registers. The
+  pool has one stripe per K or V buffer, so twice the layer count; models with
+  more than 126 layers are refused.
+- Both ends of the pool are rounded up so that every stripe covers whole CUDA
+  VMM granules. SGLang is started with `--max-total-tokens` one below the
+  rounded maximum, `--context-length`, and `--max-running-requests` set to the
+  package's batch size, because SGLang would otherwise size its request table
+  from the smallest pool.
+- `context_length` defaults to `max_position_embeddings` from `config.json`.
+  Set it lower when that context is larger than the pool should ever shrink
+  to: SGLang fixes its longest request at startup, so the pool never shrinks
+  below one full context.
+- The supervisor sizes the pool with the same rules as managed vLLM, counting
+  one token as one block: it grows when a request is turned away for lack of
+  KV capacity or leased utilization reaches `grow_utilization_percent`, by one
+  full context or a quarter of the pool, or by the shortfall when that is
+  more. Unlike vLLM, a growth that does not fit does not ask other models for
+  memory.
+- It shrinks after utilization has stayed at or below
+  `shrink_utilization_percent` for `shrink_idle_seconds`, and only while the
+  server holds no lease: SGLang places tokens anywhere in the pool and cannot
+  drain its tail while requests run. An idle pool therefore shrinks straight
+  to its smallest size.
+- `kv_pool_bytes` sizes the opaque pool only and is refused with
+  `live_resize`.
+
+The elastic tier needs SGLang's multi-head attention pool with page size 1 and
+16-bit KV, which the adapter checks at startup. It has not yet been verified
+on a GPU end to end.
 
 ### External KV participants
 
