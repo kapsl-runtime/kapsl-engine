@@ -58,8 +58,12 @@ def main() -> None:
 
         metadata_path = one(names, ".dist-info/METADATA", args.wheel)
         metadata = email.parser.BytesParser().parsebytes(wheel.read(metadata_path))
-        init_path, init_source = read(f"{package}/__init__.py")
+        # Since 0.3.0 the version lives in its own module, which __init__.py
+        # imports; the literal is read where it is assigned.
+        version_path, version_source = read(f"{package}/_version.py")
         contract_path, contract_source = read(f"{package}/contract.py")
+        pool_contract_path, pool_contract_source = read(f"{package}/pool_contract.py")
+        shared_pool_path, shared_pool_source = read(f"{package}/shared_pool.py")
         capacity_path, capacity_source = read(f"{package}/capacity.py")
         config_path, config_source = read(f"{package}/participant_config.py")
         one(names, f"{package}/launch.py", args.wheel)
@@ -71,8 +75,20 @@ def main() -> None:
     actual = {
         "distribution": metadata.get("Name"),
         "distribution_version": metadata.get("Version"),
-        "adapter": literal_assignment(init_source, "ADAPTER_VERSION", init_path, args.wheel),
+        "adapter": literal_assignment(
+            version_source, "ADAPTER_VERSION", version_path, args.wheel
+        ),
         "kv_abi": literal_assignment(contract_source, "ABI_VERSION", contract_path, args.wheel),
+        # The elastic shared-pool tier the runtime provisions and allowlists.
+        "shared_pool_kv_abi": literal_assignment(
+            pool_contract_source,
+            "STRIPED_POOL_ABI_VERSION",
+            pool_contract_path,
+            args.wheel,
+        ),
+        "shared_pool_profile": literal_assignment(
+            shared_pool_source, "SHARED_POOL_PROFILE_ID", shared_pool_path, args.wheel
+        ),
         "pins_sglang": args.sglang_version
         in literal_assignment(
             capacity_source, "PINNED_SGLANG_VERSIONS", capacity_path, args.wheel
@@ -95,6 +111,8 @@ def main() -> None:
         "distribution_version": args.adapter_version,
         "adapter": args.adapter_version,
         "kv_abi": {"major": args.kv_abi_major, "minor": args.kv_abi_minor},
+        "shared_pool_kv_abi": {"major": 1, "minor": 6},
+        "shared_pool_profile": "sglang-v1-striped-cuda-vmm/mha-nhd-token",
         "pins_sglang": True,
         "participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG",
         "plugin_entry_point": "kapsl_sglang_adapter.hooks:activate",

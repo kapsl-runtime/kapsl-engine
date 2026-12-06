@@ -162,6 +162,7 @@ pub(super) fn parse_managed_vllm_planner_output(
     Ok(ManagedVllmExactPlanTemplate {
         grant_request: ProvisionalKvGrantRequest {
             participant_base: invocation.participant_base.clone(),
+            backend: "vllm".to_string(),
             model_fingerprint: invocation.model_fingerprint.clone(),
             geometry_digest: envelope.geometry_digest,
             adapter_profile: kapsl_kv_abi::KvAdapterProfile {
@@ -180,6 +181,7 @@ pub(super) fn parse_managed_vllm_planner_output(
             memory_domains,
             candidates,
             maximum_block_count: live_resize.then_some(maximum_block_count),
+            stripe_count: None,
             ttl: invocation.timeout,
         },
         requested_bytes_per_rank,
