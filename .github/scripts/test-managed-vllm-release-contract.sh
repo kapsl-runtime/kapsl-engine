@@ -6,6 +6,7 @@ bootstrap=".github/scripts/bootstrap-vllm-backend.sh"
 packager=".github/scripts/package-linux-vllm-backend.sh"
 index_generator=".github/scripts/generate-backend-index.py"
 runtime="kapsl-runtime/crates/kapsl-cli/src/runtime/managed/mod.rs"
+runtime_environment="kapsl-runtime/crates/kapsl-cli/src/runtime/managed/environment.rs"
 integration_verifier=".github/scripts/verify-vllm-integration-checkout.sh"
 integration_lock=".github/vllm-integration.lock"
 wheel_verifier=".github/scripts/verify-managed-vllm-connector-wheel.py"
@@ -43,7 +44,7 @@ require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vl
 require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";'
 require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MAJOR: u64 = $kv_abi_major;"
 require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MINOR: u64 = $kv_abi_minor;"
-require_literal "$runtime" "planner_schema_version: $planner_schema_version,"
+require_literal "$runtime_environment" "planner_schema_version: $planner_schema_version,"
 require_literal "$packager" '--constraint "$requirements_lock"'
 require_literal "$bootstrap" '--constraint "$requirements_lock"'
 require_literal "$packager" ': "${KAPSL_VLLM_INTEGRATIONS_REF:?'

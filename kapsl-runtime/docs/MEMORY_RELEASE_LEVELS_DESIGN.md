@@ -56,7 +56,7 @@ Date: 2026-12-04. Code references are to develop at a22be7b.
   retries the full load after each one, up to 32 times. Recency is ignored,
   and nothing checks that the victim's bytes cover the shortfall.
 - **Live KV resize** (`supervise_managed_vllm_live_resize` in
-  `runtime/managed/mod.rs`). Managed vLLM only, in auto mode. Grows at 80%
+  `runtime/managed/supervisor.rs`). Managed vLLM only, in auto mode. Grows at 80%
   block use or on unmet demand. Shrinks at 25% or less after 60 s, one step
   (sequence blocks × target concurrency) at a time, never below the floor
   (`minimum_block_count`, the smallest certified plan). A shrink is admitted

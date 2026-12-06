@@ -1,0 +1,690 @@
+//! A loaded backend and its memory lease: pool registrations, live
+//! reports, request leases and swap.
+
+use crate::runtime::memory::{
+    MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan, PoolClients,
+};
+use crate::runtime::model::backend::tests::{device_info, MIB};
+use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
+use crate::runtime::resources::RuntimeResources;
+use futures::{stream, StreamExt};
+use kapsl_core::EngineKind;
+use kapsl_engine_api::{
+    BinaryTensorPacket, Engine, EngineError, EngineMetrics, EngineStream, InferenceRequest,
+    MemoryAllocation, MemoryAllocationClass as EngineMemoryClass, MemoryAllocationSource,
+    MemoryDomain as EngineMemoryDomain, MemoryReport, OpenAiWireEndpoint, OpenAiWireFormat,
+    OpenAiWireRequest, OpenAiWireResponse, OpenAiWireResponseHead, OpenAiWireStreamResponse,
+    RequestMemoryAdmission, TensorDtype,
+};
+use std::path::Path;
+#[cfg(feature = "gpu-device-pool")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct MutableMemoryEngine {
+    bytes: Arc<AtomicUsize>,
+}
+
+struct DeferredStreamEngine {
+    activate: Arc<tokio::sync::Notify>,
+    acquired: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+struct WireStreamEngine;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadFailure {
+    None,
+    Planning,
+    Admission,
+    Loading,
+    Cancellation,
+    Reconciliation,
+}
+
+struct PoolAwareEngine {
+    clients: Arc<PoolClients>,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    failure: LoadFailure,
+}
+
+impl PoolAwareEngine {
+    fn report(&self, live: bool) -> MemoryReport {
+        MemoryReport {
+            allocations: [
+                ("weights", EngineMemoryClass::PersistentWeights),
+                ("scratch", EngineMemoryClass::TransientWorkspace),
+            ]
+            .into_iter()
+            .map(|(id, class)| MemoryAllocation {
+                allocation_id: id.to_string(),
+                domain: EngineMemoryDomain::Host,
+                class,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: if self.failure == LoadFailure::Admission
+                    || (live && self.failure == LoadFailure::Reconciliation)
+                {
+                    usize::MAX / 4
+                } else {
+                    128
+                },
+            })
+            .collect(),
+        }
+    }
+}
+
+impl Drop for PoolAwareEngine {
+    fn drop(&mut self) {
+        self.events.lock().unwrap().push("destroy");
+    }
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for PoolAwareEngine {
+    fn planned_memory(&self, _path: &Path) -> Result<MemoryReport, EngineError> {
+        assert!(
+            !self.clients.retire().unwrap(),
+            "registration must precede planning"
+        );
+        self.events.lock().unwrap().push("plan");
+        if self.failure == LoadFailure::Planning {
+            return Err(EngineError::backend("planned failure"));
+        }
+        Ok(self.report(false))
+    }
+
+    async fn load(&mut self, _path: &Path) -> Result<(), EngineError> {
+        assert!(
+            !self.clients.retire().unwrap(),
+            "registration must survive loading"
+        );
+        self.events.lock().unwrap().push("load");
+        if self.failure == LoadFailure::Cancellation {
+            return std::future::pending().await;
+        }
+        if self.failure == LoadFailure::Loading {
+            return Err(EngineError::backend("load failure"));
+        }
+        Ok(())
+    }
+
+    fn actual_memory(&self) -> MemoryReport {
+        self.report(true)
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let output = request.input.clone();
+        Box::pin(stream::once(async move { Ok(output) }))
+    }
+
+    fn unload(&mut self) {
+        self.events.lock().unwrap().push("unload");
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pool_registration_survives_planning_and_releases_after_backend_destruction() {
+    use kapsl_engine_api::Engine;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for failure in [
+        LoadFailure::None,
+        LoadFailure::Planning,
+        LoadFailure::Admission,
+        LoadFailure::Loading,
+        LoadFailure::Cancellation,
+        LoadFailure::Reconciliation,
+    ] {
+        let resources = RuntimeResources::new(&device_info()).unwrap();
+        let clients = Arc::new(PoolClients::default());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cleanup_events = events.clone();
+        let client = clients
+            .acquire("fake-adapter", || {
+                events.lock().unwrap().push("register");
+                Ok(Box::new(move || {
+                    let mut events = cleanup_events.lock().unwrap();
+                    assert_eq!(
+                        events.last(),
+                        Some(&"destroy"),
+                        "allocator outlives backend destructor"
+                    );
+                    events.push("unregister");
+                    Ok(())
+                }))
+            })
+            .unwrap();
+        let prepared = PreparedBackend::from(Box::new(PoolAwareEngine {
+            clients: clients.clone(),
+            events: events.clone(),
+            failure,
+        }))
+        .with_pool_clients(vec![client]);
+        let mut loading = Box::pin(load_runtime_backend(
+            prepared,
+            file.path(),
+            &[MemoryDomain::Host],
+            &resources,
+            61,
+            0,
+            EngineKind::Native,
+            1,
+            "fake adapter lifecycle",
+        ));
+        if failure == LoadFailure::Cancellation {
+            assert!(futures::poll!(loading.as_mut()).is_pending());
+            assert!(events.lock().unwrap().contains(&"load"));
+            assert!(!clients.retire().unwrap());
+            drop(loading);
+        } else {
+            let result = loading.await;
+            if failure == LoadFailure::None {
+                let mut backend = result.unwrap();
+                assert!(!clients.retire().unwrap());
+                backend.unload();
+                assert!(
+                    !clients.retire().unwrap(),
+                    "backend can still hold allocator pointers until destruction"
+                );
+                drop(backend);
+            } else {
+                assert!(result.is_err(), "{failure:?} should reject loading");
+            }
+        }
+        assert!(clients.retire().unwrap());
+        let events = events.lock().unwrap();
+        assert_eq!(events.first(), Some(&"register"));
+        assert_eq!(&events[events.len() - 2..], &["destroy", "unregister"]);
+        if matches!(failure, LoadFailure::Planning | LoadFailure::Admission) {
+            assert!(
+                !events.contains(&"load"),
+                "failure before admission must not load the backend"
+            );
+        }
+        assert!(resources
+            .memory()
+            .snapshot()
+            .rows
+            .iter()
+            .filter(|row| row.owner == MemoryOwner::new(61, 0))
+            .all(|row| row.reserved_bytes == 0));
+    }
+}
+
+#[cfg(feature = "gpu-device-pool")]
+struct PeakThenSettledSwapEngine {
+    swapped: AtomicBool,
+    post_swap_samples: AtomicUsize,
+}
+
+#[cfg(feature = "gpu-device-pool")]
+impl PeakThenSettledSwapEngine {
+    fn report(bytes: usize) -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "swap:host-weights".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: EngineMemoryClass::PersistentWeights,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes,
+            }],
+        }
+    }
+}
+
+impl MutableMemoryEngine {
+    fn report(&self) -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "mutable:host-kv".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: EngineMemoryClass::KvCache,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: self.bytes.load(Ordering::Acquire),
+            }],
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for MutableMemoryEngine {
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn actual_memory(&self) -> MemoryReport {
+        self.report()
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn unload(&mut self) {
+        self.bytes.store(0, Ordering::Release);
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for DeferredStreamEngine {
+    fn planned_request_memory(&self, _request: &InferenceRequest) -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "deferred:request".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: EngineMemoryClass::RequestTransient,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: MIB,
+            }],
+        }
+    }
+
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn infer_stream_with_memory_admission(
+        &self,
+        request: &InferenceRequest,
+        admission: RequestMemoryAdmission,
+    ) -> EngineStream {
+        let activate = Arc::clone(&self.activate);
+        let acquired = Arc::clone(&self.acquired);
+        let release = Arc::clone(&self.release);
+        let packet = request.input.clone();
+        Box::pin(stream::once(async move {
+            activate.notified().await;
+            let guard = admission.acquire()?;
+            acquired.notify_one();
+            release.notified().await;
+            drop(guard);
+            Ok(packet)
+        }))
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for WireStreamEngine {
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn supports_openai_wire(&self) -> bool {
+        true
+    }
+
+    fn planned_openai_wire_request_memory(&self, _request: &OpenAiWireRequest) -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "wire:request".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: EngineMemoryClass::RequestTransient,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: MIB,
+            }],
+        }
+    }
+
+    async fn infer_openai_wire(
+        &self,
+        request: &OpenAiWireRequest,
+    ) -> Result<OpenAiWireResponse, EngineError> {
+        Ok(OpenAiWireResponse {
+            head: OpenAiWireResponseHead::new(200, Vec::new())?,
+            body: request.body.clone(),
+        })
+    }
+
+    async fn infer_openai_wire_stream(
+        &self,
+        _request: &OpenAiWireRequest,
+    ) -> Result<OpenAiWireStreamResponse, EngineError> {
+        Ok(OpenAiWireStreamResponse {
+            head: OpenAiWireResponseHead::new(200, Vec::new())?,
+            body: Box::pin(stream::pending()),
+        })
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gpu-device-pool")]
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for PeakThenSettledSwapEngine {
+    fn planned_memory(&self, _model_path: &Path) -> Result<MemoryReport, EngineError> {
+        Ok(Self::report(MIB))
+    }
+
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn actual_memory(&self) -> MemoryReport {
+        if !self.swapped.load(Ordering::Acquire) {
+            return Self::report(MIB);
+        }
+        let sample = self.post_swap_samples.fetch_add(1, Ordering::AcqRel);
+        Self::report(if sample == 0 { 2 * MIB } else { MIB })
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn supports_swap(&self) -> bool {
+        true
+    }
+
+    async fn stage(&self, _path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    async fn swap(&self) -> Result<(), EngineError> {
+        self.swapped.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn live_backend_reports_resize_the_persistent_lease() {
+    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let owner = MemoryOwner::new(41, 0);
+    let mut plan = MemoryPlan::new();
+    plan.push(MemoryClaim::runtime(
+        MemoryDomain::Host,
+        owner,
+        MemoryAllocationClass::KvCache,
+        MIB,
+    ));
+    let initial = MutableMemoryEngine {
+        bytes: Arc::new(AtomicUsize::new(MIB)),
+    }
+    .report();
+    let mut admission = resources
+        .memory()
+        .begin_load(&plan, EngineKind::OnnxGenerate)
+        .await
+        .unwrap();
+    admission.reconcile(&initial).unwrap();
+    let lease = admission.commit();
+    let bytes = Arc::new(AtomicUsize::new(MIB));
+    let priority = resources.priority().register(owner, 1);
+    let engine = MemoryTrackedEngine::new(
+        Box::new(MutableMemoryEngine {
+            bytes: bytes.clone(),
+        }),
+        lease,
+        resources.clone(),
+        owner,
+        EngineKind::OnnxGenerate,
+        priority,
+    );
+
+    bytes.store(2 * MIB, Ordering::Release);
+    // Exercise the compatibility path used by the currently pinned
+    // monitoring middleware as well as the full report path.
+    let _ = engine.actual_external_device_memory();
+    let row = resources
+        .memory()
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|row| row.owner == owner && row.class == MemoryAllocationClass::KvCache)
+        .unwrap();
+    assert_eq!(row.reserved_bytes, 2 * MIB);
+    assert_eq!(row.observed_bytes, 2 * MIB);
+
+    bytes.store(MIB / 2, Ordering::Release);
+    let _ = engine.actual_memory();
+    let row = resources
+        .memory()
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|row| row.owner == owner && row.class == MemoryAllocationClass::KvCache)
+        .unwrap();
+    assert_eq!(row.reserved_bytes, MIB / 2);
+    assert_eq!(row.committed_bytes, MIB / 2);
+    assert_eq!(row.observed_bytes, MIB / 2);
+}
+
+#[tokio::test]
+async fn deferred_request_lease_tracks_active_slot_not_waiting_stream() {
+    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let owner = MemoryOwner::new(43, 0);
+    let activate = Arc::new(tokio::sync::Notify::new());
+    let acquired = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lease = resources
+        .memory()
+        .admit(&MemoryPlan::new())
+        .expect("empty model lease");
+    let priority = resources.priority().register(owner, 1);
+    let engine = MemoryTrackedEngine::new(
+        Box::new(DeferredStreamEngine {
+            activate: Arc::clone(&activate),
+            acquired: Arc::clone(&acquired),
+            release: Arc::clone(&release),
+        }),
+        lease,
+        resources.clone(),
+        owner,
+        EngineKind::OnnxGenerate,
+        priority,
+    );
+    let request = InferenceRequest::new(
+        BinaryTensorPacket::new(vec![1], TensorDtype::Uint8, vec![1]).unwrap(),
+    );
+    let mut response = engine.infer_stream(&request);
+    let response_task = tokio::spawn(async move { response.next().await });
+    tokio::task::yield_now().await;
+
+    assert!(resources
+        .memory()
+        .snapshot()
+        .rows
+        .iter()
+        .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
+
+    let acquired_wait = acquired.notified();
+    activate.notify_one();
+    acquired_wait.await;
+    let active_row = resources
+        .memory()
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|row| row.owner == owner && row.class == MemoryAllocationClass::RequestTransient)
+        .unwrap();
+    assert_eq!(active_row.reserved_bytes, MIB);
+
+    release.notify_one();
+    let result = response_task.await.unwrap().unwrap().unwrap();
+    assert_eq!(result.data, vec![1]);
+    assert!(resources
+        .memory()
+        .snapshot()
+        .rows
+        .iter()
+        .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
+}
+
+#[tokio::test]
+async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
+    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let owner = MemoryOwner::new(44, 0);
+    let lease = resources
+        .memory()
+        .admit(&MemoryPlan::new())
+        .expect("empty model lease");
+    let priority = resources.priority().register(owner, 1);
+    let engine = MemoryTrackedEngine::new(
+        Box::new(WireStreamEngine),
+        lease,
+        resources.clone(),
+        owner,
+        EngineKind::OnnxGenerate,
+        priority,
+    );
+
+    assert!(engine.supports_openai_wire());
+    let unary = OpenAiWireRequest::new(
+        OpenAiWireEndpoint::ChatCompletions,
+        OpenAiWireFormat::Json,
+        b"wire".to_vec(),
+    );
+    assert_eq!(
+        engine.infer_openai_wire(&unary).await.unwrap().body,
+        b"wire"
+    );
+
+    let streaming = OpenAiWireRequest::new(
+        OpenAiWireEndpoint::ChatCompletions,
+        OpenAiWireFormat::ServerSentEvents,
+        b"stream".to_vec(),
+    );
+    assert_eq!(
+        engine
+            .planned_openai_wire_request_memory(&streaming)
+            .bytes_for_domain(&EngineMemoryDomain::Host),
+        MIB
+    );
+    let response = engine.infer_openai_wire_stream(&streaming).await.unwrap();
+    let active_row = resources
+        .memory()
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|row| row.owner == owner && row.class == MemoryAllocationClass::RequestTransient)
+        .expect("wire stream should retain its request admission lease");
+    assert_eq!(active_row.reserved_bytes, MIB);
+
+    drop(response);
+    assert!(resources
+        .memory()
+        .snapshot()
+        .rows
+        .iter()
+        .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
+}
+
+#[cfg(feature = "gpu-device-pool")]
+#[tokio::test]
+async fn swap_resamples_and_contracts_activation_peak_before_returning() {
+    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let owner = MemoryOwner::new(42, 0);
+    let backend = PeakThenSettledSwapEngine {
+        swapped: AtomicBool::new(false),
+        post_swap_samples: AtomicUsize::new(0),
+    };
+    let initial_report = PeakThenSettledSwapEngine::report(MIB);
+    let plan = MemoryPlan::from_backend_report(owner, &initial_report);
+    let mut admission = resources
+        .memory()
+        .begin_load(&plan, EngineKind::Native)
+        .await
+        .unwrap();
+    admission.reconcile(&initial_report).unwrap();
+    let lease = admission.commit();
+    let priority = resources.priority().register(owner, 1);
+    let engine = MemoryTrackedEngine::new(
+        Box::new(backend),
+        lease,
+        resources.clone(),
+        owner,
+        EngineKind::Native,
+        priority,
+    );
+
+    engine.stage(Path::new("ignored")).await.unwrap();
+    engine.swap().await.unwrap();
+
+    let row = resources
+        .memory()
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|row| row.owner == owner && row.class == MemoryAllocationClass::PersistentWeights)
+        .unwrap();
+    assert_eq!(row.reserved_bytes, MIB);
+    assert_eq!(row.committed_bytes, MIB);
+    assert_eq!(row.observed_bytes, MIB);
+}
