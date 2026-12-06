@@ -1,10 +1,17 @@
 //! Placement over fake CUDA inventories where `CUDA_VISIBLE_DEVICES` hides a
-//! device. No GPU: the CUDA runtime's view is the `ordinal_pci` list handed to
-//! `CudaOrdinalMap::build`, exactly what the engine enumerates at startup.
+//! device, or where the build cannot use CUDA at all. No GPU: the probe result
+//! is a hand-written inventory, and the CUDA runtime's view is the
+//! `ordinal_pci` list handed to `CudaOrdinalMap::build`, exactly what the
+//! engine enumerates at startup.
 
-use crate::runtime::config::{
-    check_requested_device_usable, select_mesh_devices_with, MeshDeviceSelection,
+use crate::backend::{
+    onnx_pack_profile_for_manifest, BackendAccelerator, BackendTarget, OnnxBackendPackProfile,
 };
+use crate::runtime::config::{
+    check_requested_device_usable, select_mesh_devices_with, without_cuda_when_none_usable,
+    MeshDeviceSelection,
+};
+use crate::runtime::resources::{ignored_cuda_notice, no_cuda_reason, restrict_to_build};
 use kapsl_backends::BackendFactory;
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
 use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
@@ -270,4 +277,153 @@ fn the_device_unavailable_text_is_the_one_the_harness_parses() {
              (set CUDA_VISIBLE_DEVICES to include it, or request one of those devices)"
         )
     );
+}
+
+/// What the hardware probe reports on a workstation with one NVIDIA GPU,
+/// whatever `CUDA_VISIBLE_DEVICES` says: the inventory comes from NVML or
+/// `nvidia-smi`, which ignore it.
+fn gpu_workstation() -> DeviceInfo {
+    let mut info = host_with_two_gpus();
+    info.devices.truncate(1);
+    info.devices.push(Device {
+        id: 0,
+        name: "cpu".to_string(),
+        backend: DeviceBackend::Cpu,
+        pci_bus_id: None,
+        cuda_version: None,
+        compute_capability: None,
+        ..cuda(0, PCI_0)
+    });
+    info
+}
+
+/// A package that names no execution provider, like the library's models.
+fn onnx_manifest_without_a_provider() -> kapsl_core::Manifest {
+    kapsl_core::Manifest {
+        project_name: "all-minilm-l6-v2".to_string(),
+        framework: "onnx".to_string(),
+        version: "1.0.0".to_string(),
+        created_at: "2026-12-06T00:00:00Z".to_string(),
+        format: Some("onnx".to_string()),
+        model_type: Some("embedding".to_string()),
+        task: Some("embed".to_string()),
+        model_file: "model.onnx".to_string(),
+        metadata: None,
+        hardware_requirements: kapsl_core::HardwareRequirements::default(),
+        cron_jobs: Vec::new(),
+    }
+}
+
+#[test]
+fn a_build_without_cuda_plans_a_gpu_machine_as_a_cpu_only_host() {
+    let manifest = onnx_manifest_without_a_provider();
+    let requirements = &manifest.hardware_requirements;
+
+    // The probe result as it is: every plan is for CUDA, which a build without
+    // the CUDA memory authority then refuses at admission (issue #329).
+    let probed = gpu_workstation();
+    let selection = select_mesh_devices_with(requirements, &probed, None).unwrap();
+    assert_eq!(selection.logical_provider, "cuda");
+    assert_eq!(
+        onnx_pack_profile_for_manifest(&manifest, &probed),
+        Ok(Some(OnnxBackendPackProfile::Cuda12))
+    );
+    assert_eq!(
+        BackendTarget::current(&probed).accelerator,
+        BackendAccelerator::Cuda
+    );
+
+    let mut info = gpu_workstation();
+    let ignored = restrict_to_build(&mut info, false);
+    assert_eq!(
+        ignored.iter().map(|device| device.id).collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert!(ignored
+        .iter()
+        .all(|device| device.backend == DeviceBackend::Cuda));
+    assert!(!info.has_cuda);
+    assert_eq!(info.devices.len(), 1);
+    assert_eq!(info.devices[0].backend, DeviceBackend::Cpu);
+
+    // Provider selection, the ONNX pack profile and the backend-pack target
+    // now agree on the CPU.
+    let selection = select_mesh_devices_with(requirements, &info, None).unwrap();
+    assert_eq!(selection.logical_provider, "cpu");
+    assert!(selection
+        .devices
+        .iter()
+        .all(|device| device.backend == DeviceBackend::Cpu));
+    assert_eq!(
+        onnx_pack_profile_for_manifest(&manifest, &info),
+        Ok(Some(OnnxBackendPackProfile::Cpu))
+    );
+    let target = BackendTarget::current(&info);
+    assert_eq!(target.accelerator, BackendAccelerator::Cpu);
+    assert_eq!(target.cuda_version, None);
+    assert_eq!(target.driver_version, None);
+    assert!(
+        BackendFactory::validate_requirements(requirements, &info).is_ok(),
+        "a package that names no provider loads on the CPU"
+    );
+}
+
+#[test]
+fn a_build_with_cuda_keeps_the_probed_inventory() {
+    let mut info = gpu_workstation();
+    assert!(restrict_to_build(&mut info, true).is_empty());
+    assert!(info.has_cuda);
+    assert_eq!(info.devices.len(), 2);
+}
+
+#[test]
+fn a_build_without_cuda_says_which_gpus_it_leaves_unused() {
+    let mut info = host_with_two_gpus();
+    let ignored = restrict_to_build(&mut info, false);
+    let notice = ignored_cuda_notice(&ignored);
+    assert!(notice.contains("no CUDA support"), "{notice}");
+    assert!(notice.contains("GPU 0 (fake-cuda-0)"), "{notice}");
+    assert!(notice.contains("GPU 1 (fake-cuda-1)"), "{notice}");
+    // `nvidia-smi` can report CUDA without a device row.
+    assert!(ignored_cuda_notice(&[]).contains("the NVIDIA GPU on this machine"));
+
+    assert_eq!(
+        no_cuda_reason(false),
+        "this build of Kapsl has no CUDA support"
+    );
+    assert_eq!(no_cuda_reason(true), "no CUDA device is available");
+}
+
+#[test]
+fn a_cuda_build_that_sees_no_gpu_plans_as_a_cpu_only_host() {
+    let manifest = onnx_manifest_without_a_provider();
+    let info = gpu_workstation();
+
+    // CUDA_VISIBLE_DEVICES="": the runtime enumerates nothing.
+    let hidden = map_for(&info, &[]);
+    let cpu_only =
+        without_cuda_when_none_usable(&info, Some(&hidden)).expect("no CUDA device is usable");
+    assert!(!cpu_only.has_cuda);
+    assert_eq!(
+        BackendTarget::current(&cpu_only).accelerator,
+        BackendAccelerator::Cpu
+    );
+    let selection =
+        select_mesh_devices_with(&manifest.hardware_requirements, &cpu_only, Some(&hidden))
+            .unwrap();
+    assert_eq!(selection.logical_provider, "cpu");
+    // The device stays listed, so asking for it by name is still denied with
+    // the reason instead of failing inside a backend.
+    let denied =
+        check_requested_device_usable(&requirements(Some(0), None), &cpu_only, Some(&hidden))
+            .expect_err("device 0 is hidden");
+    assert_eq!(denied.device_id, 0);
+    assert!(denied.to_string().contains("not visible to this process"));
+
+    // A visible device, or no mapping to judge by, leaves the inventory alone.
+    let visible = map_for(&info, &[PCI_0]);
+    assert!(without_cuda_when_none_usable(&info, Some(&visible)).is_none());
+    assert!(without_cuda_when_none_usable(&info, None).is_none());
+    // Nothing to clear on a host that never had CUDA.
+    assert!(without_cuda_when_none_usable(&cpu_only, Some(&hidden)).is_none());
 }

@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-EMBED_MODULE="$RUNTIME_DIR/crates/kapsl-cli/src/http/static_files.rs"
+EMBED_MODULE="$RUNTIME_DIR/crates/kapsl-cli/src/transport/http/static_files.rs"
 
 [[ -f "$EMBED_MODULE" ]] || {
   printf 'error: embedded UI module not found: %s\n' "$EMBED_MODULE" >&2

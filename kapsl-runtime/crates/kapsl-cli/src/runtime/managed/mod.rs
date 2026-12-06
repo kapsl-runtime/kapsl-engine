@@ -5923,7 +5923,7 @@ fn estimate_vllm_tokens(text: &str) -> u64 {
 }
 
 pub(crate) fn managed_vllm_chat_input(
-    messages: &[crate::http::openai::types::ChatMessage],
+    messages: &[crate::transport::http::openai::types::ChatMessage],
     stops: &[String],
 ) -> Result<Vec<u8>, String> {
     if messages.is_empty() {
@@ -8012,7 +8012,7 @@ serving:
 
     #[test]
     fn chat_envelope_uses_the_internal_marker() {
-        let messages = vec![crate::http::openai::types::ChatMessage {
+        let messages = vec![crate::transport::http::openai::types::ChatMessage {
             role: "user".to_string(),
             content: serde_json::json!("hello"),
         }];
