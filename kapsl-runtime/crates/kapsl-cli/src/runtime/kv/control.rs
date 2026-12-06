@@ -354,6 +354,9 @@ pub(crate) struct ManagedVllmKvResizeSnapshot {
     /// The pending resize is a shrink whose tail is still draining, and Kapsl
     /// may cancel it (see `cancel_managed_vllm_shrink`).
     pub(crate) pending_shrink_cancellable: bool,
+    /// Time since Kapsl last started growing the pool. `None` when it has
+    /// not grown since the participant registered.
+    pub(crate) since_last_growth: Option<Duration>,
 }
 
 impl SharedPoolSet {
@@ -1282,6 +1285,9 @@ struct ParticipantRecord {
     /// supply, and when. Live resize grows the pool on this signal: leased
     /// utilization alone never shows a request the pool turned away.
     unmet_demand: Option<(u64, Instant)>,
+    /// When the pool last started growing. Reclaim leaves a pool that grew a
+    /// moment ago to the model it grew for.
+    last_growth: Option<Instant>,
 }
 
 struct ParticipantSnapshot {
@@ -2342,6 +2348,7 @@ impl ExternalKvCoordinator {
             failure,
             unmet_demand_blocks,
             pending_shrink_cancellable,
+            since_last_growth,
         ) = {
             let state = self.state.lock();
             let Some(participant_id) = managed_participant_id_locked(&state, participant_base)?
@@ -2382,6 +2389,7 @@ impl ExternalKvCoordinator {
                 .unmet_demand
                 .filter(|(_, recorded)| recorded.elapsed() <= UNMET_KV_DEMAND_TTL)
                 .map_or(0, |(blocks, _)| blocks);
+            let since_last_growth = participant.last_growth.map(|started| started.elapsed());
             (
                 pools,
                 pending_generation,
@@ -2389,6 +2397,7 @@ impl ExternalKvCoordinator {
                 failure,
                 unmet_demand_blocks,
                 pending_shrink_cancellable,
+                since_last_growth,
             )
         };
         let (_pool_id, _bindings, minimum, current, maximum, alignment) =
@@ -2403,6 +2412,7 @@ impl ExternalKvCoordinator {
             failure,
             unmet_demand_blocks,
             pending_shrink_cancellable,
+            since_last_growth,
         }))
     }
 
@@ -2607,13 +2617,14 @@ impl ExternalKvCoordinator {
             failure: None,
         });
         if target_block_count > current {
-            // This growth answers the demand seen so far. A reservation that
-            // still does not fit afterwards records it again.
-            state
+            let participant = state
                 .participants
                 .get_mut(&participant_id)
-                .expect("managed participant remained registered under coordinator lock")
-                .unmet_demand = None;
+                .expect("managed participant remained registered under coordinator lock");
+            // This growth answers the demand seen so far. A reservation that
+            // still does not fit afterwards records it again.
+            participant.unmet_demand = None;
+            participant.last_growth = Some(Instant::now());
         }
         log::info!(
             "[kv-control] started live KV resize for participant '{}' generation={} blocks={}->{} stage={:?} drain={}",
@@ -2984,6 +2995,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     shared_activation: None,
                     resize: None,
                     unmet_demand: None,
+                    last_growth: None,
                 },
             );
             return Ok(receipt);
@@ -3084,6 +3096,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 }),
                 resize: None,
                 unmet_demand: None,
+                last_growth: None,
             },
         );
         drop(state);
@@ -5612,6 +5625,28 @@ mod tests {
         release_sequence(&coordinator, participant_id, &tail);
         assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 0, 2, 0));
         assert_eq!(fill_until_exhausted(&coordinator, participant_id).0, 1);
+    }
+
+    #[test]
+    fn the_resize_snapshot_says_how_long_ago_the_pool_grew() {
+        let (_memory, coordinator, _backing, registration, receipt) = elastic_coordinator();
+        let participant_id = registration.participant_id.as_str();
+        assert_eq!(resize_snapshot(&coordinator).since_last_growth, None);
+
+        // A shrink is not a growth.
+        coordinator
+            .request_managed_vllm_resize("vllm", 2, false)
+            .unwrap();
+        finish_shrink(&coordinator, participant_id, &receipt);
+        assert_eq!(resize_snapshot(&coordinator).since_last_growth, None);
+
+        coordinator
+            .request_managed_vllm_resize("vllm", 4, false)
+            .unwrap();
+        let grown = resize_snapshot(&coordinator)
+            .since_last_growth
+            .expect("the growth was recorded");
+        assert!(grown < Duration::from_secs(60), "{grown:?}");
     }
 
     #[test]

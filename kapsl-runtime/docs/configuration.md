@@ -247,7 +247,7 @@ levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle managed vLLM replica's KV pool, down to its smallest size. Needs live resizing (`kv_cache.mode: auto`). | Keeps serving; its pool grows again when requests return. |
+| `kv` | The unused part of an idle managed vLLM replica's KV pool: as much as is needed, down to its smallest size at most. Needs live resizing (`kv_cache.mode: auto`). | Keeps serving; its pool grows again when requests return. |
 | `unload` | The whole replica: extra replicas first, then the model itself. | Stopped, as by idle unloading. |
 
 Levels that keep weights in host RAM, or keep the process while dropping its
@@ -263,7 +263,11 @@ metadata as `scheduling.priority_weight`, or with
 
 For a model of weight W that needs memory:
 
-- KV pools are trimmed on models of weight W or lower.
+- KV pools are trimmed on models of weight W or lower. A pool gives up only
+  as much as is needed. When the need is KV growth, a pool of another model
+  of weight W that itself grew in the last 30 seconds is left alone, so two
+  busy models of one weight do not take the same memory from each other
+  every few seconds.
 - Idle models of a lower weight may be unloaded.
 - Idle models of weight W may be unloaded once they have been idle for
   `--reclaim-idle-floor-seconds` (300 by default). Set it to `0` to allow only
@@ -536,6 +540,23 @@ a connector that does not, Kapsl starts vLLM with `--no-async-scheduling`,
 which keeps one batch in flight and on an RTX 3090 costs about 30% of output
 throughput. The planner resolves cache geometry for the same scheduling mode
 as the launch. Fixed pools always run with vLLM's default scheduling.
+
+A growth adds room for one more request of `max_model_len` tokens, or a
+quarter of the pool when that is more. A reservation that needs more than that
+gets what it needs. If the GPU has no room for that step, Kapsl grows by only
+what the waiting reservation needs, and if that does not fit either, asks for
+that much from other models (see "Releasing memory when it is short"). Growth
+at the grow threshold, with no reservation waiting, never takes memory from
+another model.
+
+A shrink takes the pool to what its running requests hold plus room: enough
+that use sits halfway between the two thresholds, and at least one more
+request of `max_model_len` tokens. A pool with no running request shrinks to
+its smallest size. Memory is mapped one segment per growth and released in
+whole segments, so a shrink ends at the end of a segment at or below that
+size. The segment mapped at startup covers the whole initial grant above the
+smallest size and is released in one piece, once what the running requests
+hold fits in the smallest size.
 
 The defaults are 80% grow utilization, 25% shrink utilization, and 60 seconds
 of low utilization before shrink. `maximum_concurrency` is required and cannot

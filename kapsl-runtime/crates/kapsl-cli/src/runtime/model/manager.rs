@@ -111,6 +111,7 @@ impl MemoryReclaimConfig {
             equal_weight_idle_floor: self.equal_weight_idle_floor,
             pressure_may_unload: self.on_pressure,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
+            ..ReclaimPolicy::default()
         }
     }
 }

@@ -464,6 +464,8 @@ mod tests {
                         participant_id: "kapsl-m-3-0".to_string(),
                         current_block_count: 8,
                         target_block_count: 2,
+                        alignment_blocks: 1,
+                        grew_ago: None,
                         bytes: vec![(cuda(0), 4)],
                     }),
                 },
