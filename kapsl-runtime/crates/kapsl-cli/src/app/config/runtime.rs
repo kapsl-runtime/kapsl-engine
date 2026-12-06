@@ -13,7 +13,6 @@ use crate::app::terminal::print_startup_banner;
 use crate::backend::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
-use crate::features::auth::{ApiRoleTokenConfig, AuthService};
 use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
 use crate::runtime::kv::KvControlConfig;
 use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
@@ -23,6 +22,7 @@ use crate::runtime::serving::{
 };
 use crate::DynError;
 use clap::ArgMatches;
+use kapsl_auth::{ApiRoleTokenConfig, AuthService};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
 use std::net::IpAddr;

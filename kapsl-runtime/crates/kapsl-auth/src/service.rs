@@ -5,17 +5,17 @@
 //! peer address it extracted, and maps the result to its own protocol. No
 //! code outside this module locks the state.
 
-use crate::features::auth::contracts::{
+use crate::contracts::{
     ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
     CreateApiKeyResponse, CreateAuthUserRequest, UpdateAuthUserRequest,
 };
-use crate::features::auth::error::AuthError;
-use crate::features::auth::model::{
+use crate::error::AuthError;
+use crate::model::{
     ApiAuthGrant, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiRoleTokenStatus, ApiScope,
     AuthorizedAccess,
 };
-use crate::features::auth::session::ApiPrincipal;
-use crate::features::auth::state::{now_unix_seconds, ApiAuthState};
+use crate::session::ApiPrincipal;
+use crate::state::{now_unix_seconds, ApiAuthState};
 use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -24,27 +24,33 @@ use std::sync::Arc;
 /// Shared handle to the auth state. Cloning it is cheap, and every clone
 /// sees the same users, API keys and role tokens.
 #[derive(Clone)]
-pub(crate) struct AuthService {
+pub struct AuthService {
     state: Arc<RwLock<ApiAuthState>>,
 }
 
 impl AuthService {
     /// Loads the auth store at `store_path` and starts with the role tokens
     /// the operator configured.
-    pub(crate) fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
-        Self::from_state(ApiAuthState::from_store_path(store_path, role_tokens))
+    pub fn from_store_path(store_path: PathBuf, role_tokens: ApiRoleTokenConfig) -> Self {
+        Self::new(ApiAuthState::from_store_path(store_path, role_tokens))
     }
 
-    pub(crate) fn from_state(state: ApiAuthState) -> Self {
+    fn new(state: ApiAuthState) -> Self {
         Self {
             state: Arc::new(RwLock::new(state)),
         }
     }
 
+    /// A service over a state built by hand, for tests.
+    #[cfg(feature = "test-util")]
+    pub fn from_state(state: ApiAuthState) -> Self {
+        Self::new(state)
+    }
+
     /// The live state, for tests that set up or inspect users, keys and role
     /// tokens directly.
-    #[cfg(test)]
-    pub(crate) fn state(&self) -> &RwLock<ApiAuthState> {
+    #[cfg(feature = "test-util")]
+    pub fn state(&self) -> &RwLock<ApiAuthState> {
         &self.state
     }
 
@@ -53,7 +59,7 @@ impl AuthService {
     /// Protocol adapters extract credentials and the peer address; this method
     /// owns the loopback fallback, role hierarchy, API-key scopes, and usage touch,
     /// and issues the [`ApiPrincipal`] for the credential it just evaluated.
-    pub(crate) fn authorize(
+    pub fn authorize(
         &self,
         required_role: ApiRole,
         required_scope: ApiScope,
@@ -130,41 +136,41 @@ impl AuthService {
 
     /// Whether a role token or an active API key exists. Without one the API
     /// is open to loopback clients only.
-    pub(crate) fn auth_enabled(&self) -> bool {
+    pub fn auth_enabled(&self) -> bool {
         self.state.read().auth_enabled()
     }
 
-    pub(crate) fn status(&self) -> ApiAuthStatusResponse {
+    pub fn status(&self) -> ApiAuthStatusResponse {
         self.state.read().status_response()
     }
 
-    pub(crate) fn role_summaries(&self) -> Vec<ApiRoleSummary> {
+    pub fn role_summaries(&self) -> Vec<ApiRoleSummary> {
         self.state.read().role_summaries()
     }
 
-    pub(crate) fn role_token_status(&self) -> ApiRoleTokenStatus {
+    pub fn role_token_status(&self) -> ApiRoleTokenStatus {
         self.state.read().role_token_status()
     }
 
-    pub(crate) fn update_role_token_config(
+    pub fn update_role_token_config(
         &self,
         payload: ApiRoleTokenConfig,
     ) -> Result<ApiRoleTokenStatus, AuthError> {
         self.state.write().update_role_token_config(payload)
     }
 
-    pub(crate) fn list_users(&self) -> Vec<ApiAuthUserView> {
+    pub fn list_users(&self) -> Vec<ApiAuthUserView> {
         self.state.read().list_users()
     }
 
-    pub(crate) fn create_user(
+    pub fn create_user(
         &self,
         request: CreateAuthUserRequest,
     ) -> Result<ApiAuthUserView, AuthError> {
         self.state.write().create_user(request)
     }
 
-    pub(crate) fn update_user(
+    pub fn update_user(
         &self,
         user_id: &str,
         request: UpdateAuthUserRequest,
@@ -172,11 +178,11 @@ impl AuthService {
         self.state.write().update_user(user_id, request)
     }
 
-    pub(crate) fn list_keys(&self, user_id: Option<&str>) -> Vec<ApiAuthKeyView> {
+    pub fn list_keys(&self, user_id: Option<&str>) -> Vec<ApiAuthKeyView> {
         self.state.read().list_keys(user_id)
     }
 
-    pub(crate) fn create_api_key(
+    pub fn create_api_key(
         &self,
         user_id: &str,
         request: CreateApiKeyRequest,
@@ -184,7 +190,7 @@ impl AuthService {
         self.state.write().create_api_key(user_id, request)
     }
 
-    pub(crate) fn revoke_api_key(&self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
+    pub fn revoke_api_key(&self, key_id: &str) -> Result<ApiAuthKeyView, AuthError> {
         self.state.write().revoke_api_key(key_id)
     }
 }

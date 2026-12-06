@@ -1,9 +1,9 @@
 //! Construction and lifecycle state for the native inference transport.
 
-use crate::features::auth::validate_native_tcp_exposure;
 use crate::runtime::serving::inference::InferenceService;
 use crate::runtime::serving::support::{parse_bind_ip, preflight_ipc_socket};
 use crate::DynError;
+use kapsl_auth::validate_native_tcp_exposure;
 use kapsl_communication::ipc::{IpcServer, TcpServer};
 use kapsl_communication::shm::memory::ShmManager;
 use kapsl_communication::shm::{SchedulerSnapshot, ShmServer};

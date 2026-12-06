@@ -6,11 +6,11 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-pub(crate) fn format_authorization_header(token: Option<&str>) -> Option<String> {
+pub fn format_authorization_header(token: Option<&str>) -> Option<String> {
     parse_authorization_token(token).map(|token| format!("Bearer {token}"))
 }
 
-pub(crate) fn parse_authorization_token(header_value: Option<&str>) -> Option<&str> {
+pub fn parse_authorization_token(header_value: Option<&str>) -> Option<&str> {
     let trimmed = header_value?.trim();
     if trimmed.is_empty() {
         return None;
@@ -40,25 +40,25 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     encoded
 }
 
-pub(crate) fn generate_random_id(prefix: &str) -> String {
+pub fn generate_random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
     format!("{}_{}", prefix, encode_lower_hex(&bytes))
 }
 
-pub(crate) fn generate_api_key() -> String {
+pub fn generate_api_key() -> String {
     let mut bytes = [0u8; 24];
     OsRng.fill_bytes(&mut bytes);
     let secret = BASE64_URL_SAFE_NO_PAD.encode(bytes);
     format!("kpsl_{}", secret)
 }
 
-pub(crate) fn sha256_hex(input: &str) -> String {
+pub fn sha256_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     encode_lower_hex(&digest)
 }
 
-pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
     if left.len() != right.len() {
         return false;
     }

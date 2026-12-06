@@ -1,8 +1,8 @@
 //! Administrative routes for the legacy role-token configuration.
 
-use crate::features::auth::{ApiRoleTokenConfig, AuthService};
 use crate::transport::http::auth::auth_error_reply;
 use crate::transport::http::reply::reply_into_response;
+use kapsl_auth::{ApiRoleTokenConfig, AuthService};
 use warp::Filter;
 
 pub(super) fn build_role_token_routes(
