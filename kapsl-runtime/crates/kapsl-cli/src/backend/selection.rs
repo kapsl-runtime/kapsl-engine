@@ -8,7 +8,6 @@ use crate::backend::model_path::looks_like_model_file_path;
 use crate::runtime::config::check_requested_device_usable;
 use crate::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use crate::DynError;
-use clap::ValueEnum;
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
@@ -40,11 +39,10 @@ pub(crate) struct BackendPlanRequest {
 /// This is deliberately separate from `EngineKind`: `EngineKind` describes the
 /// model/file contract, while this policy chooses the process that serves a
 /// compatible model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ServingBackendPolicy {
     Auto,
-    #[value(name = "llama_cpp", alias = "llama-cpp", alias = "llama.cpp")]
     #[serde(alias = "llama-cpp", alias = "llama.cpp")]
     LlamaCpp,
     Vllm,

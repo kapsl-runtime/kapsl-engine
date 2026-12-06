@@ -41,7 +41,7 @@ fn context_package_request<'a>(
         framework_override: args.framework.as_deref(),
         version_override: args.version.as_deref(),
         metadata_override: metadata,
-        serving_backend_override: args.serving_backend,
+        serving_backend_override: args.serving_backend.map(Into::into),
         axes: AxisOverrides {
             format: args.format.as_deref(),
             model_type: args.model_type.as_deref(),
@@ -67,7 +67,7 @@ fn file_package_request(
         format: args.format.clone(),
         model_type: args.model_type.clone(),
         task: args.task.clone(),
-        serving_backend: args.serving_backend,
+        serving_backend: args.serving_backend.map(Into::into),
         version: args.version.clone(),
         metadata: metadata.cloned(),
     }

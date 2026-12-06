@@ -1,4 +1,4 @@
-use crate::app::cli::{Cli, KapslCommand};
+use crate::app::cli::{Cli, KapslCommand, ServingBackendArg};
 use crate::backend::{inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy};
 use crate::features::packaging::{
     create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
@@ -223,7 +223,7 @@ fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
         let Some(KapslCommand::Build(args)) = cli.command else {
             panic!("expected build command");
         };
-        assert_eq!(args.serving_backend, Some(ServingBackendPolicy::LlamaCpp));
+        assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
     }
 }
 
