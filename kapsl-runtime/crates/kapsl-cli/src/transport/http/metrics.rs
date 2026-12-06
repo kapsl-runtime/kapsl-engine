@@ -1,6 +1,6 @@
 use crate::features::auth::{ApiAuthState, ApiRole, ApiScope};
-use crate::http::auth::{api_auth_filter, map_api_auth_rejection};
 use crate::runtime::resources::RuntimeResources;
+use crate::transport::http::auth::{api_auth_filter, map_api_auth_rejection};
 use parking_lot::RwLock;
 use prometheus::{Encoder, Registry, TextEncoder};
 use std::sync::Arc;

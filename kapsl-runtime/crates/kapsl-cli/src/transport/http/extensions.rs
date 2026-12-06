@@ -4,7 +4,7 @@ use crate::features::extensions::{
     ExtensionInstallResponse, SyncExtensionRequest,
 };
 use crate::features::rag::{normalize_tenant_id, RagService};
-use crate::http::reply::reply_into_response;
+use crate::transport::http::reply::reply_into_response;
 use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, InstalledExtension};
 use kapsl_rag::ConnectorClient;
 use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind, ConnectorResult};

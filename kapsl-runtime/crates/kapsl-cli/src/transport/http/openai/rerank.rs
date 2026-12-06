@@ -16,10 +16,10 @@
 
 use super::types::openai_error;
 use crate::features::auth::scope_session_id_for_authorization;
-use crate::http::openai::{ensure_model_loaded, resolve_model};
-use crate::http::reply::{reply_into_response, status_code_for_engine_error};
 use crate::runtime::model::ModelManager;
 use crate::runtime::serving::InferenceService;
+use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
+use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use kapsl_core::ModelInfo;

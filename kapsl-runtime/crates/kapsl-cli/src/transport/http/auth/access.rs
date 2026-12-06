@@ -3,7 +3,7 @@
 use crate::features::auth::{
     ApiAuthState, CreateApiKeyRequest, CreateAuthUserRequest, UpdateAuthUserRequest,
 };
-use crate::http::reply::reply_into_response;
+use crate::transport::http::reply::reply_into_response;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
