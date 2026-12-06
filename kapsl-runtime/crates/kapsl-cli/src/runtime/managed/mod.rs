@@ -1589,13 +1589,18 @@ fn planner_policy_for_invocation(
         }
         ManagedVllmKvCachePolicy::Fixed { bytes } => {
             let bytes = to_u64(*bytes, "fixed KV bytes")?;
+            // The size is sent as a cap only. The planner rounds a byte floor
+            // up to whole blocks and a byte cap down, so the same bytes as
+            // both conflict unless they are an exact multiple of the model's
+            // block size, which nobody can know before the planner has run.
+            // `managed_vllm_fixed_grant_candidate` turns the cap into the pool.
             Ok(ManagedVllmPlannerPolicy {
                 target_concurrency: 1,
                 maximum_concurrency: None,
                 headroom_percent: 0,
                 prefix_blocks: 0,
                 alignment_blocks: 1,
-                min_bytes: Some(bytes),
+                min_bytes: None,
                 max_bytes: Some(bytes),
                 strict_concurrency: true,
             })
@@ -1666,11 +1671,25 @@ fn parse_managed_vllm_planner_output(
         invocation,
         &envelope.policy,
     )?;
-    let candidates = managed_vllm_grant_candidates(
-        &geometry.ranks[0],
-        &envelope.sizing.ranks[0],
-        &envelope.policy,
-    )?;
+    // A fixed pool is one size or nothing: the configured bytes rounded down
+    // to whole blocks, never the ladder of smaller grants an automatic pool
+    // accepts. Every other policy takes its sizes from the planner.
+    let fixed = match &invocation.policy {
+        ManagedVllmKvCachePolicy::Fixed { .. } => Some(managed_vllm_fixed_grant_candidate(
+            &geometry.ranks[0],
+            &envelope.sizing.ranks[0],
+            &envelope.policy,
+        )?),
+        _ => None,
+    };
+    let candidates = match &fixed {
+        Some(candidate) => vec![candidate.clone()],
+        None => managed_vllm_grant_candidates(
+            &geometry.ranks[0],
+            &envelope.sizing.ranks[0],
+            &envelope.policy,
+        )?,
+    };
     let memory_domains = invocation
         .device_ids
         .iter()
@@ -1686,8 +1705,21 @@ fn parse_managed_vllm_planner_output(
         .map(|group| group.group_id.clone())
         .collect::<BTreeSet<_>>();
     let live_resize = invocation.live_resize.is_some();
-    let maximum_block_count = envelope.sizing.ranks[0].maximum_blocks;
-    let maximum_bytes_per_rank = envelope.sizing.ranks[0].maximum_bytes;
+    let (requested_bytes_per_rank, maximum_block_count, maximum_bytes_per_rank) = match &fixed {
+        Some(candidate) => {
+            let bytes = checked_u64_mul(
+                candidate.block_count,
+                candidate.bytes_per_block,
+                "fixed KV pool bytes",
+            )?;
+            (bytes, candidate.block_count, bytes)
+        }
+        None => (
+            envelope.sizing.ranks[0].desired_bytes,
+            envelope.sizing.ranks[0].maximum_blocks,
+            envelope.sizing.ranks[0].maximum_bytes,
+        ),
+    };
     Ok(ManagedVllmExactPlanTemplate {
         grant_request: ProvisionalKvGrantRequest {
             participant_base: invocation.participant_base.clone(),
@@ -1711,7 +1743,7 @@ fn parse_managed_vllm_planner_output(
             maximum_block_count: live_resize.then_some(maximum_block_count),
             ttl: invocation.timeout,
         },
-        requested_bytes_per_rank: envelope.sizing.ranks[0].desired_bytes,
+        requested_bytes_per_rank,
         minimum_bytes_per_rank: envelope.sizing.ranks[0].minimum_bytes,
         target_concurrency: envelope.policy.target_concurrency,
         maximum_bytes_per_rank,
@@ -2142,6 +2174,41 @@ fn validate_managed_vllm_rank_sizing(
         return Err("managed vLLM planner rank arithmetic failed the Rust cross-check".to_string());
     }
     Ok(())
+}
+
+/// The one grant a fixed-size pool accepts: its configured bytes rounded down
+/// to whole blocks of this model's geometry.
+///
+/// A fixed size is written in bytes by someone who cannot know the block size
+/// (458,752 bytes for Qwen2.5-1.5B), so a round size such as 2 GiB is almost
+/// never a whole number of blocks. The planner has already refused a size
+/// that cannot hold one `max_model_len` sequence.
+fn managed_vllm_fixed_grant_candidate(
+    rank: &ManagedVllmPlannerRankGeometry,
+    sizing: &ManagedVllmPlannerRankSizing,
+    policy: &ManagedVllmPlannerPolicy,
+) -> Result<ProvisionalKvCandidate, String> {
+    let bytes = policy
+        .max_bytes
+        .ok_or_else(|| "fixed managed vLLM KV policy carries no byte size".to_string())?;
+    if rank.pool_bytes_per_block == 0 || rank.required_blocks_per_sequence == 0 {
+        return Err("managed vLLM planner geometry has an empty KV block".to_string());
+    }
+    let block_count = bytes / rank.pool_bytes_per_block;
+    if block_count < sizing.minimum_blocks {
+        return Err(format!(
+            "fixed managed vLLM KV bytes {bytes} cannot hold one max_model_len sequence, which needs {} bytes",
+            sizing.minimum_bytes
+        ));
+    }
+    let effective_target_concurrency = policy.target_concurrency.min(
+        block_count.saturating_sub(rank.fixed_overhead_blocks) / rank.required_blocks_per_sequence,
+    );
+    Ok(ProvisionalKvCandidate {
+        block_count,
+        bytes_per_block: rank.pool_bytes_per_block,
+        effective_target_concurrency,
+    })
 }
 
 fn managed_vllm_grant_candidates(
@@ -2862,33 +2929,29 @@ fn size_managed_vllm_kv_cache(
             }
             let group = &geometry.groups[0];
             let block_alignment = effective_kv_block_alignment(geometry, group)?;
-            if bytes % group.bytes_per_block != 0 {
+            // The configured size is rounded down to whole aligned blocks, as
+            // the launch path does: nobody can write a multiple of a block
+            // size they do not know.
+            let granted_blocks =
+                kv_blocks_for_byte_cap(*bytes, group.bytes_per_block, block_alignment);
+            let granted_bytes = granted_blocks
+                .checked_mul(group.bytes_per_block)
+                .ok_or_else(|| "fixed managed vLLM KV bytes overflowed".to_string())?;
+            if granted_bytes < minimum.bytes {
                 return Err(format!(
-                    "fixed managed vLLM KV bytes {} are not an exact multiple of the {}-byte packed block stride",
-                    bytes, group.bytes_per_block
+                    "fixed managed vLLM KV bytes {} hold {} bytes of whole blocks, below the one-sequence minimum {}",
+                    bytes, granted_bytes, minimum.bytes
                 ));
             }
-            let granted_blocks = bytes / group.bytes_per_block;
-            if !granted_blocks.is_multiple_of(block_alignment) {
-                return Err(format!(
-                    "fixed managed vLLM KV block count {granted_blocks} is not aligned to the certified {block_alignment}-block quantum"
-                ));
-            }
-            if *bytes < minimum.bytes {
-                return Err(format!(
-                    "fixed managed vLLM KV bytes {} are below the one-sequence minimum {}",
-                    bytes, minimum.bytes
-                ));
-            }
-            if *bytes > available_bytes {
+            if granted_bytes > available_bytes {
                 return Err(format!(
                     "fixed managed vLLM KV bytes {} exceed available authority bytes {}",
-                    bytes, available_bytes
+                    granted_bytes, available_bytes
                 ));
             }
             Ok(ManagedVllmKvCacheSizing {
                 requested_bytes: *bytes,
-                granted_bytes: *bytes,
+                granted_bytes,
                 minimum_required_bytes: minimum.bytes,
                 target_concurrency: 1,
                 effective_target_concurrency: 1,
@@ -2898,7 +2961,7 @@ fn size_managed_vllm_kv_cache(
                     group_id: group.group_id.clone(),
                     sequence_blocks: minimum.groups[0].sequence_blocks,
                     granted_blocks,
-                    granted_bytes: *bytes,
+                    granted_bytes,
                 }],
             })
         }
@@ -5860,7 +5923,7 @@ fn estimate_vllm_tokens(text: &str) -> u64 {
 }
 
 pub(crate) fn managed_vllm_chat_input(
-    messages: &[crate::http::openai::types::ChatMessage],
+    messages: &[crate::transport::http::openai::types::ChatMessage],
     stops: &[String],
 ) -> Result<Vec<u8>, String> {
     if messages.is_empty() {
@@ -6224,6 +6287,115 @@ mod tests {
         assert_eq!(
             template.grant_request.geometry_digest,
             "sha256:b5b06c1a25d7615f047dc73d2701954924e6f1072a8cd9c8aa77bc93922326c2"
+        );
+    }
+
+    /// What the connector's planner answers for a fixed pool of `bytes`: with
+    /// a cap and no floor, room for one `max_model_len` sequence.
+    fn fixed_planner_output(bytes: u64) -> serde_json::Value {
+        let mut value: serde_json::Value = serde_json::from_str(SYNTHETIC_PLANNER_OUTPUT).unwrap();
+        value["policy"] = serde_json::json!({
+            "alignment_blocks": 1,
+            "headroom_percent": 0,
+            "max_bytes": bytes,
+            "prefix_blocks": 0,
+            "strict_concurrency": true,
+            "target_concurrency": 1,
+        });
+        let rank = &mut value["sizing"]["ranks"][0];
+        rank["base_blocks"] = serde_json::json!(65);
+        rank["headroom_blocks"] = serde_json::json!(0);
+        rank["desired_blocks"] = serde_json::json!(65);
+        rank["desired_bytes"] = serde_json::json!(66_560);
+        rank["maximum_blocks"] = serde_json::json!(65);
+        rank["maximum_bytes"] = serde_json::json!(66_560);
+        rank["effective_target_concurrency"] = serde_json::json!(1);
+        value["sizing"]["total_desired_bytes"] = serde_json::json!(66_560);
+        value["sizing"]["total_maximum_bytes"] = serde_json::json!(66_560);
+        value
+    }
+
+    #[test]
+    fn a_fixed_kv_size_is_rounded_down_to_whole_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = synthetic_planner_invocation(directory.path());
+        // 100,000 bytes are 97.66 blocks of 1,024 bytes. No one writing a
+        // fixed size knows the block size, so it is never a whole number.
+        invocation.policy = ManagedVllmKvCachePolicy::Fixed { bytes: 100_000 };
+
+        // The planner rounds a floor up and a cap down, so the size goes to
+        // it as a cap alone (kapsl-engine#331).
+        let policy = planner_policy_for_invocation(&invocation.policy, 4, None).unwrap();
+        assert_eq!(policy.min_bytes, None);
+        assert_eq!(policy.max_bytes, Some(100_000));
+        assert!(policy.strict_concurrency);
+
+        let template = parse_managed_vllm_planner_output(
+            &fixed_planner_output(100_000).to_string(),
+            &invocation,
+        )
+        .unwrap();
+
+        // One candidate: the pool is this size or the load is denied.
+        assert_eq!(
+            template.grant_request.candidates,
+            vec![ProvisionalKvCandidate {
+                block_count: 97,
+                bytes_per_block: 1024,
+                effective_target_concurrency: 1,
+            }]
+        );
+        assert_eq!(template.requested_bytes_per_rank, 97 * 1024);
+        assert_eq!(template.maximum_bytes_per_rank, 97 * 1024);
+        assert_eq!(template.maximum_block_count, 97);
+        assert_eq!(template.minimum_bytes_per_rank, 66_560);
+        assert_eq!(template.grant_request.maximum_block_count, None);
+        assert!(!template.live_resize);
+    }
+
+    #[test]
+    fn a_fixed_kv_size_that_is_a_whole_number_of_blocks_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = synthetic_planner_invocation(directory.path());
+        invocation.policy = ManagedVllmKvCachePolicy::Fixed { bytes: 128 * 1024 };
+
+        let template = parse_managed_vllm_planner_output(
+            &fixed_planner_output(128 * 1024).to_string(),
+            &invocation,
+        )
+        .unwrap();
+
+        assert_eq!(template.grant_request.candidates.len(), 1);
+        assert_eq!(template.grant_request.candidates[0].block_count, 128);
+        assert_eq!(template.requested_bytes_per_rank, 128 * 1024);
+    }
+
+    #[test]
+    fn a_fixed_kv_size_below_one_sequence_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = synthetic_planner_invocation(directory.path());
+        // 60 blocks, and one sequence needs 65. The connector's planner
+        // refuses this itself; an answer that claims otherwise fails the
+        // cross-check.
+        invocation.policy = ManagedVllmKvCachePolicy::Fixed { bytes: 60 * 1024 };
+        assert!(parse_managed_vllm_planner_output(
+            &fixed_planner_output(60 * 1024).to_string(),
+            &invocation,
+        )
+        .unwrap_err()
+        .contains("byte cap violates its minimum"));
+
+        let value = fixed_planner_output(60 * 1024);
+        let geometry: ManagedVllmPlannerGeometry =
+            serde_json::from_value(value["geometry"].clone()).unwrap();
+        let sizing: ManagedVllmPlannerSizing =
+            serde_json::from_value(value["sizing"].clone()).unwrap();
+        let policy: ManagedVllmPlannerPolicy =
+            serde_json::from_value(value["policy"].clone()).unwrap();
+        assert!(
+            managed_vllm_fixed_grant_candidate(&geometry.ranks[0], &sizing.ranks[0], &policy)
+                .unwrap_err()
+                .contains("cannot hold one max_model_len sequence")
         );
     }
 
@@ -6828,7 +7000,7 @@ serving:
     }
 
     #[test]
-    fn fixed_kv_sizing_requires_exact_alignment_minimum_and_authority_fit() {
+    fn fixed_kv_sizing_rounds_down_to_whole_blocks_and_requires_minimum_and_authority_fit() {
         let mut geometry = simple_kv_geometry();
         geometry.groups[0].bytes_per_block = 128;
         geometry.allocation_alignment_bytes = 64;
@@ -6844,7 +7016,20 @@ serving:
         assert_eq!(valid.minimum_required_bytes, 128);
         assert_eq!(valid.granted_bytes, 512);
 
-        for (bytes, available) in [(500, 1024), (64, 1024), (512, 511)] {
+        // 500 bytes hold three whole 128-byte blocks.
+        let rounded = size_managed_vllm_kv_cache(
+            &ManagedVllmKvCachePolicy::Fixed { bytes: 500 },
+            &geometry,
+            16,
+            1,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(rounded.requested_bytes, 500);
+        assert_eq!(rounded.granted_bytes, 384);
+        assert_eq!(rounded.groups[0].granted_blocks, 3);
+
+        for (bytes, available) in [(64, 1024), (512, 511)] {
             assert!(size_managed_vllm_kv_cache(
                 &ManagedVllmKvCachePolicy::Fixed { bytes },
                 &geometry,
@@ -6855,6 +7040,8 @@ serving:
             .is_err());
         }
 
+        // 100-byte blocks only align to 64 bytes in runs of 16, and 512 bytes
+        // hold no whole run.
         let mut incompatible_stride = simple_kv_geometry();
         incompatible_stride.allocation_alignment_bytes = 64;
         assert!(size_managed_vllm_kv_cache(
@@ -6865,7 +7052,7 @@ serving:
             1024,
         )
         .unwrap_err()
-        .contains("packed block stride"));
+        .contains("one-sequence minimum"));
     }
 
     #[test]
@@ -7825,7 +8012,7 @@ serving:
 
     #[test]
     fn chat_envelope_uses_the_internal_marker() {
-        let messages = vec![crate::http::openai::types::ChatMessage {
+        let messages = vec![crate::transport::http::openai::types::ChatMessage {
             role: "user".to_string(),
             content: serde_json::json!("hello"),
         }];

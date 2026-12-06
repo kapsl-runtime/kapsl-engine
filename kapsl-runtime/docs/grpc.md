@@ -22,7 +22,7 @@ not gRPC-Web translation. Browser applications can continue using HTTP SSE.
 
 `kapsl-sdk/crates/kapsl-grpc` contains the protobuf schemas, generated clients,
 tensor conversion, and reusable server. `kapsl-communication` optionally
-re-exports it. Engine's `runtime/serving/grpc.rs` supplies:
+re-exports it. Engine's `transport/grpc.rs` supplies:
 
 - Live model and replica-pool discovery.
 - The shared `InferenceService`, which applies scheduler and memory-pressure

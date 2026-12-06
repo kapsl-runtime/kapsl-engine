@@ -24,7 +24,6 @@ use crate::features::packaging::{
     auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
     resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
 };
-use crate::http::auth::{api_auth_filter, build_auth_routes};
 use crate::runtime::config::{
     auto_tuned_gguf_prefill_chunk_size, manifest_llm_pipeline_stages,
     manifest_queue_overflow_policy, parse_queue_overflow_policy_literal,
@@ -36,11 +35,13 @@ use crate::runtime::resources::{
     evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,
     RuntimePressureState,
 };
+use crate::runtime::serving::redact_identifier_for_logs;
 #[cfg(feature = "grpc-server")]
-use crate::runtime::serving::GrpcAuthorizer;
-use crate::runtime::serving::{redact_identifier_for_logs, status_code_for_engine_error};
+use crate::transport::grpc::GrpcAuthorizer;
+use crate::transport::http::auth::{api_auth_filter, build_auth_routes};
+use crate::transport::http::reply::status_code_for_engine_error;
 #[cfg(feature = "mcp-server")]
-use crate::runtime::serving::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,
