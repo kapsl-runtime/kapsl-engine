@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 mod bridge;
+mod child_output;
 mod deployment;
 mod engine;
 mod environment;

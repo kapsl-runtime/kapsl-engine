@@ -437,7 +437,7 @@ impl ManagedServerProcess {
         };
         #[cfg(unix)]
         command.process_group(0);
-        let child = match crate::observability::spawn_logged_child(
+        let child = match crate::runtime::managed::child_output::spawn_logged_child(
             &mut command,
             &self.spec.log_path,
             self.driver.log_label(),
