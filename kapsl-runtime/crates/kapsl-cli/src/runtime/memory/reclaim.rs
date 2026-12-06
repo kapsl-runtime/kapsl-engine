@@ -16,8 +16,8 @@ use std::time::Duration;
 /// everything the level before it frees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ReleaseLevel {
-    /// KV blocks no sequence holds, down to the pool's floor. The replica
-    /// keeps serving.
+    /// KV blocks no sequence holds, as many as the need calls for and down
+    /// to the pool's floor at most. The replica keeps serving.
     Kv,
     /// All GPU memory of the replica; weights kept in host RAM. No backend
     /// supports it yet.
@@ -55,8 +55,12 @@ impl fmt::Display for ReleaseLevel {
 /// Why memory is being reclaimed. It decides which models may give it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReclaimTrigger {
-    /// A model's load, replica, or KV growth was refused for memory.
+    /// A model's load or replica was refused for memory.
     Demand { model_id: u32, priority_weight: u32 },
+    /// A model's KV pool could not grow for lack of room. It may take what a
+    /// `Demand` may, except KV from a pool of its own weight that grew a
+    /// moment ago (see [`ReclaimPolicy::kv_growth_guard`]).
+    KvGrowth { model_id: u32, priority_weight: u32 },
     /// The GPU is above the high watermark, or a process outside Kapsl is
     /// squeezing it.
     Pressure,
@@ -72,6 +76,9 @@ pub(crate) struct ReclaimPolicy {
     pub(crate) pressure_may_unload: bool,
     /// Idle time after which a model is half as likely to be needed soon.
     pub(crate) reuse_half_life: Duration,
+    /// How long a KV pool that grew is left alone by the KV growth of
+    /// another model of the same weight.
+    pub(crate) kv_growth_guard: Duration,
 }
 
 impl Default for ReclaimPolicy {
@@ -80,6 +87,7 @@ impl Default for ReclaimPolicy {
             equal_weight_idle_floor: Some(DEFAULT_RECLAIM_IDLE_FLOOR),
             pressure_may_unload: false,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
+            kv_growth_guard: DEFAULT_KV_GROWTH_GUARD,
         }
     }
 }
@@ -91,6 +99,11 @@ pub(crate) const DEFAULT_REUSE_HALF_LIFE: Duration = Duration::from_secs(300);
 /// Reload time assumed for a model whose load was never measured, when no
 /// load on this host was measured either.
 pub(crate) const DEFAULT_RELOAD_ESTIMATE: Duration = Duration::from_secs(30);
+/// Default time a KV pool keeps what it grew to against the KV growth of an
+/// equal-weight model. Two busy models of one weight each hold no sequence
+/// for an instant between requests; without this they trim each other in
+/// those instants and the same blocks change hands every few seconds.
+pub(crate) const DEFAULT_KV_GROWTH_GUARD: Duration = Duration::from_secs(30);
 
 /// A managed replica's KV pool could not grow because the GPU had no room.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,13 +114,19 @@ pub(crate) struct KvGrowthDemand {
 }
 
 /// A KV pool that can be trimmed now: the participant holds no sequence, so
-/// every block above the floor is free.
+/// every block above the floor is free. The planner takes as much of that
+/// range as the need calls for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KvTrimCandidate {
     pub(crate) participant_id: String,
     pub(crate) current_block_count: u64,
+    /// The lowest block count the pool may be trimmed to.
     pub(crate) target_block_count: u64,
-    /// Bytes the trim releases, per domain.
+    /// A trim target must be a multiple of this.
+    pub(crate) alignment_blocks: u64,
+    /// Time since the pool last grew; `None` when it has not grown.
+    pub(crate) grew_ago: Option<Duration>,
+    /// Bytes a trim to `target_block_count` releases, per domain.
     pub(crate) bytes: Vec<(MemoryDomain, usize)>,
 }
 
@@ -257,9 +276,86 @@ fn may_trim(model: &ReclaimModel, trigger: ReclaimTrigger) -> bool {
         ReclaimTrigger::Demand {
             model_id,
             priority_weight,
+        }
+        | ReclaimTrigger::KvGrowth {
+            model_id,
+            priority_weight,
         } => model.model_id != model_id && model.priority_weight <= priority_weight,
         ReclaimTrigger::Pressure => true,
     }
+}
+
+/// Whether this pool grew too recently for `trigger` to take KV from it.
+/// Only the KV growth of a model of the same weight is held back. A higher
+/// weight, a model load, and pressure take the slack as before.
+fn held_after_growth(
+    model: &ReclaimModel,
+    trim: &KvTrimCandidate,
+    trigger: ReclaimTrigger,
+    policy: &ReclaimPolicy,
+) -> bool {
+    matches!(
+        trigger,
+        ReclaimTrigger::KvGrowth { priority_weight, .. }
+            if model.priority_weight == priority_weight
+    ) && trim
+        .grew_ago
+        .is_some_and(|ago| ago < policy.kv_growth_guard)
+}
+
+/// The part of a trim offer that covers what is still needed: the block
+/// count to trim to, and the bytes that releases per domain. It is the whole
+/// offer when the need is larger.
+///
+/// The target is rounded down to the pool's alignment, so the trim releases
+/// at least the need. The coordinator may round it down further, to the end
+/// of a mapped segment.
+fn trim_for_need(
+    trim: &KvTrimCandidate,
+    need: &[(MemoryDomain, usize)],
+) -> (u64, Vec<(MemoryDomain, usize)>) {
+    let offered_blocks = trim
+        .current_block_count
+        .saturating_sub(trim.target_block_count);
+    if offered_blocks == 0 {
+        return (trim.target_block_count, trim.bytes.clone());
+    }
+    // Every device of the pool shrinks by the same block count, so the
+    // device that needs the most blocks decides.
+    let needed_blocks = trim
+        .bytes
+        .iter()
+        .filter(|(_, offered_bytes)| *offered_bytes > 0)
+        .map(|(domain, offered_bytes)| {
+            let wanted = need
+                .iter()
+                .filter(|(needed, _)| domains_share_capacity(domain, needed))
+                .map(|(_, bytes)| *bytes)
+                .fold(0usize, usize::saturating_add)
+                .min(*offered_bytes);
+            (wanted as u128 * u128::from(offered_blocks)).div_ceil(*offered_bytes as u128)
+        })
+        .max()
+        .and_then(|blocks| u64::try_from(blocks).ok())
+        .map_or(offered_blocks, |blocks| blocks.min(offered_blocks));
+    let alignment = trim.alignment_blocks.max(1);
+    let target = ((trim.current_block_count - needed_blocks) / alignment * alignment)
+        .max(trim.target_block_count);
+    let released_blocks = trim.current_block_count - target;
+    let bytes = trim
+        .bytes
+        .iter()
+        .map(|(domain, offered_bytes)| {
+            let released =
+                *offered_bytes as u128 * u128::from(released_blocks) / u128::from(offered_blocks);
+            (
+                domain.clone(),
+                usize::try_from(released).unwrap_or(*offered_bytes),
+            )
+        })
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect();
+    (target, bytes)
 }
 
 fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPolicy) -> bool {
@@ -271,6 +367,10 @@ fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPol
     }
     match trigger {
         ReclaimTrigger::Demand {
+            model_id,
+            priority_weight,
+        }
+        | ReclaimTrigger::KvGrowth {
             model_id,
             priority_weight,
         } => {
@@ -297,7 +397,8 @@ fn expected_reload_cost(model: &ReclaimModel, policy: &ReclaimPolicy) -> f64 {
 ///
 /// Order, lowest first:
 /// 1. KV slack (L1) from every model the trigger may trim; it costs no
-///    service, so all of it goes before anything is stopped.
+///    service, so it goes before anything is stopped. A pool gives only the
+///    blocks the need calls for, the pool with the most to give first.
 /// 2. Unloads (L4), by priority weight from lowest to highest. Priority is
 ///    a hard order: a higher weight is reached only after every lower-weight
 ///    option has been taken.
@@ -330,6 +431,7 @@ pub(crate) fn plan_reclaim(
                 replica
                     .kv_trim
                     .as_ref()
+                    .filter(|trim| !held_after_growth(model, trim, trigger, policy))
                     .map(|trim| (model, replica.replica_id, trim))
             })
         })
@@ -348,8 +450,9 @@ pub(crate) fn plan_reclaim(
         if useful_bytes(&trim.bytes, &remaining) == 0 {
             continue;
         }
-        cover_need(&mut remaining, &trim.bytes);
-        trimmed.insert((model.model_id, replica_id), trim.bytes.clone());
+        let (target_block_count, bytes) = trim_for_need(trim, &remaining);
+        cover_need(&mut remaining, &bytes);
+        trimmed.insert((model.model_id, replica_id), bytes.clone());
         steps.push(ReclaimStep {
             model_id: model.model_id,
             priority_weight: model.priority_weight,
@@ -357,9 +460,9 @@ pub(crate) fn plan_reclaim(
             action: ReclaimAction::TrimKv {
                 replica_id,
                 participant_id: trim.participant_id.clone(),
-                target_block_count: trim.target_block_count,
+                target_block_count,
             },
-            bytes: trim.bytes.clone(),
+            bytes,
         });
     }
 
@@ -548,9 +651,47 @@ mod tests {
             participant_id: format!("kapsl-m-{}-0", model.model_id),
             current_block_count: 100,
             target_block_count: 10,
+            alignment_blocks: 1,
+            grew_ago: None,
             bytes: vec![(CUDA0, gib * GIB)],
         });
         model
+    }
+
+    /// Bytes of one 16-token KV block of the 1.5B models in issue #326.
+    const BLOCK: usize = 458_752;
+
+    /// A pool like the ones in issue #326: 4,384 blocks mapped, a floor of
+    /// 288, 32-block alignment.
+    fn with_pool(mut model: ReclaimModel, grew_ago: Option<u64>) -> ReclaimModel {
+        model.replicas[0].kv_trim = Some(KvTrimCandidate {
+            participant_id: format!("kapsl-m-{}-0", model.model_id),
+            current_block_count: 4_384,
+            target_block_count: 288,
+            alignment_blocks: 32,
+            grew_ago: grew_ago.map(secs),
+            bytes: vec![(CUDA0, 4_096 * BLOCK)],
+        });
+        model
+    }
+
+    fn kv_growth(model_id: u32, priority_weight: u32) -> ReclaimTrigger {
+        ReclaimTrigger::KvGrowth {
+            model_id,
+            priority_weight,
+        }
+    }
+
+    fn trim_targets(plan: &ReclaimPlan) -> Vec<(u32, u64)> {
+        plan.steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                ReclaimAction::TrimKv {
+                    target_block_count, ..
+                } => Some((step.model_id, *target_block_count)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn demand(model_id: u32, priority_weight: u32) -> ReclaimTrigger {
@@ -765,6 +906,122 @@ mod tests {
             &ReclaimPolicy::default(),
         );
         assert!(plan.covers_need());
+    }
+
+    #[test]
+    fn a_trim_releases_only_what_the_need_calls_for() {
+        let models = [with_pool(model(1, 1, None, 8), None)];
+        let policy = ReclaimPolicy::default();
+
+        // One more full-length sequence for model 2: 256 blocks, not the
+        // 4,096 the pool holds above its floor.
+        let plan = plan_reclaim(&models, &[(CUDA0, 256 * BLOCK)], kv_growth(2, 1), &policy);
+        assert!(plan.covers_need());
+        assert_eq!(trim_targets(&plan), [(1, 4_128)]);
+        assert_eq!(plan.steps[0].bytes, [(CUDA0, 256 * BLOCK)]);
+
+        // A need off the alignment is rounded to it, so it is still covered:
+        // 100 blocks take 128.
+        let plan = plan_reclaim(&models, &[(CUDA0, 100 * BLOCK)], kv_growth(2, 1), &policy);
+        assert!(plan.covers_need());
+        assert_eq!(trim_targets(&plan), [(1, 4_256)]);
+        assert_eq!(plan.steps[0].bytes, [(CUDA0, 128 * BLOCK)]);
+
+        // A need larger than the offer takes the pool to its floor.
+        let plan = plan_reclaim(&models, &[(CUDA0, 5_000 * BLOCK)], kv_growth(2, 1), &policy);
+        assert_eq!(trim_targets(&plan), [(1, 288)]);
+        assert_eq!(plan.steps[0].bytes, [(CUDA0, 4_096 * BLOCK)]);
+        assert_eq!(plan.shortfall, [(CUDA0, 904 * BLOCK)]);
+    }
+
+    #[test]
+    fn a_need_spread_over_pools_takes_the_rest_from_the_second_only() {
+        let models = [
+            with_pool(model(1, 1, None, 8), None),
+            with_pool(model(3, 1, None, 8), None),
+        ];
+        let plan = plan_reclaim(
+            &models,
+            &[(CUDA0, 4_352 * BLOCK)],
+            kv_growth(2, 1),
+            &ReclaimPolicy::default(),
+        );
+        assert!(plan.covers_need());
+        // All 4,096 blocks of the first, then 256 of the second.
+        assert_eq!(trim_targets(&plan), [(1, 288), (3, 4_128)]);
+    }
+
+    #[test]
+    fn a_pool_on_two_devices_shrinks_by_what_the_shorter_device_needs() {
+        let mut two_devices = with_pool(model(1, 1, None, 8), None);
+        two_devices.replicas[0]
+            .kv_trim
+            .as_mut()
+            .expect("the pool")
+            .bytes = vec![(CUDA0, 4_096 * BLOCK), (CUDA1, 4_096 * BLOCK)];
+        let plan = plan_reclaim(
+            &[two_devices],
+            &[(CUDA0, 64 * BLOCK), (CUDA1, 320 * BLOCK)],
+            kv_growth(2, 1),
+            &ReclaimPolicy::default(),
+        );
+        assert!(plan.covers_need());
+        assert_eq!(trim_targets(&plan), [(1, 4_064)]);
+        assert_eq!(
+            plan.steps[0].bytes,
+            [(CUDA0, 320 * BLOCK), (CUDA1, 320 * BLOCK)]
+        );
+    }
+
+    #[test]
+    fn kv_growth_leaves_an_equal_weight_pool_that_just_grew() {
+        let policy = ReclaimPolicy::default();
+        let need = [(CUDA0, 256 * BLOCK)];
+
+        // Issue #326: model 1 grew two seconds ago, for KV that reclaim had
+        // just taken from model 2. Model 2 may not take it straight back.
+        let just_grew = [with_pool(model(1, 1, None, 8), Some(2))];
+        let plan = plan_reclaim(&just_grew, &need, kv_growth(2, 1), &policy);
+        assert!(plan.steps.is_empty());
+        assert_eq!(plan.shortfall, need);
+
+        // Once the guard has passed it may, and then only what it needs.
+        let settled = [with_pool(model(1, 1, None, 8), Some(31))];
+        let plan = plan_reclaim(&settled, &need, kv_growth(2, 1), &policy);
+        assert_eq!(trim_targets(&plan), [(1, 4_128)]);
+
+        // The guard is for equals. A higher weight takes the slack at once.
+        let plan = plan_reclaim(&just_grew, &need, kv_growth(2, 5), &policy);
+        assert_eq!(trim_targets(&plan), [(1, 4_128)]);
+
+        // So do a model load and pressure.
+        let plan = plan_reclaim(&just_grew, &need, demand(2, 1), &policy);
+        assert_eq!(trim_targets(&plan), [(1, 4_128)]);
+        let plan = plan_reclaim(&just_grew, &need, ReclaimTrigger::Pressure, &policy);
+        assert_eq!(trim_targets(&plan), [(1, 4_128)]);
+    }
+
+    #[test]
+    fn kv_growth_follows_the_weight_and_idle_rules_of_a_demand() {
+        let policy = ReclaimPolicy::default();
+        // Never from a higher weight or from its own model.
+        let models = [
+            with_trim(model(1, 7, Some(7200), 8), 4),
+            with_trim(model(9, 1, Some(7200), 8), 4),
+        ];
+        assert!(plan_reclaim(&models, &need(2), kv_growth(9, 1), &policy)
+            .steps
+            .is_empty());
+        // An equal weight is unloaded only after the idle floor.
+        let recent = [model(1, 1, Some(100), 8)];
+        assert!(plan_reclaim(&recent, &need(4), kv_growth(9, 1), &policy)
+            .steps
+            .is_empty());
+        let idle = [model(1, 1, Some(400), 8)];
+        assert_eq!(
+            actions(&plan_reclaim(&idle, &need(4), kv_growth(9, 1), &policy)),
+            [(1, ReleaseLevel::Unload)]
+        );
     }
 
     #[test]
