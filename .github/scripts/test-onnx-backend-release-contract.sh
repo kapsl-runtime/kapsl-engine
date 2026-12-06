@@ -69,7 +69,7 @@ require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
 require_literal "$native_instance" '"pack_root": pack.root'
 require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
-require_literal "$runtime_backend" '&onnx_adapter_options(tuning)'
+require_literal "$runtime_backend" 'onnx_adapter_options(&identity.profile, tuning)'
 for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
   if [ ! -f "$native_source" ]; then
     echo "$native_source is missing from the native host sources" >&2
