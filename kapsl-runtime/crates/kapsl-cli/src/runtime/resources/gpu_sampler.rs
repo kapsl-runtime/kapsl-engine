@@ -141,6 +141,68 @@ pub(crate) fn fill_cuda_versions<'a>(
     }
 }
 
+/// Whether this binary can run models on CUDA devices. Only a build with the
+/// CUDA memory authority can (`gpu-device-pool`, which the `cuda` profile
+/// turns on): every other build refuses any CUDA memory claim at admission.
+pub(crate) const BUILD_USES_CUDA: bool = cfg!(feature = "gpu-device-pool");
+
+/// Why a model that needs CUDA cannot have it, for an error message: on a
+/// machine with a GPU, a build without CUDA must not report "no CUDA device".
+pub(crate) fn no_cuda_reason(build_uses_cuda: bool) -> &'static str {
+    if build_uses_cuda {
+        "no CUDA device is available"
+    } else {
+        "this build of Kapsl has no CUDA support"
+    }
+}
+
+/// Take the CUDA devices out of an inventory when the build cannot use them,
+/// and return the devices taken out.
+///
+/// The load planner, provider selection and backend-pack selection all read
+/// the inventory. Left alone, a CPU build on a machine with an NVIDIA GPU plans
+/// every load for CUDA and is then refused at admission, and hiding the GPU
+/// with `CUDA_VISIBLE_DEVICES` changes nothing because `nvidia-smi` and NVML
+/// ignore it. With the devices gone the build sees the CPU-only host it can
+/// actually serve from.
+pub(crate) fn restrict_to_build(
+    device_info: &mut kapsl_hal::device::DeviceInfo,
+    build_uses_cuda: bool,
+) -> Vec<kapsl_hal::device::Device> {
+    if build_uses_cuda {
+        return Vec::new();
+    }
+    let (ignored, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut device_info.devices)
+        .into_iter()
+        .partition(|device| matches!(device.backend, kapsl_hal::device::DeviceBackend::Cuda));
+    device_info.devices = kept;
+    device_info.has_cuda = false;
+    ignored
+}
+
+/// What to tell the operator about the GPUs a build without CUDA leaves unused.
+pub(crate) fn ignored_cuda_notice(ignored: &[kapsl_hal::device::Device]) -> String {
+    let devices = if ignored.is_empty() {
+        "the NVIDIA GPU on this machine is not used".to_string()
+    } else {
+        format!(
+            "these NVIDIA devices are not used: {}",
+            ignored
+                .iter()
+                .map(|device| format!("GPU {} ({})", device.id, device.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    // Only Linux x86_64 has a CUDA build to point to.
+    let advice = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ". Install the CUDA build of Kapsl (install-cuda.sh) to run models on the GPU"
+    } else {
+        ""
+    };
+    format!("this build of Kapsl has no CUDA support: models run on the CPU, and {devices}{advice}")
+}
+
 /// Detect devices the way every `kapsl` command should see them.
 ///
 /// kapsl-hal reads the CUDA version from `nvidia-smi`, which can exceed its
@@ -151,6 +213,14 @@ pub(crate) fn fill_cuda_versions<'a>(
 /// `backend-plan` agree on the host.
 pub(crate) fn probe_devices() -> kapsl_hal::device::DeviceInfo {
     let mut device_info = kapsl_hal::device::DeviceInfo::probe();
+    let found_cuda = device_info.has_cuda;
+    let ignored = restrict_to_build(&mut device_info, BUILD_USES_CUDA);
+    if !BUILD_USES_CUDA {
+        if found_cuda || !ignored.is_empty() {
+            log::warn!("{}", ignored_cuda_notice(&ignored));
+        }
+        return device_info;
+    }
     fill_cuda_versions(
         device_info
             .devices

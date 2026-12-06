@@ -5,6 +5,8 @@ use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 use crate::backend::{BackendManager, BackendTarget};
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::config::without_cuda_when_none_usable;
 use crate::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
@@ -81,6 +83,23 @@ impl RuntimeBootstrap {
     }
 
     pub(crate) async fn prepare(mut self) -> Result<RuntimeBootstrapOutcome, DynError> {
+        // Map engine CUDA devices to the CUDA runtime's visible ordinals before any
+        // model is planned: admission denies a request for a device this process
+        // cannot see (for example one hidden by `CUDA_VISIBLE_DEVICES`). When the
+        // process can use none of them, everything planned from here on, in a
+        // worker too, treats the host as CPU-only.
+        #[cfg(feature = "gpu-device-pool")]
+        {
+            let map = install_cuda_ordinal_map(&self.device_info);
+            if let Some(cpu_only) = without_cuda_when_none_usable(&self.device_info, map.as_deref())
+            {
+                log::warn!(
+                    "no CUDA device on this machine is usable by this process (CUDA_VISIBLE_DEVICES={:?}); models run on the CPU",
+                    std::env::var("CUDA_VISIBLE_DEVICES").ok()
+                );
+                self.device_info = Arc::new(cpu_only);
+            }
+        }
         log_hardware(&self.device_info);
         let load_planner = Arc::new(self.config.model_loading.planner(self.device_info.clone()));
         self.config.expand_model_bundles(&self.device_info)?;
@@ -104,12 +123,6 @@ impl RuntimeBootstrap {
             })?;
         }
         self.config.transport.preflight()?;
-
-        // Map engine CUDA devices to the CUDA runtime's visible ordinals before any
-        // model is planned: admission denies a request for a device this process
-        // cannot see (for example one hidden by `CUDA_VISIBLE_DEVICES`).
-        #[cfg(feature = "gpu-device-pool")]
-        let _ = install_cuda_ordinal_map(&self.device_info);
 
         let registry = Arc::new(Registry::new());
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
