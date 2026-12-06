@@ -61,6 +61,9 @@ pub(crate) fn build_model_reader_routes(
             reloads_on_request: bool,
             /// Idle timeout that applies to this model, if any.
             idle_unload_seconds: Option<u64>,
+            /// Why the model's last load failed, for example a startup model
+            /// that did not fit. `null` once it has loaded.
+            load_error: Option<String>,
         }
 
         let model_infos = models_for_list.registry().list();
@@ -167,6 +170,7 @@ pub(crate) fn build_model_reader_routes(
             let idle_unload_seconds = models_for_list
                 .idle_timeout(model.base_model_id)
                 .map(|timeout| timeout.as_secs());
+            let load_error = models_for_list.load_error(model.base_model_id);
             statuses.push(ModelStatus {
                 info: model,
                 active_inferences: active,
@@ -195,6 +199,7 @@ pub(crate) fn build_model_reader_routes(
                 idle_unloaded,
                 reloads_on_request,
                 idle_unload_seconds,
+                load_error,
             });
         }
 
@@ -244,6 +249,9 @@ pub(crate) fn build_model_reader_routes(
                     reloads_on_request: bool,
                     /// Idle timeout that applies to this model, if any.
                     idle_unload_seconds: Option<u64>,
+                    /// Why the model's last load failed; `null` once it has
+                    /// loaded.
+                    load_error: Option<String>,
                 }
 
                 #[derive(Serialize)]
@@ -356,6 +364,7 @@ pub(crate) fn build_model_reader_routes(
                         let idle_unload_seconds = models_for_get
                             .idle_timeout(model.base_model_id)
                             .map(|timeout| timeout.as_secs());
+                        let load_error = models_for_get.load_error(model.base_model_id);
                         let status = ModelDetailStatus {
                             info: model,
                             active_inferences: active,
@@ -383,6 +392,7 @@ pub(crate) fn build_model_reader_routes(
                             idle_unloaded,
                             reloads_on_request,
                             idle_unload_seconds,
+                            load_error,
                         };
 
                         warp::reply::json(&status)

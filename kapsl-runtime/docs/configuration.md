@@ -25,6 +25,7 @@ Options:
   --idle-unload-model <MODEL_ID=SECONDS>
                               Idle timeout for one model; 0 keeps it loaded (repeatable)
   --idle-reload               Reload an idle-unloaded model on its next request (default: off)
+  --fail-fast                 Stop when any model given at startup fails to load (default: off)
   --reclaim-idle-floor-seconds <SECONDS>
                               Idle time before a model may be unloaded for one of equal weight (default: 300)
   --reclaim-on-pressure       Release memory when a GPU is nearly full or squeezed (default: off)
@@ -86,6 +87,7 @@ Options:
 | `KAPSL_LLM_ISOLATE_PROCESS` | Set to `1` to run LLM backends in a subprocess for isolation |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Disable automatic image/video-to-tensor preprocessing |
 | `KAPSL_ALLOW_CLIENT_FORCE_CPU` | Set to `1` to honour a client's `metadata.force_cpu`. Off by default: such requests skip GPU queueing, so the runtime ignores the flag unless the operator opts in. |
+| `KAPSL_FAIL_FAST` | Set to `1` (or pass `--fail-fast`) to stop the runtime when any model given at startup fails to load. See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `KAPSL_BACKEND_CACHE_DIR` | Override the runtime-versioned lazy backend cache root |
 | `KAPSL_BUNDLE_CACHE_DIR` | Override the verified offline-bundle extraction cache |
 | `KAPSL_OFFLINE` | Set to `1` to forbid backend-index and artifact network access |
@@ -97,6 +99,22 @@ Options:
 | `KAPSL_BACKEND_INDEX_URL` | Override the signed backend index URL |
 | `KAPSL_BACKEND_INDEX_PATH` | Use a local signed index and adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Additional trusted raw Ed25519 public keys for development or controlled rotation |
+
+### When a startup model does not load
+
+`kapsl run a.aimod b.aimod c.aimod` loads every package before it serves. If
+one of them fails to load, for example because it does not fit in GPU memory
+beside the others, Kapsl logs the reason and serves the models that did load.
+
+The failed model stays in `GET /api/models` with `"status": "inactive"` and the
+reason in `load_error`. It keeps its model ID, so you can load it later with
+`POST /api/models/start` (give the same `model_id` and the package path) once
+there is room. That request can also free memory for it, as described in
+[Releasing memory when it is short](#releasing-memory-when-it-is-short).
+
+Kapsl still exits with the error when no model loads. Pass `--fail-fast` or
+set `KAPSL_FAIL_FAST=1` to exit whenever any startup model fails, which is
+what a deployment that must have every model should use.
 
 ### CPU threads
 
@@ -386,6 +404,7 @@ own arena and does not create a pool.
 | `KAPSL_VLLM_PYTHON` | Development override pointing at the exact certified managed-vLLM Python executable. Packaged installs discover the verified lazy cache and legacy beside-binary bundle automatically. |
 | `KAPSL_VLLM_BUNDLE` | Development/package-layout override pointing at a bundle root containing `bin/python`. |
 | `KAPSL_VLLM_MEMORY_MODE` | Managed-vLLM KV policy override. Omitted, `exact`, or `auto` preserves the package's exact policy; `legacy-fraction` (also `legacy`/`legacy_fraction`) is the explicit compatibility rollback. Exact cannot override an explicitly authored legacy policy. |
+| `KAPSL_VLLM_PROCESS_OVERHEAD_BYTES` | GPU memory charged for each managed-vLLM process on each of its devices, on top of weights, KV cache, workspace and CUDA graphs. It covers the CUDA context and what the process keeps outside those. Default `768m`; accepts a byte count or a `k`/`m`/`g` suffix, and `0` removes the charge. Raise it if a model is admitted and then fails with `exceeded its safe memory budget after backend load`. |
 | `KAPSL_VLLM_BRIDGE_MODE` | Managed OpenAI bridge mode. Omitted or `wire` uses the typed byte relay; `async-translated`, `translated`, or `legacy` retains response translation for rollback. |
 | `KAPSL_SGLANG_PYTHON` | Override pointing at the Python executable of an operator-provided managed-SGLang environment (SGLang `0.5.23` with `kapsl-sglang-adapter` `0.2.0`). When set, Kapsl validates and uses it instead of the signed `sglang/cu130` pack and never installs that pack. Packaged installs discover the verified lazy cache automatically. |
 | `KAPSL_SGLANG_BUNDLE` | Package-layout override pointing at an unpacked managed-SGLang backend root containing `bin/python`. |

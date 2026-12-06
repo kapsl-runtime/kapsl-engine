@@ -38,6 +38,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         idle_unload_seconds: None,
         idle_unload_model: Vec::new(),
         idle_reload: false,
+        fail_fast: false,
         reclaim_idle_floor_seconds: None,
         reclaim_on_pressure: false,
         worker: false,

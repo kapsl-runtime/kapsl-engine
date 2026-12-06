@@ -37,11 +37,11 @@ use crate::runtime::serving::{
 use crate::runtime::serving::{GrpcAuthorizer, GrpcEngine};
 use crate::DynError;
 use futures::{stream, StreamExt};
-use kapsl_core::{AutoScaler, ModelRegistry, ScalingPolicy};
+use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
 use kapsl_hal::device::DeviceInfo;
 use parking_lot::RwLock;
 use prometheus::Registry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -162,6 +162,7 @@ impl RuntimeBootstrap {
             models.clone(),
             shared_metrics,
         ));
+        let fail_fast = self.config.startup_fail_fast;
         prepare_managed_backends(
             &mut self.config,
             &self.device_info,
@@ -190,7 +191,14 @@ impl RuntimeBootstrap {
                 .reload_on_request
                 .then(|| IdleReloader::for_runtime(model_runtime.clone())),
         );
-        load_startup_models(startup_plans, &model_runtime, &models, &auto_scaler).await?;
+        load_startup_models(
+            startup_plans,
+            &model_runtime,
+            &models,
+            &auto_scaler,
+            fail_fast,
+        )
+        .await?;
 
         // Serving threads may read sizing variables after this point, so later
         // model loads reuse the already-resolved values.
@@ -417,7 +425,7 @@ async fn prepare_managed_backends(
         .iter()
         .any(|(_, plan)| plan.uses_managed_vllm());
     let preliminary_admission = model_runtime
-        .preflight_managed_vllm_admission(startup_plans)
+        .preflight_managed_vllm_admission(startup_plans, config.startup_fail_fast)
         .await?;
 
     let lazy_enabled = lazy_backends_enabled();
@@ -496,11 +504,90 @@ fn lazy_backends_enabled() -> bool {
         })
 }
 
+/// A startup model that did not load.
+struct StartupLoadFailure {
+    model_id: u32,
+    model_path: PathBuf,
+    /// How the model is listed while it is not loaded.
+    stopped: ModelInfo,
+    error: DynError,
+}
+
+/// The registry entry of a startup model that is not loaded: what its package
+/// says about it, no device, and inactive.
+fn stopped_startup_model(plan: &ModelLoadPlan, model_path: &Path) -> ModelInfo {
+    let manifest = plan.manifest();
+    let mut info = ModelInfo::new(
+        plan.base_model_id(),
+        manifest.project_name.clone(),
+        manifest.version.clone(),
+        manifest.framework.clone(),
+        "none".to_string(),
+        "basic".to_string(),
+        model_path.to_string_lossy().to_string(),
+    )
+    .with_model_axes(
+        manifest.format.clone(),
+        manifest.model_type.clone(),
+        manifest.task.clone(),
+        manifest.preprocess_kind(),
+    );
+    info.status = ModelStatus::Inactive;
+    info
+}
+
+/// Decide what startup does about the models that did not load.
+///
+/// One model that does not fit used to stop the runtime, and with it the
+/// models that had loaded and were healthy (#324). Now the runtime serves what
+/// loaded. A failed model stays listed as inactive with the reason, and keeps
+/// its ID and package path so `POST /api/models/start` can load it later. The
+/// runtime still stops when nothing loaded, or when the operator asked for
+/// that with `--fail-fast`.
+fn settle_startup_failures(
+    failures: Vec<StartupLoadFailure>,
+    loaded: usize,
+    fail_fast: bool,
+    models: &ModelManager,
+) -> Result<(), DynError> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    if fail_fast || loaded == 0 {
+        for failure in &failures {
+            models.release_model_id(failure.model_id);
+        }
+        let first = failures.into_iter().next().expect("checked non-empty");
+        return Err(first.error);
+    }
+    for failure in failures {
+        log::error!(
+            "Model {} `{}` did not load: {}",
+            failure.model_id,
+            failure.stopped.name,
+            failure.error
+        );
+        log::error!(
+            "Serving the {} model(s) that loaded. `{}` is listed as inactive and can be started with POST /api/models/start once it fits. Pass --fail-fast to stop the runtime instead when a startup model fails",
+            loaded,
+            failure.stopped.name
+        );
+        models.registry().upsert(failure.stopped);
+        models.record_load_failure(
+            failure.model_id,
+            Some(failure.model_path),
+            failure.error.to_string(),
+        );
+    }
+    Ok(())
+}
+
 async fn load_startup_models(
     startup_plans: Vec<(PathBuf, ModelLoadPlan)>,
     model_runtime: &Arc<ModelRuntime>,
     models: &Arc<ModelManager>,
     auto_scaler: &Arc<RwLock<AutoScaler>>,
+    fail_fast: bool,
 ) -> Result<(), DynError> {
     log::info!("=== Model Loading ===");
     let load_parallelism = resolve_model_load_parallelism(startup_plans.len());
@@ -519,6 +606,7 @@ async fn load_startup_models(
             let results = stream::iter(startup_plans.into_iter().map(|(model_path, plan)| {
                 let model_runtime = model_runtime.clone();
                 let model_id = plan.base_model_id();
+                let stopped = stopped_startup_model(&plan, &model_path);
                 async move {
                     let started = std::time::Instant::now();
                     let result = model_runtime.load_prepared_model(plan).await;
@@ -527,7 +615,7 @@ async fn load_startup_models(
                             .models()
                             .record_load_duration(model_id, started.elapsed());
                     }
-                    (model_id, model_path, result)
+                    (model_id, model_path, stopped, result)
                 }
             }))
             .buffer_unordered(load_parallelism)
@@ -538,25 +626,134 @@ async fn load_startup_models(
     })
     .await?;
 
-    let mut first_error = None;
-    for (model_id, model_path, result) in results {
+    let mut loaded = 0usize;
+    let mut failures = Vec::new();
+    for (model_id, model_path, stopped, result) in results {
         match result {
             Ok((pool, handles)) => {
                 models.install_loaded(model_id, model_path, pool, handles);
                 auto_scaler
                     .write()
                     .register_policy(model_id, ScalingPolicy::default());
+                loaded += 1;
             }
-            Err(error) => {
-                models.release_model_id(model_id);
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
+            Err(error) => failures.push(StartupLoadFailure {
+                model_id,
+                model_path,
+                stopped,
+                error,
+            }),
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
+    settle_startup_failures(failures, loaded, fail_fast, models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(model_id: u32, name: &str, error: &str) -> StartupLoadFailure {
+        let model_path = PathBuf::from(format!("/models/{name}.aimod"));
+        let mut stopped = ModelInfo::new(
+            model_id,
+            name.to_string(),
+            "1.0.0".to_string(),
+            "pytorch".to_string(),
+            "none".to_string(),
+            "basic".to_string(),
+            model_path.to_string_lossy().to_string(),
+        );
+        stopped.status = ModelStatus::Inactive;
+        StartupLoadFailure {
+            model_id,
+            model_path,
+            stopped,
+            error: error.to_string().into(),
+        }
+    }
+
+    /// Three startup models, as in #324: IDs 0 to 2 are taken.
+    fn three_planned_models() -> Arc<ModelManager> {
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        for expected in 0..3 {
+            assert_eq!(models.allocate_model_id(), expected);
+        }
+        models
+    }
+
+    #[test]
+    fn a_model_that_fails_at_startup_does_not_stop_the_models_that_loaded() {
+        let models = three_planned_models();
+        let outcome = settle_startup_failures(
+            vec![failure(
+                2,
+                "coder15",
+                "CUDA device 0 exceeded its safe memory budget",
+            )],
+            2,
+            false,
+            &models,
+        );
+        assert!(outcome.is_ok(), "the two loaded models keep running");
+
+        // The failed model is listed, stopped, with the reason.
+        let listed = models.registry().get(2).expect("failed model is listed");
+        assert_eq!(listed.name, "coder15");
+        assert_eq!(listed.status, ModelStatus::Inactive);
+        assert_eq!(
+            models.load_error(2).as_deref(),
+            Some("CUDA device 0 exceeded its safe memory budget")
+        );
+        // It keeps its package path and its ID, so it can be started again
+        // and no other model takes its place.
+        assert_eq!(
+            models.model_path(2),
+            Some(PathBuf::from("/models/coder15.aimod"))
+        );
+        assert!(!models.contains_pool(2));
+        assert_eq!(models.allocate_model_id(), 3);
+    }
+
+    #[test]
+    fn startup_still_stops_when_no_model_loaded() {
+        let models = three_planned_models();
+        let error = settle_startup_failures(
+            vec![
+                failure(1, "qwen05", "first failure"),
+                failure(0, "qwen15", "second failure"),
+            ],
+            0,
+            false,
+            &models,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "first failure");
+        assert!(models.registry().get(0).is_none());
+        assert!(models.registry().get(1).is_none());
+        assert_eq!(models.load_error(1), None);
+    }
+
+    #[test]
+    fn fail_fast_stops_startup_on_the_first_failed_model() {
+        let models = three_planned_models();
+        let error = settle_startup_failures(
+            vec![failure(2, "coder15", "does not fit")],
+            2,
+            true,
+            &models,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "does not fit");
+        assert!(models.registry().get(2).is_none());
+        // The ID goes back, as it did before.
+        assert_eq!(models.allocate_model_id(), 2);
+    }
+
+    #[test]
+    fn a_startup_without_failures_changes_nothing() {
+        let models = three_planned_models();
+        assert!(settle_startup_failures(Vec::new(), 3, false, &models).is_ok());
+        assert!(settle_startup_failures(Vec::new(), 3, true, &models).is_ok());
+        assert!(models.registry().list().is_empty());
     }
 }
