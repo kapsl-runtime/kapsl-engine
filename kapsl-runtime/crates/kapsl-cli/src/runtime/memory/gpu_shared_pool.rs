@@ -17,6 +17,7 @@ use crate::runtime::kv::{ProvisionedSharedPools, SharedPoolBacking, SharedPoolPr
 use kapsl_kv_abi::{
     KvContractError, KvElasticPoolDescriptor, KvFeature, KvMemoryDomain, KvParticipantRegistration,
     KvSharedPoolAllocationMode, KvSharedPoolDescriptor, KvTransport, KvVmmSegmentDescriptor,
+    KV_MAX_POOL_STRIPES,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -134,6 +135,9 @@ struct PlannedBinding {
     device_id: usize,
     allocation_bytes: usize,
     live_resize: bool,
+    /// Virtual ranges the participant maps this binding into. `None` is one
+    /// range; a striped binding has one VMM region per stripe.
+    stripe_count: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -147,12 +151,31 @@ struct LogicalPool {
 fn plan_bindings(
     registration: &KvParticipantRegistration,
     participant_epoch: u64,
+    stripe_count: Option<u32>,
 ) -> Result<Vec<PlannedBinding>, KvContractError> {
     registration.validate()?;
     let live_resize = registration
         .capabilities
         .features
         .contains(&KvFeature::LivePoolResize);
+    let striped = registration
+        .capabilities
+        .features
+        .contains(&KvFeature::StripedElasticPool);
+    // The runtime picks the stripe count when it grants the pool; the
+    // registration only says the participant can map stripes.
+    if striped != stripe_count.is_some() {
+        return Err(KvContractError::invalid_capabilities(
+            "a striped CUDA VMM pool needs both the participant's striped-pool feature and a granted stripe count",
+        ));
+    }
+    if let Some(stripes) = stripe_count {
+        if !live_resize || !(2..=KV_MAX_POOL_STRIPES).contains(&stripes) {
+            return Err(KvContractError::invalid_capabilities(format!(
+                "a striped CUDA VMM pool needs live resize and 2 to {KV_MAX_POOL_STRIPES} stripes"
+            )));
+        }
+    }
     let expected_transport = if live_resize {
         KvTransport::CudaVmm
     } else {
@@ -213,6 +236,13 @@ fn plan_bindings(
 
     let mut planned = Vec::new();
     for (pool_id, pool) in pools {
+        if let Some(stripes) = stripe_count {
+            if pool.bytes_per_block == 0 || pool.bytes_per_block % u64::from(stripes) != 0 {
+                return Err(KvContractError::invalid_capabilities(format!(
+                    "CUDA VMM pool '{pool_id}' block size does not divide into {stripes} equal stripes"
+                )));
+            }
+        }
         let allocation_bytes_u64 = pool
             .block_count
             .checked_mul(pool.bytes_per_block)
@@ -260,6 +290,7 @@ fn plan_bindings(
                 device_id: runtime_device_id,
                 allocation_bytes,
                 live_resize,
+                stripe_count,
             });
         }
     }
@@ -271,7 +302,65 @@ use regions::{GpuIpcPoolAllocation, GpuVmmPoolAllocation};
 
 struct GpuSharedPoolBacking {
     allocations: HashMap<String, GpuIpcPoolAllocation>,
-    vmm_allocations: HashMap<String, GpuVmmPoolAllocation>,
+    vmm_allocations: HashMap<String, VmmBinding>,
+}
+
+/// The VMM regions behind one elastic binding: one region, or one per stripe.
+///
+/// Every stripe holds `bytes_per_block / stripes` bytes of each block at the
+/// same offset, so all regions grow and shrink to the same boundary.
+struct VmmBinding {
+    stripes: Vec<GpuVmmPoolAllocation>,
+    striped: bool,
+}
+
+impl VmmBinding {
+    /// Bytes that `block_count` blocks occupy in each stripe.
+    fn stripe_bytes(
+        &self,
+        binding: &KvSharedPoolDescriptor,
+        block_count: u64,
+    ) -> Result<usize, KvContractError> {
+        block_count
+            .checked_mul(binding.bytes_per_block / self.stripes.len() as u64)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| KvContractError::invalid_request("CUDA VMM resize size overflows"))
+    }
+
+    /// Prefix of the segment IDs that stripe `stripe` mints.
+    fn segment_prefix(&self, binding_id: &str, stripe: usize) -> String {
+        if self.striped {
+            format!("{binding_id}:s{stripe}")
+        } else {
+            binding_id.to_owned()
+        }
+    }
+
+    fn segments(&self) -> Vec<KvVmmSegmentDescriptor> {
+        self.stripes
+            .iter()
+            .flat_map(GpuVmmPoolAllocation::segments)
+            .collect()
+    }
+
+    fn release_after_fence(&self) -> Result<(), KvContractError> {
+        for stripe in &self.stripes {
+            stripe.release_after_fence()?;
+        }
+        Ok(())
+    }
+
+    fn release_tail(&self, target_bytes: usize) -> Result<(), KvContractError> {
+        // Release every stripe even if one fails, so a partial growth does not
+        // leave the others mapped; report the first failure.
+        let mut first_error = None;
+        for stripe in &self.stripes {
+            if let Err(error) = stripe.release_tail(target_bytes) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 impl SharedPoolBacking for GpuSharedPoolBacking {
@@ -284,7 +373,7 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
             return allocation.zero_blocks(binding.bytes_per_block, block_indices);
         }
         if self.vmm_allocations.contains_key(&binding.binding_id) {
-            // Participant-managed vLLM owns block selection. Every newly
+            // Participant-managed backends own block selection. Every newly
             // mapped VMM segment is zeroed before publication, so logical
             // leases never prescribe individual block indices here.
             return Ok(());
@@ -313,22 +402,29 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
         target_block_count: u64,
         resize_generation: u64,
     ) -> Result<Vec<KvVmmSegmentDescriptor>, KvContractError> {
-        let allocation = self
+        let vmm = self
             .vmm_allocations
             .get(&binding.binding_id)
             .ok_or_else(|| {
                 KvContractError::invalid_request("only CUDA VMM bindings can grow live")
             })?;
-        let target_bytes = target_block_count
-            .checked_mul(binding.bytes_per_block)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| KvContractError::invalid_request("CUDA VMM growth size overflows"))?;
-        allocation
-            .grow_to(
-                target_bytes,
-                format!("{}:resize:{resize_generation}", binding.binding_id),
-            )
-            .map(|segment| vec![segment])
+        let target_bytes = vmm.stripe_bytes(binding, target_block_count)?;
+        // A failure part-way leaves earlier stripes grown. The coordinator
+        // then releases this binding back to its old boundary, which returns
+        // every stripe to it.
+        vmm.stripes
+            .iter()
+            .enumerate()
+            .map(|(stripe, allocation)| {
+                allocation.grow_to(
+                    target_bytes,
+                    format!(
+                        "{}:resize:{resize_generation}",
+                        vmm.segment_prefix(&binding.binding_id, stripe)
+                    ),
+                )
+            })
+            .collect()
     }
 
     fn shrink_segments(
@@ -336,17 +432,18 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
         binding: &KvSharedPoolDescriptor,
         target_block_count: u64,
     ) -> Result<Vec<KvVmmSegmentDescriptor>, KvContractError> {
-        let allocation = self
+        let vmm = self
             .vmm_allocations
             .get(&binding.binding_id)
             .ok_or_else(|| {
                 KvContractError::invalid_request("only CUDA VMM bindings can shrink live")
             })?;
-        let target_bytes = target_block_count
-            .checked_mul(binding.bytes_per_block)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| KvContractError::invalid_request("CUDA VMM shrink size overflows"))?;
-        allocation.shrink_segments(target_bytes)
+        let target_bytes = vmm.stripe_bytes(binding, target_block_count)?;
+        let mut segments = Vec::new();
+        for allocation in &vmm.stripes {
+            segments.extend(allocation.shrink_segments(target_bytes)?);
+        }
+        Ok(segments)
     }
 
     fn shrink_target_boundary(
@@ -354,20 +451,31 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
         binding: &KvSharedPoolDescriptor,
         requested_block_count: u64,
     ) -> Result<u64, KvContractError> {
-        let allocation = self
+        let vmm = self
             .vmm_allocations
             .get(&binding.binding_id)
             .ok_or_else(|| {
                 KvContractError::invalid_request("only CUDA VMM bindings can shrink live")
             })?;
-        let requested_bytes = requested_block_count
-            .checked_mul(binding.bytes_per_block)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| KvContractError::invalid_request("CUDA VMM shrink size overflows"))?;
-        let target_bytes = allocation.shrink_boundary(requested_bytes)?;
-        let stride = usize::try_from(binding.bytes_per_block).map_err(|_| {
-            KvContractError::invalid_capabilities("CUDA VMM block stride is too large")
-        })?;
+        let requested_bytes = vmm.stripe_bytes(binding, requested_block_count)?;
+        let mut boundaries = vmm
+            .stripes
+            .iter()
+            .map(|allocation| allocation.shrink_boundary(requested_bytes))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        // Stripes grow in lockstep, so their segment boundaries match.
+        let target_bytes = boundaries
+            .pop_first()
+            .filter(|_| boundaries.is_empty())
+            .ok_or_else(|| KvContractError::Internal {
+                message: "CUDA VMM stripes have different segment boundaries".to_string(),
+            })?;
+        let stride = vmm.stripe_bytes(binding, 1)?;
+        if stride == 0 {
+            return Err(KvContractError::invalid_capabilities(
+                "CUDA VMM block stride is zero",
+            ));
+        }
         if target_bytes % stride != 0 {
             return Err(KvContractError::Internal {
                 message: "CUDA VMM segment boundary is not a whole block count".to_string(),
@@ -381,17 +489,13 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
         binding: &KvSharedPoolDescriptor,
         target_block_count: u64,
     ) -> Result<(), KvContractError> {
-        let allocation = self
+        let vmm = self
             .vmm_allocations
             .get(&binding.binding_id)
             .ok_or_else(|| {
                 KvContractError::invalid_request("only CUDA VMM bindings can release a live tail")
             })?;
-        let target_bytes = target_block_count
-            .checked_mul(binding.bytes_per_block)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| KvContractError::invalid_request("CUDA VMM shrink size overflows"))?;
-        allocation.release_tail(target_bytes)
+        vmm.release_tail(vmm.stripe_bytes(binding, target_block_count)?)
     }
 
     #[cfg(unix)]
@@ -406,6 +510,7 @@ impl SharedPoolBacking for GpuSharedPoolBacking {
             .map(|segment| {
                 self.vmm_allocations
                     .values()
+                    .flat_map(|vmm| vmm.stripes.iter())
                     .find(|allocation| allocation.contains_segment(&segment.segment_id))
                     .ok_or_else(|| KvContractError::NotFound {
                         message: format!(
@@ -427,9 +532,10 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
         participant_epoch: u64,
         precharged: Option<MemoryLease>,
         minimum_block_count: Option<u64>,
+        stripe_count: Option<u32>,
     ) -> Result<ProvisionedSharedPools, KvContractError> {
         self.retry_failed_setup();
-        let planned = plan_bindings(registration, participant_epoch)?;
+        let planned = plan_bindings(registration, participant_epoch, stripe_count)?;
         let live_resize = planned.first().is_some_and(|binding| binding.live_resize);
         if live_resize
             && (planned.iter().any(|binding| !binding.live_resize)
@@ -441,7 +547,7 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
                     != 1)
         {
             return Err(KvContractError::invalid_capabilities(
-                "live CUDA VMM currently requires one physical vLLM capacity pool",
+                "live CUDA VMM currently requires one physical capacity pool",
             ));
         }
         let mut precharged_bytes = HashMap::new();
@@ -504,6 +610,10 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
                         "CUDA VMM block stride is too large for this runtime",
                     )
                 })?;
+                let stripes = binding.stripe_count.unwrap_or(1) as usize;
+                // Bytes of one block in each stripe; plan_bindings checked
+                // that the stripes divide the block evenly.
+                let stripe_stride = stride / stripes;
                 if initial_bytes % stride != 0 {
                     return Err(KvContractError::invalid_capabilities(
                         "precharged CUDA VMM bytes are not a whole block count",
@@ -538,18 +648,61 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
                         "live CUDA VMM minimum is too large for this runtime",
                     )
                 })?;
-                let allocation = GpuVmmPoolAllocation::reserve(
-                    pool,
-                    isolation,
-                    binding.allocation_bytes,
-                    minimum_bytes,
-                )?;
-                backing
-                    .vmm_allocations
-                    .insert(descriptor.binding_id.clone(), allocation);
-                let allocation = &backing.vmm_allocations[&descriptor.binding_id];
-                allocation.initialize(initial_bytes, &descriptor.binding_id)?;
-                let mut segments = allocation.segments();
+                // Each stripe is its own region: the participant maps stripes
+                // into separate virtual ranges, and HAL regions grow only as
+                // one contiguous prefix.
+                let striped = binding.stripe_count.is_some();
+                // Each region joins the setup as soon as it is reserved: a
+                // region lease is not released on drop, so a later stripe that
+                // fails must leave the earlier ones to the setup's cleanup.
+                backing.vmm_allocations.insert(
+                    descriptor.binding_id.clone(),
+                    VmmBinding {
+                        stripes: Vec::with_capacity(stripes),
+                        striped,
+                    },
+                );
+                for stripe in 0..stripes {
+                    let isolation = match (&isolation, striped) {
+                        (
+                            GpuRegionIsolation::Participant {
+                                owner,
+                                participant_id,
+                                binding_id,
+                                generation,
+                            },
+                            true,
+                        ) => GpuRegionIsolation::Participant {
+                            owner: *owner,
+                            participant_id: participant_id.clone(),
+                            binding_id: format!("{binding_id}:s{stripe}"),
+                            generation: *generation,
+                        },
+                        _ => isolation.clone(),
+                    };
+                    let region = GpuVmmPoolAllocation::reserve(
+                        pool.clone(),
+                        isolation,
+                        binding.allocation_bytes / stripes,
+                        minimum_bytes / stripes,
+                        u32::try_from(stripe).expect("stripe count was bounded"),
+                    )?;
+                    backing
+                        .vmm_allocations
+                        .get_mut(&descriptor.binding_id)
+                        .expect("binding was inserted above")
+                        .stripes
+                        .push(region);
+                }
+                let vmm = &backing.vmm_allocations[&descriptor.binding_id];
+                for (stripe, allocation) in vmm.stripes.iter().enumerate() {
+                    allocation.initialize(
+                        initial_bytes / stripes,
+                        &vmm.segment_prefix(&descriptor.binding_id, stripe),
+                    )?;
+                }
+                // Stripe-major, then by offset: the order handles are sent in.
+                let mut segments = vmm.segments();
                 for segment in &mut segments {
                     segment.handle_index = next_handle_index;
                     next_handle_index = next_handle_index.checked_add(1).ok_or_else(|| {
@@ -558,13 +711,13 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
                         }
                     })?;
                 }
-                let alignment_blocks = allocation.granularity / gcd(allocation.granularity, stride);
-                let allocation_granularity_bytes =
-                    u64::try_from(allocation.granularity).map_err(|_| {
-                        KvContractError::invalid_capabilities(
-                            "CUDA VMM allocation granularity exceeds uint64",
-                        )
-                    })?;
+                let granularity = vmm.stripes[0].granularity;
+                let alignment_blocks = granularity / gcd(granularity, stripe_stride);
+                let allocation_granularity_bytes = u64::try_from(granularity).map_err(|_| {
+                    KvContractError::invalid_capabilities(
+                        "CUDA VMM allocation granularity exceeds uint64",
+                    )
+                })?;
                 let resize_alignment_blocks = u64::try_from(alignment_blocks).map_err(|_| {
                     KvContractError::invalid_capabilities(
                         "CUDA VMM resize alignment exceeds uint64",
@@ -577,6 +730,7 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
                     maximum_block_count: descriptor.block_count,
                     allocation_granularity_bytes,
                     resize_alignment_blocks,
+                    stripe_count: binding.stripe_count,
                     segments,
                 });
             } else {
@@ -591,6 +745,18 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
             };
             descriptors.push(descriptor);
         }
+        // Registration sends every segment's descriptor in one SCM_RIGHTS
+        // message, which the kernel caps at SCM_MAX_FD.
+        let handles = descriptors
+            .iter()
+            .filter_map(|descriptor| descriptor.elastic.as_ref())
+            .map(|elastic| elastic.segments.len())
+            .sum::<usize>();
+        if handles > KV_MAX_POOL_STRIPES as usize {
+            return Err(KvContractError::invalid_capabilities(format!(
+                "CUDA VMM registration needs {handles} descriptors, more than the {KV_MAX_POOL_STRIPES} one message can carry"
+            )));
+        }
         log::info!(
             "[kv-control] provisioned {} isolated CUDA {} KV binding(s) for participant '{}' epoch={}",
             descriptors.len(),
@@ -601,6 +767,8 @@ impl SharedPoolProvisioner for GpuSharedPoolProvisioner {
         Ok(setup.finish(descriptors))
     }
 
+    /// `bytes_per_block` is the bytes of one block in one region: the whole
+    /// block, or one stripe's share of it.
     fn live_resize_alignment_blocks(
         &self,
         memory_domains: &BTreeSet<KvMemoryDomain>,

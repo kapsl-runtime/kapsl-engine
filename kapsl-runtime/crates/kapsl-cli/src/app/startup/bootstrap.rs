@@ -458,7 +458,9 @@ async fn prepare_managed_backends(
             config.kv_control.socket_path.as_deref(),
             config.kv_control.lease_ttl_ms,
         )?;
-        config.kv_control.apply_managed_defaults(&prepared);
+        config
+            .kv_control
+            .apply_managed_defaults(&prepared.control_socket, &prepared.shared_pool_profiles);
         Some(prepared.deployment)
     } else {
         None
@@ -490,7 +492,9 @@ async fn prepare_managed_backends(
             config.kv_control.socket_path.as_deref(),
             config.kv_control.lease_ttl_ms,
         )?;
-        config.kv_control.socket_path = Some(prepared.control_socket);
+        config
+            .kv_control
+            .apply_managed_defaults(&prepared.control_socket, &prepared.shared_pool_profiles);
         Some(prepared.deployment)
     } else {
         None

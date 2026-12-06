@@ -1,12 +1,20 @@
-//! Managed SGLang: an opaque KV participant launched through the Kapsl adapter.
+//! Managed SGLang, launched through the Kapsl adapter in one of two tiers.
 //!
-//! SGLang keeps its own KV pool and allocates all of it at startup. The
-//! runtime therefore bounds the pool with `--max-total-tokens`, admits the
-//! server's whole static footprint (weights, workspace, and that pool) at
+//! Opaque (the default): SGLang keeps its own KV pool and allocates all of it
+//! at startup. The runtime bounds the pool with `--max-total-tokens`, admits
+//! the server's whole static footprint (weights, workspace, and that pool) at
 //! model load, and lets the adapter take a capacity lease per request. The
 //! server becomes routable once it answers its health endpoint and its
 //! participant has registered a pool no larger than the one admitted.
+//!
+//! Elastic shared pool (`metadata.serving.sglang.live_resize`): the runtime
+//! owns the KV memory. Before each start it reserves a provisioning grant for
+//! the minimum pool, one full context, and provisions a striped CUDA VMM pool
+//! (one stripe per K or V buffer) when the adapter registers. The supervisor
+//! then grows the pool when a reservation is turned away or utilization is
+//! high, and shrinks it when the server has been idle.
 
+use super::kv_sizing::PoolReading;
 use super::server::{
     ManagedKvStatus, ManagedServerDriver, ManagedServerEngine, ManagedServerProcess,
     ManagedServerSpec,
@@ -15,30 +23,45 @@ use crate::backend::{
     backend_cache_root, runtime_release_version, ResolvedServingBackend,
     MANAGED_SGLANG_PACK_PROFILE,
 };
-use crate::runtime::kv::ExternalKvCoordinator;
+use crate::runtime::kv::{
+    ExternalKvCoordinator, ProvisionalKvCandidate, ProvisionalKvGrantRequest,
+};
 use crate::runtime::managed::server::{
     managed_kv_participant_config, ManagedServerDeployment, PreparedManagedServerDeployment,
 };
 use crate::runtime::managed::{
     child_cuda_visibility, model_fingerprint, reserve_loopback_port, sanitize_identifier,
-    DEFAULT_STARTUP_TIMEOUT, MANAGED_VLLM_KV_ABI_MAJOR, MANAGED_VLLM_KV_ABI_MINOR,
+    DEFAULT_KV_GROW_UTILIZATION_PERCENT, DEFAULT_KV_SHRINK_IDLE_SECONDS,
+    DEFAULT_KV_SHRINK_UTILIZATION_PERCENT, DEFAULT_STARTUP_TIMEOUT, MANAGED_VLLM_KV_ABI_MAJOR,
+    MANAGED_VLLM_KV_ABI_MINOR,
 };
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     Engine, EngineError, MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
     MemoryDomain, MemoryReport,
 };
+use kapsl_kv_abi::{KvAdapterProfile, KvMemoryDomain, KV_MAX_POOL_STRIPES};
+use parking_lot::Mutex;
 use serde::Deserialize;
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const MANAGED_SGLANG_ADAPTER_ID: &str = "kapsl-sglang-adapter";
-pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = "0.2.0";
+pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = "0.3.0";
 pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = "0.5.23";
+/// Profile the adapter claims for the elastic shared-pool tier.
+pub(crate) const MANAGED_SGLANG_SHARED_POOL_PROFILE_ID: &str =
+    "sglang-v1-striped-cuda-vmm/mha-nhd-token";
+/// KV ABI the shared-pool tier registers at: the first with striped pools.
+const MANAGED_SGLANG_SHARED_POOL_ABI: (u64, u64) = (1, 6);
+const SGLANG_CAPACITY_POOL_ID: &str = "sglang.pool.0";
+const SGLANG_CAPACITY_GROUP_ID: &str = "sglang.kv.0";
 
 /// Python executable of an operator-provided SGLang environment. When set it
 /// overrides the signed managed-SGLang backend pack: Kapsl validates and runs
@@ -57,6 +80,13 @@ const KV_ELEMENT_BYTES: u64 = 2;
 /// SGLang allocates one padding page beyond the schedulable pool; its default
 /// page is one token.
 const KV_PADDING_TOKENS: u64 = 1;
+
+/// Allowlist entry for the shared-pool profile of the certified adapter.
+pub(crate) fn certified_sglang_shared_pool_profile() -> String {
+    format!(
+        "{MANAGED_SGLANG_ADAPTER_ID},{MANAGED_SGLANG_ADAPTER_VERSION},{MANAGED_SGLANG_BACKEND_VERSION},{MANAGED_SGLANG_SHARED_POOL_PROFILE_ID}"
+    )
+}
 
 /// Validate the SGLang environment and prepare the deployment.
 pub(crate) fn prepare_managed_sglang(
@@ -85,6 +115,7 @@ pub(crate) fn prepare_managed_sglang(
         state_dir,
         requested_control_socket,
         lease_ttl_ms,
+        vec![certified_sglang_shared_pool_profile()],
     )
 }
 
@@ -209,6 +240,9 @@ struct ManagedSglangEnvironment {
     kv_abi_major: u64,
     kv_abi_minor: u64,
     participant_config_env: String,
+    shared_pool_profile_id: String,
+    shared_pool_abi_major: u64,
+    shared_pool_abi_minor: u64,
 }
 
 fn probe_sglang_python(python: &Path) -> Result<ManagedSglangEnvironment, String> {
@@ -228,6 +262,9 @@ print(json.dumps({
     "kv_abi_major": adapter.ABI_VERSION["major"],
     "kv_abi_minor": adapter.ABI_VERSION["minor"],
     "participant_config_env": PARTICIPANT_CONFIG_ENV,
+    "shared_pool_profile_id": adapter.SHARED_POOL_PROFILE_ID,
+    "shared_pool_abi_major": adapter.SHARED_POOL_ABI_VERSION["major"],
+    "shared_pool_abi_minor": adapter.SHARED_POOL_ABI_VERSION["minor"],
 }, sort_keys=True))
 "#;
     let output = Command::new(python)
@@ -288,11 +325,33 @@ fn check_sglang_environment(actual: &ManagedSglangEnvironment) -> Result<(), Str
             kapsl_kv_abi::KV_PARTICIPANT_CONFIG_ENV
         ));
     }
+    if actual.shared_pool_profile_id != MANAGED_SGLANG_SHARED_POOL_PROFILE_ID
+        || (actual.shared_pool_abi_major, actual.shared_pool_abi_minor)
+            != MANAGED_SGLANG_SHARED_POOL_ABI
+    {
+        problems.push(format!(
+            "the adapter's shared-pool tier is {} at KV ABI {}.{}, but this runtime provisions {MANAGED_SGLANG_SHARED_POOL_PROFILE_ID} at {}.{}",
+            actual.shared_pool_profile_id,
+            actual.shared_pool_abi_major,
+            actual.shared_pool_abi_minor,
+            MANAGED_SGLANG_SHARED_POOL_ABI.0,
+            MANAGED_SGLANG_SHARED_POOL_ABI.1,
+        ));
+    }
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// When the supervisor grows or shrinks an elastic pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SglangLiveResizePolicy {
+    grow_utilization_percent: u64,
+    shrink_utilization_percent: u64,
+    /// How long utilization stays at the shrink threshold before a shrink.
+    shrink_idle: Duration,
 }
 
 /// Launch settings read from `metadata.serving.sglang`.
@@ -305,6 +364,9 @@ struct ManagedSglangSettings {
     /// Bytes to admit for the KV pool instead of the config.json estimate.
     kv_pool_bytes: Option<u64>,
     startup_timeout: Duration,
+    /// Run the elastic shared-pool tier under this policy instead of the
+    /// opaque tier.
+    live_resize: Option<SglangLiveResizePolicy>,
 }
 
 impl ManagedSglangSettings {
@@ -314,6 +376,7 @@ impl ManagedSglangSettings {
             context_length: None,
             kv_pool_bytes: None,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            live_resize: None,
         };
         let Some(sglang) = manifest
             .metadata
@@ -352,13 +415,22 @@ impl ManagedSglangSettings {
                     }
                     settings.startup_timeout = Duration::from_secs(seconds);
                 }
+                "live_resize" => {
+                    settings.live_resize = parse_live_resize(value, &path)?;
+                }
                 // A misspelled limit must not silently launch with a default.
                 _ => {
                     return Err(format!(
-                        "{path} is not a managed SGLang setting; expected max_total_tokens, context_length, kv_pool_bytes, or startup_timeout_seconds"
+                        "{path} is not a managed SGLang setting; expected max_total_tokens, context_length, kv_pool_bytes, startup_timeout_seconds, or live_resize"
                     ));
                 }
             }
+        }
+        if settings.live_resize.is_some() && settings.kv_pool_bytes.is_some() {
+            return Err(
+                "metadata.serving.sglang.kv_pool_bytes sizes the opaque pool SGLang allocates itself; with live_resize the runtime sizes and owns the pool, so remove one of them"
+                    .to_string(),
+            );
         }
         Ok(settings)
     }
@@ -378,6 +450,75 @@ impl ManagedSglangSettings {
     }
 }
 
+/// `live_resize: true`, `false`, or an object of policy thresholds. Defaults
+/// match managed vLLM's.
+fn parse_live_resize(
+    raw: &serde_yaml::Value,
+    path: &str,
+) -> Result<Option<SglangLiveResizePolicy>, String> {
+    let mut policy = SglangLiveResizePolicy {
+        grow_utilization_percent: DEFAULT_KV_GROW_UTILIZATION_PERCENT as u64,
+        shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT as u64,
+        shrink_idle: Duration::from_secs(DEFAULT_KV_SHRINK_IDLE_SECONDS),
+    };
+    if let Some(enabled) = raw.as_bool() {
+        return Ok(enabled.then_some(policy));
+    }
+    let object = raw
+        .as_mapping()
+        .ok_or_else(|| format!("{path} must be a boolean or an object"))?;
+    let mut enabled = true;
+    for (key, value) in object {
+        let key = key
+            .as_str()
+            .ok_or_else(|| format!("{path} keys must be strings"))?;
+        let field = format!("{path}.{key}");
+        match key {
+            "enabled" => {
+                enabled = value
+                    .as_bool()
+                    .ok_or_else(|| format!("{field} must be a boolean"))?;
+            }
+            "grow_utilization_percent" => {
+                policy.grow_utilization_percent = positive_integer(value, &field)?;
+            }
+            "shrink_utilization_percent" => {
+                policy.shrink_utilization_percent = value
+                    .as_u64()
+                    .ok_or_else(|| format!("{field} must be a non-negative integer"))?;
+            }
+            "shrink_idle_seconds" => {
+                let seconds = positive_integer(value, &field)?;
+                if seconds > 3600 {
+                    return Err(format!("{field} must not exceed 3600"));
+                }
+                policy.shrink_idle = Duration::from_secs(seconds);
+            }
+            _ => {
+                return Err(format!(
+                    "{field} is not supported; expected enabled, grow_utilization_percent, shrink_utilization_percent, or shrink_idle_seconds"
+                ));
+            }
+        }
+    }
+    if !enabled {
+        if object.len() != 1 {
+            return Err(format!(
+                "{path} cannot configure resize thresholds when enabled is false"
+            ));
+        }
+        return Ok(None);
+    }
+    if policy.grow_utilization_percent > 100
+        || policy.shrink_utilization_percent >= policy.grow_utilization_percent
+    {
+        return Err(format!(
+            "{path} requires 0 <= shrink_utilization_percent < grow_utilization_percent <= 100"
+        ));
+    }
+    Ok(Some(policy))
+}
+
 pub(crate) fn validate_managed_sglang_launch_policy(manifest: &Manifest) -> Result<(), String> {
     ManagedSglangSettings::from_manifest(manifest).map(|_| ())
 }
@@ -395,11 +536,39 @@ struct SglangModelConfig {
     num_key_value_heads: Option<u64>,
     hidden_size: Option<u64>,
     head_dim: Option<u64>,
+    max_position_embeddings: Option<u64>,
+}
+
+/// Shape of SGLang's multi-head-attention KV pool, read from config.json.
+///
+/// SGLang keeps one K and one V buffer per layer, each a row per token. The
+/// shared-pool tier maps each buffer as one stripe of the runtime's pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SglangKvGeometry {
+    layers: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    /// Bytes of one token in one K or V buffer.
+    row_bytes: u64,
+    /// Bytes of one token over every buffer.
+    bytes_per_token: u64,
+    max_position_embeddings: Option<u64>,
+}
+
+impl SglangKvGeometry {
+    /// One stripe per K and per V buffer.
+    fn stripe_count(&self) -> u64 {
+        2 * self.layers
+    }
 }
 
 /// Device bytes one token occupies in SGLang's multi-head-attention KV pool:
 /// a K and a V vector per layer and KV head.
 fn kv_bytes_per_token(model_root: &Path) -> Result<u64, String> {
+    sglang_kv_geometry(model_root).map(|geometry| geometry.bytes_per_token)
+}
+
+fn sglang_kv_geometry(model_root: &Path) -> Result<SglangKvGeometry, String> {
     let path = model_root.join("config.json");
     let raw = std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
     let config: SglangModelConfig = serde_json::from_slice(&raw)
@@ -431,15 +600,28 @@ fn kv_bytes_per_token(model_root: &Path) -> Result<u64, String> {
                 .map(|hidden| hidden / heads)
         })
         .ok_or_else(|| unsupported("head_dim"))?;
-    [layers, kv_heads, head_dim, KV_ELEMENT_BYTES]
+    let implausible = || {
+        format!(
+            "{} describes an implausibly large KV geometry",
+            path.display()
+        )
+    };
+    let row_bytes = [kv_heads, head_dim]
         .into_iter()
-        .try_fold(2u64, u64::checked_mul)
-        .ok_or_else(|| {
-            format!(
-                "{} describes an implausibly large KV geometry",
-                path.display()
-            )
-        })
+        .try_fold(KV_ELEMENT_BYTES, u64::checked_mul)
+        .ok_or_else(implausible)?;
+    let bytes_per_token = layers
+        .checked_mul(2)
+        .and_then(|buffers| buffers.checked_mul(row_bytes))
+        .ok_or_else(implausible)?;
+    Ok(SglangKvGeometry {
+        layers,
+        kv_heads,
+        head_dim,
+        row_bytes,
+        bytes_per_token,
+        max_position_embeddings: config.max_position_embeddings.filter(|value| *value > 0),
+    })
 }
 
 /// Bytes to admit for a pool of `pool_tokens`. The adapter charges a fully
@@ -490,17 +672,20 @@ fn safetensors_weight_bytes(model_root: &Path) -> Result<usize, String> {
 }
 
 /// Static device footprint of one SGLang server: its weights, a workspace
-/// estimate, and the whole KV pool it allocates at startup.
+/// estimate, and, in the opaque tier, the whole KV pool it allocates at
+/// startup. A shared pool is the runtime's and is charged through its grant.
 fn managed_sglang_memory_report(
     model_root: &Path,
     device_id: usize,
     model_id: u32,
     replica_id: u32,
-    kv_pool_bytes: u64,
+    kv_pool_bytes: Option<u64>,
 ) -> Result<MemoryReport, String> {
     let weight_bytes = safetensors_weight_bytes(model_root)?;
     let workspace_bytes = (weight_bytes / 8).max(256 * 1024 * 1024);
-    let kv_pool_bytes = usize::try_from(kv_pool_bytes)
+    let kv_pool_bytes = kv_pool_bytes
+        .map(usize::try_from)
+        .transpose()
         .map_err(|_| "managed SGLang KV pool is too large for this host".to_string())?;
     let allocation = |part: &str, class, bytes| MemoryAllocation {
         allocation_id: format!("managed-sglang:{model_id}:{replica_id}:{part}:{device_id}"),
@@ -509,21 +694,324 @@ fn managed_sglang_memory_report(
         source: MemoryAllocationSource::BackendManaged,
         bytes,
     };
-    Ok(MemoryReport {
-        allocations: vec![
-            allocation(
-                "weights",
-                MemoryAllocationClass::PersistentWeights,
-                weight_bytes,
-            ),
-            allocation(
-                "workspace",
-                MemoryAllocationClass::TransientWorkspace,
-                workspace_bytes,
-            ),
-            allocation("kv-pool", MemoryAllocationClass::KvCache, kv_pool_bytes),
-        ],
-    })
+    let mut allocations = vec![
+        allocation(
+            "weights",
+            MemoryAllocationClass::PersistentWeights,
+            weight_bytes,
+        ),
+        allocation(
+            "workspace",
+            MemoryAllocationClass::TransientWorkspace,
+            workspace_bytes,
+        ),
+    ];
+    if let Some(kv_pool_bytes) = kv_pool_bytes {
+        allocations.push(allocation(
+            "kv-pool",
+            MemoryAllocationClass::KvCache,
+            kv_pool_bytes,
+        ));
+    }
+    Ok(MemoryReport { allocations })
+}
+
+/// Minimum and maximum pool in blocks (one token each) for `alignment`, the
+/// fewest blocks whose bytes in one stripe fill whole CUDA VMM granules.
+///
+/// The minimum holds one full context plus SGLang's padding page: SGLang fixes
+/// its longest request from the pool it starts with, so the pool must never
+/// shrink below that. The maximum is the pool SGLang reserves address space
+/// for; `--max-total-tokens` is one less, since the padding page is not
+/// schedulable.
+fn shared_pool_bounds(
+    alignment: u64,
+    context_length: u64,
+    pool_tokens: u64,
+) -> Result<(u64, u64), String> {
+    if alignment == 0 {
+        return Err("the CUDA VMM block alignment is zero".to_string());
+    }
+    let round_up = |blocks: u64| {
+        blocks
+            .checked_add(alignment - 1)
+            .map(|blocks| blocks / alignment * alignment)
+    };
+    let minimum = context_length
+        .checked_add(KV_PADDING_TOKENS)
+        .and_then(round_up)
+        .ok_or_else(|| "the managed SGLang minimum KV pool overflowed".to_string())?;
+    let maximum = pool_tokens
+        .checked_add(KV_PADDING_TOKENS)
+        .map(|blocks| blocks.max(minimum))
+        .and_then(round_up)
+        .filter(|maximum| maximum - 1 <= u64::from(u32::MAX))
+        .ok_or_else(|| {
+            "the managed SGLang maximum KV pool exceeds SGLang's token limit; lower metadata.serving.sglang.max_total_tokens or context_length".to_string()
+        })?;
+    Ok((minimum, maximum))
+}
+
+/// Digest of what the grant certifies, bound into the provisioning proof.
+fn shared_pool_geometry_digest(geometry: &SglangKvGeometry, minimum: u64, maximum: u64) -> String {
+    let canonical = format!(
+        "{MANAGED_SGLANG_SHARED_POOL_PROFILE_ID};layers={};kv_heads={};head_dim={};element_bytes={KV_ELEMENT_BYTES};page_tokens=1;stripes={};row_bytes={};minimum_blocks={minimum};maximum_blocks={maximum}",
+        geometry.layers,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.stripe_count(),
+        geometry.row_bytes,
+    );
+    format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+/// Everything one replica needs to run the elastic shared-pool tier.
+struct SglangSharedPool {
+    deployment: Arc<ManagedServerDeployment>,
+    participant_base: String,
+    model_fingerprint: String,
+    device_id: u32,
+    geometry: SglangKvGeometry,
+    /// Longest request, and with it the smallest pool.
+    context_length: u64,
+    /// Tokens the pool may grow to.
+    pool_tokens: u64,
+    target_concurrency: u64,
+    /// How long a reserved grant waits for the child to register.
+    grant_ttl: Duration,
+    policy: SglangLiveResizePolicy,
+    /// When utilization last dropped to the shrink threshold.
+    low_since: Mutex<Option<Instant>>,
+}
+
+/// What one start of the server is launched with.
+struct SglangSharedLaunch {
+    participant_config: String,
+    max_total_tokens: u64,
+}
+
+impl SglangSharedPool {
+    fn memory_domains(&self) -> BTreeSet<KvMemoryDomain> {
+        BTreeSet::from([KvMemoryDomain::Cuda {
+            device_id: self.device_id,
+        }])
+    }
+
+    /// The grant request for one start, sized by `alignment`.
+    fn grant_request(&self, alignment: u64) -> Result<ProvisionalKvGrantRequest, String> {
+        let (minimum, maximum) =
+            shared_pool_bounds(alignment, self.context_length, self.pool_tokens)?;
+        let stripe_count = u32::try_from(self.geometry.stripe_count())
+            .ok()
+            .filter(|stripes| *stripes <= KV_MAX_POOL_STRIPES)
+            .ok_or_else(|| {
+                format!(
+                    "a model with {} layers has more K and V buffers than the {KV_MAX_POOL_STRIPES} stripes one pool can carry",
+                    self.geometry.layers
+                )
+            })?;
+        Ok(ProvisionalKvGrantRequest {
+            participant_base: self.participant_base.clone(),
+            backend: "sglang".to_string(),
+            model_fingerprint: self.model_fingerprint.clone(),
+            geometry_digest: shared_pool_geometry_digest(&self.geometry, minimum, maximum),
+            adapter_profile: KvAdapterProfile {
+                adapter_id: MANAGED_SGLANG_ADAPTER_ID.to_string(),
+                adapter_version: MANAGED_SGLANG_ADAPTER_VERSION.to_string(),
+                backend_version: MANAGED_SGLANG_BACKEND_VERSION.to_string(),
+                profile_id: MANAGED_SGLANG_SHARED_POOL_PROFILE_ID.to_string(),
+            },
+            capacity_pool_id: SGLANG_CAPACITY_POOL_ID.to_string(),
+            group_ids: BTreeSet::from([SGLANG_CAPACITY_GROUP_ID.to_string()]),
+            memory_domains: self.memory_domains(),
+            // The pool starts at its minimum: the headroom above it is mapped
+            // by growth, as separate segments the pool can shrink back from.
+            candidates: vec![ProvisionalKvCandidate {
+                block_count: minimum,
+                bytes_per_block: self.geometry.bytes_per_token,
+                effective_target_concurrency: self.target_concurrency,
+            }],
+            maximum_block_count: Some(maximum),
+            stripe_count: Some(stripe_count),
+            ttl: self.grant_ttl,
+        })
+    }
+
+    /// Reserve the provisioning grant for one start, and the configuration
+    /// that hands it to the child. Each start needs a fresh grant: a grant is
+    /// single-use, and retiring the previous process cancels an unused one.
+    fn launch(&self) -> Result<SglangSharedLaunch, String> {
+        let coordinator = self.deployment.coordinator()?;
+        let alignment = coordinator.managed_vllm_live_resize_alignment_blocks(
+            &self.memory_domains(),
+            self.geometry.row_bytes,
+        )?;
+        let request = self.grant_request(alignment)?;
+        let maximum = request
+            .maximum_block_count
+            .expect("a shared-pool grant is elastic");
+        let grant = coordinator.reserve_provisional_kv_grant(&request)?;
+        let config = (|| {
+            let mut config = managed_kv_participant_config(
+                &self.deployment.control_endpoint,
+                &self.participant_base,
+                &self.model_fingerprint,
+                kapsl_kv_abi::KvParticipantMode::SharedPool,
+                &[self.device_id as usize],
+                self.deployment.lease_ttl_ms,
+            )?;
+            config.live_resize = true;
+            config.provisioning_grant = Some(grant.proof.clone());
+            config
+                .validate()
+                .map_err(|error| format!("managed SGLang participant config: {error}"))?;
+            serde_json::to_string(&config)
+                .map_err(|error| format!("serialize managed SGLang participant config: {error}"))
+        })();
+        let participant_config = match config {
+            Ok(config) => config,
+            Err(error) => {
+                coordinator.cancel_provisional_kv_grants(&self.participant_base);
+                return Err(error);
+            }
+        };
+        log::info!(
+            "[sglang-memory] participant={} device={} stripes={} bytes_per_token={} minimum_tokens={} maximum_tokens={} alignment_tokens={}",
+            self.participant_base,
+            self.device_id,
+            self.geometry.stripe_count(),
+            self.geometry.bytes_per_token,
+            grant.selected_candidate.block_count,
+            maximum,
+            alignment,
+        );
+        Ok(SglangSharedLaunch {
+            participant_config,
+            max_total_tokens: maximum - 1,
+        })
+    }
+
+    fn kv_status(
+        &self,
+        coordinator: &ExternalKvCoordinator,
+        participant_base: &str,
+    ) -> Result<Option<ManagedKvStatus>, String> {
+        let Some(snapshot) = coordinator.managed_shared_kv_snapshot(participant_base)? else {
+            return Ok(None);
+        };
+        if !snapshot.active {
+            return Ok(None);
+        }
+        Ok(Some(ManagedKvStatus {
+            revision: snapshot.participant_epoch,
+            capacity_bytes: snapshot.mapped_bytes,
+            leased_bytes: snapshot.leased_bytes,
+            active_leases: snapshot.active_leases,
+        }))
+    }
+
+    /// One pass of the resize policy.
+    fn supervise(
+        &self,
+        coordinator: &ExternalKvCoordinator,
+        participant_base: &str,
+    ) -> Result<(), String> {
+        if !coordinator
+            .managed_shared_kv_snapshot(participant_base)?
+            .is_some_and(|snapshot| snapshot.active)
+        {
+            return Ok(());
+        }
+        let Some(resize) = coordinator.managed_vllm_resize_snapshot(participant_base)? else {
+            return Ok(());
+        };
+        if let Some(failure) = resize.failure {
+            return Err(format!("coordinator fenced the pending resize: {failure}"));
+        }
+        let mut low_since = self.low_since.lock();
+        if resize.pending_generation.is_some() {
+            *low_since = None;
+            return Ok(());
+        }
+        let devices = coordinator.managed_vllm_kv_snapshot(participant_base)?;
+        if devices.is_empty() || devices.iter().any(|device| device.allocated_blocks == 0) {
+            return Ok(());
+        }
+        // SGLang's pool counts tokens, so a block here is one token.
+        let active = devices
+            .iter()
+            .map(|device| device.active_blocks)
+            .max()
+            .unwrap_or_default();
+        let utilization_percent = active
+            .saturating_mul(100)
+            .div_ceil(resize.current_block_count.max(1));
+        let reading = PoolReading {
+            current: resize.current_block_count,
+            floor: resize.minimum_block_count,
+            maximum: resize.maximum_block_count,
+            alignment: resize.resize_alignment_blocks,
+            active,
+            unmet: resize.unmet_demand_blocks,
+            sequence_blocks: self.context_length,
+        };
+        let policy = &self.policy;
+        // A reservation the pool turned away is demand that leased
+        // utilization does not show. Grow for it without waiting for the
+        // threshold.
+        let targets = if (utilization_percent >= policy.grow_utilization_percent
+            || resize.unmet_demand_blocks != 0)
+            && resize.current_block_count < resize.maximum_block_count
+        {
+            *low_since = None;
+            reading.growth_targets()
+        } else if utilization_percent <= policy.shrink_utilization_percent {
+            let since = *low_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= policy.shrink_idle
+                && resize.current_block_count > resize.minimum_block_count
+            {
+                let target = reading.shrink_target(
+                    policy.grow_utilization_percent,
+                    policy.shrink_utilization_percent,
+                );
+                if target.is_none() {
+                    // The pool holds no more than it should keep; start a
+                    // fresh idle window.
+                    *low_since = None;
+                }
+                target.into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            *low_since = None;
+            Vec::new()
+        };
+        for target in targets {
+            // SGLang places a request's tokens anywhere in the mapped pool
+            // and cannot drain a tail while it runs, so a shrink is admitted
+            // only while the server holds no lease. One that is not admitted
+            // is retried on the next pass.
+            match coordinator.request_managed_vllm_resize(participant_base, target, false) {
+                Ok(generation) => {
+                    *low_since = None;
+                    log::info!(
+                        "[sglang-supervisor] requested live KV resize participant={participant_base} generation={generation} from_tokens={} target_tokens={target} active_tokens={active} unmet_demand_tokens={}",
+                        resize.current_block_count,
+                        resize.unmet_demand_blocks,
+                    );
+                    return Ok(());
+                }
+                Err(error) if error.contains("resize was not admitted") => {
+                    log::debug!(
+                        "[sglang-supervisor] deferred live KV resize participant={participant_base} target_tokens={target}: {error}"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SglangDriver {
@@ -537,6 +1025,29 @@ struct SglangDriver {
     participant_config: String,
     /// Bytes admitted for the KV pool at model load.
     admitted_kv_bytes: u64,
+    /// The elastic shared-pool tier; `None` runs the opaque tier with the
+    /// fields above.
+    shared: Option<SglangSharedPool>,
+}
+
+impl SglangDriver {
+    /// `PATH` for the child, with the environment's `bin` directory first.
+    fn child_path(&self) -> Result<Option<OsString>, EngineError> {
+        let Some(bin_dir) = self
+            .python
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut paths = vec![bin_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(paths)
+            .map(Some)
+            .map_err(|error| EngineError::backend(format!("build managed SGLang PATH: {error}")))
+    }
 }
 
 impl ManagedServerDriver for SglangDriver {
@@ -549,6 +1060,30 @@ impl ManagedServerDriver for SglangDriver {
     }
 
     fn command(&self) -> Result<Command, EngineError> {
+        let path = self.child_path()?;
+        // Reserved last, so nothing after it can fail and strand the grant
+        // until the process is retired.
+        let launch = self
+            .shared
+            .as_ref()
+            .map(|shared| {
+                shared.launch().map_err(|error| {
+                    EngineError::backend(format!("plan the managed SGLang KV pool: {error}"))
+                })
+            })
+            .transpose()?;
+        let (participant_config, max_total_tokens, context_length) = match (&launch, &self.shared) {
+            (Some(launch), Some(shared)) => (
+                launch.participant_config.as_str(),
+                launch.max_total_tokens,
+                Some(shared.context_length),
+            ),
+            _ => (
+                self.participant_config.as_str(),
+                self.pool_tokens,
+                self.context_length,
+            ),
+        };
         let mut command = Command::new(&self.python);
         command
             .arg("-m")
@@ -558,35 +1093,44 @@ impl ManagedServerDriver for SglangDriver {
             .args(["--served-model-name", &self.served_model_name])
             .args(["--host", "127.0.0.1"])
             .args(["--port", &self.port.to_string()])
-            .args(["--max-total-tokens", &self.pool_tokens.to_string()])
-            .env(
-                kapsl_kv_abi::KV_PARTICIPANT_CONFIG_ENV,
-                &self.participant_config,
-            )
+            .args(["--max-total-tokens", &max_total_tokens.to_string()])
+            .env(kapsl_kv_abi::KV_PARTICIPANT_CONFIG_ENV, participant_config)
             .env("CUDA_VISIBLE_DEVICES", &self.cuda_visible_devices)
             // SGLang's default /health runs a one-token generation. That
             // request needs a KV lease like any other, so a device with no
             // lease capacity left would read as a dead server and be
             // restarted. Liveness is /health; governance is the participant.
             .env("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", "false");
-        if let Some(context_length) = self.context_length {
+        if let Some(context_length) = context_length {
             command.args(["--context-length", &context_length.to_string()]);
         }
-        if let Some(bin_dir) = self
-            .python
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            let mut paths = vec![bin_dir.to_path_buf()];
-            if let Some(existing) = std::env::var_os("PATH") {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            let path = std::env::join_paths(paths).map_err(|error| {
-                EngineError::backend(format!("build managed SGLang PATH: {error}"))
-            })?;
+        if let Some(shared) = &self.shared {
+            // SGLang otherwise caps its request table from the pool it starts
+            // with, which here is the minimum.
+            command.args([
+                "--max-running-requests",
+                &shared.target_concurrency.to_string(),
+            ]);
+        }
+        if let Some(path) = path {
             command.env("PATH", path);
         }
         Ok(command)
+    }
+
+    fn supervises_kv(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    fn supervise_kv(
+        &self,
+        coordinator: &ExternalKvCoordinator,
+        participant_base: &str,
+    ) -> Result<(), String> {
+        match &self.shared {
+            Some(shared) => shared.supervise(coordinator, participant_base),
+            None => Ok(()),
+        }
     }
 
     fn kv_status(
@@ -594,6 +1138,9 @@ impl ManagedServerDriver for SglangDriver {
         coordinator: &ExternalKvCoordinator,
         participant_base: &str,
     ) -> Result<Option<ManagedKvStatus>, String> {
+        if let Some(shared) = &self.shared {
+            return shared.kv_status(coordinator, participant_base);
+        }
         let Some(snapshot) = coordinator.managed_opaque_kv_snapshot(participant_base)? else {
             return Ok(None);
         };
@@ -640,25 +1187,55 @@ pub(crate) fn create_managed_sglang_engine(
 
     let settings = ManagedSglangSettings::from_manifest(manifest)?;
     let pool_tokens = settings.pool_tokens(target_concurrency)?;
-    let admitted_kv_bytes = match settings.kv_pool_bytes {
-        Some(bytes) => bytes,
-        None => kv_pool_claim_bytes(pool_tokens, kv_bytes_per_token(&model_root)?)?,
-    };
-    let memory_report = managed_sglang_memory_report(
-        &model_root,
-        device_id,
-        model_id,
-        replica_id,
-        admitted_kv_bytes,
-    )?;
-
-    let port = reserve_loopback_port()?;
     let participant_base = format!(
         "kapsl-{}-{}-{}",
         sanitize_identifier(&manifest.project_name),
         model_id,
         replica_id
     );
+    let fingerprint = model_fingerprint(manifest, &model_root)?;
+    let shared = settings
+        .live_resize
+        .clone()
+        .map(|policy| {
+            let geometry = sglang_kv_geometry(&model_root)?;
+            let context_length = settings
+                .context_length
+                .or(geometry.max_position_embeddings)
+                .ok_or_else(|| {
+                    "managed SGLang live_resize needs a context length, and config.json has no max_position_embeddings; set metadata.serving.sglang.context_length".to_string()
+                })?;
+            Ok::<_, String>(SglangSharedPool {
+                deployment: deployment.clone(),
+                participant_base: participant_base.clone(),
+                model_fingerprint: fingerprint.clone(),
+                device_id: u32::try_from(device_id)
+                    .map_err(|_| format!("CUDA device {device_id} does not fit the KV contract"))?,
+                geometry,
+                context_length,
+                pool_tokens,
+                target_concurrency: u64::try_from(target_concurrency.max(1)).unwrap_or(u64::MAX),
+                grant_ttl: (settings.startup_timeout + Duration::from_secs(60))
+                    .min(Duration::from_secs(3600)),
+                policy,
+                low_since: Mutex::new(None),
+            })
+        })
+        .transpose()?;
+    let admitted_kv_bytes = match (&shared, settings.kv_pool_bytes) {
+        (Some(_), _) => 0,
+        (None, Some(bytes)) => bytes,
+        (None, None) => kv_pool_claim_bytes(pool_tokens, kv_bytes_per_token(&model_root)?)?,
+    };
+    let memory_report = managed_sglang_memory_report(
+        &model_root,
+        device_id,
+        model_id,
+        replica_id,
+        shared.is_none().then_some(admitted_kv_bytes),
+    )?;
+
+    let port = reserve_loopback_port()?;
     let replica_dir = deployment
         .runtime_root
         .join(format!("model-{model_id}-replica-{replica_id}"));
@@ -668,25 +1245,32 @@ pub(crate) fn create_managed_sglang_engine(
             replica_dir.display()
         )
     })?;
-    let participant_config = managed_kv_participant_config(
-        &deployment.control_endpoint,
-        &participant_base,
-        &model_fingerprint(manifest, &model_root)?,
-        kapsl_kv_abi::KvParticipantMode::Opaque,
-        &[device_id],
-        deployment.lease_ttl_ms,
-    )?;
-    participant_config
-        .validate()
-        .map_err(|error| format!("managed SGLang participant config: {error}"))?;
-    let participant_config = serde_json::to_string(&participant_config)
-        .map_err(|error| format!("serialize managed SGLang participant config: {error}"))?;
+    // The shared tier builds its configuration per start, with that start's
+    // provisioning grant.
+    let participant_config = if shared.is_some() {
+        String::new()
+    } else {
+        let participant_config = managed_kv_participant_config(
+            &deployment.control_endpoint,
+            &participant_base,
+            &fingerprint,
+            kapsl_kv_abi::KvParticipantMode::Opaque,
+            &[device_id],
+            deployment.lease_ttl_ms,
+        )?;
+        participant_config
+            .validate()
+            .map_err(|error| format!("managed SGLang participant config: {error}"))?;
+        serde_json::to_string(&participant_config)
+            .map_err(|error| format!("serialize managed SGLang participant config: {error}"))?
+    };
 
     log::info!(
-        "[sglang-memory] model={} replica={} device={} max_total_tokens={} admitted_kv_pool_bytes={} admitted_static_bytes={}",
+        "[sglang-memory] model={} replica={} device={} tier={} pool_tokens={} admitted_kv_pool_bytes={} admitted_static_bytes={}",
         manifest.project_name,
         replica_id,
         device_id,
+        if shared.is_some() { "shared_pool" } else { "opaque" },
         pool_tokens,
         admitted_kv_bytes,
         memory_report
@@ -706,6 +1290,7 @@ pub(crate) fn create_managed_sglang_engine(
         cuda_visible_devices: child_cuda_visibility(&[device_id])?,
         participant_config,
         admitted_kv_bytes,
+        shared,
     };
     let process = ManagedServerProcess::new(
         Box::new(driver),
@@ -760,6 +1345,7 @@ mod tests {
             cuda_visible_devices: "1".to_string(),
             participant_config: "{\"kapsl_kv_mode\":\"opaque\"}".to_string(),
             admitted_kv_bytes,
+            shared: None,
         }
     }
 
@@ -785,9 +1371,96 @@ mod tests {
                 context_length: Some(1024),
                 kv_pool_bytes: Some(4096),
                 startup_timeout: Duration::from_secs(60),
+                live_resize: None,
             }
         );
         assert_eq!(settings.pool_tokens(4).unwrap(), 2048);
+    }
+
+    #[test]
+    fn live_resize_selects_the_shared_tier_with_vllm_defaults_or_thresholds() {
+        let defaults = SglangLiveResizePolicy {
+            grow_utilization_percent: DEFAULT_KV_GROW_UTILIZATION_PERCENT as u64,
+            shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT as u64,
+            shrink_idle: Duration::from_secs(DEFAULT_KV_SHRINK_IDLE_SECONDS),
+        };
+        let parse = |settings: &str| {
+            ManagedSglangSettings::from_manifest(&manifest(Some(settings)))
+                .unwrap()
+                .live_resize
+        };
+        assert_eq!(parse("{live_resize: true}"), Some(defaults.clone()));
+        assert_eq!(parse("{live_resize: false}"), None);
+        assert_eq!(parse("{live_resize: {enabled: false}}"), None);
+        assert_eq!(
+            parse(
+                "{live_resize: {grow_utilization_percent: 90, shrink_utilization_percent: 10, shrink_idle_seconds: 30}}"
+            ),
+            Some(SglangLiveResizePolicy {
+                grow_utilization_percent: 90,
+                shrink_utilization_percent: 10,
+                shrink_idle: Duration::from_secs(30),
+            })
+        );
+        assert_eq!(
+            parse("{live_resize: {}, context_length: 8191}"),
+            Some(defaults)
+        );
+    }
+
+    #[test]
+    fn live_resize_rejects_bad_thresholds_and_an_opaque_pool_size() {
+        for (settings, expected) in [
+            ("{live_resize: 1}", "must be a boolean or an object"),
+            ("{live_resize: {grow: 90}}", "is not supported"),
+            (
+                "{live_resize: {enabled: false, shrink_idle_seconds: 5}}",
+                "when enabled is false",
+            ),
+            (
+                "{live_resize: {grow_utilization_percent: 20, shrink_utilization_percent: 20}}",
+                "shrink_utilization_percent < grow_utilization_percent",
+            ),
+            (
+                "{live_resize: {grow_utilization_percent: 101}}",
+                "grow_utilization_percent <= 100",
+            ),
+            (
+                "{live_resize: {shrink_idle_seconds: 3601}}",
+                "must not exceed 3600",
+            ),
+            (
+                "{live_resize: true, kv_pool_bytes: 4096}",
+                "remove one of them",
+            ),
+        ] {
+            let error = validate_managed_sglang_launch_policy(&manifest(Some(settings)))
+                .expect_err(settings);
+            assert!(error.contains(expected), "{settings}: {error}");
+        }
+    }
+
+    #[test]
+    fn shared_pool_bounds_hold_one_context_and_end_one_token_past_the_limit() {
+        // Qwen2.5-0.5B rows are 256 bytes, so 2 MiB granules give A = 8192.
+        assert_eq!(
+            shared_pool_bounds(8192, 8191, 65535).unwrap(),
+            (8192, 65536)
+        );
+        // Both ends round up to whole granules in every stripe.
+        assert_eq!(
+            shared_pool_bounds(8192, 8192, 40_000).unwrap(),
+            (16384, 40960)
+        );
+        // The maximum is never below the minimum.
+        assert_eq!(
+            shared_pool_bounds(8192, 32768, 4096).unwrap(),
+            (40960, 40960)
+        );
+        assert!(shared_pool_bounds(0, 8191, 65535).is_err());
+        assert!(shared_pool_bounds(8192, 8191, u64::from(u32::MAX) + 1)
+            .unwrap_err()
+            .contains("max_total_tokens"));
     }
 
     #[test]
@@ -879,7 +1552,7 @@ mod tests {
         std::fs::write(root.path().join("model-00002.safetensors"), [0u8; 1024]).unwrap();
         std::fs::write(root.path().join("tokenizer.json"), [0u8; 512]).unwrap();
 
-        let report = managed_sglang_memory_report(root.path(), 1, 7, 0, 1_000_000).unwrap();
+        let report = managed_sglang_memory_report(root.path(), 1, 7, 0, Some(1_000_000)).unwrap();
         let rows = report
             .allocations
             .iter()
@@ -914,10 +1587,123 @@ mod tests {
             ]
         );
 
+        // A shared pool is charged through its grant, not at model load.
+        let shared = managed_sglang_memory_report(root.path(), 1, 7, 0, None).unwrap();
+        assert_eq!(
+            shared
+                .allocations
+                .iter()
+                .map(|allocation| allocation.class)
+                .collect::<Vec<_>>(),
+            [
+                MemoryAllocationClass::PersistentWeights,
+                MemoryAllocationClass::TransientWorkspace
+            ]
+        );
+
         let empty = tempfile::tempdir().unwrap();
-        assert!(managed_sglang_memory_report(empty.path(), 0, 1, 0, 1)
+        assert!(managed_sglang_memory_report(empty.path(), 0, 1, 0, Some(1))
             .unwrap_err()
             .contains("no .safetensors weights"));
+    }
+
+    fn shared_pool(root: &Path) -> SglangSharedPool {
+        let prepared = ManagedServerDeployment::prepare(
+            ResolvedServingBackend::Sglang,
+            "SGLang",
+            PathBuf::from("/opt/sglang/bin/python"),
+            Some(root),
+            None,
+            30_000,
+            vec![certified_sglang_shared_pool_profile()],
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.shared_pool_profiles,
+            ["kapsl-sglang-adapter,0.3.0,0.5.23,sglang-v1-striped-cuda-vmm/mha-nhd-token"]
+        );
+        SglangSharedPool {
+            deployment: prepared.deployment,
+            participant_base: "kapsl-model-1-0".to_string(),
+            model_fingerprint: "sha256:model".to_string(),
+            device_id: 2,
+            // Qwen2.5-0.5B.
+            geometry: SglangKvGeometry {
+                layers: 24,
+                kv_heads: 2,
+                head_dim: 64,
+                row_bytes: 256,
+                bytes_per_token: 48 * 256,
+                max_position_embeddings: Some(32768),
+            },
+            context_length: 8191,
+            pool_tokens: 65535,
+            target_concurrency: 8,
+            grant_ttl: Duration::from_secs(660),
+            policy: SglangLiveResizePolicy {
+                grow_utilization_percent: 80,
+                shrink_utilization_percent: 25,
+                shrink_idle: Duration::from_secs(60),
+            },
+            low_since: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn grant_request_is_a_striped_elastic_sglang_grant_starting_at_the_minimum() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = shared_pool(root.path());
+        let request = pool.grant_request(8192).unwrap();
+        assert_eq!(request.backend, "sglang");
+        assert_eq!(request.participant_base, "kapsl-model-1-0");
+        assert_eq!(request.capacity_pool_id, "sglang.pool.0");
+        assert_eq!(
+            request.group_ids,
+            BTreeSet::from(["sglang.kv.0".to_string()])
+        );
+        assert_eq!(
+            request.memory_domains,
+            BTreeSet::from([KvMemoryDomain::Cuda { device_id: 2 }])
+        );
+        assert_eq!(
+            request.adapter_profile,
+            KvAdapterProfile {
+                adapter_id: "kapsl-sglang-adapter".to_string(),
+                adapter_version: "0.3.0".to_string(),
+                backend_version: "0.5.23".to_string(),
+                profile_id: "sglang-v1-striped-cuda-vmm/mha-nhd-token".to_string(),
+            }
+        );
+        assert_eq!(
+            request.candidates,
+            [ProvisionalKvCandidate {
+                block_count: 8192,
+                bytes_per_block: 12_288,
+                effective_target_concurrency: 8,
+            }]
+        );
+        assert_eq!(request.maximum_block_count, Some(65536));
+        assert_eq!(request.stripe_count, Some(48));
+        assert_eq!(request.ttl, Duration::from_secs(660));
+        // The digest is canonical and changes with what it certifies.
+        assert!(request.geometry_digest.starts_with("sha256:"));
+        assert_eq!(request.geometry_digest.len(), "sha256:".len() + 64);
+        assert_eq!(
+            request.geometry_digest,
+            pool.grant_request(8192).unwrap().geometry_digest
+        );
+        assert_ne!(
+            request.geometry_digest,
+            pool.grant_request(16384).unwrap().geometry_digest
+        );
+    }
+
+    #[test]
+    fn grant_request_refuses_more_buffers_than_one_pool_can_carry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = shared_pool(root.path());
+        pool.geometry.layers = 127;
+        assert!(pool.grant_request(8192).unwrap_err().contains("127 layers"));
     }
 
     #[test]
@@ -1010,8 +1796,17 @@ mod tests {
             kv_abi_major: MANAGED_VLLM_KV_ABI_MAJOR,
             kv_abi_minor: MANAGED_VLLM_KV_ABI_MINOR,
             participant_config_env: "KAPSL_KV_PARTICIPANT_CONFIG".to_string(),
+            shared_pool_profile_id: MANAGED_SGLANG_SHARED_POOL_PROFILE_ID.to_string(),
+            shared_pool_abi_major: 1,
+            shared_pool_abi_minor: 6,
         };
         check_sglang_environment(&supported()).unwrap();
+
+        let mut old_pool = supported();
+        old_pool.shared_pool_abi_minor = 5;
+        assert!(check_sglang_environment(&old_pool)
+            .unwrap_err()
+            .contains("shared-pool tier"));
 
         let mut drifted = supported();
         drifted.sglang = "0.5.24".to_string();
