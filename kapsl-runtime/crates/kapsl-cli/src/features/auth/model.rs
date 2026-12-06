@@ -4,6 +4,7 @@ use crate::app::config::constants::{
     API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
 };
 use crate::features::auth::credentials::constant_time_eq;
+use crate::features::auth::error::AuthError;
 use crate::features::auth::policy::{key_scopes_allow, normalize_optional_text};
 use crate::features::auth::session::ApiPrincipal;
 use crate::runtime::config::optional_env_var;
@@ -102,12 +103,14 @@ impl ApiRoleTokenConfig {
     pub(crate) fn update_from_payload(
         &mut self,
         payload: ApiRoleTokenConfig,
-    ) -> Result<(), String> {
+    ) -> Result<(), AuthError> {
         self.reader_token = normalize_optional_text(payload.reader_token);
         self.writer_token = normalize_optional_text(payload.writer_token);
         self.admin_token = normalize_optional_text(payload.admin_token);
         if self.has_configured_tokens() && self.admin_token.is_none() {
-            return Err("admin_token is required when role auth is enabled".to_string());
+            return Err(AuthError::rejected(
+                "admin_token is required when role auth is enabled",
+            ));
         }
         Ok(())
     }

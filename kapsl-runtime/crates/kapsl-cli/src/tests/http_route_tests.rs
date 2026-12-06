@@ -1770,6 +1770,99 @@ async fn test_role_token_routes_never_return_token_values() {
     assert_eq!(json["writer"]["configured"], true);
 }
 
+/// The access-management routes answer 404 when the user or key named in the
+/// path does not exist, and 400 when the request itself is refused.
+#[tokio::test]
+async fn test_access_routes_tell_a_missing_user_or_key_from_a_refused_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_unix_seconds();
+    let auth = AuthService::from_state(ApiAuthState {
+        role_tokens: ApiRoleTokenConfig::default(),
+        store_path: dir.path().join("auth-store.json"),
+        store: ApiAuthStoreFile {
+            users: vec![ApiAuthUser {
+                id: "user-reader".into(),
+                username: "reader".into(),
+                display_name: None,
+                role: ApiRole::Reader,
+                status: ApiUserStatus::Active,
+                created_at: now,
+                updated_at: now,
+            }],
+            api_keys: Vec::new(),
+        },
+        key_hash_index: HashMap::new(),
+    });
+    let routes = build_auth_routes(auth).admin;
+
+    let cases = [
+        (
+            "PATCH",
+            "/api/auth/access/users/missing",
+            Some(serde_json::json!({ "role": "writer" })),
+            StatusCode::NOT_FOUND,
+            "user `missing` not found",
+        ),
+        (
+            "POST",
+            "/api/auth/access/users/missing/keys",
+            Some(serde_json::json!({ "name": "key" })),
+            StatusCode::NOT_FOUND,
+            "user `missing` not found",
+        ),
+        (
+            "POST",
+            "/api/auth/access/keys/missing/revoke",
+            None,
+            StatusCode::NOT_FOUND,
+            "api key `missing` not found",
+        ),
+        (
+            "POST",
+            "/api/auth/access/users",
+            Some(serde_json::json!({ "username": "Reader", "role": "reader" })),
+            StatusCode::BAD_REQUEST,
+            "user `reader` already exists",
+        ),
+        (
+            "POST",
+            "/api/auth/access/users",
+            Some(serde_json::json!({ "username": "  ", "role": "reader" })),
+            StatusCode::BAD_REQUEST,
+            "username is required",
+        ),
+        (
+            "POST",
+            "/api/auth/access/users/user-reader/keys",
+            Some(serde_json::json!({ "name": "key" })),
+            StatusCode::BAD_REQUEST,
+            "first API key must belong to an admin user",
+        ),
+        (
+            "POST",
+            "/api/auth/roles",
+            Some(serde_json::json!({ "reader_token": "reader-only" })),
+            StatusCode::BAD_REQUEST,
+            "admin_token is required when role auth is enabled",
+        ),
+    ];
+    for (method, path, body, status, error) in cases {
+        let request = warp::test::request().method(method).path(path);
+        let request = match &body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = request.reply(&routes).await;
+        assert_eq!(response.status(), status, "{method} {path}");
+        let json: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "error": error }),
+            "{method} {path}"
+        );
+    }
+}
+
 /// How a TensorRT pack words its up-front refusal of a prompt longer than the shape profile.
 const OVER_LONG_PACK_ERROR: &str = "Backend error: LLM execution error: Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";
 const OVER_LONG_MESSAGE: &str = "prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";
