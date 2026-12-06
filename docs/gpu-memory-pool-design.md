@@ -454,7 +454,7 @@ address stability, cross-process isolation and resize behavior under load.
 - [Device budget ledger](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/device_budget.rs)
 - [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_shared_pool.rs)
 - [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_shared_pool/regions.rs)
-- [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-cli/src/runtime/kv/control.rs)
+- [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-cli/src/runtime/kv/control/shared_pool.rs)
 - [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-cli/src/backend/llama_cpp/shared_pool.rs)
 - [Native allocator bridge](../kapsl-runtime/crates/kapsl-cli/src/backend/native/allocator.rs)
 

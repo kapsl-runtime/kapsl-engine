@@ -62,8 +62,8 @@ Date: 2026-12-04. Code references are to develop at a22be7b.
   (`minimum_block_count`, the smallest certified plan). A shrink is admitted
   only while the participant holds no sequence lease, because only then is
   the tail known to be free (`request_managed_vllm_resize` in
-  `runtime/kv/control.rs`). A growth refused for capacity is logged as "not
-  admitted" and nothing else happens.
+  `runtime/kv/control/managed_resize.rs`). A growth refused for capacity is
+  logged as "not admitted" and nothing else happens.
 - **Autoscaler** (`runtime/model/autoscaler.rs`, 10 s tick). Scale-up is
   capped by `MemorySnapshot::cap_replica_target`: available bytes divided by
   the observed bytes per existing replica. It is suppressed while a co-tenant
