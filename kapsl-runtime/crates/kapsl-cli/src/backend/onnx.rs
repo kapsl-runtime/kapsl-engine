@@ -31,23 +31,55 @@ const SCOPED_DEVICE_ALLOCATOR_V1: &str = "kapsl-scoped-device-allocator-v1";
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 
+/// How many session pools a signed ONNX pack may keep for one model: the
+/// primary pool plus one per extra input-shape bucket.
+///
+/// On CPU a bucket pool keeps a session whose memory pattern fits that shape
+/// range. On CUDA and TensorRT every extra session uploads another full copy
+/// of the weights into the fixed device pool, so a few distinct input lengths
+/// fill it and the next workspace allocation fails (#250). ORT already serves
+/// dynamic shapes from one session, so the accelerator profiles get exactly
+/// one pool. The embedded backend applies the same rule itself. The 0.2.x
+/// packs do not: they keep four pools unless told otherwise, so the engine
+/// tells them, whatever the operator configured.
+pub(crate) fn onnx_pack_session_buckets(profile: &str, configured: Option<usize>) -> Option<usize> {
+    if profile == ONNX_CPU_PACK_PROFILE {
+        configured
+    } else {
+        Some(1)
+    }
+}
+
 /// Translate legacy ONNX configuration at the compatibility boundary. The
 /// native host passes these values without linking to the backend's Rust types.
 pub(crate) fn onnx_adapter_options(
+    profile: &str,
     tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let tuning = tuning.map(|tuning| {
+    let configured_buckets = tuning.and_then(|tuning| tuning.session_buckets);
+    let session_buckets = onnx_pack_session_buckets(profile, configured_buckets);
+    if session_buckets != configured_buckets && configured_buckets.is_some_and(|count| count > 1) {
+        log::debug!(
+            "ONNX pack profile `{profile}` keeps one session pool; session_buckets={} applies to CPU only",
+            configured_buckets.unwrap_or_default()
+        );
+    }
+    // A pack falls back to its own bucket default when it receives no tuning,
+    // so an accelerator profile is always sent one.
+    let tuning = if tuning.is_none() && session_buckets.is_none() {
+        serde_json::Value::Null
+    } else {
         serde_json::json!({
-            "memory_pattern": tuning.memory_pattern,
-            "disable_cpu_mem_arena": tuning.disable_cpu_mem_arena,
-            "session_buckets": tuning.session_buckets,
-            "bucket_dim_granularity": tuning.bucket_dim_granularity,
-            "bucket_max_dims": tuning.bucket_max_dims,
-            "peak_concurrency_hint": tuning.peak_concurrency_hint,
-            "intra_op_threads": tuning.intra_op_threads,
+            "memory_pattern": tuning.and_then(|tuning| tuning.memory_pattern),
+            "disable_cpu_mem_arena": tuning.and_then(|tuning| tuning.disable_cpu_mem_arena),
+            "session_buckets": session_buckets,
+            "bucket_dim_granularity": tuning.and_then(|tuning| tuning.bucket_dim_granularity),
+            "bucket_max_dims": tuning.and_then(|tuning| tuning.bucket_max_dims),
+            "peak_concurrency_hint": tuning.and_then(|tuning| tuning.peak_concurrency_hint),
+            "intra_op_threads": tuning.and_then(|tuning| tuning.intra_op_threads),
         })
-    });
-    serde_json::Map::from_iter([("onnx_tuning".into(), serde_json::json!(tuning))])
+    };
+    serde_json::Map::from_iter([("onnx_tuning".into(), tuning)])
 }
 
 /// The route is resolved once per model load and carried to backend creation;
@@ -708,5 +740,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("before backend download"));
+    }
+
+    fn sent_session_buckets(
+        profile: &str,
+        tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
+    ) -> serde_json::Value {
+        onnx_adapter_options(profile, tuning)["onnx_tuning"]["session_buckets"].clone()
+    }
+
+    #[test]
+    fn accelerator_packs_are_told_to_keep_one_session_pool() {
+        // What `--onnx-session-buckets 8`, or the engine's own default of 4 to
+        // 8, used to send: eight pools, each with a copy of the weights in the
+        // device pool.
+        let configured = kapsl_backends::OnnxRuntimeTuning {
+            session_buckets: Some(8),
+            memory_pattern: Some(false),
+            ..Default::default()
+        };
+        for profile in [ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE] {
+            assert_eq!(sent_session_buckets(profile, Some(&configured)), 1);
+            // A pack that receives no tuning keeps four pools, so the single
+            // pool is sent even when nothing was configured.
+            assert_eq!(sent_session_buckets(profile, None), 1);
+            let unset = kapsl_backends::OnnxRuntimeTuning::default();
+            assert_eq!(sent_session_buckets(profile, Some(&unset)), 1);
+        }
+        // The rest of the tuning is passed through unchanged.
+        let options = onnx_adapter_options(ONNX_CUDA12_PACK_PROFILE, Some(&configured));
+        assert_eq!(options["onnx_tuning"]["memory_pattern"], false);
+        assert!(options["onnx_tuning"]["bucket_max_dims"].is_null());
+    }
+
+    #[test]
+    fn the_cpu_pack_keeps_the_configured_session_pools() {
+        let configured = kapsl_backends::OnnxRuntimeTuning {
+            session_buckets: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            sent_session_buckets(ONNX_CPU_PACK_PROFILE, Some(&configured)),
+            8
+        );
+        let unset = kapsl_backends::OnnxRuntimeTuning::default();
+        assert!(sent_session_buckets(ONNX_CPU_PACK_PROFILE, Some(&unset)).is_null());
+        // No tuning at all still reaches the CPU pack as "no tuning".
+        assert!(onnx_adapter_options(ONNX_CPU_PACK_PROFILE, None)["onnx_tuning"].is_null());
     }
 }
