@@ -19,7 +19,7 @@ use kapsl_kv_abi::{
     KvPoolResizeStage, KvProvisioningGrant, KvRegistrationReceipt, KvReleaseCompletion,
     KvReserveRequest, KvResizeAckRequest, KvResizeActor, KvResizePollRequest, KvResizePollResult,
     KvSequenceKey, KvSharedPoolAllocationMode, KvSharedPoolAttachment, KvSharedPoolDescriptor,
-    KvSharedPoolDetachRequest, KvVmmSegmentDescriptor, KAPSL_KV_ABI_VERSION,
+    KvSharedPoolDetachRequest, KvVmmSegmentDescriptor, KAPSL_KV_ABI_VERSION, KV_MAX_POOL_STRIPES,
 };
 use parking_lot::{Condvar, Mutex};
 use rand::rngs::OsRng;
@@ -47,6 +47,7 @@ const RESIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const UNMET_KV_DEMAND_TTL: Duration = Duration::from_secs(5);
 
 mod managed_opaque;
+mod managed_shared;
 
 /// Physical data-plane storage retained for the lifetime of a provisioned
 /// shared pool. Implementations clear every newly assigned block before its
@@ -144,6 +145,10 @@ impl Drop for ProvisionedSharedPools {
 /// its full lifetime so physical capacity is charged once at pool creation,
 /// rather than once per logical request block.
 pub(crate) trait SharedPoolProvisioner: Send + Sync {
+    /// `minimum_block_count` and `stripe_count` come from the provisioning
+    /// grant. A participant cannot choose its stripe count: the runtime
+    /// planned it from the model before launch (KV ABI 1.6), and a striped
+    /// registration without one is refused.
     fn provision(
         &self,
         registration: &KvParticipantRegistration,
@@ -151,8 +156,13 @@ pub(crate) trait SharedPoolProvisioner: Send + Sync {
         participant_epoch: u64,
         precharged: Option<MemoryLease>,
         minimum_block_count: Option<u64>,
+        stripe_count: Option<u32>,
     ) -> Result<ProvisionedSharedPools, KvContractError>;
 
+    /// Block alignment of a live CUDA VMM pool on these domains. Pass the
+    /// bytes one block occupies in one stripe: the whole block for an
+    /// unstriped pool, `bytes_per_block / stripe_count` for a striped one,
+    /// because every stripe must start and end on an allocation granule.
     fn live_resize_alignment_blocks(
         &self,
         _memory_domains: &BTreeSet<KvMemoryDomain>,
@@ -432,10 +442,11 @@ impl SharedPoolSet {
                                 || candidate.maximum_block_count != elastic.maximum_block_count
                                 || candidate.resize_alignment_blocks
                                     != elastic.resize_alignment_blocks
+                                || candidate.stripe_count != elastic.stripe_count
                         })
                     }) {
                         return Err(KvContractError::invalid_capabilities(format!(
-                            "replicas of elastic shared pool '{capacity_pool_id}' must expose identical mapped and maximum block geometry"
+                            "replicas of elastic shared pool '{capacity_pool_id}' must expose identical mapped, maximum, and stripe geometry"
                         )));
                     }
                     elastic.mapped_block_count
@@ -652,6 +663,7 @@ impl SharedPoolSet {
                 target_block_count,
                 bytes_per_block: binding.bytes_per_block,
                 allocation_granularity_bytes: elastic.allocation_granularity_bytes,
+                stripe_count: elastic.stripe_count,
                 segments,
             };
             if let Err(error) = operation.validate() {
@@ -699,6 +711,7 @@ impl SharedPoolSet {
                 target_block_count,
                 bytes_per_block: binding.bytes_per_block,
                 allocation_granularity_bytes: elastic.allocation_granularity_bytes,
+                stripe_count: elastic.stripe_count,
                 segments,
             };
             operation.validate()?;
@@ -1329,9 +1342,11 @@ fn densify_worker_resize_handle_indices(
 ) -> Result<(), KvContractError> {
     let mut next_handle_index = 0u32;
     for operation in operations {
+        // Offsets are stripe-relative in a striped pool (KV ABI 1.6), so they
+        // repeat across stripes; order by stripe first.
         operation
             .segments
-            .sort_by_key(|segment| segment.offset_bytes);
+            .sort_by_key(|segment| (segment.stripe, segment.offset_bytes));
         for segment in &mut operation.segments {
             segment.handle_index = next_handle_index;
             next_handle_index =
@@ -1368,6 +1383,8 @@ pub(crate) struct ProvisionalKvCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProvisionalKvGrantRequest {
     pub(crate) participant_base: String,
+    /// Backend name the participant must register with (`vllm`, `sglang`).
+    pub(crate) backend: String,
     pub(crate) model_fingerprint: String,
     pub(crate) geometry_digest: String,
     pub(crate) adapter_profile: KvAdapterProfile,
@@ -1378,6 +1395,11 @@ pub(crate) struct ProvisionalKvGrantRequest {
     /// Maximum virtual block count for an opt-in live CUDA VMM pool. The
     /// selected candidate remains the initial physical MemoryAuthority charge.
     pub(crate) maximum_block_count: Option<u64>,
+    /// Stripes of a striped elastic pool (KV ABI 1.6): the participant keeps
+    /// one buffer per stripe and each block occupies `bytes_per_block /
+    /// stripe_count` bytes in every one of them. `None` is one contiguous
+    /// range. Only the runtime chooses this; the registration cannot.
+    pub(crate) stripe_count: Option<u32>,
     pub(crate) ttl: Duration,
 }
 
@@ -1392,6 +1414,7 @@ pub(crate) struct ProvisionalKvGrant {
 struct ProvisionalKvGrantRecord {
     proof: KvProvisioningGrant,
     participant_base: String,
+    backend: String,
     model_fingerprint: String,
     adapter_profile: KvAdapterProfile,
     capacity_pool_id: String,
@@ -1400,6 +1423,7 @@ struct ProvisionalKvGrantRecord {
     candidate: ProvisionalKvCandidate,
     minimum_block_count: u64,
     maximum_block_count: Option<u64>,
+    stripe_count: Option<u32>,
     owner: MemoryOwner,
     lease: Option<MemoryLease>,
     expires_at: Instant,
@@ -1431,13 +1455,24 @@ impl ProvisionalKvGrantRecord {
                 "participant identity is outside the provisioning grant namespace",
             ));
         }
-        if registration.backend != "vllm"
+        if registration.backend != self.backend
             || registration.model_fingerprint != self.model_fingerprint
             || registration.adapter_profile.as_ref() != Some(&self.adapter_profile)
         {
             return Err(KvContractError::invalid_request(
                 "participant model/backend/profile does not match the provisioning grant",
             ));
+        }
+        let striped = registration
+            .capabilities
+            .features
+            .contains(&KvFeature::StripedElasticPool);
+        if striped != self.stripe_count.is_some() {
+            return Err(KvContractError::invalid_capabilities(if striped {
+                "striped elastic registration used a provisioning grant planned for one contiguous range"
+            } else {
+                "provisioning grant was planned for a striped pool, but the participant did not advertise striped_elastic_pool"
+            }));
         }
 
         let capacity_group_ids = registration
@@ -1491,7 +1526,8 @@ fn validate_provisional_grant_request(request: &ProvisionalKvGrantRequest) -> Re
             "provisional KV participant base must be non-empty and cannot contain ':'".to_string(),
         );
     }
-    if request.model_fingerprint.trim().is_empty()
+    if request.backend.trim().is_empty()
+        || request.model_fingerprint.trim().is_empty()
         || request.capacity_pool_id.trim().is_empty()
         || request.group_ids.is_empty()
         || request
@@ -1501,9 +1537,28 @@ fn validate_provisional_grant_request(request: &ProvisionalKvGrantRequest) -> Re
         || request.memory_domains.is_empty()
     {
         return Err(
-            "provisional KV grant requires model, pool, group, and memory-domain identity"
+            "provisional KV grant requires backend, model, pool, group, and memory-domain identity"
                 .to_string(),
         );
+    }
+    if let Some(stripes) = request.stripe_count {
+        let bytes_per_block = request
+            .candidates
+            .first()
+            .map_or(0, |candidate| candidate.bytes_per_block);
+        if !(2..=KV_MAX_POOL_STRIPES).contains(&stripes) {
+            return Err(format!(
+                "a striped KV grant needs between 2 and {KV_MAX_POOL_STRIPES} stripes, not {stripes}"
+            ));
+        }
+        if request.maximum_block_count.is_none() {
+            return Err("a striped KV grant must be an elastic (live-resize) grant".to_string());
+        }
+        if bytes_per_block % u64::from(stripes) != 0 {
+            return Err(format!(
+                "striped KV block of {bytes_per_block} bytes does not divide into {stripes} stripes"
+            ));
+        }
     }
     request
         .adapter_profile
@@ -1771,13 +1826,30 @@ fn validate_shared_attachment(
                 .map(|layer| (group.group_id.as_str(), layer.index, layer.name.as_deref()))
         })
         .collect::<BTreeSet<_>>();
+    // A striped binding (KV ABI 1.6) imports one range per stripe; each view
+    // names its stripe and must fit that stripe's share of the import. The
+    // ABI leaves this check to the coordinator.
+    let stripe_count = binding
+        .elastic
+        .as_ref()
+        .and_then(|elastic| elastic.stripe_count);
+    let view_limit_bytes = match stripe_count {
+        Some(stripes) => attachment.imported_bytes / u64::from(stripes),
+        None => attachment.imported_bytes,
+    };
     let mut attached_layers = BTreeSet::new();
     for view in &attachment.views {
         let end = view
             .offset_bytes
             .checked_add(view.length_bytes)
             .expect("attachment validation checked view overflow");
-        if end > attachment.imported_bytes {
+        if view.stripe >= stripe_count.unwrap_or(1) {
+            return Err(KvContractError::invalid_request(format!(
+                "attachment view for group '{}' layer {} names stripe {} outside binding '{}'",
+                view.group_id, view.layer.index, view.stripe, binding.binding_id
+            )));
+        }
+        if end > view_limit_bytes {
             return Err(KvContractError::invalid_request(format!(
                 "attachment view for group '{}' layer {} exceeds binding '{}'",
                 view.group_id, view.layer.index, binding.binding_id
@@ -1970,6 +2042,7 @@ impl ExternalKvCoordinator {
             ProvisionalKvGrantRecord {
                 proof: proof.clone(),
                 participant_base: request.participant_base.clone(),
+                backend: request.backend.clone(),
                 model_fingerprint: request.model_fingerprint.clone(),
                 adapter_profile: request.adapter_profile.clone(),
                 capacity_pool_id: request.capacity_pool_id.clone(),
@@ -1978,6 +2051,7 @@ impl ExternalKvCoordinator {
                 candidate: selected_candidate.clone(),
                 minimum_block_count,
                 maximum_block_count: request.maximum_block_count,
+                stripe_count: request.stripe_count,
                 owner,
                 lease: Some(lease),
                 expires_at: Instant::now() + request.ttl,
@@ -2858,6 +2932,14 @@ impl ExternalKvCoordinator {
         if segments.is_empty() {
             return Ok(Vec::new());
         }
+        // Every descriptor travels in one SCM_RIGHTS message, which the kernel
+        // caps at SCM_MAX_FD. A striped pool sends one per stripe and segment.
+        if segments.len() > KV_MAX_POOL_STRIPES as usize {
+            return Err(KvContractError::invalid_capabilities(format!(
+                "response for '{participant_id}' needs {} CUDA VMM descriptors, more than the {KV_MAX_POOL_STRIPES} one message can carry",
+                segments.len()
+            )));
+        }
         let pools = self
             .state
             .lock()
@@ -3001,7 +3083,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
             return Ok(receipt);
         }
 
-        let (owner, precharged, minimum_block_count) =
+        let (owner, precharged, minimum_block_count, stripe_count) =
             if let Some(proof) = registration.provisioning_grant.as_ref() {
                 let record = state.provisional_grants.get(&proof.token).ok_or_else(|| {
                     KvContractError::invalid_request(
@@ -3019,14 +3101,19 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     .ok_or_else(|| KvContractError::Internal {
                         message: "validated provisioning grant has no authority lease".to_string(),
                     })?;
-                (record.owner, Some(lease), Some(record.minimum_block_count))
+                (
+                    record.owner,
+                    Some(lease),
+                    Some(record.minimum_block_count),
+                    record.stripe_count,
+                )
             } else {
                 let slot = self.next_participant_slot.fetch_add(1, Ordering::Relaxed);
                 let owner =
                     MemoryOwner::external_kv(slot).ok_or_else(|| KvContractError::Internal {
                         message: "external KV participant owner space exhausted".to_string(),
                     })?;
-                (owner, None, None)
+                (owner, None, None, None)
             };
         let participant_epoch = self.next_participant_epoch.fetch_add(1, Ordering::Relaxed);
         // Declared before the final state guard so it drops after it.
@@ -3058,6 +3145,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     participant_epoch,
                     precharged,
                     minimum_block_count,
+                    stripe_count,
                 )?
             };
             let receipt = KvRegistrationReceipt {
@@ -4492,6 +4580,7 @@ mod tests {
                 offset_bytes: current * binding.bytes_per_block,
                 length_bytes: (target_block_count - current) * binding.bytes_per_block,
                 handle_index: 0,
+                stripe: 0,
             };
             self.segments.lock().push(segment.clone());
             self.mapped_blocks
@@ -4588,6 +4677,7 @@ mod tests {
             participant_epoch: u64,
             precharged: Option<MemoryLease>,
             minimum_block_count: Option<u64>,
+            _stripe_count: Option<u32>,
         ) -> Result<ProvisionedSharedPools, KvContractError> {
             let group = registration
                 .capacity_model
@@ -4609,6 +4699,7 @@ mod tests {
                 offset_bytes: 0,
                 length_bytes: minimum * stride,
                 handle_index: 0,
+                stripe: 0,
             }];
             if self.initial_block_count > minimum {
                 segments.push(KvVmmSegmentDescriptor {
@@ -4616,6 +4707,7 @@ mod tests {
                     offset_bytes: minimum * stride,
                     length_bytes: (self.initial_block_count - minimum) * stride,
                     handle_index: 1,
+                    stripe: 0,
                 });
             }
             *self.backing.segments.lock() = segments.clone();
@@ -4640,6 +4732,7 @@ mod tests {
                         maximum_block_count: maximum,
                         allocation_granularity_bytes: stride * 2,
                         resize_alignment_blocks: 2,
+                        stripe_count: None,
                         segments,
                     }),
                 }],
@@ -4661,6 +4754,7 @@ mod tests {
             participant_epoch: u64,
             precharged: Option<MemoryLease>,
             _minimum_block_count: Option<u64>,
+            _stripe_count: Option<u32>,
         ) -> Result<ProvisionedSharedPools, KvContractError> {
             let group = registration
                 .capacity_model
@@ -4715,6 +4809,7 @@ mod tests {
             participant_epoch: u64,
             precharged: Option<MemoryLease>,
             minimum_block_count: Option<u64>,
+            stripe_count: Option<u32>,
         ) -> Result<ProvisionedSharedPools, KvContractError> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             self.entered
@@ -4736,6 +4831,7 @@ mod tests {
                 participant_epoch,
                 precharged,
                 minimum_block_count,
+                stripe_count,
             )
         }
     }
@@ -4912,6 +5008,7 @@ mod tests {
                 layer: KvLayerId::indexed(0),
                 offset_bytes: 0,
                 length_bytes: binding.block_count * binding.bytes_per_block,
+                stripe: 0,
             }],
         }
     }
@@ -4928,6 +5025,7 @@ mod tests {
     fn provisional_request(candidates: Vec<ProvisionalKvCandidate>) -> ProvisionalKvGrantRequest {
         ProvisionalKvGrantRequest {
             participant_base: "vllm".to_string(),
+            backend: "vllm".to_string(),
             model_fingerprint: "sha256:test".to_string(),
             geometry_digest: format!("sha256:{}", "ab".repeat(32)),
             adapter_profile: allowed_test_profiles()
@@ -4939,6 +5037,7 @@ mod tests {
             memory_domains: BTreeSet::from([KvMemoryDomain::Host]),
             candidates,
             maximum_block_count: None,
+            stripe_count: None,
             ttl: Duration::from_secs(30),
         }
     }
@@ -5050,11 +5149,13 @@ mod tests {
             target_block_count: 8,
             bytes_per_block: 4096,
             allocation_granularity_bytes: 8192,
+            stripe_count: None,
             segments: vec![KvVmmSegmentDescriptor {
                 segment_id: format!("{binding_id}-grow"),
                 offset_bytes: 4 * 4096,
                 length_bytes: 4 * 4096,
                 handle_index,
+                stripe: 0,
             }],
         };
         let mut operations = vec![operation("rank-1", 7), operation("rank-3", 19)];
@@ -6334,6 +6435,84 @@ mod tests {
         }]);
 
         validate_provisional_grant_request(&request).unwrap();
+    }
+
+    #[test]
+    fn striped_grant_requests_need_an_elastic_grant_and_whole_stripes() {
+        let mut request = provisional_request(vec![ProvisionalKvCandidate {
+            block_count: 4,
+            bytes_per_block: 4096,
+            effective_target_concurrency: 1,
+        }]);
+        request.maximum_block_count = Some(8);
+        request.stripe_count = Some(4);
+        validate_provisional_grant_request(&request).unwrap();
+
+        for (stripes, maximum, expected) in [
+            (1, Some(8), "between 2 and"),
+            (KV_MAX_POOL_STRIPES + 1, Some(8), "between 2 and"),
+            (4, None, "elastic"),
+            (3, Some(8), "does not divide"),
+        ] {
+            let mut invalid = request.clone();
+            invalid.stripe_count = Some(stripes);
+            invalid.maximum_block_count = maximum;
+            let error = validate_provisional_grant_request(&invalid).unwrap_err();
+            assert!(error.contains(expected), "{stripes} stripes: {error}");
+        }
+
+        let mut anonymous = request.clone();
+        anonymous.backend = " ".to_string();
+        assert!(validate_provisional_grant_request(&anonymous)
+            .unwrap_err()
+            .contains("backend"));
+    }
+
+    #[test]
+    fn a_grant_binds_its_backend_and_stripe_layout() {
+        use kapsl_kv_abi::KvCoordinator as _;
+
+        let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
+            test_memory(),
+            Duration::from_secs(30),
+            Some(Arc::new(TestSharedProvisioner {
+                backing: Arc::new(TestSharedBacking::default()),
+            })),
+            allowed_test_profiles(),
+        )
+        .unwrap();
+        let candidate = ProvisionalKvCandidate {
+            block_count: 4,
+            bytes_per_block: 4096,
+            effective_target_concurrency: 2,
+        };
+        let grant = coordinator
+            .reserve_provisional_kv_grant(&provisional_request(vec![candidate.clone()]))
+            .unwrap();
+        let mut other_backend = registration_with_grant(grant.proof.clone());
+        other_backend.backend = "sglang".to_string();
+        let error = coordinator
+            .register(&other_backend)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("model/backend/profile"), "{error}");
+        assert_eq!(coordinator.provisional_grant_count(), 1);
+        coordinator
+            .register(&registration_with_grant(grant.proof))
+            .expect("the vLLM registration the grant was planned for");
+
+        // A grant planned for stripes refuses a participant that cannot map
+        // them, and stays reserved for the one that can.
+        let mut striped = provisional_request(vec![candidate]);
+        striped.participant_base = "vllm-striped".to_string();
+        striped.maximum_block_count = Some(8);
+        striped.stripe_count = Some(2);
+        let grant = coordinator.reserve_provisional_kv_grant(&striped).unwrap();
+        let mut contiguous = elastic_registration_with_grant(grant.proof);
+        contiguous.participant_id = "vllm-striped:engine-1".to_string();
+        let error = coordinator.register(&contiguous).unwrap_err().to_string();
+        assert!(error.contains("striped"), "{error}");
+        assert_eq!(coordinator.provisional_grant_count(), 1);
     }
 
     #[test]

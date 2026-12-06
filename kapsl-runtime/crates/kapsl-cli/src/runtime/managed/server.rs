@@ -22,7 +22,7 @@ use crate::runtime::managed::{
     absolute_path, bridge_error_is_transport_failure, estimate_vllm_tokens,
     managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
     managed_vllm_wire_response_head, metric_usize, ManagedVllmKvReadinessFence,
-    ManagedVllmReplicaState, HEALTH_TIMEOUT, MANAGED_VLLM_CHAT_MARKER,
+    ManagedVllmReplicaState, HEALTH_TIMEOUT, KV_DEMAND_SUPERVISION_GAP, MANAGED_VLLM_CHAT_MARKER,
     MAX_CONSECUTIVE_HEALTH_FAILURES, MAX_OPENAI_WIRE_RESPONSE_BYTES, MAX_RESTARTS,
     SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
 };
@@ -84,6 +84,26 @@ pub(super) trait ManagedServerDriver: Send + Sync + 'static {
         coordinator: &ExternalKvCoordinator,
         participant_base: &str,
     ) -> Result<Option<ManagedKvStatus>, String>;
+
+    /// Whether [`Self::supervise_kv`] does anything. A driver that returns
+    /// `true` is also woken whenever a KV reservation is turned away.
+    fn supervises_kv(&self) -> bool {
+        false
+    }
+
+    /// Run one pass of the backend's KV capacity policy, such as resizing an
+    /// elastic pool. Called after every routable probe and when a
+    /// reservation was turned away, off the async workers.
+    ///
+    /// An error is a lifecycle violation, as for [`Self::kv_status`]: the
+    /// server is restarted.
+    fn supervise_kv(
+        &self,
+        _coordinator: &ExternalKvCoordinator,
+        _participant_base: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Participant configuration for a server whose ranks run on `device_ids`.
@@ -138,6 +158,8 @@ pub(crate) struct ManagedServerDeployment {
 pub(crate) struct PreparedManagedServerDeployment {
     pub(crate) deployment: Arc<ManagedServerDeployment>,
     pub(crate) control_socket: PathBuf,
+    /// Shared-pool profiles the backend's certified adapter attaches with.
+    pub(crate) shared_pool_profiles: Vec<String>,
 }
 
 impl ManagedServerDeployment {
@@ -152,6 +174,7 @@ impl ManagedServerDeployment {
         state_dir: Option<&Path>,
         requested_control_socket: Option<&Path>,
         lease_ttl_ms: u64,
+        shared_pool_profiles: Vec<String>,
     ) -> Result<PreparedManagedServerDeployment, String> {
         let directory = format!("managed-{}", backend.as_str());
         let runtime_root = match state_dir {
@@ -196,6 +219,7 @@ impl ManagedServerDeployment {
         Ok(PreparedManagedServerDeployment {
             deployment,
             control_socket,
+            shared_pool_profiles,
         })
     }
 
@@ -596,6 +620,26 @@ impl ManagedServerProcess {
             .kv_status(&coordinator, &self.spec.participant_base)
     }
 
+    /// Run the driver's KV policy once. Policy work can map or unmap device
+    /// memory, so it runs on the blocking pool.
+    async fn supervise_kv(
+        self: &Arc<Self>,
+        deployment: &ManagedServerDeployment,
+    ) -> Result<(), String> {
+        if !self.driver.supervises_kv() {
+            return Ok(());
+        }
+        let coordinator = deployment.coordinator()?;
+        let process = self.clone();
+        tokio::task::spawn_blocking(move || {
+            process
+                .driver
+                .supervise_kv(&coordinator, &process.spec.participant_base)
+        })
+        .await
+        .map_err(|error| format!("KV supervision task failed: {error}"))?
+    }
+
     async fn wait_ready(&self, deployment: &ManagedServerDeployment) -> Result<(), EngineError> {
         let deadline = Instant::now() + self.spec.startup_timeout;
         let generation = self.generation.load(Ordering::Acquire);
@@ -794,10 +838,32 @@ fn start_managed_server_supervisor(
         let model = process.spec.served_model_name.clone();
         let participant_base = process.spec.participant_base.clone();
         let mut consecutive_failures = 0u8;
+        let mut next_tick = tokio::time::Instant::now() + SUPERVISOR_INTERVAL;
+        let mut regular_tick_ran = false;
         loop {
-            tokio::time::sleep(SUPERVISOR_INTERVAL).await;
+            // A regular tick is due one interval after the previous one
+            // finished. Demand wake-ups in between leave that deadline alone,
+            // so a pool that keeps refusing a request cannot starve the
+            // health probe.
+            if regular_tick_ran {
+                next_tick = tokio::time::Instant::now() + SUPERVISOR_INTERVAL;
+            }
+            let demand = wait_for_supervision_tick(&process, &deployment, next_tick).await;
+            regular_tick_ran = !demand;
             if process.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            if demand {
+                // A request is waiting for KV capacity the pool may still
+                // grow into. Liveness stays with the regular tick, which also
+                // reports whatever this attempt could not do.
+                if let Err(error) = process.supervise_kv(&deployment).await {
+                    log::debug!(
+                        "[managed-supervisor] {name} model {model} demand-driven KV policy deferred to the next tick: {error}"
+                    );
+                }
+                tokio::time::sleep(KV_DEMAND_SUPERVISION_GAP).await;
+                continue;
             }
 
             let exited = matches!(process.try_wait(), Ok(Some(_)) | Err(_));
@@ -816,20 +882,32 @@ fn start_managed_server_supervisor(
                                 kv_readiness_epoch,
                                 status.revision,
                             ) {
-                                consecutive_failures = 0;
-                                continue;
+                                match process.supervise_kv(&deployment).await {
+                                    Ok(()) => {
+                                        consecutive_failures = 0;
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        log::error!(
+                                            "[managed-supervisor] {name} model {model} KV policy failed; restarting: {error}"
+                                        );
+                                        consecutive_failures = MAX_CONSECUTIVE_HEALTH_FAILURES;
+                                    }
+                                }
+                            } else {
+                                let published =
+                                    process.published_kv_revision.load(Ordering::Acquire);
+                                if published == 0 || published == status.revision {
+                                    // A concurrent lifecycle transition fenced
+                                    // this probe; the next one decides.
+                                    continue;
+                                }
+                                log::error!(
+                                    "[managed-supervisor] {name} model {model} registered KV participant revision {} while revision {published} was routable; restarting",
+                                    status.revision,
+                                );
+                                consecutive_failures = MAX_CONSECUTIVE_HEALTH_FAILURES;
                             }
-                            let published = process.published_kv_revision.load(Ordering::Acquire);
-                            if published == 0 || published == status.revision {
-                                // A concurrent lifecycle transition fenced this
-                                // probe; the next one decides.
-                                continue;
-                            }
-                            log::error!(
-                                "[managed-supervisor] {name} model {model} registered KV participant revision {} while revision {published} was routable; restarting",
-                                status.revision,
-                            );
-                            consecutive_failures = MAX_CONSECUTIVE_HEALTH_FAILURES;
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -916,6 +994,30 @@ fn start_managed_server_supervisor(
             }
         }
     });
+}
+
+/// Wait for the next regular tick. `true` means a refused KV reservation
+/// ended the wait early, for a driver that supervises KV. A tick that is
+/// already due wins over pending demand.
+async fn wait_for_supervision_tick(
+    process: &ManagedServerProcess,
+    deployment: &ManagedServerDeployment,
+    next_tick: tokio::time::Instant,
+) -> bool {
+    let coordinator = process
+        .driver
+        .supervises_kv()
+        .then(|| deployment.coordinator().ok())
+        .flatten();
+    let Some(coordinator) = coordinator else {
+        tokio::time::sleep_until(next_tick).await;
+        return false;
+    };
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(next_tick) => false,
+        _ = coordinator.wait_for_unmet_kv_demand() => true,
+    }
 }
 
 pub(super) struct ManagedServerRuntime {

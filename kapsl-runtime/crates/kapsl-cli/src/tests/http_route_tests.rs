@@ -316,6 +316,7 @@ async fn test_system_routes_report_health_and_pressure_state() {
         serde_json::from_slice(health.body()).expect("health json");
     assert_eq!(health_json["status"], "healthy");
     assert_eq!(health_json["total_models"], 2);
+    assert_eq!(health_json["failed_models"], 0);
 
     let stats = warp::test::request()
         .path("/api/system/stats")
@@ -375,6 +376,69 @@ async fn test_system_routes_report_health_and_pressure_state() {
         stats_json["memory_authority"]["models"][1]["percentage"],
         10.0
     );
+}
+
+#[tokio::test]
+async fn health_reports_a_model_whose_startup_load_failed() {
+    // #359: since #344 a model that fails to load at startup stays registered
+    // without a worker pool. Health must not count it as healthy.
+    let registry = Arc::new(ModelRegistry::new());
+    for (id, name) in [(1, "qwen15"), (2, "coder15")] {
+        registry.register(ModelInfo::new(
+            id,
+            name.to_string(),
+            "1".to_string(),
+            "vllm".to_string(),
+            "cuda".to_string(),
+            "all".to_string(),
+            format!("/tmp/{name}.aimod"),
+        ));
+    }
+    let models = ModelManager::new(registry);
+    models.record_load_failure(
+        2,
+        Some(PathBuf::from("/tmp/coder15.aimod")),
+        "managed vLLM KV grant: memory authority rejected every candidate".to_string(),
+    );
+    let device_info = test_device_info();
+    let resources = RuntimeResources::new(device_info.as_ref()).expect("runtime resources");
+    let runtime_samples = Arc::new(RwLock::new(RuntimeSamples::default()));
+    let pressure_state = Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8));
+    let routes = build_system_routes(
+        models.clone(),
+        device_info,
+        runtime_samples,
+        pressure_state,
+        resources,
+    );
+
+    let health = warp::test::request()
+        .path("/api/health")
+        .reply(&routes)
+        .await;
+    assert_eq!(health.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(health.body()).expect("health json");
+    assert_eq!(body["status"], "degraded", "{body}");
+    assert_eq!(body["total_models"], 2);
+    // Model 1 has no pool and no load error: stopped, so still healthy.
+    assert_eq!(body["healthy_models"], 1);
+    assert_eq!(body["unhealthy_models"], 1);
+    assert_eq!(body["failed_models"], 1);
+
+    // A stop keeps the reason; removing the model clears it.
+    models.stop_runtime(2);
+    assert!(
+        models.load_error(2).is_some(),
+        "a stop alone keeps the reason"
+    );
+    models.remove(2);
+    let health = warp::test::request()
+        .path("/api/health")
+        .reply(&routes)
+        .await;
+    let body: serde_json::Value = serde_json::from_slice(health.body()).expect("health json");
+    assert_eq!(body["status"], "healthy", "{body}");
+    assert_eq!(body["failed_models"], 0);
 }
 
 #[tokio::test]

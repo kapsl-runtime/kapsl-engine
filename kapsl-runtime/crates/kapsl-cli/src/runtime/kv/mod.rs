@@ -1,14 +1,11 @@
 //! Resolved external KV-control configuration and listener startup.
 
-use crate::runtime::managed::PreparedManagedVllmDeployment;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
 use crate::runtime::memory::GpuSharedPoolProvisioner;
 use crate::runtime::resources::RuntimeResources;
 use crate::runtime::serving::RuntimeTransportConfig;
 use crate::DynError;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
@@ -29,9 +26,11 @@ pub(crate) struct KvControlConfig {
 }
 
 impl KvControlConfig {
-    pub(crate) fn apply_managed_defaults(&mut self, prepared: &PreparedManagedVllmDeployment) {
-        self.socket_path = Some(prepared.control_socket.clone());
-        for profile in &prepared.shared_pool_profiles {
+    /// Adopt the control socket a managed backend settled on, and allow the
+    /// shared-pool profiles its certified adapter attaches with.
+    pub(crate) fn apply_managed_defaults(&mut self, control_socket: &Path, profiles: &[String]) {
+        self.socket_path = Some(control_socket.to_path_buf());
+        for profile in profiles {
             if !self
                 .shared_pool_profiles
                 .iter()
