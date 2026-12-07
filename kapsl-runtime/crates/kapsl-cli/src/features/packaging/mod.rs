@@ -38,5 +38,6 @@ pub(crate) use target::{parse_model_target, target_uses_default_repo, DEFAULT_RE
 pub(crate) use temp::TempDirGuard;
 pub(crate) use transfer::fetch_remote_artifact_inventory;
 pub(crate) use types::{
-    PackageKapslRequest, PackageKapslResponse, PullKapslRequest, PushKapslRequest,
+    PackageKapslRequest, PackageKapslResponse, PullKapslRequest, PullKapslResponse,
+    PushKapslRequest, PushKapslResponse, RuntimeRemoteArtifactInventoryResponse,
 };

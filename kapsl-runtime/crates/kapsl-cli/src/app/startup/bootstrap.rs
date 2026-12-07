@@ -2,6 +2,7 @@
 
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
+use crate::app::startup::PackagingOperations;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
@@ -316,6 +317,7 @@ impl PreparedServerRuntime {
                 auto_scaler: auto_scaler.clone(),
                 resources: resources.clone(),
             },
+            Arc::new(PackagingOperations),
         )?;
         #[cfg(feature = "mcp-server")]
         let mcp_server = match mcp_settings {

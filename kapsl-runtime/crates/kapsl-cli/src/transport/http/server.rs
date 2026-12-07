@@ -1,8 +1,7 @@
 //! HTTP API composition and server lifecycle.
 
-use crate::features::packaging::DEFAULT_REMOTE_URL;
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
-use crate::transport::http::engine::build_engine_routes;
+use crate::transport::http::engine::{build_engine_routes, PackageOperations};
 use crate::transport::http::extension_service::EXTENSION_MARKETPLACE_URL;
 use crate::transport::http::extensions::build_extension_routes;
 use crate::transport::http::metrics::build_metrics_route;
@@ -13,7 +12,6 @@ use crate::transport::http::rag_service::RagService;
 use crate::transport::http::reply::reply_into_response;
 use crate::transport::http::static_files::build_static_routes;
 use crate::transport::http::system::build_system_routes;
-use crate::DynError;
 use kapsl_auth::{
     ApiRole, ApiScope, AuthService, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
 };
@@ -22,6 +20,7 @@ use kapsl_engine_core::runtime::config::RuntimeStateLayout;
 use kapsl_engine_core::runtime::model::ModelRuntime;
 use kapsl_engine_core::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
 use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::DynError;
 use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::{ConnectorClient, FsDocStore};
@@ -82,9 +81,13 @@ impl HttpServerHandle {
 /// Binding happens before the task is spawned, so readiness is represented by
 /// the successful return of this function rather than a separate oneshot and
 /// timeout protocol in the application entrypoint.
-pub(crate) fn start_http_server(
+///
+/// `packages` is what the `/api/engine` routes build, push and pull packages
+/// with.
+pub(crate) fn start_http_server<P: PackageOperations>(
     config: HttpServerConfig,
     dependencies: HttpServerDependencies,
+    packages: Arc<P>,
 ) -> Result<HttpServerHandle, DynError> {
     let HttpServerConfig {
         bind_addr,
@@ -146,7 +149,8 @@ pub(crate) fn start_http_server(
         runtime_pressure_state,
         resources,
     );
-    let engine_routes = build_engine_routes();
+    let default_remote_url = packages.default_remote_url().to_string();
+    let engine_routes = build_engine_routes(packages);
     let extension_routes =
         build_extension_routes(extension_manager, running_connectors, rag.clone());
     let rag_routes = build_rag_routes(rag);
@@ -206,7 +210,7 @@ pub(crate) fn start_http_server(
                 bind_addr, port, error
             )
         })?;
-    log_http_endpoints(bound_addr, &auth);
+    log_http_endpoints(bound_addr, &auth, &default_remote_url);
     let task = tokio::spawn(server);
 
     Ok(HttpServerHandle { bound_addr, task })
@@ -225,7 +229,11 @@ fn record_request(protocol: &'static str, method: &str, status: u16, elapsed: Du
     );
 }
 
-fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth: &AuthService) {
+fn log_http_endpoints(
+    bound_addr: std::net::SocketAddr,
+    auth: &AuthService,
+    default_remote_url: &str,
+) {
     log::info!("🌐 Web UI available at http://{bound_addr}/");
     log::info!("📊 Metrics available at http://{bound_addr}/metrics");
     log::info!("🔌 API available at http://{bound_addr}/api/");
@@ -255,7 +263,7 @@ fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth: &AuthService) {
     log::info!("   - POST /api/engine/package - Create a .aimod package");
     log::info!(
         "   - POST /api/engine/push - Push .aimod to remote backend (default: {})",
-        DEFAULT_REMOTE_URL
+        default_remote_url
     );
     log::info!("   - POST /api/engine/pull - Pull .aimod from remote backend");
     log::info!("   - GET /api/extensions - List extensions");
