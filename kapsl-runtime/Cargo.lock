@@ -2609,9 +2609,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "720c4b4fce121d3916f3a2ecc3f2b92a61ef7092c0992cc0037a8a3340195681"
+checksum = "0fb9a547aac61b0009c6af8e1755c91eb2597b195c25507b0d9eccdfa6356dd2"
 dependencies = [
  "anyhow",
  "async-stream",

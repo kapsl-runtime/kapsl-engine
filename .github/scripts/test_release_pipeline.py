@@ -130,7 +130,7 @@ class PublishedSdkTests(TestCase):
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.3.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.4.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.4.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llama-cpp-sys-2"], "0.1.146-kapsl.2")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
