@@ -6,7 +6,7 @@ use clap::{Subcommand, ValueEnum};
 
 use kapsl_backend_host::{
     BackendCommand, BackendEnsureRequest, BackendListRequest, BackendPlanRequest,
-    BackendPruneRequest,
+    BackendPruneRequest, ProviderCommand, ProviderInstallRequest, ProviderPackage,
 };
 
 #[derive(clap::Args, Debug)]
@@ -113,7 +113,7 @@ pub(crate) enum ProviderSubcommand {
 pub(crate) struct ProviderInstallCommandArgs {
     /// Accelerator runtime to install
     #[arg(value_enum)]
-    pub(crate) provider: ProviderPackage,
+    pub(crate) provider: ProviderPackageArg,
 
     /// Reinstall the pack even when a complete matching pack is present
     #[arg(long)]
@@ -124,10 +124,33 @@ pub(crate) struct ProviderInstallCommandArgs {
     pub(crate) install_dir: Option<PathBuf>,
 }
 
+impl From<ProviderCommandArgs> for ProviderCommand {
+    fn from(args: ProviderCommandArgs) -> Self {
+        match args.command {
+            ProviderSubcommand::Install(args) => Self::Install(ProviderInstallRequest {
+                provider: args.provider.into(),
+                force: args.force,
+                install_dir: args.install_dir,
+            }),
+        }
+    }
+}
+
+/// The values `kapsl provider install` accepts: the command-line form of the
+/// pack host's `ProviderPackage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ProviderPackage {
+pub(crate) enum ProviderPackageArg {
     #[value(name = "cuda12", alias = "cuda")]
     Cuda12,
     #[value(name = "tensorrt10", alias = "tensorrt")]
     TensorRt10,
+}
+
+impl From<ProviderPackageArg> for ProviderPackage {
+    fn from(value: ProviderPackageArg) -> Self {
+        match value {
+            ProviderPackageArg::Cuda12 => Self::Cuda12,
+            ProviderPackageArg::TensorRt10 => Self::TensorRt10,
+        }
+    }
 }

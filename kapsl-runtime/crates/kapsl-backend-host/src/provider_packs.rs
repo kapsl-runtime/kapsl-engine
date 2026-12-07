@@ -9,4 +9,6 @@ mod installer;
 mod pack;
 mod transfer;
 
-pub(crate) use command::execute_provider_command;
+pub use command::{
+    execute_provider_command, ProviderCommand, ProviderInstallRequest, ProviderPackage,
+};

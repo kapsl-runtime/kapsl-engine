@@ -12,6 +12,8 @@
 //! - `llama_cpp`, `onnx`: the two pack routes of the model lifecycle
 //! - `bundle`: offline bundles (`kapsl bundle`)
 //! - `selection`: `kapsl backend-plan` and preliminary memory admission
+//! - `provider_packs`: the Windows provider packs of the embedded ONNX
+//!   runtime (`kapsl provider install`)
 
 mod bundle;
 #[cfg(test)]
@@ -21,6 +23,7 @@ mod manager;
 mod native;
 mod onnx;
 mod packs;
+mod provider_packs;
 mod selection;
 #[cfg(test)]
 mod test_package;
@@ -31,6 +34,7 @@ pub use manager::*;
 pub use native::*;
 pub use onnx::*;
 pub use packs::*;
+pub use provider_packs::*;
 pub use selection::*;
 
 /// `DeviceInfo::total_memory` is reported in KiB, while pack manifests and

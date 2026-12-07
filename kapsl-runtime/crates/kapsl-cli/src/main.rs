@@ -6,10 +6,10 @@ use crate::app::cli::{
 };
 use crate::app::config::resolve_runtime_config;
 use crate::app::startup::RuntimeBootstrap;
-use crate::features::providers::execute_provider_command;
 use clap::Parser;
 use kapsl_backend_host::{
     execute_backend_command, execute_backend_plan_command, execute_bundle_command,
+    execute_provider_command,
 };
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod app;
-mod features;
 mod observability;
 mod transport;
 
@@ -43,7 +42,7 @@ async fn main() -> Result<(), DynError> {
         Some(KapslCommand::Pull(args)) => return execute_pull_command(args),
         Some(KapslCommand::Login(args)) => return execute_login_command(args),
         Some(KapslCommand::Extension(args)) => return execute_extension_command(args),
-        Some(KapslCommand::Provider(args)) => return execute_provider_command(args),
+        Some(KapslCommand::Provider(args)) => return execute_provider_command(args.into()),
         Some(KapslCommand::AddModel(args)) => return execute_add_model_command(args),
         Some(KapslCommand::List(args)) => return execute_list_command(args),
         Some(KapslCommand::RemoveModel(args)) => return execute_remove_model_command(args),

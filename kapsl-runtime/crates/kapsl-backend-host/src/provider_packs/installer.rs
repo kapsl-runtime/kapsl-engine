@@ -3,7 +3,7 @@ use super::pack::{
     provider_archive_name, provider_release_url, ProviderPack, ProviderPackManifest,
 };
 use super::transfer::{sha256_file, ProviderPackTransfer};
-use crate::DynError;
+use kapsl_engine_core::DynError;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
