@@ -6,10 +6,9 @@ use crate::state::ApiAuthState;
 use crate::store::ApiAuthStoreFile;
 use crate::{
     format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
-    parse_authorization_token, scope_session_id_for_authorization, validate_native_tcp_exposure,
-    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthUser, ApiAuthorizationError, ApiRole,
-    ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService, CreateApiKeyRequest,
-    TCP_AUTH_TOKEN_ENV,
+    parse_authorization_token, validate_native_tcp_exposure, ApiAuthGrant, ApiAuthGrantMatch,
+    ApiAuthUser, ApiAuthorizationError, ApiPrincipal, ApiRole, ApiRoleTokenConfig, ApiScope,
+    ApiUserStatus, AuthService, CreateApiKeyRequest, TCP_AUTH_TOKEN_ENV,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -65,6 +64,15 @@ fn test_parse_authorization_token_plain_and_bearer() {
     assert_eq!(parse_authorization_token(Some("Bearer  ")), None);
     assert_eq!(parse_authorization_token(Some("  ")), None);
     assert_eq!(parse_authorization_token(None), None);
+}
+
+/// The session key an adapter gets for a client session id and the
+/// `Authorization` value its principal came from.
+fn scope_session_id_for_authorization(
+    session_id: Option<&str>,
+    authorization: Option<&str>,
+) -> Option<String> {
+    ApiPrincipal::from_authorization(authorization).scope_session_id(session_id)
 }
 
 #[test]

@@ -27,7 +27,9 @@ re-exports it. Engine's `transport/grpc.rs` supplies:
 - Live model and replica-pool discovery.
 - The shared `InferenceService`, which applies scheduler and memory-pressure
   policy and invokes the existing governed backend boundary.
-- The shared API authorization evaluator and credential-scoped session IDs.
+- The shared API authorization evaluator. It issues the caller's principal for
+  each RPC, and the adapter scopes session IDs to that principal, as HTTP and
+  MCP do.
 - Startup configuration and supervised shutdown.
 
 The listener uses the existing process logger. `RUST_LOG=kapsl::access=info`
@@ -62,7 +64,7 @@ implementation. Neither WebSocket nor Kapsl governance-control RPCs are added.
 See the SDK's `docs/grpc.md`, proto files, and Python streaming example for
 client generation and parameter details.
 
-The engine uses [`kapsl-grpc 0.3.0`](https://crates.io/crates/kapsl-grpc/0.3.0)
+The engine uses [`kapsl-grpc 0.4.0`](https://crates.io/crates/kapsl-grpc/0.4.0)
 from crates.io. Its backend-neutral API dependency is shared with the engine's
 other published SDK crates.
 

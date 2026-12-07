@@ -24,7 +24,7 @@ gguf-cuda = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda"]
 gguf-cuda-shared-kv = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda-shared-kv"]
 
 [dependencies]
-kapsl-grpc = { version = "0.3.1", optional = true }
+kapsl-grpc = { version = "0.4.0", optional = true }
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"

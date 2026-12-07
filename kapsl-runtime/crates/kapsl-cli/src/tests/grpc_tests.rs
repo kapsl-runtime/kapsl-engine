@@ -2,10 +2,7 @@
 //! what every protocol shares must hold for gRPC too.
 
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
-use kapsl_auth::{
-    scope_session_id_for_authorization, ApiAuthState, ApiAuthStoreFile, ApiRoleTokenConfig,
-    AuthService,
-};
+use kapsl_auth::{ApiAuthState, ApiAuthStoreFile, ApiPrincipal, ApiRoleTokenConfig, AuthService};
 use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
@@ -167,7 +164,8 @@ async fn grpc_uses_shared_scheduler_pressure_and_session_isolation() {
     assert_ne!(sessions[0], sessions[1]);
     assert_eq!(
         sessions[0],
-        scope_session_id_for_authorization(Some("same-session"), Some("Bearer reader-token"))
+        ApiPrincipal::from_authorization(Some("Bearer reader-token"))
+            .scope_session_id(Some("same-session"))
     );
     // Emergency pressure rejects throughput work at the shared inference boundary.
     pressure_state.store(RuntimePressureState::Emergency as u8, Ordering::SeqCst);
