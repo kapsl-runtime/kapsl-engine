@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 mod activity;
 mod autoscaler;
 mod backend;
+mod backend_packs;
 mod idle_reload;
 mod idle_unload;
 mod lifecycle;
@@ -46,6 +47,7 @@ pub(crate) use activity::*;
 pub use autoscaler::*;
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use backend::BackendLoadFailure;
+pub use backend_packs::*;
 pub use idle_reload::*;
 pub use idle_unload::*;
 pub(crate) use lifecycle::*;
@@ -289,8 +291,11 @@ impl ModelRuntime {
         let model_id = plan.base_model_id();
         #[cfg(feature = "gpu-device-pool")]
         {
-            let bootstrap =
-                device_memory_bootstrap_plan(std::iter::once(&plan), self.device_info())?;
+            let bootstrap = device_memory_bootstrap_plan(
+                std::iter::once(&plan),
+                self.device_info(),
+                self.resources.backend_packs(),
+            )?;
             self.resources.ensure_device_pools(&bootstrap)?;
             self.resources
                 .attach_device_memory_metrics(self.shared_metrics.clone());
@@ -443,6 +448,7 @@ impl ModelRuntime {
 pub async fn run_worker(
     config: WorkerRunConfig,
     load_planner: Arc<ModelLoadPlanner>,
+    backend_packs: Arc<dyn BackendPacks>,
 ) -> Result<(), DynError> {
     let plan = load_planner.prepare(
         config.model_id,
@@ -452,18 +458,24 @@ pub async fn run_worker(
         None,
     )?;
     #[cfg(feature = "gpu-device-pool")]
-    let bootstrap =
-        device_memory_bootstrap_plan(std::iter::once(&plan), load_planner.device_info())?;
+    let bootstrap = device_memory_bootstrap_plan(
+        std::iter::once(&plan),
+        load_planner.device_info(),
+        backend_packs.as_ref(),
+    )?;
 
     let registry = Arc::new(Registry::new());
     let model_registry = Arc::new(ModelRegistry::new());
     let models = ModelManager::new(model_registry);
     let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
     #[cfg(feature = "gpu-device-pool")]
-    let resources =
-        RuntimeResources::new_with_device_memory_plan(load_planner.device_info(), &bootstrap)?;
+    let resources = RuntimeResources::new_with_device_memory_plan(
+        load_planner.device_info(),
+        &bootstrap,
+        backend_packs,
+    )?;
     #[cfg(not(feature = "gpu-device-pool"))]
-    let resources = RuntimeResources::new(load_planner.device_info())?;
+    let resources = RuntimeResources::new(load_planner.device_info(), backend_packs)?;
     let memory_for_reconciliation = resources.memory().clone();
     let model_runtime = ModelRuntime::new(load_planner, resources, models, shared_metrics);
     let (pool, handles) = model_runtime.load_prepared_model(plan).await?;

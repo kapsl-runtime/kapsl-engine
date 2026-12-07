@@ -19,6 +19,7 @@ use super::{
     LlamaCppBackendPackProfile,
 };
 use crate::runtime::memory::{MemoryDomain, MemorySnapshot};
+use crate::runtime::model::NativeBackendPackIdentity;
 use crate::runtime::resources::RuntimeResources;
 use futures::channel::mpsc;
 use kapsl_backend_abi::*;
@@ -615,7 +616,7 @@ pub(crate) fn create_llama_cpp_pack_engine(
         // Pooled tasks use the pack's backend-neutral table, activated from
         // the same signed library by `ensure_llama_cpp_backend_pack`.
         let (backend, profile, pack_version) = pack.identity.clone();
-        let identity = super::NativeBackendPackIdentity {
+        let identity = NativeBackendPackIdentity {
             backend,
             profile,
             pack_version,

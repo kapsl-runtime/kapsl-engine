@@ -1,8 +1,6 @@
 //! Memory of an isolated worker process: its report, the planned GGUF
 //! report and the reservation made for it.
 
-#[cfg(feature = "gpu-device-pool")]
-use crate::backend::OnnxBackendRoute;
 use crate::runtime::memory::{
     MemoryAdmissionFailure, MemoryDomain, MemoryLease, MemoryOwner, ModelPriorityLease,
 };
@@ -12,6 +10,8 @@ use crate::runtime::model::backend::estimated_model_memory;
 use crate::runtime::model::load_plan::{
     onnx_arena_claims_held, onnx_arena_workspace_per_session_bytes,
 };
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::OnnxBackendRoute;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
 #[cfg(feature = "gpu-device-pool")]

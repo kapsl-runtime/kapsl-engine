@@ -1,6 +1,5 @@
 //! Isolated worker process construction and remote engine transport.
 
-use crate::backend::backend_packs_are_offline;
 use crate::runtime::env::{
     CUDA_DEVICE_MEMORY_LIMIT_ENV, ISOLATED_WORKER_GPU_POOL_ENV, KAPSL_GPU_MEMORY_LIMIT_MB_ENV,
 };
@@ -317,6 +316,7 @@ pub(crate) fn spawn_worker_process(
     topology: &str,
     tp_degree: usize,
     onnx_tuning: Option<&OnnxRuntimeTuning>,
+    offline: bool,
 ) -> Result<WorkerProcess, Box<dyn std::error::Error + Send + Sync>> {
     let spec = WorkerSpec {
         model_id,
@@ -328,7 +328,7 @@ pub(crate) fn spawn_worker_process(
         topology: topology.to_string(),
         tp_degree,
         onnx_tuning: onnx_tuning.cloned(),
-        offline: backend_packs_are_offline(),
+        offline,
     };
 
     #[cfg(not(unix))]

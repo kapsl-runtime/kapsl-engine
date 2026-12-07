@@ -6,17 +6,22 @@
 //! the explicit rollback switch; selection or activation errors fail closed.
 
 use crate::backend::{
-    activate_native_backend_pack, generic_native_backend_packs_enabled, guarded_host_memory_bytes,
+    activate_native_backend_pack, create_native_backend_pack_engine,
+    generic_native_backend_packs_enabled, guarded_host_memory_bytes, native_pack_identity,
     BackendAccelerator, BackendExecutionMode, BackendManager, BackendPackCapabilities,
-    BackendPackManifest, BackendPackRequirements, BackendTarget, NativeBackendPackIdentity,
-    OnnxBackendPackProfile, GENERIC_NATIVE_PACKS_ENV, ONNX_CPU_PACK_PROFILE,
-    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, STANDARD_NATIVE_ADAPTER_ABI,
+    BackendPackManifest, BackendPackRequirements, BackendTarget, OnnxBackendPackProfile,
+    GENERIC_NATIVE_PACKS_ENV, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
+    ONNX_TENSORRT10_PACK_PROFILE, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::{MemoryDomain, MemorySnapshot};
-use crate::runtime::model::manifest_backend_pack_pin;
+use crate::runtime::model::{
+    manifest_backend_pack_pin, NativeBackendPackIdentity, OnnxBackendRoute,
+};
+use crate::runtime::resources::RuntimeResources;
 use crate::runtime::serving::provider_policy;
 use kapsl_core::{EngineKind, Manifest};
+use kapsl_engine_api::Engine;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::Path;
@@ -82,17 +87,26 @@ pub(crate) fn onnx_adapter_options(
     serde_json::Map::from_iter([("onnx_tuning".into(), tuning)])
 }
 
-/// The route is resolved once per model load and carried to backend creation;
-/// backend construction may not infer a different route from process state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum OnnxBackendRoute {
-    SignedPack {
-        identity: NativeBackendPackIdentity,
-        reason: String,
-    },
-    EmbeddedRollback {
-        reason: String,
-    },
+/// The engine of the activated signed ONNX pack `identity` names.
+pub(crate) fn create_onnx_pack_engine(
+    identity: &NativeBackendPackIdentity,
+    manifest: &Manifest,
+    resources: &RuntimeResources,
+    device_id: usize,
+    model_id: u32,
+    replica_id: u32,
+    tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
+) -> Result<Box<dyn Engine>, String> {
+    let adapter_options = onnx_adapter_options(&identity.profile, tuning);
+    create_native_backend_pack_engine(
+        identity,
+        manifest,
+        resources,
+        device_id,
+        model_id,
+        replica_id,
+        &adapter_options,
+    )
 }
 
 /// Configure the process-wide lazy manager before any model lifecycle work.
@@ -385,7 +399,7 @@ pub(crate) fn ensure_onnx_backend_pack(
         .ensure_pack(&selection.manifest)
         .map_err(|error| error.to_string())?;
     activate_native_backend_pack(&selection.manifest, &installed)?;
-    let identity = NativeBackendPackIdentity::from_manifest(&selection.manifest);
+    let identity = native_pack_identity(&selection.manifest);
     log::info!(
         "Selected signed native backend route {}/{} version {} for model `{}`: {}",
         identity.backend,

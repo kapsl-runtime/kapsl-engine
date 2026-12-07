@@ -8,6 +8,7 @@ use crate::runtime::model::backend::{
     isolated_worker_report_from_plan, reserve_isolated_worker_memory,
 };
 use crate::runtime::model::load_plan::onnx_arena_peak_bytes;
+use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{
@@ -408,7 +409,7 @@ fn the_reservation_line_says_where_the_bytes_came_from() {
 
 #[tokio::test]
 async fn a_planned_isolated_worker_is_leased_at_the_plan_and_released_with_it() {
-    let resources = RuntimeResources::new(&roomy_host_info()).unwrap();
+    let resources = RuntimeResources::new(&roomy_host_info(), NoBackendPacks::shared()).unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(64 * MIB as u64).unwrap();
     let owner = MemoryOwner::new(73, 0);
@@ -466,7 +467,7 @@ async fn a_planned_isolated_worker_is_leased_at_the_plan_and_released_with_it() 
 
 #[tokio::test]
 async fn an_isolated_worker_holds_a_parent_lease_until_it_exits() {
-    let resources = RuntimeResources::new(&roomy_host_info()).unwrap();
+    let resources = RuntimeResources::new(&roomy_host_info(), NoBackendPacks::shared()).unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(64 * MIB as u64).unwrap();
     let owner = MemoryOwner::new(71, 0);
@@ -508,7 +509,7 @@ async fn an_isolated_worker_holds_a_parent_lease_until_it_exits() {
 #[tokio::test]
 async fn an_isolated_worker_that_does_not_fit_is_denied_before_spawning() {
     // A 9 GiB (sparse) model plans 11+ GiB on a 10 GiB host.
-    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(9 * 1024 * MIB as u64).unwrap();
     let error = reserve_isolated_worker_memory(

@@ -121,6 +121,7 @@ mod tests {
     };
     use crate::runtime::model::manager::MemoryReclaimConfig;
     use crate::runtime::model::reclaim::{reclaim_for_admission, AdmissionReclaim};
+    use crate::runtime::model::NoBackendPacks;
     use kapsl_core::ModelRegistry;
     use kapsl_engine_api::{
         BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
@@ -206,7 +207,8 @@ mod tests {
         let models = ModelManager::new(registry.clone());
         let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
         models.install_loaded(7, PathBuf::from("/tmp/model.aimod"), pool, Vec::new());
-        let resources = RuntimeResources::new(&test_device_info()).expect("runtime resources");
+        let resources = RuntimeResources::new(&test_device_info(), NoBackendPacks::shared())
+            .expect("runtime resources");
         let _lifecycle_guard = models.lock_lifecycle(7).await;
 
         let stopped = stop_model_and_replicas(7, &models, &resources).unwrap();
@@ -292,7 +294,8 @@ mod tests {
             total_memory: 64 * 1024 * 1024,
             ..test_device_info()
         };
-        let resources = RuntimeResources::new(&device_info).expect("runtime resources");
+        let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared())
+            .expect("runtime resources");
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         let room = host_available(&resources);
         (models, resources, room)

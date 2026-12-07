@@ -9,6 +9,8 @@ use crate::runtime::config::{
 use crate::runtime::memory::DeviceMemoryBootstrapPlan;
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::BackendPacks;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
     validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
@@ -384,8 +386,10 @@ pub fn count_cpu_startup_replicas<'a>(
 pub fn device_memory_bootstrap_plan<'a>(
     plans: impl IntoIterator<Item = &'a ModelLoadPlan>,
     device_info: &DeviceInfo,
+    backend_packs: &dyn BackendPacks,
 ) -> Result<DeviceMemoryBootstrapPlan, String> {
     let mut bootstrap = DeviceMemoryBootstrapPlan::default();
+    let llama_cpp_packs = backend_packs.llama_cpp_packs_enabled();
     for plan in plans {
         let selection =
             select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
@@ -411,11 +415,16 @@ pub fn device_memory_bootstrap_plan<'a>(
         let kind = EngineKind::resolve(&plan.loader.manifest);
         let onnx_pool_opt_in = onnx_cuda_pool_opt_in();
         let signed_accelerator_pack = kind.uses_onnx_session()
-            && onnx_route_uses_signed_accelerator_pack(&plan.loader.manifest, device_info);
+            && backend_packs.onnx_uses_accelerator_pack(&plan.loader.manifest, device_info);
         let wants_pool = plan_pool_route(
             &mut bootstrap,
             &cuda_device_ids,
-            route_uses_shared_pool(kind, onnx_pool_opt_in, signed_accelerator_pack),
+            route_uses_shared_pool(
+                kind,
+                onnx_pool_opt_in,
+                signed_accelerator_pack,
+                llama_cpp_packs,
+            ),
         );
 
         if kind.uses_onnx_session() {
@@ -578,8 +587,14 @@ pub(crate) fn onnx_cuda_pool_opt_in() -> bool {
 }
 
 /// Whether `kind` draws its device memory from the shared pool.
+/// `llama_cpp_packs` says this process serves GGUF models from the signed
+/// llama.cpp pack, whose KV lives in the pool.
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn kind_uses_shared_pool(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
+pub(crate) fn kind_uses_shared_pool(
+    kind: EngineKind,
+    onnx_pool_opt_in: bool,
+    llama_cpp_packs: bool,
+) -> bool {
     if kind.uses_onnx_session() {
         return onnx_pool_opt_in;
     }
@@ -589,7 +604,7 @@ pub(crate) fn kind_uses_shared_pool(kind: EngineKind, onnx_pool_opt_in: bool) ->
         && (cfg!(any(
             feature = "gguf-native",
             feature = "gguf-cuda-shared-kv"
-        )) || crate::backend::lazy_llama_cpp_packs_enabled()))
+        )) || llama_cpp_packs))
         || (kind == EngineKind::Native && cfg!(feature = "native"))
 }
 
@@ -604,24 +619,10 @@ pub(crate) fn route_uses_shared_pool(
     kind: EngineKind,
     onnx_pool_opt_in: bool,
     signed_accelerator_pack: bool,
+    llama_cpp_packs: bool,
 ) -> bool {
-    kind_uses_shared_pool(kind, onnx_pool_opt_in)
+    kind_uses_shared_pool(kind, onnx_pool_opt_in, llama_cpp_packs)
         || (kind.uses_onnx_session() && signed_accelerator_pack)
-}
-
-/// Host-only and deterministic: whether `ensure_onnx_backend_pack` will route
-/// this ONNX model to a signed native CUDA or TensorRT pack on this host.
-#[cfg(feature = "gpu-device-pool")]
-pub(crate) fn onnx_route_uses_signed_accelerator_pack(
-    manifest: &kapsl_core::Manifest,
-    device_info: &DeviceInfo,
-) -> bool {
-    crate::backend::generic_native_backend_packs_enabled().unwrap_or(false)
-        && crate::backend::lazy_onnx_packs_enabled()
-        && matches!(
-            crate::backend::onnx_pack_profile_for_manifest(manifest, device_info),
-            Ok(Some(profile)) if profile != crate::backend::OnnxBackendPackProfile::Cpu
-        )
 }
 
 /// Whether an engine's CUDA claim is ORT's own arena, which the memory
@@ -635,7 +636,8 @@ pub(crate) fn onnx_arena_claims_held(kind: EngineKind) -> bool {
 
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
 pub(crate) fn arena_claims_held(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
-    kind.uses_onnx_session() && !kind_uses_shared_pool(kind, onnx_pool_opt_in)
+    // Only the opt-in puts an ONNX session on the shared pool.
+    kind.uses_onnx_session() && !onnx_pool_opt_in
 }
 
 /// Whether the embedded ORT environment allocator is registered with the pool
@@ -759,9 +761,11 @@ fn planned_external_weight_bytes(kind: EngineKind, model_path: &Path) -> Result<
 /// Spawn the isolated worker, if the plan asks for one. `memory` is the
 /// parent's reservation for it (see [`reserve_isolated_worker_memory`]): it is
 /// tied to the worker's life, and dropped here when no worker is kept.
+/// `offline` is the parent's backend-pack setting, which the worker inherits.
 pub(super) async fn start_isolated_worker(
     plan: &ModelLoadPlan,
     memory: Option<IsolatedWorkerMemory>,
+    offline: bool,
 ) -> Result<Option<Arc<WorkerProcess>>, Box<dyn std::error::Error + Send + Sync>> {
     if !plan.isolate_process {
         return Ok(None);
@@ -783,6 +787,7 @@ pub(super) async fn start_isolated_worker(
         plan.worker_topology,
         plan.worker_tp_degree,
         plan.backend_tuning.onnx(),
+        offline,
     ) {
         Ok(worker) => {
             let worker = Arc::new(worker);
@@ -892,25 +897,32 @@ mod device_memory_plan_tests {
     fn signed_onnx_accelerator_packs_use_the_pool_by_default() {
         for kind in ONNX_KINDS {
             assert!(
-                route_uses_shared_pool(kind, false, true),
+                route_uses_shared_pool(kind, false, true, false),
                 "{kind:?} signed GPU pack"
             );
             assert!(
-                !route_uses_shared_pool(kind, false, false),
+                !route_uses_shared_pool(kind, false, false, false),
                 "{kind:?} embedded ORT keeps its own arena"
             );
             assert!(
-                route_uses_shared_pool(kind, true, false),
+                route_uses_shared_pool(kind, true, false, false),
                 "{kind:?} opted in"
+            );
+            // The llama.cpp pack says nothing about ONNX models.
+            assert!(
+                !route_uses_shared_pool(kind, false, false, true),
+                "{kind:?} beside the llama.cpp pack"
             );
         }
         // The signed ONNX route says nothing about GGUF or native models.
         for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            assert_eq!(
-                route_uses_shared_pool(kind, false, true),
-                kind_uses_shared_pool(kind, false),
-                "{kind:?}"
-            );
+            for llama_cpp_packs in [false, true] {
+                assert_eq!(
+                    route_uses_shared_pool(kind, false, true, llama_cpp_packs),
+                    kind_uses_shared_pool(kind, false, llama_cpp_packs),
+                    "{kind:?}"
+                );
+            }
         }
     }
 
@@ -926,7 +938,7 @@ mod device_memory_plan_tests {
         let pooled = plan_pool_route(
             &mut bootstrap,
             &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, true),
+            route_uses_shared_pool(EngineKind::OnnxClassify, false, true, false),
         );
         plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
         let (minimum_pooled, external) = bootstrap
@@ -940,7 +952,7 @@ mod device_memory_plan_tests {
         let pooled = plan_pool_route(
             &mut bootstrap,
             &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, false),
+            route_uses_shared_pool(EngineKind::OnnxClassify, false, false, false),
         );
         plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
         assert_eq!(bootstrap.implicit_pool_demand(0), None);
@@ -952,16 +964,26 @@ mod device_memory_plan_tests {
     #[test]
     fn a_default_gguf_start_on_the_signed_pack_plans_a_pool() {
         let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-        let uses_pool = kind_uses_shared_pool(EngineKind::GgufGenerate, false);
+        let uses_pool = kind_uses_shared_pool(EngineKind::GgufGenerate, false, true);
         plan_pool_route(&mut bootstrap, &[0], uses_pool);
         bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
         bootstrap.add_external_allocation(0, "bootstrap-scratch:1:0:0", 268_435_456);
-        let expected = (cfg!(any(
-            feature = "gguf-native",
-            feature = "gguf-cuda-shared-kv"
-        )) || crate::backend::lazy_llama_cpp_packs_enabled())
-        .then_some((0, 759_835_488));
-        assert_eq!(bootstrap.implicit_pool_demand(0), expected);
+        assert_eq!(bootstrap.implicit_pool_demand(0), Some((0, 759_835_488)));
+    }
+
+    /// Without the signed pack, only a build that carries its own pool-aware
+    /// llama.cpp puts a GGUF model on the pool.
+    #[test]
+    fn a_gguf_model_without_the_signed_pack_follows_the_compiled_in_backend() {
+        assert_eq!(
+            kind_uses_shared_pool(EngineKind::GgufGenerate, false, false),
+            cfg!(any(
+                feature = "gguf-native",
+                feature = "gguf-cuda-shared-kv"
+            ))
+        );
+        // Pooled GGUF tasks stay on plain llama.cpp buffers either way.
+        assert!(!kind_uses_shared_pool(EngineKind::GgufEmbed, false, true));
     }
 
     #[test]
@@ -973,21 +995,31 @@ mod device_memory_plan_tests {
             EngineKind::OnnxEmbed,
             EngineKind::OnnxGenerate,
         ] {
-            assert!(!kind_uses_shared_pool(kind, false), "{kind:?} default");
-            assert!(kind_uses_shared_pool(kind, true), "{kind:?} opted in");
+            assert!(
+                !kind_uses_shared_pool(kind, false, true),
+                "{kind:?} default"
+            );
+            assert!(
+                kind_uses_shared_pool(kind, true, false),
+                "{kind:?} opted in"
+            );
         }
         // The opt-in is about ONNX only: GGUF and native decide as before.
         for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
+            for llama_cpp_packs in [false, true] {
+                assert_eq!(
+                    kind_uses_shared_pool(kind, false, llama_cpp_packs),
+                    kind_uses_shared_pool(kind, true, llama_cpp_packs),
+                    "{kind:?} must not depend on the ONNX opt-in"
+                );
+            }
+        }
+        for llama_cpp_packs in [false, true] {
             assert_eq!(
-                kind_uses_shared_pool(kind, false),
-                kind_uses_shared_pool(kind, true),
-                "{kind:?} must not depend on the ONNX opt-in"
+                kind_uses_shared_pool(EngineKind::Native, false, llama_cpp_packs),
+                cfg!(feature = "native")
             );
         }
-        assert_eq!(
-            kind_uses_shared_pool(EngineKind::Native, false),
-            cfg!(feature = "native")
-        );
     }
 
     #[test]

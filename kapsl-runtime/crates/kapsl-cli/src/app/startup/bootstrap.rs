@@ -12,7 +12,7 @@ use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use futures::{stream, StreamExt};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
-use kapsl_engine_core::backend::{BackendManager, BackendTarget};
+use kapsl_engine_core::backend::{BackendManager, BackendTarget, SignedBackendPacks};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
 use kapsl_engine_core::runtime::config::{
@@ -141,14 +141,20 @@ impl RuntimeBootstrap {
 
         #[cfg(feature = "gpu-device-pool")]
         let resources = {
+            let backend_packs = SignedBackendPacks::shared();
             let bootstrap = device_memory_bootstrap_plan(
                 startup_plans.iter().map(|(_, plan)| plan),
                 &self.device_info,
+                backend_packs.as_ref(),
             )?;
-            RuntimeResources::new_with_device_memory_plan(&self.device_info, &bootstrap)?
+            RuntimeResources::new_with_device_memory_plan(
+                &self.device_info,
+                &bootstrap,
+                backend_packs,
+            )?
         };
         #[cfg(not(feature = "gpu-device-pool"))]
-        let resources = RuntimeResources::new(&self.device_info)?;
+        let resources = RuntimeResources::new(&self.device_info, SignedBackendPacks::shared())?;
         #[cfg(feature = "gpu-device-pool")]
         resources.attach_device_memory_metrics(shared_metrics.clone());
 
@@ -246,7 +252,7 @@ impl RuntimeBootstrapOutcome {
             Self::Worker {
                 config,
                 load_planner,
-            } => run_worker(config, load_planner).await,
+            } => run_worker(config, load_planner, SignedBackendPacks::shared()).await,
             Self::Server(runtime) => (*runtime).run(startup_started_at).await,
         }
     }

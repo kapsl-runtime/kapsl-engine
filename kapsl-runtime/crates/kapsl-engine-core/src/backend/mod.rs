@@ -2,10 +2,13 @@
 
 mod bundle;
 pub mod http_client;
+#[cfg(test)]
+mod inventory_tests;
 mod llama_cpp;
 mod manager;
 mod native;
 mod onnx;
+mod packs;
 mod selection;
 #[cfg(test)]
 mod test_package;
@@ -15,6 +18,7 @@ pub use llama_cpp::*;
 pub use manager::*;
 pub use native::*;
 pub use onnx::*;
+pub use packs::*;
 pub use selection::*;
 
 /// `DeviceInfo::total_memory` is reported in KiB, while pack manifests and

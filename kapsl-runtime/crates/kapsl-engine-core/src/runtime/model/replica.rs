@@ -1,4 +1,3 @@
-use crate::backend::{ensure_llama_cpp_backend_pack, ensure_onnx_backend_pack, OnnxBackendRoute};
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
 #[cfg(feature = "gpu-device-pool")]
@@ -13,6 +12,7 @@ use crate::runtime::model::backend::{
 use crate::runtime::model::load_plan::onnx_cuda_pool_opt_in;
 use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
 use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::model::OnnxBackendRoute;
 use crate::runtime::resources::RuntimeResources;
 use crate::runtime::serving::{provider_policy, RemoteEngine};
 use crate::DynError;
@@ -100,13 +100,13 @@ pub(super) async fn load_in_process_replica(
     // Resolve and verify native packs before any backend library or model
     // session is constructed. Preliminary admission runs before a download.
     let memory_snapshot = resources.memory().snapshot();
-    ensure_llama_cpp_backend_pack(
+    resources.backend_packs().ensure_llama_cpp_pack(
         &plan.loader.manifest,
         &plan.model_file_path,
         device_info,
         Some(&memory_snapshot),
     )?;
-    let onnx_route = ensure_onnx_backend_pack(
+    let onnx_route = resources.backend_packs().ensure_onnx_pack(
         &plan.loader.manifest,
         &plan.model_file_path,
         device_info,
@@ -200,7 +200,8 @@ pub(super) async fn load_in_process_replica(
     } else {
         None
     };
-    let worker = start_isolated_worker(&plan, worker_memory).await?;
+    let worker =
+        start_isolated_worker(&plan, worker_memory, resources.backend_packs().offline()).await?;
     let mut engines = if let Some(worker) = worker {
         let engine_count = if role.is_primary() && !plan.use_pipeline_backend {
             device_mesh
@@ -569,7 +570,9 @@ fn log_package_plan(plan: &ModelLoadPlan) {
 mod tests {
     use super::*;
     use crate::runtime::model::load_plan::BackendLoadTuning;
-    use crate::runtime::model::{ResolvedServingBackend, ServingBackendDecision};
+    use crate::runtime::model::{
+        NativeBackendPackIdentity, NoBackendPacks, ResolvedServingBackend, ServingBackendDecision,
+    };
     use kapsl_core::PackageLoader;
     use std::path::PathBuf;
 
@@ -627,10 +630,10 @@ mod tests {
             has_directml: false,
             devices: Vec::new(),
         };
-        let resources = RuntimeResources::new(&device_info).unwrap();
+        let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
         for profile in ["cpu", "cuda12", "tensorrt10"] {
             let route = OnnxBackendRoute::SignedPack {
-                identity: crate::backend::NativeBackendPackIdentity {
+                identity: NativeBackendPackIdentity {
                     backend: "onnx".into(),
                     profile: profile.into(),
                     pack_version: "test".into(),

@@ -38,8 +38,11 @@ impl ModelRuntime {
         .await?;
         #[cfg(feature = "gpu-device-pool")]
         {
-            let bootstrap =
-                device_memory_bootstrap_plan(std::iter::once(&plan), self.device_info())?;
+            let bootstrap = device_memory_bootstrap_plan(
+                std::iter::once(&plan),
+                self.device_info(),
+                self.resources.backend_packs(),
+            )?;
             self.resources.ensure_device_pools(&bootstrap)?;
         }
         let LoadedReplica {

@@ -8,6 +8,7 @@ use crate::runtime::model::backend::{
     isolated_worker_memory_report, isolated_worker_report_from_plan,
     planned_gguf_report_for_worker, reserve_isolated_worker_memory,
 };
+use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
@@ -56,7 +57,7 @@ fn backend_managed_total(report: &MemoryReport, domain: &kapsl_engine_api::Memor
 async fn real_gguf_planning_a_cpu_isolated_worker_is_leased_at_its_backends_planned_memory() {
     let path = real_gguf();
     let info = roomy_host_info();
-    let resources = RuntimeResources::new(&info).unwrap();
+    let resources = RuntimeResources::new(&info, NoBackendPacks::shared()).unwrap();
     let manifest = gguf_manifest();
     // What the backend itself plans for an in-process load (built without a pool, as the worker is).
     let direct = create_runtime_backend_for_device_with_pool(
@@ -167,7 +168,7 @@ fn estimate_notes_free(
 fn real_gguf_planning_a_cuda_worker_on_a_cpu_build_falls_back_to_the_estimate_per_domain() {
     let path = real_gguf();
     let info = roomy_host_info();
-    let resources = RuntimeResources::new(&info).unwrap();
+    let resources = RuntimeResources::new(&info, NoBackendPacks::shared()).unwrap();
     let manifest = gguf_manifest();
     let domains = [MemoryDomain::Cuda { device_id: 0 }];
     let estimate =
@@ -205,7 +206,7 @@ fn real_gguf_planning_a_cuda_worker_on_a_cpu_build_falls_back_to_the_estimate_pe
 fn real_gguf_planning_a_model_that_cannot_be_planned_keeps_the_estimate() {
     let real = real_gguf();
     let info = roomy_host_info();
-    let resources = RuntimeResources::new(&info).unwrap();
+    let resources = RuntimeResources::new(&info, NoBackendPacks::shared()).unwrap();
     let manifest = gguf_manifest();
     // `planned_memory` stats the file: a path that is gone cannot be planned.
     let gone = real.with_file_name("no-such-model.gguf");

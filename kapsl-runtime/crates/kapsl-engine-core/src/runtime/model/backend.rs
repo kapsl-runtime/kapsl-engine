@@ -1,13 +1,10 @@
-use crate::backend::{
-    create_llama_cpp_pack_engine, create_native_backend_pack_engine, onnx_adapter_options,
-    OnnxBackendRoute,
-};
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::PoolClientLease;
 use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
 use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::{onnx_cuda_pool_opt_in, ort_pool_registration_wanted};
+use crate::runtime::model::OnnxBackendRoute;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
 use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
@@ -199,7 +196,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         // placement code the inventory so it can map this engine device to a
         // llama.cpp CUDA device by PCI bus id.
         BackendFactory::register_gguf_engine_devices(device_info);
-        if let Some(backend) = create_llama_cpp_pack_engine(
+        if let Some(backend) = resources.backend_packs().create_llama_cpp_engine(
             manifest,
             device_info,
             resources,
@@ -281,17 +278,12 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
                     manifest.project_name,
                     reason
                 );
-                let adapter_options = onnx_adapter_options(&identity.profile, tuning);
-                return create_native_backend_pack_engine(
-                    identity,
-                    manifest,
-                    resources,
-                    device_id,
-                    model_id,
-                    replica_id,
-                    &adapter_options,
-                )
-                .map(PreparedBackend::from);
+                return resources
+                    .backend_packs()
+                    .create_onnx_engine(
+                        identity, manifest, resources, device_id, model_id, replica_id, tuning,
+                    )
+                    .map(PreparedBackend::from);
             }
             OnnxBackendRoute::EmbeddedRollback { reason } => {
                 log::warn!(

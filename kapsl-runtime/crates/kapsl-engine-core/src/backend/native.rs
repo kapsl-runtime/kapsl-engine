@@ -6,6 +6,7 @@
 //! first consumer, but no ORT-specific type crosses this boundary.
 
 use super::{BackendExecutionMode, BackendPackManifest};
+use crate::runtime::model::NativeBackendPackIdentity;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
@@ -56,21 +57,12 @@ struct ActiveNativePack {
     library: libloading::Library,
 }
 
-/// Immutable identity selected from the signed index before adapter loading.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NativeBackendPackIdentity {
-    pub(crate) backend: String,
-    pub(crate) profile: String,
-    pub(crate) pack_version: String,
-}
-
-impl NativeBackendPackIdentity {
-    pub(crate) fn from_manifest(manifest: &BackendPackManifest) -> Self {
-        Self {
-            backend: manifest.backend.clone(),
-            profile: manifest.profile.clone(),
-            pack_version: manifest.pack_version.clone(),
-        }
+/// The identity the signed index gives the pack of `manifest`.
+pub(crate) fn native_pack_identity(manifest: &BackendPackManifest) -> NativeBackendPackIdentity {
+    NativeBackendPackIdentity {
+        backend: manifest.backend.clone(),
+        profile: manifest.profile.clone(),
+        pack_version: manifest.pack_version.clone(),
     }
 }
 
