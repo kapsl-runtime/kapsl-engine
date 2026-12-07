@@ -1,4 +1,4 @@
-use crate::features::rag::RagService;
+use crate::transport::http::rag_service::RagService;
 use crate::transport::http::reply::reply_into_response;
 use kapsl_core::AutoScaler;
 use kapsl_engine_core::runtime::model::ModelRuntime;

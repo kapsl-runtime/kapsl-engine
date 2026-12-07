@@ -2,7 +2,6 @@
 
 use crate::features::extensions::EXTENSION_MARKETPLACE_URL;
 use crate::features::packaging::DEFAULT_REMOTE_URL;
-use crate::features::rag::RagService;
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::transport::http::engine::build_engine_routes;
 use crate::transport::http::extensions::build_extension_routes;
@@ -10,6 +9,7 @@ use crate::transport::http::metrics::build_metrics_route;
 use crate::transport::http::models::{build_model_routes, ModelRoutesConfig};
 use crate::transport::http::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::transport::http::rag::build_rag_routes;
+use crate::transport::http::rag_service::RagService;
 use crate::transport::http::reply::reply_into_response;
 use crate::transport::http::static_files::build_static_routes;
 use crate::transport::http::system::build_system_routes;

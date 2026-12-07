@@ -6,6 +6,7 @@ pub(crate) mod metrics;
 pub(crate) mod models;
 pub(crate) mod openai;
 pub(crate) mod rag;
+pub(crate) mod rag_service;
 pub(crate) mod reply;
 pub(crate) mod server;
 pub(crate) mod static_files;
