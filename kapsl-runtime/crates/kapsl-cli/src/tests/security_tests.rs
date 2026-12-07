@@ -16,15 +16,15 @@ use crate::features::packaging::{
     DEFAULT_REMOTE_URL, REMOTE_URL_ENV,
 };
 #[cfg(feature = "grpc-server")]
-use crate::transport::grpc::GrpcAuthorizer;
+use crate::transport::grpc::{scope_grpc_session_id, GrpcAuthorizer};
 #[cfg(feature = "mcp-server")]
 use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
+#[cfg(any(feature = "grpc-server", feature = "mcp-server"))]
+use kapsl_auth::ApiPrincipal;
 use kapsl_auth::{
     generate_random_id, now_unix_seconds, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
     ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService, CreateApiKeyRequest,
 };
-#[cfg(feature = "mcp-server")]
-use kapsl_auth::{scope_session_id_for_authorization, ApiPrincipal};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
 use kapsl_engine_core::runtime::config::{
@@ -61,15 +61,27 @@ fn test_mcp_session_scope_requires_engine_issued_principal() {
     let issued = kapsl_mcp::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
     assert_eq!(
         scope_mcp_session_id(&issued, Some("session-1")),
-        Ok(scope_session_id_for_authorization(
-            Some("session-1"),
-            Some("Bearer key-a")
-        ))
+        Ok(ApiPrincipal::from_authorization(Some("Bearer key-a"))
+            .scope_session_id(Some("session-1")))
     );
     assert_eq!(scope_mcp_session_id(&issued, Some("  ")), Ok(None));
 
     let foreign = kapsl_mcp::Principal::new("Bearer key-a".to_string());
     assert!(scope_mcp_session_id(&foreign, Some("session-1")).is_err());
+}
+
+#[cfg(feature = "grpc-server")]
+#[test]
+fn test_grpc_session_scope_requires_engine_issued_principal() {
+    let issued = kapsl_grpc::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
+    assert_eq!(
+        scope_grpc_session_id(&issued, Some("session-1")).unwrap(),
+        ApiPrincipal::from_authorization(Some("Bearer key-a")).scope_session_id(Some("session-1"))
+    );
+    assert_eq!(scope_grpc_session_id(&issued, Some("  ")).unwrap(), None);
+
+    let foreign = kapsl_grpc::Principal::new("Bearer key-a".to_string());
+    assert!(scope_grpc_session_id(&foreign, Some("session-1")).is_err());
 }
 
 #[test]
@@ -289,7 +301,12 @@ async fn grpc_http_and_login_share_live_key_scope_expiry_and_revocation() {
             .reply(&login)
             .await;
         if scenario == "allowed" {
-            assert!(grpc_result.is_ok());
+            // gRPC sessions land in the namespace HTTP and MCP use for this key.
+            assert_eq!(
+                scope_grpc_session_id(&grpc_result.unwrap(), Some("shared-session")).unwrap(),
+                ApiPrincipal::from_authorization(Some(&token))
+                    .scope_session_id(Some("shared-session"))
+            );
             assert!(http_result.is_ok());
             assert_eq!(login_result.status(), 200);
         } else {
@@ -374,10 +391,8 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
                 // MCP sessions land in the namespace HTTP and gRPC use for this key.
                 assert_eq!(
                     scope_mcp_session_id(&principal, Some("shared-session")),
-                    Ok(scope_session_id_for_authorization(
-                        Some("shared-session"),
-                        Some(&authorization)
-                    )),
+                    Ok(ApiPrincipal::from_authorization(Some(&authorization))
+                        .scope_session_id(Some("shared-session"))),
                     "MCP {case}"
                 );
             }

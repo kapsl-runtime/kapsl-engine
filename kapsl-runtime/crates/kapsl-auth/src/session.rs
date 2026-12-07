@@ -8,9 +8,8 @@ const LOCAL_LOOPBACK_PRINCIPAL: &str = "local-loopback";
 ///
 /// Only this module derives it from a credential. Protocol adapters receive it
 /// from the authorization evaluator or from [`ApiPrincipal::from_authorization`]
-/// (gRPC, which holds the raw header, goes through
-/// `scope_session_id_for_authorization`) and carry it opaquely, so every
-/// northbound protocol maps the same credential to the same session namespace.
+/// and carry it opaquely, so every northbound protocol maps the same credential
+/// to the same session namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiPrincipal(String);
 
@@ -41,14 +40,4 @@ impl ApiPrincipal {
             sha256_hex(&format!("kapsl-session-v1\0{}\0{session_id}", self.0))
         ))
     }
-}
-
-/// Scopes a client session id for an adapter that holds the raw
-/// `Authorization` value rather than an [`ApiPrincipal`]. Only the gRPC
-/// adapter does.
-pub fn scope_session_id_for_authorization(
-    session_id: Option<&str>,
-    authorization: Option<&str>,
-) -> Option<String> {
-    ApiPrincipal::from_authorization(authorization).scope_session_id(session_id)
 }
