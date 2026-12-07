@@ -1,6 +1,6 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
-use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
+use kapsl_auth::{ApiAuthorizationError, ApiCaller, ApiRole, ApiScope, AuthService};
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
 use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use kapsl_http::infer_adapter::{
@@ -13,16 +13,13 @@ use kapsl_mcp::{
 use std::net::IpAddr;
 use std::sync::Arc;
 
-/// Scopes an MCP client's session id to the principal issued by
-/// [`RuntimeMcpAuthorizer`], using the same derivation as HTTP and gRPC.
-pub(crate) fn scope_mcp_session_id(
-    principal: &Principal,
-    session_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    let principal = principal
-        .downcast_ref::<ApiPrincipal>()
-        .ok_or_else(|| "MCP request principal was not issued by the engine".to_string())?;
-    Ok(principal.scope_session_id(session_id))
+/// The caller [`RuntimeMcpAuthorizer`] issued for a request. Its principal
+/// scopes the client's session ids, as for HTTP and gRPC, and its credential
+/// decides whether the request may raise its own priority.
+pub(crate) fn mcp_caller(principal: &Principal) -> Result<&ApiCaller, String> {
+    principal
+        .downcast_ref::<ApiCaller>()
+        .ok_or_else(|| "MCP request principal was not issued by the engine".to_string())
 }
 
 struct RuntimeMcpEngine {
@@ -81,10 +78,13 @@ impl EngineFacade for RuntimeMcpEngine {
         )
         .map_err(|error| error.to_string())?;
 
-        request.session_id = scope_mcp_session_id(principal, request.session_id.as_deref())?;
-        let priority = self
-            .inference
-            .priority_for_request(&request, RequestLoad::of_request(&request, false));
+        let caller = mcp_caller(principal)?;
+        request.session_id = caller.scope_session_id(request.session_id.as_deref());
+        let priority = self.inference.priority_for_request(
+            caller,
+            &request,
+            RequestLoad::of_request(&request, false),
+        );
         let force_cpu = request
             .metadata
             .as_ref()
@@ -122,7 +122,7 @@ impl RequestAuthorizer for RuntimeMcpAuthorizer {
                 authorization,
                 Some(remote_ip),
             )
-            .map(|access| Principal::new(access.principal))
+            .map(|access| Principal::new(access.caller()))
             .map_err(|error| match error {
                 ApiAuthorizationError::Unauthorized => McpAuthorizationError::Unauthorized,
                 ApiAuthorizationError::Forbidden => McpAuthorizationError::Forbidden,

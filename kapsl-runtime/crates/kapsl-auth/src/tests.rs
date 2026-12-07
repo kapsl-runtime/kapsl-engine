@@ -6,9 +6,10 @@ use crate::state::ApiAuthState;
 use crate::store::ApiAuthStoreFile;
 use crate::{
     format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
-    parse_authorization_token, validate_native_tcp_exposure, ApiAuthGrant, ApiAuthGrantMatch,
-    ApiAuthUser, ApiAuthorizationError, ApiPrincipal, ApiRole, ApiRoleTokenConfig, ApiScope,
-    ApiUserStatus, AuthService, CreateApiKeyRequest, NativeAccess, NativePeer, TCP_AUTH_TOKEN_ENV,
+    parse_authorization_token, scopes_grant_latency_priority, validate_native_tcp_exposure,
+    ApiAuthGrant, ApiAuthGrantMatch, ApiAuthUser, ApiAuthorizationError, ApiCaller, ApiPrincipal,
+    ApiRole, ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService, CreateApiKeyRequest,
+    NativeAccess, NativePeer, LATENCY_PRIORITY_SCOPE, TCP_AUTH_TOKEN_ENV,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -386,6 +387,18 @@ fn native_caller(credential: Option<&str>) -> Result<ApiPrincipal, ApiAuthorizat
     Ok(ApiPrincipal::from_authorization(credential))
 }
 
+/// The principal of an authorization's caller, to compare with
+/// [`native_caller`].
+trait ServedAs {
+    fn served_as(self) -> Result<ApiPrincipal, ApiAuthorizationError>;
+}
+
+impl ServedAs for Result<ApiCaller, ApiAuthorizationError> {
+    fn served_as(self) -> Result<ApiPrincipal, ApiAuthorizationError> {
+        self.map(|caller| caller.principal().clone())
+    }
+}
+
 /// A service with one reader role token, so API authentication is enabled.
 fn auth_with_reader_token() -> AuthService {
     let auth = AuthService::from_state(make_test_auth_state());
@@ -407,12 +420,14 @@ fn test_native_local_peers_are_admitted_and_served_as_their_credential() {
     ] {
         let access = NativeAccess::new(auth, Some("native-secret"));
         assert_eq!(
-            access.authorize(None, NativePeer::Local),
+            access.authorize(None, NativePeer::Local).served_as(),
             native_caller(None)
         );
         for credential in ["reader-token", "native-secret", "not-a-credential"] {
             assert_eq!(
-                access.authorize(Some(credential), NativePeer::Local),
+                access
+                    .authorize(Some(credential), NativePeer::Local)
+                    .served_as(),
                 native_caller(Some(credential)),
                 "{credential}"
             );
@@ -443,18 +458,21 @@ fn test_native_tcp_without_a_token_follows_the_api_policy() {
     // token is no token, as for the exposure check.
     for token in [None, Some("  ")] {
         let access = NativeAccess::new(AuthService::from_state(make_test_auth_state()), token);
-        assert_eq!(access.authorize(None, loopback), native_caller(None));
         assert_eq!(
-            access.authorize(None, native_tcp_peer("::1")),
+            access.authorize(None, loopback).served_as(),
             native_caller(None)
         );
         assert_eq!(
-            access.authorize(Some("anything"), loopback),
+            access.authorize(None, native_tcp_peer("::1")).served_as(),
+            native_caller(None)
+        );
+        assert_eq!(
+            access.authorize(Some("anything"), loopback).served_as(),
             native_caller(Some("anything"))
         );
         for credential in [None, Some("anything")] {
             assert_eq!(
-                access.authorize(credential, remote),
+                access.authorize(credential, remote).served_as(),
                 Err(ApiAuthorizationError::LocalOnly),
                 "{credential:?}"
             );
@@ -469,21 +487,21 @@ fn test_native_tcp_without_a_token_follows_the_api_policy() {
     let access = NativeAccess::new(auth, None);
     for peer in [loopback, remote] {
         assert_eq!(
-            access.authorize(Some("reader-token"), peer),
+            access.authorize(Some("reader-token"), peer).served_as(),
             native_caller(Some("Bearer reader-token")),
             "the principal the other protocols derive for the same token"
         );
         assert_eq!(
-            access.authorize(None, peer),
+            access.authorize(None, peer).served_as(),
             Err(ApiAuthorizationError::Unauthorized),
             "a local process gets no pass once API authentication is enabled"
         );
         assert_eq!(
-            access.authorize(Some("unknown"), peer),
+            access.authorize(Some("unknown"), peer).served_as(),
             Err(ApiAuthorizationError::Unauthorized)
         );
         assert_eq!(
-            access.authorize(Some(&metrics_only), peer),
+            access.authorize(Some(&metrics_only), peer).served_as(),
             Err(ApiAuthorizationError::Forbidden)
         );
     }
@@ -503,7 +521,7 @@ fn test_native_tcp_with_a_token_requires_it_or_an_api_credential() {
     for peer in ["127.0.0.1", "10.0.0.1"] {
         let peer = native_tcp_peer(peer);
         assert_eq!(
-            access.authorize(Some("native-secret"), peer),
+            access.authorize(Some("native-secret"), peer).served_as(),
             native_caller(Some("native-secret"))
         );
         for wrong in [
@@ -512,7 +530,11 @@ fn test_native_tcp_with_a_token_requires_it_or_an_api_credential() {
             Some("native-secret "),
             Some("reader-token"),
         ] {
-            assert_eq!(access.authorize(wrong, peer), unauthorized, "{wrong:?}");
+            assert_eq!(
+                access.authorize(wrong, peer).served_as(),
+                unauthorized,
+                "{wrong:?}"
+            );
         }
     }
 
@@ -525,19 +547,229 @@ fn test_native_tcp_with_a_token_requires_it_or_an_api_credential() {
     for peer in ["127.0.0.1", "10.0.0.1"] {
         let peer = native_tcp_peer(peer);
         assert_eq!(
-            access.authorize(Some("native-secret"), peer),
+            access.authorize(Some("native-secret"), peer).served_as(),
             native_caller(Some("native-secret"))
         );
         assert_eq!(
-            access.authorize(Some("reader-token"), peer),
+            access.authorize(Some("reader-token"), peer).served_as(),
             native_caller(Some("Bearer reader-token"))
         );
         assert_eq!(
-            access.authorize(Some(&metrics_only), peer),
+            access.authorize(Some(&metrics_only), peer).served_as(),
             Err(ApiAuthorizationError::Forbidden)
         );
-        assert_eq!(access.authorize(Some("unknown"), peer), unauthorized);
-        assert_eq!(access.authorize(None, peer), unauthorized);
+        assert_eq!(
+            access.authorize(Some("unknown"), peer).served_as(),
+            unauthorized
+        );
+        assert_eq!(access.authorize(None, peer).served_as(), unauthorized);
+    }
+    let _ = fs::remove_file(store_path);
+}
+
+fn grant(role: ApiRole, scopes: Option<&[&str]>) -> ApiAuthGrant {
+    ApiAuthGrant {
+        role,
+        scopes: scopes.map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect()),
+    }
+}
+
+#[test]
+fn test_only_admin_access_or_the_priority_scope_may_raise_priority() {
+    use ApiRole::{Admin, Reader, Writer};
+    let cases: &[(ApiAuthGrant, bool, &str)] = &[
+        // Role tokens carry no scopes: only the admin token may raise.
+        (grant(Admin, None), true, "admin role token"),
+        (grant(Writer, None), false, "writer role token"),
+        (grant(Reader, None), false, "reader role token"),
+        // An unscoped key keeps exactly what its role allows.
+        (grant(Admin, Some(&[])), true, "unscoped admin key"),
+        (grant(Writer, Some(&[])), false, "unscoped writer key"),
+        (grant(Reader, Some(&[])), false, "unscoped reader key"),
+        // A scope list that narrows an admin below admin narrows this too.
+        (
+            grant(Admin, Some(&["read"])),
+            false,
+            "admin key scoped to read",
+        ),
+        (
+            grant(Admin, Some(&["api:admin"])),
+            true,
+            "admin key scoped to admin",
+        ),
+        // The scope itself, and the all-scopes wildcards, for any role.
+        (
+            grant(Reader, Some(&["read", LATENCY_PRIORITY_SCOPE])),
+            true,
+            "reader key with the scope",
+        ),
+        (
+            grant(Reader, Some(&[" Priority:Latency "])),
+            true,
+            "scope matched like the others",
+        ),
+        (grant(Reader, Some(&["*"])), true, "reader key scoped *"),
+        (grant(Writer, Some(&["*:*"])), true, "writer key scoped *:*"),
+        // `api:*` covers the API scopes only.
+        (
+            grant(Reader, Some(&["api:*"])),
+            false,
+            "reader key scoped api:*",
+        ),
+        (
+            grant(Reader, Some(&["priority:*"])),
+            false,
+            "no other priority wildcard",
+        ),
+    ];
+    for (grant, expected, case) in cases {
+        assert_eq!(grant.may_raise_priority(), *expected, "{case}");
+    }
+    assert!(!scopes_grant_latency_priority(&[]));
+}
+
+#[test]
+fn test_the_priority_scope_alone_grants_no_api_access() {
+    let auth = AuthService::from_state(make_test_auth_state());
+    let store_path = auth.state().read().store_path.clone();
+    let key = auth
+        .create_api_key(
+            "user-admin",
+            CreateApiKeyRequest {
+                name: "priority-only".to_string(),
+                scopes: Some(vec![LATENCY_PRIORITY_SCOPE.to_string()]),
+                expires_in_days: None,
+            },
+        )
+        .expect("create key")
+        .raw_key;
+    assert!(matches!(
+        auth.authorize(
+            ApiRole::Reader,
+            ApiScope::Read,
+            Some(&format!("Bearer {key}")),
+            None
+        ),
+        Err(ApiAuthorizationError::Forbidden)
+    ));
+    let _ = fs::remove_file(store_path);
+}
+
+/// A reader's API key with `read` and the latency-priority scope. The
+/// store's first key must be an admin's, so one is created first.
+fn entitled_reader_key(auth: &AuthService) -> String {
+    auth.create_api_key(
+        "user-admin",
+        CreateApiKeyRequest {
+            name: "first-admin".to_string(),
+            scopes: None,
+            expires_in_days: None,
+        },
+    )
+    .expect("create admin key");
+    auth.create_api_key(
+        "user-reader",
+        CreateApiKeyRequest {
+            name: "interactive".to_string(),
+            scopes: Some(vec!["read".to_string(), LATENCY_PRIORITY_SCOPE.to_string()]),
+            expires_in_days: None,
+        },
+    )
+    .expect("create reader key")
+    .raw_key
+}
+
+/// `(identified, may raise priority)` of an authorization's caller.
+fn caller_facts(caller: &ApiCaller) -> (bool, bool) {
+    (caller.is_identified(), caller.may_raise_priority())
+}
+
+#[test]
+fn test_authorized_callers_are_identified_by_their_own_credential() {
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+    // API authentication disabled: a loopback client is the one local
+    // identity, trusted to raise its priority.
+    let auth = AuthService::from_state(make_test_auth_state());
+    let access = auth
+        .authorize(ApiRole::Reader, ApiScope::Read, None, Some(loopback))
+        .expect("loopback access");
+    let caller = access.caller();
+    assert_eq!(caller_facts(&caller), (false, true));
+    assert_eq!(caller.principal(), &ApiPrincipal::from_authorization(None));
+
+    // API authentication enabled: role tokens and keys identify their caller.
+    let auth = auth_with_reader_token();
+    let store_path = auth.state().read().store_path.clone();
+    let entitled = entitled_reader_key(&auth);
+    for (credential, expected) in [
+        ("Bearer reader-token".to_string(), (true, false)),
+        (format!("Bearer {entitled}"), (true, true)),
+    ] {
+        let access = auth
+            .authorize(ApiRole::Reader, ApiScope::Read, Some(&credential), None)
+            .expect("authorized");
+        let caller = access.caller();
+        assert_eq!(caller_facts(&caller), expected, "{credential}");
+        assert_eq!(
+            caller.principal(),
+            &ApiPrincipal::from_authorization(Some(&credential))
+        );
+    }
+    let _ = fs::remove_file(store_path);
+}
+
+#[test]
+fn test_native_callers_follow_their_api_credential() {
+    let loopback = native_tcp_peer("127.0.0.1");
+    let facts =
+        |result: Result<ApiCaller, ApiAuthorizationError>| caller_facts(&result.expect("admitted"));
+
+    // API authentication disabled: local peers and loopback TCP are the one
+    // local identity and may raise; the dedicated TCP token may not.
+    let access = NativeAccess::new(
+        AuthService::from_state(make_test_auth_state()),
+        Some("native-secret"),
+    );
+    assert_eq!(
+        facts(access.authorize(None, NativePeer::Local)),
+        (false, true)
+    );
+    assert_eq!(
+        facts(access.authorize(Some("anything"), NativePeer::Local)),
+        (false, true)
+    );
+    assert_eq!(
+        facts(access.authorize(Some("native-secret"), loopback)),
+        (false, false)
+    );
+    let open_tcp = NativeAccess::new(AuthService::from_state(make_test_auth_state()), None);
+    assert_eq!(facts(open_tcp.authorize(None, loopback)), (false, true));
+
+    // API authentication enabled: an accepted API credential is that
+    // credential's caller on every native transport; anything else a local
+    // peer presents leaves it unverified.
+    let auth = auth_with_reader_token();
+    let store_path = auth.state().read().store_path.clone();
+    let entitled = entitled_reader_key(&auth);
+    let access = NativeAccess::new(auth, Some("native-secret"));
+    for peer in [NativePeer::Local, loopback] {
+        assert_eq!(
+            facts(access.authorize(Some("reader-token"), peer)),
+            (true, false)
+        );
+        assert_eq!(facts(access.authorize(Some(&entitled), peer)), (true, true));
+        assert_eq!(
+            facts(access.authorize(Some("native-secret"), peer)),
+            (false, false)
+        );
+    }
+    for credential in [None, Some("unknown")] {
+        assert_eq!(
+            facts(access.authorize(credential, NativePeer::Local)),
+            (false, false),
+            "{credential:?}"
+        );
     }
     let _ = fs::remove_file(store_path);
 }

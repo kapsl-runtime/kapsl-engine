@@ -3,7 +3,7 @@
 //! their hybrid, or native TCP, as the runtime's transport settings say.
 
 use crate::DynError;
-use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, AuthService, NativeAccess, NativePeer};
+use kapsl_auth::{ApiAuthorizationError, ApiCaller, AuthService, NativeAccess, NativePeer};
 use kapsl_communication::ipc::{
     AuthorizationError, IpcServer, Peer, Principal, PrincipalSchedulerLookup, RequestAuthorizer,
     TcpServer,
@@ -56,7 +56,7 @@ pub(crate) struct RuntimeTransport {
 
 impl RuntimeTransport {
     /// Build the configured native transport. Its requests are authorized
-    /// by `auth`'s native policy and served as the principal it issues.
+    /// by `auth`'s native policy and served as the caller it issues.
     pub(crate) fn build(
         config: &RuntimeTransportConfig,
         inference: Arc<InferenceService>,
@@ -68,17 +68,17 @@ impl RuntimeTransport {
 
         let access = Arc::new(NativeAccess::new(auth, config.tcp_auth_token.as_deref()));
         // Socket, pipe, hybrid and TCP: the server asks the authorizer about
-        // each request and passes the principal it issued to the lookup.
+        // each request and passes the caller it issued to the lookup.
         let authorizer =
             || Arc::new(NativeAuthorizer(access.clone())) as Arc<dyn RequestAuthorizer>;
         let scheduler_lookup = || {
             let inference = inference.clone();
             Arc::new(move |principal: &Principal, model_id: u32| {
-                let Some(principal) = principal.downcast_ref::<ApiPrincipal>() else {
+                let Some(caller) = principal.downcast_ref::<ApiCaller>() else {
                     log::error!("Native request principal was not issued by the engine");
                     return None;
                 };
-                inference.scheduler_for_transport(principal, model_id)
+                inference.scheduler_for_transport(caller, model_id)
             }) as PrincipalSchedulerLookup
         };
         // The shared-memory server has no credential and no peer to show: its
@@ -87,8 +87,8 @@ impl RuntimeTransport {
             let inference = inference.clone();
             let access = access.clone();
             Arc::new(move |model_id: u32| {
-                let principal = access.authorize(None, NativePeer::Local).ok()?;
-                inference.scheduler_for_transport(&principal, model_id)
+                let caller = access.authorize(None, NativePeer::Local).ok()?;
+                inference.scheduler_for_transport(&caller, model_id)
             })
                 as Arc<dyn Fn(u32) -> Option<Arc<dyn ReplicaScheduler + Send + Sync>> + Send + Sync>
         };
@@ -96,7 +96,7 @@ impl RuntimeTransport {
             let inference = inference.clone();
             let access = access.clone();
             Arc::new(move || match access.authorize(None, NativePeer::Local) {
-                Ok(principal) => inference.scheduler_snapshot(&principal),
+                Ok(caller) => inference.scheduler_snapshot(&caller),
                 Err(_) => HashMap::new(),
             }) as SchedulerSnapshot
         };
@@ -211,7 +211,7 @@ fn process_shm_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kapsl_auth::ApiRoleTokenConfig;
+    use kapsl_auth::{ApiPrincipal, ApiRoleTokenConfig};
     use kapsl_communication::transport::connection_pool::PoolConfig;
     use kapsl_communication::transport::tcp::TcpClient;
     use kapsl_communication::transport::TransportError;
@@ -244,20 +244,27 @@ mod tests {
         let issued = authorizer
             .authorize(Some("reader-token"), remote)
             .expect("an API credential with reader access");
+        let issued = issued
+            .downcast_ref::<ApiCaller>()
+            .expect("the transport is given the auth module's caller");
         assert_eq!(
-            issued.downcast_ref::<ApiPrincipal>(),
-            Some(&ApiPrincipal::from_authorization(Some(
-                "Bearer reader-token"
-            ))),
+            issued.principal(),
+            &ApiPrincipal::from_authorization(Some("Bearer reader-token")),
             "the principal HTTP, gRPC and MCP derive for the same token"
         );
+        assert!(issued.is_identified());
+        assert!(!issued.may_raise_priority(), "a reader token may not");
         let local = authorizer
             .authorize(None, Peer::Local)
             .expect("local peers are admitted");
-        assert_eq!(
-            local.downcast_ref::<ApiPrincipal>(),
-            Some(&ApiPrincipal::from_authorization(None))
-        );
+        let local = local.downcast_ref::<ApiCaller>().expect("a caller");
+        assert_eq!(local.principal(), &ApiPrincipal::from_authorization(None));
+        assert!(!local.is_identified());
+        let shared = authorizer
+            .authorize(Some("native-secret"), remote)
+            .expect("the dedicated token");
+        let shared = shared.downcast_ref::<ApiCaller>().expect("a caller");
+        assert!(!shared.is_identified() && !shared.may_raise_priority());
         assert_eq!(
             authorizer.authorize(None, remote).err(),
             Some(AuthorizationError::Unauthorized)

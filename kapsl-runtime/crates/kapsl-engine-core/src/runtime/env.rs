@@ -8,6 +8,11 @@
 pub(crate) const AUTH_STORE_PATH_ENV: &str = "KAPSL_AUTH_STORE_PATH";
 pub const DEFAULT_AUTH_STORE_FILENAME: &str = "auth-store.json";
 pub const ALLOW_CLIENT_FORCE_CPU_ENV: &str = "KAPSL_ALLOW_CLIENT_FORCE_CPU";
+/// Latency-critical requests one caller with its own API credential may have
+/// in flight across all models; past it, its requests are served as
+/// throughput. `0` means no limit. Default
+/// [`DEFAULT_LATENCY_SLOTS_PER_CALLER`](crate::runtime::serving::DEFAULT_LATENCY_SLOTS_PER_CALLER).
+pub const LATENCY_SLOTS_PER_CALLER_ENV: &str = "KAPSL_LATENCY_SLOTS_PER_CALLER";
 
 // Runtime storage and external services.
 pub(crate) const RAG_STORAGE_ROOT_ENV: &str = "KAPSL_RAG_STORAGE_ROOT";

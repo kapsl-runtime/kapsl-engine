@@ -3,7 +3,7 @@
 //! The native transports are the Unix socket or Windows named pipe, shared
 //! memory, their hybrid, and native TCP. Their adapter passes every request's
 //! credential and peer to [`NativeAccess::authorize`] before the request is
-//! dispatched, and serves the request as the [`ApiPrincipal`] it returns.
+//! dispatched, and serves the request as the [`ApiCaller`] it returns.
 //!
 //! | Peer | Dedicated TCP token | Admitted |
 //! |---|---|---|
@@ -15,11 +15,18 @@
 //! presented, and as the local principal when it presented none. So a client
 //! that presents its API key sees the same sessions over the native
 //! transports as over HTTP, gRPC and MCP, and nobody else's.
+//!
+//! The caller is identified, and may raise its priority, exactly as the same
+//! API credential would be over HTTP. A local peer without an accepted API
+//! credential and the dedicated TCP token are not identified (each is one
+//! identity shared by everyone who uses it) and may not raise priority,
+//! except that local peers may while API authentication is disabled, as
+//! loopback HTTP clients may.
 
 use crate::credentials::constant_time_eq;
 use crate::model::{ApiAuthorizationError, ApiRole, ApiScope};
 use crate::service::AuthService;
-use crate::session::ApiPrincipal;
+use crate::session::{ApiCaller, ApiPrincipal};
 use std::net::IpAddr;
 
 /// Where a native-transport request came from.
@@ -57,7 +64,7 @@ impl NativeAccess {
         &self,
         credential: Option<&str>,
         peer: NativePeer,
-    ) -> Result<ApiPrincipal, ApiAuthorizationError> {
+    ) -> Result<ApiCaller, ApiAuthorizationError> {
         let result = self.evaluate(credential, peer);
         tracing::debug!(
             target: "kapsl::authorization",
@@ -78,17 +85,21 @@ impl NativeAccess {
         &self,
         credential: Option<&str>,
         peer: NativePeer,
-    ) -> Result<ApiPrincipal, ApiAuthorizationError> {
+    ) -> Result<ApiCaller, ApiAuthorizationError> {
         let address = match peer {
             // The operating system already decided who can open a socket,
-            // pipe or mapping. A credential only selects the session
-            // namespace here.
-            NativePeer::Local => return Ok(ApiPrincipal::from_authorization(credential)),
+            // pipe or mapping. A credential selects the session namespace,
+            // and an accepted API credential also identifies the caller.
+            NativePeer::Local => return Ok(self.local_caller(credential)),
             NativePeer::Tcp(address) => address,
         };
         let access = match self.tcp_token.as_deref() {
+            // One token shared by every client that holds it: it admits, but
+            // neither identifies a caller nor lets it raise priority.
             Some(token) if credential.is_some_and(|sent| constant_time_eq(sent, token)) => {
-                return Ok(ApiPrincipal::from_authorization(credential));
+                return Ok(ApiCaller::unverified(ApiPrincipal::from_authorization(
+                    credential,
+                )));
             }
             // Not the dedicated token: an API credential with reader access.
             // The API's loopback fallback does not apply, or a local client
@@ -104,6 +115,21 @@ impl NativeAccess {
                 .auth
                 .authorize(ApiRole::Reader, ApiScope::Read, credential, Some(address)),
         };
-        access.map(|access| access.principal)
+        access.map(|access| access.caller())
+    }
+
+    /// The caller of a local peer, which is admitted whatever it presents.
+    /// While API authentication is disabled it is trusted like a loopback
+    /// HTTP client; otherwise an API credential with reader access makes it
+    /// that credential's caller, and anything else leaves it unverified.
+    fn local_caller(&self, credential: Option<&str>) -> ApiCaller {
+        let principal = ApiPrincipal::from_authorization(credential);
+        if !self.auth.auth_enabled() {
+            return ApiCaller::new(principal, false, true);
+        }
+        self.auth
+            .authorize_credential(ApiRole::Reader, ApiScope::Read, credential)
+            .map(|access| access.caller())
+            .unwrap_or_else(|_| ApiCaller::unverified(principal))
     }
 }

@@ -137,10 +137,12 @@ pub fn start_http_server<P: PackageOperations>(
         rag: rag.clone(),
         auto_scaler,
         log_sensitive_ids,
+        auth: auth.clone(),
     });
     let openai_routes = build_openai_routes(OpenAiRoutesConfig {
         models: models.clone(),
         inference,
+        auth: auth.clone(),
     });
     let system_routes = build_system_routes(
         models,

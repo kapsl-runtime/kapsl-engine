@@ -10,15 +10,15 @@ use crate::app::config::onnx_session::{
 };
 use crate::app::config::performance::apply_performance_profile;
 #[cfg(feature = "grpc-server")]
-use crate::transport::grpc::{scope_grpc_session_id, GrpcAuthorizer};
+use crate::transport::grpc::{grpc_caller, GrpcAuthorizer};
 #[cfg(feature = "mcp-server")]
-use crate::transport::mcp::{scope_mcp_session_id, RuntimeMcpAuthorizer};
-#[cfg(any(feature = "grpc-server", feature = "mcp-server"))]
-use kapsl_auth::ApiPrincipal;
+use crate::transport::mcp::{mcp_caller, RuntimeMcpAuthorizer};
 use kapsl_auth::{
     generate_random_id, now_unix_seconds, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
     ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService, CreateApiKeyRequest,
 };
+#[cfg(any(feature = "grpc-server", feature = "mcp-server"))]
+use kapsl_auth::{ApiCaller, ApiPrincipal};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
 use kapsl_engine_core::runtime::config::{
@@ -49,33 +49,53 @@ fn test_sysinfo_total_memory_is_already_reported_in_bytes() {
     );
 }
 
+/// A caller as the auth module issues it for an API key.
+#[cfg(any(feature = "grpc-server", feature = "mcp-server"))]
+fn key_caller(authorization: &str) -> ApiCaller {
+    ApiCaller::for_tests(
+        ApiPrincipal::from_authorization(Some(authorization)),
+        true,
+        false,
+    )
+}
+
 #[cfg(feature = "mcp-server")]
 #[test]
 fn test_mcp_session_scope_requires_engine_issued_principal() {
-    let issued = kapsl_mcp::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
+    let issued = kapsl_mcp::Principal::new(key_caller("Bearer key-a"));
+    let scoped = |principal: &kapsl_mcp::Principal, session: &str| {
+        mcp_caller(principal).map(|caller| caller.scope_session_id(Some(session)))
+    };
     assert_eq!(
-        scope_mcp_session_id(&issued, Some("session-1")),
+        scoped(&issued, "session-1"),
         Ok(ApiPrincipal::from_authorization(Some("Bearer key-a"))
             .scope_session_id(Some("session-1")))
     );
-    assert_eq!(scope_mcp_session_id(&issued, Some("  ")), Ok(None));
+    assert_eq!(scoped(&issued, "  "), Ok(None));
 
+    // Anything but the auth module's caller is refused, never trusted.
     let foreign = kapsl_mcp::Principal::new("Bearer key-a".to_string());
-    assert!(scope_mcp_session_id(&foreign, Some("session-1")).is_err());
+    assert!(mcp_caller(&foreign).is_err());
+    let bare = kapsl_mcp::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
+    assert!(mcp_caller(&bare).is_err());
 }
 
 #[cfg(feature = "grpc-server")]
 #[test]
 fn test_grpc_session_scope_requires_engine_issued_principal() {
-    let issued = kapsl_grpc::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
+    let issued = kapsl_grpc::Principal::new(key_caller("Bearer key-a"));
+    let caller = grpc_caller(&issued).unwrap();
     assert_eq!(
-        scope_grpc_session_id(&issued, Some("session-1")).unwrap(),
+        caller.scope_session_id(Some("session-1")),
         ApiPrincipal::from_authorization(Some("Bearer key-a")).scope_session_id(Some("session-1"))
     );
-    assert_eq!(scope_grpc_session_id(&issued, Some("  ")).unwrap(), None);
+    assert_eq!(caller.scope_session_id(Some("  ")), None);
 
+    // Anything but the auth module's caller is refused, never trusted.
     let foreign = kapsl_grpc::Principal::new("Bearer key-a".to_string());
-    assert!(scope_grpc_session_id(&foreign, Some("session-1")).is_err());
+    assert!(grpc_caller(&foreign).is_err());
+    let bare = kapsl_grpc::Principal::new(ApiPrincipal::from_authorization(Some("Bearer key-a")));
+    assert!(grpc_caller(&bare).is_err());
 }
 
 #[test]
@@ -202,10 +222,17 @@ async fn grpc_http_and_login_share_live_key_scope_expiry_and_revocation() {
             .await;
         if scenario == "allowed" {
             // gRPC sessions land in the namespace HTTP and MCP use for this key.
+            let issued = grpc_result.unwrap();
+            let caller = grpc_caller(&issued).unwrap();
             assert_eq!(
-                scope_grpc_session_id(&grpc_result.unwrap(), Some("shared-session")).unwrap(),
+                caller.scope_session_id(Some("shared-session")),
                 ApiPrincipal::from_authorization(Some(&token))
                     .scope_session_id(Some("shared-session"))
+            );
+            assert!(caller.is_identified());
+            assert!(
+                !caller.may_raise_priority(),
+                "a reader key without the priority scope"
             );
             assert!(http_result.is_ok());
             assert_eq!(login_result.status(), 200);
@@ -290,7 +317,8 @@ async fn test_shared_authorization_and_login_track_live_key_policy() {
             if let Ok(principal) = decision {
                 // MCP sessions land in the namespace HTTP and gRPC use for this key.
                 assert_eq!(
-                    scope_mcp_session_id(&principal, Some("shared-session")),
+                    mcp_caller(&principal)
+                        .map(|caller| caller.scope_session_id(Some("shared-session"))),
                     Ok(ApiPrincipal::from_authorization(Some(&authorization))
                         .scope_session_id(Some("shared-session"))),
                     "MCP {case}"

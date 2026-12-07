@@ -2,8 +2,8 @@
 
 use crate::credentials::constant_time_eq;
 use crate::error::AuthError;
-use crate::policy::{key_scopes_allow, normalize_optional_text};
-use crate::session::ApiPrincipal;
+use crate::policy::{key_scopes_allow, normalize_optional_text, scopes_grant_latency_priority};
+use crate::session::{ApiCaller, ApiPrincipal};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,15 +28,31 @@ pub enum ApiAuthorizationError {
     LocalOnly,
 }
 
+/// [`AuthorizedAccess::mode`] of a request admitted without a credential
+/// because API authentication is disabled and the peer is on loopback.
+pub(crate) const LOCAL_LOOPBACK_MODE: &str = "local-loopback";
+
 /// Granted access contains policy metadata only, never the presented token.
 pub struct AuthorizedAccess {
     pub grant: ApiAuthGrant,
     pub mode: &'static str,
     /// Hashed identity of the authorizing credential, for session scoping.
-    /// The MCP and gRPC adapters carry it to their engine facades. An HTTP
-    /// route gets the same principal for the same header from the
-    /// `api_principal` filter.
     pub principal: ApiPrincipal,
+}
+
+impl AuthorizedAccess {
+    /// The caller an inference request runs as: this access's principal,
+    /// whether a credential of its own identifies it (not so for the
+    /// loopback access of a runtime without authentication), and whether its
+    /// grant may raise the request's priority. The HTTP, gRPC and MCP
+    /// adapters carry it to the inference service.
+    pub fn caller(&self) -> ApiCaller {
+        ApiCaller::new(
+            self.principal.clone(),
+            self.mode != LOCAL_LOOPBACK_MODE,
+            self.grant.may_raise_priority(),
+        )
+    }
 }
 
 impl ApiAuthGrant {
@@ -46,6 +62,19 @@ impl ApiAuthGrant {
                 .scopes
                 .as_ref()
                 .is_none_or(|scopes| key_scopes_allow(scopes, scope))
+    }
+
+    /// Whether requests under this grant may ask for the latency-critical
+    /// scheduler queue themselves: admin access (the admin role, with no key
+    /// scope that narrows it below admin; also the loopback access of a
+    /// runtime without authentication), or a key scope that grants
+    /// [`LATENCY_PRIORITY_SCOPE`](crate::LATENCY_PRIORITY_SCOPE).
+    pub fn may_raise_priority(&self) -> bool {
+        self.allows(ApiRole::Admin, ApiScope::Admin)
+            || self
+                .scopes
+                .as_deref()
+                .is_some_and(scopes_grant_latency_priority)
     }
 }
 

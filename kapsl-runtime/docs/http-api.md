@@ -163,13 +163,20 @@ Full optional fields:
 }
 ```
 
-`metadata.priority` picks the scheduler queue: `0` is latency-critical, any
-other value is throughput (served after latency-critical work and rejected
-under Emergency memory pressure). Without it, in order: a `timeout_ms` under
-250 is latency-critical; a batch of more than 4 rows or numbered inputs
-(`text.1`, ...) is throughput, on either route; the streaming route is
-latency-critical; a `max_new_tokens` above 1024 is throughput; anything else
-is latency-critical.
+`metadata.priority` picks the scheduler queue: any value but `0` puts the
+request in the throughput queue (served after latency-critical work and
+rejected under Emergency memory pressure). `0` asks for the latency-critical
+queue and counts only for a caller whose credential may raise its priority (an
+admin role token, an API key with admin access or the `priority:latency` scope, or a loopback client while
+API authentication is disabled; see
+[Authentication](authentication.md#choosing-the-latency-critical-queue)). For
+other callers, and without it, in order: a `timeout_ms` under 250 is
+latency-critical; a batch of more than 4 rows or numbered inputs (`text.1`,
+...) is throughput, on either route; the streaming route is latency-critical;
+a `max_new_tokens` above 1024 is throughput; anything else is
+latency-critical. One caller with its own API key or role token has at most 16
+latency-critical requests in flight (`KAPSL_LATENCY_SLOTS_PER_CALLER`); the
+rest are served as throughput.
 
 `metadata.force_cpu` is ignored unless the runtime was started with
 `KAPSL_ALLOW_CLIENT_FORCE_CPU=1`.

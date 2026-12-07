@@ -10,7 +10,7 @@
 //! with their embedded vocabulary, and embed all inputs of a request in one
 //! call. Their usage counts only token-ID inputs.
 
-use crate::auth::api_principal;
+use crate::auth::reader_caller;
 use crate::openai::types::openai_error;
 use crate::openai::{
     ensure_model_loaded, parse_priority_header, priority_header, resolve_model, ResolvedModel,
@@ -18,7 +18,7 @@ use crate::openai::{
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use kapsl_auth::ApiPrincipal;
+use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_core::ModelInfo;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, NamedTensor,
@@ -47,25 +47,31 @@ const MAX_TOKENS_PER_REQUEST: usize = 300_000;
 pub(crate) struct EmbeddingsConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
+    /// Authorizes the route's callers.
+    pub(crate) auth: AuthService,
 }
 
 pub(crate) fn build_embeddings_route(
     config: EmbeddingsConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let EmbeddingsConfig { models, inference } = config;
+    let EmbeddingsConfig {
+        models,
+        inference,
+        auth,
+    } = config;
     let tokenizer_cache = Arc::new(TokenizerCache::default());
 
     warp::path!("v1" / "embeddings")
         .and(warp::post())
+        .and(reader_caller(auth))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
         .and(priority_header())
-        .and(api_principal())
         .and_then(
-            move |body: warp::hyper::body::Bytes,
+            move |caller: ApiCaller,
+                  body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  priority_header: Option<String>,
-                  principal: ApiPrincipal| {
+                  priority_header: Option<String>| {
                 let models = models.clone();
                 let inference = inference.clone();
                 let tokenizer_cache = tokenizer_cache.clone();
@@ -75,7 +81,7 @@ pub(crate) fn build_embeddings_route(
                             body,
                             session_header,
                             priority_header,
-                            principal,
+                            caller,
                             &models,
                             &inference,
                             &tokenizer_cache,
@@ -834,7 +840,7 @@ async fn handle_embeddings(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
     priority_header: Option<String>,
-    principal: ApiPrincipal,
+    caller: ApiCaller,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     tokenizer_cache: &Arc<TokenizerCache>,
@@ -924,11 +930,8 @@ async fn handle_embeddings(
         );
     };
     if is_text_input_contract(&engine_info) {
-        let session_id = embedding_session_id(
-            session_header,
-            embedding_request.user.as_deref(),
-            &principal,
-        );
+        let session_id =
+            embedding_session_id(session_header, embedding_request.user.as_deref(), &caller);
         return embed_with_text_contract(
             parsed_input,
             &engine_info,
@@ -936,6 +939,7 @@ async fn handle_embeddings(
             encoding,
             session_id,
             explicit_priority,
+            &caller,
             &resolved,
             inference,
         )
@@ -1005,11 +1009,8 @@ async fn handle_embeddings(
         }
     };
 
-    let session_id = embedding_session_id(
-        session_header,
-        embedding_request.user.as_deref(),
-        &principal,
-    );
+    let session_id =
+        embedding_session_id(session_header, embedding_request.user.as_deref(), &caller);
     let requests = match build_inference_requests(
         prepared.token_ids,
         prepared.pad_token_id,
@@ -1031,7 +1032,7 @@ async fn handle_embeddings(
                 .get_or_insert_with(RequestMetadata::default)
                 .priority = explicit_priority;
         }
-        let priority = inference.priority_for_request(&request, load);
+        let priority = inference.priority_for_request(&caller, &request, load);
         let output = match inference.infer(resolved.id, request, priority, false).await {
             Ok(output) => output,
             Err(error) => return embedding_inference_error(resolved.id, &error),
@@ -1062,7 +1063,7 @@ async fn handle_embeddings(
 fn embedding_session_id(
     session_header: Option<String>,
     user: Option<&str>,
-    principal: &ApiPrincipal,
+    caller: &ApiCaller,
 ) -> Option<String> {
     let client_session_id = session_header
         .map(|session| session.trim().to_string())
@@ -1071,7 +1072,7 @@ fn embedding_session_id(
             user.map(|user| user.trim().to_string())
                 .filter(|user| !user.is_empty())
         });
-    principal.scope_session_id(client_session_id.as_deref())
+    caller.scope_session_id(client_session_id.as_deref())
 }
 
 fn embedding_inference_error(model_id: u32, error: &EngineError) -> warp::reply::Response {
@@ -1196,6 +1197,7 @@ async fn embed_with_text_contract(
     encoding: EmbeddingEncoding,
     session_id: Option<String>,
     explicit_priority: Option<u8>,
+    caller: &ApiCaller,
     resolved: &ResolvedModel,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -1243,7 +1245,7 @@ async fn embed_with_text_contract(
         })
         .collect();
 
-    let priority = inference.priority_for_request(&request, RequestLoad::items(count));
+    let priority = inference.priority_for_request(caller, &request, RequestLoad::items(count));
     let output = match inference.infer(resolved.id, request, priority, false).await {
         Ok(output) => output,
         Err(error) => return embedding_inference_error(resolved.id, &error),

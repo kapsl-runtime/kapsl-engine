@@ -102,9 +102,15 @@ are taken first and keep being served under Emergency memory pressure.
 **Throughput** requests wait while latency-critical ones are queued, and are
 the ones rejected while the runtime is under Emergency pressure.
 
-Choose the queue with the `X-Kapsl-Priority` header on any of these routes:
-`latency` (or `0`) or `throughput` (or `1`). Any other value is rejected with
-`400`. Without the header the runtime decides, in this order:
+The `X-Kapsl-Priority` header takes `throughput` (or `1`) or `latency` (or
+`0`) on any of these routes; any other value is rejected with `400`. Any client
+may ask for `throughput`. `latency` counts only for a client whose credential
+may raise its priority: an admin role token, an API key with admin access or
+with the `priority:latency` scope, or a loopback client while API authentication is
+disabled (see
+[Authentication](../kapsl-runtime/docs/authentication.md#choosing-the-latency-critical-queue)).
+For any other client, and without the header, the runtime decides, in this
+order:
 
 1. a call with more than 4 items (embedding inputs, rerank documents) is
    throughput;
@@ -112,6 +118,13 @@ Choose the queue with the `X-Kapsl-Priority` header on any of these routes:
 3. a generation asking for more than 1024 tokens (`max_tokens`,
    `max_completion_tokens` or `max_output_tokens`) is throughput;
 4. anything else is latency-critical.
+
+A client that sends its own API key or role token may have at most 16
+latency-critical requests in flight across all models. Past that, its requests
+are served as throughput until one of them finishes; a stream counts until it
+ends or the client disconnects. `KAPSL_LATENCY_SLOTS_PER_CALLER` sets the
+limit, and `0` removes it. Requests without a credential of their own (API
+authentication disabled) have no limit.
 
 ## Chat Completions parameters
 

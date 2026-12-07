@@ -80,3 +80,7 @@ tempfile = "3.10"
 # kapsl-backends links, the same one the `kapsl` package selects, so that
 # this crate's own tests link what the executable links.
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
+
+[dev-dependencies]
+# `ApiCaller::for_tests`, for the serving tests' callers.
+kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }

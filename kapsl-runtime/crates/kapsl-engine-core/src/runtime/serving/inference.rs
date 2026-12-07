@@ -3,9 +3,14 @@
 use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
 use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
-use crate::runtime::serving::priority::{openai_wire_priority, request_priority, RequestLoad};
+use crate::runtime::serving::admission::{
+    AdmittedPriority, LatencyBudget, DEFAULT_LATENCY_SLOTS_PER_CALLER,
+};
+use crate::runtime::serving::priority::{
+    native_priority, openai_wire_priority, request_priority, RequestLoad,
+};
 use futures::StreamExt;
-use kapsl_auth::ApiPrincipal;
+use kapsl_auth::ApiCaller;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineMetrics, EngineModelInfo, InferenceRequest,
     OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse,
@@ -32,6 +37,9 @@ pub struct InferenceService {
     /// transport frame) and skips GPU queueing, so it is honoured only when
     /// the operator sets `KAPSL_ALLOW_CLIENT_FORCE_CPU`.
     allow_client_force_cpu: bool,
+    /// Latency-critical requests in flight, per caller with an API
+    /// credential of its own.
+    latency_budget: Arc<LatencyBudget>,
     /// Present when idle-unloaded models reload on the next request.
     idle_reloader: Option<Arc<IdleReloader>>,
 }
@@ -49,6 +57,7 @@ impl InferenceService {
             telemetry,
             metrics: None,
             allow_client_force_cpu: false,
+            latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
             idle_reloader: None,
         })
     }
@@ -66,16 +75,21 @@ impl InferenceService {
             telemetry,
             metrics: None,
             allow_client_force_cpu: false,
+            latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
             idle_reloader: Some(idle_reloader),
         })
     }
 
+    /// `latency_slots_per_caller` is how many latency-critical requests one
+    /// caller with its own API credential may have in flight across all
+    /// models before the next is served as throughput; 0 means no limit.
     pub fn new_with_metrics(
         models: Arc<ModelManager>,
         pressure: Arc<ResourcePressure>,
         telemetry: Arc<ModelTelemetry>,
         metrics: kapsl_monitor::metrics::KapslMetrics,
         allow_client_force_cpu: bool,
+        latency_slots_per_caller: usize,
         idle_reloader: Option<Arc<IdleReloader>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -84,6 +98,7 @@ impl InferenceService {
             telemetry,
             metrics: Some(metrics),
             allow_client_force_cpu,
+            latency_budget: LatencyBudget::new(latency_slots_per_caller),
             idle_reloader,
         })
     }
@@ -112,19 +127,31 @@ impl InferenceService {
         }
     }
 
-    /// The scheduler queue for `request`: its explicit priority and
-    /// deadline, then the caller's `load` (see [`request_priority`]).
-    pub fn priority_for_request(&self, request: &InferenceRequest, load: RequestLoad) -> Priority {
-        request_priority(request.metadata.as_ref(), load)
+    /// The scheduler queue `caller` gets for `request`: its explicit
+    /// priority, when the caller may choose it, and deadline, then the
+    /// caller's `load` (see [`request_priority`]); then admission to
+    /// latency-critical within the caller's budget. Hold the result until
+    /// the request is finished: the inference methods take it.
+    pub fn priority_for_request(
+        &self,
+        caller: &ApiCaller,
+        request: &InferenceRequest,
+        load: RequestLoad,
+    ) -> AdmittedPriority {
+        let priority =
+            request_priority(request.metadata.as_ref(), load, caller.may_raise_priority());
+        self.latency_budget.admit(caller, priority)
     }
 
-    /// The scheduler queue for an OpenAI wire request.
+    /// The scheduler queue `caller` gets for an OpenAI wire request.
     pub fn priority_for_openai_wire(
         &self,
+        caller: &ApiCaller,
         metadata: Option<&kapsl_engine_api::OpenAiWireMetadata>,
         load: RequestLoad,
-    ) -> Priority {
-        openai_wire_priority(metadata, load)
+    ) -> AdmittedPriority {
+        let priority = openai_wire_priority(metadata, load, caller.may_raise_priority());
+        self.latency_budget.admit(caller, priority)
     }
 
     /// Resolve the current generation cap before the OpenAI route serializes
@@ -141,9 +168,10 @@ impl InferenceService {
         &self,
         model_id: u32,
         mut request: InferenceRequest,
-        priority: Priority,
+        admitted: AdmittedPriority,
         force_cpu: bool,
     ) -> Result<BinaryTensorPacket, EngineError> {
+        let priority = admitted.priority();
         let (pool, _activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
@@ -184,9 +212,10 @@ impl InferenceService {
         &self,
         model_id: u32,
         mut request: InferenceRequest,
-        priority: Priority,
+        admitted: AdmittedPriority,
         force_cpu: bool,
     ) -> Result<InferenceStream, EngineError> {
+        let priority = admitted.priority();
         let (pool, activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
@@ -212,7 +241,7 @@ impl InferenceService {
 
         let guard = CancelOnDrop(cancellation);
         Ok(Box::pin(stream.map(move |item| {
-            let _hold = (&guard, &activity);
+            let _hold = (&guard, &activity, &admitted);
             item
         })))
     }
@@ -221,9 +250,10 @@ impl InferenceService {
         &self,
         model_id: u32,
         mut request: OpenAiWireRequest,
-        priority: Priority,
+        admitted: AdmittedPriority,
         force_cpu: bool,
     ) -> Result<OpenAiWireResponse, EngineError> {
+        let priority = admitted.priority();
         let (pool, _activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
@@ -266,9 +296,10 @@ impl InferenceService {
         &self,
         model_id: u32,
         mut request: OpenAiWireRequest,
-        priority: Priority,
+        admitted: AdmittedPriority,
         force_cpu: bool,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
+        let priority = admitted.priority();
         let (pool, activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
@@ -298,39 +329,40 @@ impl InferenceService {
         Ok(OpenAiWireStreamResponse {
             head: response.head,
             body: Box::pin(response.body.map(move |item| {
-                let _hold = (&guard, &activity);
+                let _hold = (&guard, &activity, &admitted);
                 item
             })),
         })
     }
 
     /// Dynamic adapter used by socket/TCP/SHM. The returned scheduler serves
-    /// requests as `principal`, the caller the transport's authorization
-    /// issued: it scopes their session ids to it, applies this service's
-    /// policy and re-resolves the live pool at execution time.
+    /// requests as `caller`, the caller the transport's authorization
+    /// issued: it scopes their session ids to its principal, decides their
+    /// queue as for the other transports, applies this service's policy and
+    /// re-resolves the live pool at execution time.
     pub fn scheduler_for_transport(
         self: &Arc<Self>,
-        principal: &ApiPrincipal,
+        caller: &ApiCaller,
         model_id: u32,
     ) -> Option<Arc<dyn ReplicaScheduler + Send + Sync>> {
         self.models.can_serve(model_id).then(|| {
             Arc::new(InferenceServiceScheduler {
                 service: self.clone(),
                 model_id,
-                principal: principal.clone(),
+                caller: caller.clone(),
             }) as Arc<dyn ReplicaScheduler + Send + Sync>
         })
     }
 
     pub fn scheduler_snapshot(
         self: &Arc<Self>,
-        principal: &ApiPrincipal,
+        caller: &ApiCaller,
     ) -> HashMap<u32, Arc<dyn ReplicaScheduler + Send + Sync>> {
         self.models
             .servable_model_ids()
             .into_iter()
             .filter_map(|model_id| {
-                self.scheduler_for_transport(principal, model_id)
+                self.scheduler_for_transport(caller, model_id)
                     .map(|scheduler| (model_id, scheduler))
             })
             .collect()
@@ -495,9 +527,63 @@ struct InferenceServiceScheduler {
     service: Arc<InferenceService>,
     model_id: u32,
     /// The caller every request through this scheduler is served as. A
-    /// client's session id is scoped to it before the request is dispatched,
-    /// as the HTTP, gRPC and MCP adapters do with theirs.
-    principal: ApiPrincipal,
+    /// client's session id is scoped to its principal before the request is
+    /// dispatched, as the HTTP, gRPC and MCP adapters do with theirs, and the
+    /// queue the transport chose is checked against what the caller may ask
+    /// for (see [`native_priority`]).
+    caller: ApiCaller,
+}
+
+impl InferenceServiceScheduler {
+    /// The queue for a request the transport put in `requested`.
+    fn admit(
+        &self,
+        requested: Priority,
+        explicit: Option<u8>,
+        timeout_ms: Option<u64>,
+        load: RequestLoad,
+    ) -> AdmittedPriority {
+        let priority = native_priority(
+            requested,
+            explicit,
+            timeout_ms,
+            load,
+            self.caller.may_raise_priority(),
+        );
+        self.service.latency_budget.admit(&self.caller, priority)
+    }
+
+    fn admit_request(
+        &self,
+        request: &InferenceRequest,
+        requested: Priority,
+        streaming: bool,
+    ) -> AdmittedPriority {
+        let metadata = request.metadata.as_ref();
+        self.admit(
+            requested,
+            metadata.and_then(|metadata| metadata.priority),
+            metadata.and_then(|metadata| metadata.timeout_ms),
+            RequestLoad::of_request(request, streaming),
+        )
+    }
+
+    /// An OpenAI wire request's body is not decoded here, so only its
+    /// metadata and whether it streams count.
+    fn admit_wire(
+        &self,
+        request: &OpenAiWireRequest,
+        requested: Priority,
+        streaming: bool,
+    ) -> AdmittedPriority {
+        let metadata = request.metadata.as_ref();
+        self.admit(
+            requested,
+            metadata.and_then(|metadata| metadata.priority),
+            metadata.and_then(|metadata| metadata.timeout_ms),
+            RequestLoad::generation(streaming, None),
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -541,11 +627,10 @@ impl ReplicaScheduler for InferenceServiceScheduler {
         force_cpu: bool,
     ) -> Result<BinaryTensorPacket, EngineError> {
         let mut request = request.clone();
-        request.session_id = self
-            .principal
-            .scope_session_id(request.session_id.as_deref());
+        request.session_id = self.caller.scope_session_id(request.session_id.as_deref());
+        let admitted = self.admit_request(&request, priority, false);
         self.service
-            .infer(self.model_id, request, priority, force_cpu)
+            .infer(self.model_id, request, admitted, force_cpu)
             .await
     }
 
@@ -555,11 +640,10 @@ impl ReplicaScheduler for InferenceServiceScheduler {
         priority: Priority,
         force_cpu: bool,
     ) -> Result<OpenAiWireResponse, EngineError> {
-        request.session_id = self
-            .principal
-            .scope_session_id(request.session_id.as_deref());
+        request.session_id = self.caller.scope_session_id(request.session_id.as_deref());
+        let admitted = self.admit_wire(&request, priority, false);
         self.service
-            .infer_openai_wire(self.model_id, request, priority, force_cpu)
+            .infer_openai_wire(self.model_id, request, admitted, force_cpu)
             .await
     }
 
@@ -569,11 +653,10 @@ impl ReplicaScheduler for InferenceServiceScheduler {
         priority: Priority,
         force_cpu: bool,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
-        request.session_id = self
-            .principal
-            .scope_session_id(request.session_id.as_deref());
+        request.session_id = self.caller.scope_session_id(request.session_id.as_deref());
+        let admitted = self.admit_wire(&request, priority, true);
         self.service
-            .infer_openai_wire_stream(self.model_id, request, priority, force_cpu)
+            .infer_openai_wire_stream(self.model_id, request, admitted, force_cpu)
             .await
     }
 
@@ -583,11 +666,10 @@ impl ReplicaScheduler for InferenceServiceScheduler {
         priority: Priority,
         force_cpu: bool,
     ) -> Result<InferenceStream, EngineError> {
-        request.session_id = self
-            .principal
-            .scope_session_id(request.session_id.as_deref());
+        request.session_id = self.caller.scope_session_id(request.session_id.as_deref());
+        let admitted = self.admit_request(&request, priority, true);
         self.service
-            .infer_stream(self.model_id, request, priority, force_cpu)
+            .infer_stream(self.model_id, request, admitted, force_cpu)
             .await
     }
 }
@@ -712,6 +794,7 @@ mod tests {
     use super::*;
     use crate::runtime::model::{IdleUnloadConfig, LoadedModel};
     use crate::runtime::resources::RuntimePressureConfig;
+    use kapsl_auth::ApiPrincipal;
     use kapsl_core::{ModelInfo, ModelRegistry};
     use kapsl_engine_api::{
         Engine, EngineHandle, OpenAiWireEndpoint, OpenAiWireFormat, TensorDtype,
@@ -890,7 +973,12 @@ mod tests {
             let service = service.clone();
             async move {
                 service
-                    .infer_openai_wire_stream(MODEL_ID, request, Priority::LatencyCritical, false)
+                    .infer_openai_wire_stream(
+                        MODEL_ID,
+                        request,
+                        admitted(Priority::LatencyCritical),
+                        false,
+                    )
                     .await
             }
         });
@@ -906,8 +994,13 @@ mod tests {
     }
 
     /// The caller of a local native request that presented no credential.
-    fn local_caller() -> ApiPrincipal {
-        ApiPrincipal::from_authorization(None)
+    fn local_caller() -> ApiCaller {
+        ApiCaller::for_tests(ApiPrincipal::from_authorization(None), false, false)
+    }
+
+    /// An admission outside any caller's budget.
+    fn admitted(priority: Priority) -> AdmittedPriority {
+        AdmittedPriority::unbudgeted(priority)
     }
 
     fn request(max_new_tokens: u32) -> InferenceRequest {
@@ -939,7 +1032,7 @@ mod tests {
 
         state.store(RuntimePressureState::Conserve as u8, Ordering::Relaxed);
         service
-            .infer(MODEL_ID, request(99), Priority::Throughput, false)
+            .infer(MODEL_ID, request(99), admitted(Priority::Throughput), false)
             .await
             .expect("conserve mode should clamp and serve");
         assert_eq!(*seen_cap.lock(), Some(11));
@@ -954,7 +1047,12 @@ mod tests {
         request.cancellation = Some(cancellation.clone());
 
         let stream = service
-            .infer_stream(MODEL_ID, request, Priority::LatencyCritical, false)
+            .infer_stream(
+                MODEL_ID,
+                request,
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect("start stream");
         assert!(!cancellation.is_cancelled());
@@ -1020,6 +1118,7 @@ mod tests {
             telemetry: Arc::new(ModelTelemetry::default()),
             metrics: None,
             allow_client_force_cpu: allow,
+            latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
             idle_reloader: None,
         });
         (service, ran_on_cpu_pool)
@@ -1035,7 +1134,12 @@ mod tests {
     async fn client_force_cpu_is_ignored_unless_the_operator_allows_it() {
         let (service, ran_on_cpu_pool) = force_cpu_service(false);
         service
-            .infer(MODEL_ID, force_cpu_request(), Priority::Throughput, false)
+            .infer(
+                MODEL_ID,
+                force_cpu_request(),
+                admitted(Priority::Throughput),
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(*ran_on_cpu_pool.lock(), Some(false), "metadata flag");
@@ -1051,7 +1155,12 @@ mod tests {
 
         let (service, ran_on_cpu_pool) = force_cpu_service(true);
         service
-            .infer(MODEL_ID, force_cpu_request(), Priority::Throughput, false)
+            .infer(
+                MODEL_ID,
+                force_cpu_request(),
+                admitted(Priority::Throughput),
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(*ran_on_cpu_pool.lock(), Some(true), "operator allowed");
@@ -1064,7 +1173,12 @@ mod tests {
         let activity = service.models.activity(MODEL_ID).expect("loaded");
 
         let stream = service
-            .infer_stream(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer_stream(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect("start stream");
         assert_eq!(activity.in_flight(), 1);
@@ -1081,7 +1195,12 @@ mod tests {
         assert!(activity.try_claim_idle(Duration::ZERO, Instant::now()));
 
         let error = service
-            .infer(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect_err("a model being unloaded must not accept requests");
         assert!(matches!(error, EngineError::ModelNotLoaded));
@@ -1089,7 +1208,12 @@ mod tests {
 
         activity.release_idle_claim();
         service
-            .infer(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect("a released claim reopens the model");
         assert_eq!(activity.in_flight(), 0);
@@ -1182,11 +1306,21 @@ mod tests {
         assert!(!models.is_idle_unloaded(MODEL_ID));
 
         service
-            .infer(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect("the loaded model serves without another reload");
         let stream = service
-            .infer_stream(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer_stream(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect("start stream");
         drop(stream);
@@ -1202,7 +1336,12 @@ mod tests {
 
         assert_eq!(service.ensure_loaded(MODEL_ID).await, Err(denied));
         let error = service
-            .infer(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect_err("the model's memory is in use");
         assert!(matches!(error, EngineError::ResourceExhausted { .. }));
@@ -1225,7 +1364,12 @@ mod tests {
             Err(IdleReloadError::NotLoaded)
         );
         let error = service
-            .infer(MODEL_ID, request(10), Priority::LatencyCritical, false)
+            .infer(
+                MODEL_ID,
+                request(10),
+                admitted(Priority::LatencyCritical),
+                false,
+            )
             .await
             .expect_err("nothing reloads the model");
         assert!(matches!(error, EngineError::ModelNotLoaded));
@@ -1289,15 +1433,13 @@ mod tests {
             )
             .with_session_id("chat")
         };
-        let callers = [
-            ApiPrincipal::from_authorization(None),
-            ApiPrincipal::from_authorization(Some("key-a")),
-            ApiPrincipal::from_authorization(Some("key-b")),
-        ];
+        let callers = [None, Some("key-a"), Some("key-b")].map(|credential| {
+            ApiCaller::for_tests(ApiPrincipal::from_authorization(credential), false, false)
+        });
 
-        for principal in &callers {
+        for caller in &callers {
             let transport = service
-                .scheduler_for_transport(principal, MODEL_ID)
+                .scheduler_for_transport(caller, MODEL_ID)
                 .expect("transport scheduler");
             transport
                 .infer(
@@ -1338,7 +1480,7 @@ mod tests {
 
         let scoped: Vec<Option<String>> = callers
             .iter()
-            .map(|principal| principal.scope_session_id(Some("chat")))
+            .map(|caller| caller.scope_session_id(Some("chat")))
             .collect();
         assert!(scoped.iter().all(Option::is_some));
         assert_ne!(scoped[0], scoped[1]);
@@ -1349,5 +1491,131 @@ mod tests {
             .flat_map(|key| [key.clone(), key.clone(), key.clone(), key.clone(), None])
             .collect();
         assert_eq!(*sessions.lock(), expected);
+    }
+
+    /// A caller with an API credential of its own.
+    fn identified_caller(token: &str, may_raise: bool) -> ApiCaller {
+        ApiCaller::for_tests(
+            ApiPrincipal::from_authorization(Some(token)),
+            true,
+            may_raise,
+        )
+    }
+
+    /// Eight rows: bulk work by the automatic rules.
+    fn bulk_request() -> InferenceRequest {
+        InferenceRequest::new(BinaryTensorPacket {
+            shape: vec![8, 1],
+            dtype: TensorDtype::Uint8,
+            data: vec![1; 8],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_caller_past_its_latency_budget_is_served_as_throughput_until_a_slot_frees() {
+        let state = Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8));
+        let (service, _) = service(state);
+        let caller = identified_caller("key-a", false);
+        let small = RequestLoad::items(1);
+        let next = |caller: &ApiCaller| {
+            service
+                .priority_for_request(caller, &request(10), small)
+                .priority()
+        };
+
+        let held: Vec<_> = (1..DEFAULT_LATENCY_SLOTS_PER_CALLER)
+            .map(|_| service.priority_for_request(&caller, &request(10), small))
+            .collect();
+        assert!(held
+            .iter()
+            .all(|admitted| admitted.priority() == Priority::LatencyCritical));
+        let last = service.priority_for_request(
+            &caller,
+            &request(10),
+            RequestLoad::generation(true, None),
+        );
+        assert_eq!(last.priority(), Priority::LatencyCritical);
+        let mut stream = service
+            .infer_stream(MODEL_ID, request(10), last, false)
+            .await
+            .expect("start stream");
+
+        assert_eq!(next(&caller), Priority::Throughput, "all slots in use");
+        assert_eq!(
+            next(&identified_caller("key-b", false)),
+            Priority::LatencyCritical,
+            "another caller has its own budget"
+        );
+        // A stream read to its end keeps its slot until it is dropped, as
+        // when the client disconnects.
+        while stream.next().await.is_some() {}
+        assert_eq!(next(&caller), Priority::Throughput);
+        drop(stream);
+        let freed = service.priority_for_request(&caller, &request(10), small);
+        assert_eq!(freed.priority(), Priority::LatencyCritical);
+        service
+            .infer(MODEL_ID, request(10), freed, false)
+            .await
+            .expect("served");
+        assert_eq!(
+            next(&caller),
+            Priority::LatencyCritical,
+            "a finished request gives its slot back"
+        );
+
+        // A caller without an identity of its own has no budget.
+        let local = local_caller();
+        let unbudgeted: Vec<_> = (0..DEFAULT_LATENCY_SLOTS_PER_CALLER * 2)
+            .map(|_| service.priority_for_request(&local, &request(10), small))
+            .collect();
+        assert!(unbudgeted
+            .iter()
+            .all(|admitted| admitted.priority() == Priority::LatencyCritical));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_native_raise_counts_only_for_callers_that_may_raise() {
+        // Emergency pressure rejects throughput, so being served shows the
+        // latency-critical queue.
+        let state = Arc::new(AtomicU8::new(RuntimePressureState::Emergency as u8));
+        let (service, _) = service(state);
+        fn shed<T>(result: Result<T, EngineError>) -> bool {
+            matches!(result, Err(EngineError::ResourceExhausted { .. }))
+        }
+
+        let unentitled = service
+            .scheduler_for_transport(&identified_caller("key-a", false), MODEL_ID)
+            .expect("transport scheduler");
+        assert!(shed(
+            unentitled
+                .infer(&bulk_request(), Priority::LatencyCritical, false)
+                .await
+        ));
+        unentitled
+            .infer(&request(10), Priority::LatencyCritical, false)
+            .await
+            .expect("small work is latency-critical anyway");
+
+        let entitled = service
+            .scheduler_for_transport(&identified_caller("key-b", true), MODEL_ID)
+            .expect("transport scheduler");
+        entitled
+            .infer(&bulk_request(), Priority::LatencyCritical, false)
+            .await
+            .expect("an entitled raise");
+        assert!(shed(
+            entitled
+                .infer(&request(10), Priority::Throughput, false)
+                .await
+        ));
+        // A stream's latency-critical default is not a raise, even for an
+        // entitled caller: bulk work stays throughput.
+        assert!(shed(
+            entitled
+                .infer_stream(bulk_request(), Priority::LatencyCritical, false)
+                .await
+                .map(|_| ())
+        ));
     }
 }

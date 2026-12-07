@@ -13,7 +13,7 @@ use crate::contracts::{
 use crate::error::AuthError;
 use crate::model::{
     ApiAuthGrant, ApiAuthorizationError, ApiRole, ApiRoleTokenConfig, ApiRoleTokenStatus, ApiScope,
-    AuthorizedAccess,
+    AuthorizedAccess, LOCAL_LOOPBACK_MODE,
 };
 use crate::session::ApiPrincipal;
 use crate::state::{now_unix_seconds, ApiAuthState};
@@ -59,7 +59,8 @@ impl AuthService {
     ///
     /// Protocol adapters extract credentials and the peer address; this method
     /// owns the loopback fallback, role hierarchy, API-key scopes, and usage touch,
-    /// and issues the [`ApiPrincipal`] for the credential it just evaluated.
+    /// and issues the access whose [`AuthorizedAccess::caller`] the request is
+    /// served as.
     pub fn authorize(
         &self,
         required_role: ApiRole,
@@ -117,7 +118,7 @@ impl AuthService {
                     role: ApiRole::Admin,
                     scopes: None,
                 },
-                mode: "local-loopback",
+                mode: LOCAL_LOOPBACK_MODE,
                 principal: ApiPrincipal::from_authorization(authorization),
             }),
             None => Err(ApiAuthorizationError::LocalOnly),
