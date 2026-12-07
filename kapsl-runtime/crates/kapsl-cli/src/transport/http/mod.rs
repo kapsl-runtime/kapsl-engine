@@ -1,5 +1,6 @@
 pub(crate) mod auth;
 pub(crate) mod engine;
+pub(crate) mod extension_service;
 pub(crate) mod extensions;
 pub(crate) mod infer_adapter;
 pub(crate) mod metrics;

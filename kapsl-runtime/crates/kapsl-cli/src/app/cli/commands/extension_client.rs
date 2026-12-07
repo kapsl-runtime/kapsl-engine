@@ -1,7 +1,12 @@
-use super::{is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse};
+//! Client side of `kapsl extension`. The command calls the HTTP API of a
+//! running engine, which does the marketplace download and the install.
+
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::Ansi;
+use crate::transport::http::extension_service::{
+    is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
+};
 use crate::DynError;
 use kapsl_auth::format_authorization_header;
 use kapsl_engine_core::backend::http_client::{
