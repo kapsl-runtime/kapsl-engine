@@ -393,33 +393,20 @@ impl ManagedVllmDeployment {
         target_block_count: u64,
         timeout: Duration,
     ) -> Result<u64, String> {
-        let coordinator = self.coordinator()?;
-        let request_coordinator = coordinator.clone();
-        let participant = participant_id.to_string();
-        let generation = tokio::task::spawn_blocking(move || {
-            request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
-        })
+        trim_kv_pool(
+            self.coordinator()?,
+            participant_id,
+            target_block_count,
+            timeout,
+        )
         .await
-        .map_err(|error| format!("KV trim task failed: {error}"))??;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let snapshot = coordinator
-                .managed_vllm_resize_snapshot(participant_id)?
-                .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
-            if let Some(failure) = snapshot.failure {
-                return Err(format!("KV trim generation {generation} failed: {failure}"));
-            }
-            if snapshot.pending_generation != Some(generation) {
-                return Ok(snapshot.current_block_count);
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "KV trim generation {generation} did not finish within {}s",
-                    timeout.as_secs()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    }
+
+    /// Whether a live replica of this deployment registered `participant_id`.
+    pub(crate) fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.live_runtimes(None)
+            .iter()
+            .any(|runtime| runtime.participant_id == participant_id)
     }
 
     /// Send refused KV growth to the reclaim task from now on.
@@ -513,8 +500,46 @@ impl ManagedVllmDeployment {
     }
 }
 
+/// Shrink a managed KV pool to `target_block_count` without draining, and
+/// wait until its pages are unmapped and their charge is released. Returns
+/// the block count reached. Shared by every managed backend, since they all
+/// resize through one coordinator.
+pub(super) async fn trim_kv_pool(
+    coordinator: Arc<ExternalKvCoordinator>,
+    participant_id: &str,
+    target_block_count: u64,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let request_coordinator = coordinator.clone();
+    let participant = participant_id.to_string();
+    let generation = tokio::task::spawn_blocking(move || {
+        request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
+    })
+    .await
+    .map_err(|error| format!("KV trim task failed: {error}"))??;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = coordinator
+            .managed_vllm_resize_snapshot(participant_id)?
+            .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
+        if let Some(failure) = snapshot.failure {
+            return Err(format!("KV trim generation {generation} failed: {failure}"));
+        }
+        if snapshot.pending_generation != Some(generation) {
+            return Ok(snapshot.current_block_count);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "KV trim generation {generation} did not finish within {}s",
+                timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Bytes that `blocks` KV blocks take on each device of a pool.
-fn kv_block_bytes(
+pub(super) fn kv_block_bytes(
     devices: &[ManagedVllmKvDeviceSnapshot],
     blocks: u64,
 ) -> Vec<(crate::runtime::memory::MemoryDomain, usize)> {

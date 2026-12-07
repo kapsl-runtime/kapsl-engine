@@ -910,20 +910,21 @@ impl SglangSharedPool {
         }))
     }
 
-    /// One pass of the resize policy.
+    /// One pass of the resize policy. Returns the blocks to ask reclaim for
+    /// when every growth target was turned away while a reservation waits.
     fn supervise(
         &self,
         coordinator: &ExternalKvCoordinator,
         participant_base: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<u64>, String> {
         if !coordinator
             .managed_shared_kv_snapshot(participant_base)?
             .is_some_and(|snapshot| snapshot.active)
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(resize) = coordinator.managed_vllm_resize_snapshot(participant_base)? else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(failure) = resize.failure {
             return Err(format!("coordinator fenced the pending resize: {failure}"));
@@ -931,11 +932,11 @@ impl SglangSharedPool {
         let mut low_since = self.low_since.lock();
         if resize.pending_generation.is_some() {
             *low_since = None;
-            return Ok(());
+            return Ok(None);
         }
         let devices = coordinator.managed_vllm_kv_snapshot(participant_base)?;
         if devices.is_empty() || devices.iter().any(|device| device.allocated_blocks == 0) {
-            return Ok(());
+            return Ok(None);
         }
         // SGLang's pool counts tokens, so a block here is one token.
         let active = devices
@@ -987,6 +988,7 @@ impl SglangSharedPool {
             *low_since = None;
             Vec::new()
         };
+        let mut refused_target = None;
         for target in targets {
             // SGLang places a request's tokens anywhere in the mapped pool
             // and cannot drain a tail while it runs, so a shrink is admitted
@@ -1000,17 +1002,20 @@ impl SglangSharedPool {
                         resize.current_block_count,
                         resize.unmet_demand_blocks,
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(error) if error.contains("resize was not admitted") => {
                     log::debug!(
                         "[sglang-supervisor] deferred live KV resize participant={participant_base} target_tokens={target}: {error}"
                     );
+                    refused_target = Some(target);
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        // Every target was turned away. A growth among them is memory the
+        // GPU lacks, which reclaim may free from other models.
+        Ok(reading.reclaim_growth(refused_target))
     }
 }
 
@@ -1126,10 +1131,10 @@ impl ManagedServerDriver for SglangDriver {
         &self,
         coordinator: &ExternalKvCoordinator,
         participant_base: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<u64>, String> {
         match &self.shared {
             Some(shared) => shared.supervise(coordinator, participant_base),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 

@@ -102,6 +102,7 @@ pub fn reclaim_models(
         .typical_load_duration()
         .unwrap_or(DEFAULT_RELOAD_ESTIMATE);
     let managed_vllm = resources.managed_vllm();
+    let managed_servers = resources.managed_servers();
     let mut result = Vec::new();
     for (model_id, pool) in models.pools() {
         // Weights come from loaded engines; a model without one has nothing
@@ -117,6 +118,9 @@ pub fn reclaim_models(
             .as_ref()
             .map(|deployment| deployment.kv_trim_candidates(model_id))
             .unwrap_or_default();
+        for deployment in &managed_servers {
+            trims.extend(deployment.kv_trim_candidates(model_id));
+        }
         let replicas = models
             .registry()
             .list_replicas(model_id)
@@ -285,9 +289,24 @@ async fn run_step(
             target_block_count,
             ..
         } => {
-            let deployment = resources
+            // The trim goes to the deployment whose replica registered the
+            // participant: managed vLLM, or a managed server such as SGLang.
+            if let Some(deployment) = resources
                 .managed_vllm()
-                .ok_or_else(|| "no managed vLLM deployment".to_string())?;
+                .filter(|deployment| deployment.has_kv_participant(participant_id))
+            {
+                return deployment
+                    .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
+                    .await
+                    .map(Some);
+            }
+            let deployment = resources
+                .managed_servers()
+                .into_iter()
+                .find(|deployment| deployment.has_kv_participant(participant_id))
+                .ok_or_else(|| {
+                    format!("no live managed replica holds KV participant '{participant_id}'")
+                })?;
             deployment
                 .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
                 .await

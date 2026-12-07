@@ -342,9 +342,13 @@ impl PreparedServerRuntime {
         let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
             model_runtime: model_runtime.clone(),
         });
-        // Only managed vLLM reports refused KV growth; without it the sender
-        // drops here and the task serves pressure alone, if enabled.
+        // Managed deployments with elastic KV pools report refused growth.
+        // Without one the sender drops here and the task serves pressure
+        // alone, if enabled.
         let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
+        for deployment in resources.managed_servers() {
+            deployment.install_kv_growth_demand(kv_growth_sender.clone());
+        }
         if let Some(deployment) = resources.managed_vllm() {
             deployment.install_kv_growth_demand(kv_growth_sender);
         }

@@ -383,18 +383,10 @@ async fn supervise_managed_vllm_live_resize(
             Err(error) => return Err(error),
         }
     }
-    // Every growth target was refused, the last being the least a waiting
-    // reservation needs. Ask the reclaim task for that much, and only when a
-    // reservation is in fact waiting: room for requests that may come is not
-    // worth another model's KV.
-    if let Some(target) = refused_target.filter(|target| *target > resize.current_block_count) {
-        if resize.unmet_demand_blocks != 0 {
-            deployment.report_kv_growth_refused(
-                participant_base,
-                &devices,
-                target - resize.current_block_count,
-            );
-        }
+    // Every growth target was refused. Ask the reclaim task for the least a
+    // waiting reservation needs.
+    if let Some(blocks) = reading.reclaim_growth(refused_target) {
+        deployment.report_kv_growth_refused(participant_base, &devices, blocks);
     }
     Ok(())
 }

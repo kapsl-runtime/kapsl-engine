@@ -19,14 +19,14 @@ use crate::runtime::managed::bridge::{
 #[cfg(unix)]
 use crate::runtime::managed::process_group_alive;
 use crate::runtime::managed::{
-    absolute_path, bridge_error_is_transport_failure, estimate_vllm_tokens,
-    managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
-    managed_vllm_wire_response_head, metric_usize, ManagedVllmKvReadinessFence,
+    absolute_path, bridge_error_is_transport_failure, estimate_vllm_tokens, kv_block_bytes,
+    kv_trim_candidate, managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
+    managed_vllm_wire_response_head, metric_usize, trim_kv_pool, ManagedVllmKvReadinessFence,
     ManagedVllmReplicaState, HEALTH_TIMEOUT, KV_DEMAND_SUPERVISION_GAP, MANAGED_VLLM_CHAT_MARKER,
     MAX_CONSECUTIVE_HEALTH_FAILURES, MAX_OPENAI_WIRE_RESPONSE_BYTES, MAX_RESTARTS,
     SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
 };
-use crate::runtime::memory::MemoryOwner;
+use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
     BatchingPolicy, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineMetrics,
@@ -95,14 +95,18 @@ pub(super) trait ManagedServerDriver: Send + Sync + 'static {
     /// elastic pool. Called after every routable probe and when a
     /// reservation was turned away, off the async workers.
     ///
+    /// Returns the blocks a growth needed when the coordinator turned away
+    /// every growth target while a reservation was waiting. The runtime asks
+    /// reclaim to free that much memory from other models.
+    ///
     /// An error is a lifecycle violation, as for [`Self::kv_status`]: the
     /// server is restarted.
     fn supervise_kv(
         &self,
         _coordinator: &ExternalKvCoordinator,
         _participant_base: &str,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Option<u64>, String> {
+        Ok(None)
     }
 }
 
@@ -152,6 +156,9 @@ pub struct ManagedServerDeployment {
     pub(super) lease_ttl_ms: u64,
     runtimes: Mutex<HashMap<u32, Vec<Weak<ManagedServerRuntime>>>>,
     coordinator: RwLock<Option<Arc<ExternalKvCoordinator>>>,
+    /// Where a refused KV growth is reported, so the reclaim task can free
+    /// memory for it. Unset in tests and before startup wires it.
+    kv_growth_demand: Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
 }
 
 /// Deployment plus the KV control socket it expects the runtime to serve.
@@ -215,6 +222,7 @@ impl ManagedServerDeployment {
             lease_ttl_ms,
             runtimes: Mutex::new(HashMap::new()),
             coordinator: RwLock::new(None),
+            kv_growth_demand: Mutex::new(None),
         });
         Ok(PreparedManagedServerDeployment {
             deployment,
@@ -271,19 +279,23 @@ impl ManagedServerDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
+    /// Live replicas, of one model or of all of them.
+    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedServerRuntime>> {
+        let runtimes = self.runtimes.lock();
+        runtimes
+            .iter()
+            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
+            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(Weak::upgrade))
+            .collect()
+    }
+
     /// The ledger owner each live replica's KV is charged to, as
     /// `(model ID, replica ID, owner)`.
     pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
         let Ok(coordinator) = self.coordinator() else {
             return Vec::new();
         };
-        let runtimes = self
-            .runtimes
-            .lock()
-            .values()
-            .flat_map(|runtimes| runtimes.iter().filter_map(std::sync::Weak::upgrade))
-            .collect::<Vec<_>>();
-        runtimes
+        self.live_runtimes(None)
             .into_iter()
             .filter_map(|runtime| {
                 let spec = &runtime.process.spec;
@@ -293,6 +305,97 @@ impl ManagedServerDeployment {
                 Some((runtime.model_id, spec.replica_id, owner))
             })
             .collect()
+    }
+
+    /// KV pools of this model's replicas that can be trimmed right now, by
+    /// replica ID, each with the floor it may be trimmed to. Only a pool the
+    /// driver resizes qualifies, and only while its participant holds no
+    /// lease: then the tail is known to be free.
+    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(Some(model_id))
+            .into_iter()
+            .filter(|runtime| {
+                runtime.process.driver.supervises_kv() && !*runtime.participant_retired.lock()
+            })
+            .filter_map(|runtime| {
+                let spec = &runtime.process.spec;
+                let resize = coordinator
+                    .managed_vllm_resize_snapshot(&spec.participant_base)
+                    .ok()??;
+                let devices = coordinator
+                    .managed_vllm_kv_snapshot(&spec.participant_base)
+                    .ok()?;
+                let candidate = kv_trim_candidate(&spec.participant_base, &resize, &devices)?;
+                Some((spec.replica_id, candidate))
+            })
+            .collect()
+    }
+
+    /// Shrink one replica's KV pool to `target_block_count` and wait until
+    /// the pages are unmapped and their charge is released. Returns the
+    /// block count reached. Fails when a lease was taken in the meantime.
+    pub(crate) async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        trim_kv_pool(
+            self.coordinator()?,
+            participant_id,
+            target_block_count,
+            timeout,
+        )
+        .await
+    }
+
+    /// Whether a live replica of this deployment registered `participant_id`.
+    pub(crate) fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.live_runtimes(None)
+            .iter()
+            .any(|runtime| runtime.process.spec.participant_base == participant_id)
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    pub fn install_kv_growth_demand(
+        &self,
+        sender: tokio::sync::mpsc::Sender<KvGrowthDemand>,
+    ) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    /// A replica's pool could not grow by `blocks` because the GPU had no
+    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
+    /// full channel drops the report, and the supervisor repeats it on its
+    /// next pass while the demand lasts.
+    fn report_kv_growth_refused(&self, participant_base: &str, blocks: u64) {
+        let Some(sender) = self.kv_growth_demand.lock().clone() else {
+            return;
+        };
+        let Some(runtime) = self
+            .live_runtimes(None)
+            .into_iter()
+            .find(|runtime| runtime.process.spec.participant_base == participant_base)
+        else {
+            return;
+        };
+        let Ok(devices) = self
+            .coordinator()
+            .and_then(|coordinator| coordinator.managed_vllm_kv_snapshot(participant_base))
+        else {
+            return;
+        };
+        let bytes = kv_block_bytes(&devices, blocks);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = sender.try_send(KvGrowthDemand {
+            model_id: runtime.model_id,
+            bytes,
+        });
     }
 
     /// Stop every replica of a logical model at the lifecycle boundary and
@@ -620,8 +723,9 @@ impl ManagedServerProcess {
             .kv_status(&coordinator, &self.spec.participant_base)
     }
 
-    /// Run the driver's KV policy once. Policy work can map or unmap device
-    /// memory, so it runs on the blocking pool.
+    /// Run the driver's KV policy once, and pass a growth it could not get
+    /// on to reclaim. Policy work can map or unmap device memory, so it runs
+    /// on the blocking pool.
     async fn supervise_kv(
         self: &Arc<Self>,
         deployment: &ManagedServerDeployment,
@@ -631,13 +735,17 @@ impl ManagedServerProcess {
         }
         let coordinator = deployment.coordinator()?;
         let process = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let refused_blocks = tokio::task::spawn_blocking(move || {
             process
                 .driver
                 .supervise_kv(&coordinator, &process.spec.participant_base)
         })
         .await
-        .map_err(|error| format!("KV supervision task failed: {error}"))?
+        .map_err(|error| format!("KV supervision task failed: {error}"))??;
+        if let Some(blocks) = refused_blocks {
+            deployment.report_kv_growth_refused(&self.spec.participant_base, blocks);
+        }
+        Ok(())
     }
 
     async fn wait_ready(&self, deployment: &ManagedServerDeployment) -> Result<(), EngineError> {
