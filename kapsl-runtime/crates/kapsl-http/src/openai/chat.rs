@@ -2,7 +2,7 @@
 
 use super::types::*;
 use crate::auth::api_principal;
-use crate::openai::{ensure_model_loaded, resolve_model};
+use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use futures::StreamExt;
 use kapsl_auth::{now_unix_seconds, ApiPrincipal};
@@ -13,7 +13,7 @@ use kapsl_engine_api::{
 };
 use kapsl_engine_core::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use std::sync::Arc;
 use warp::hyper::body::Buf;
 use warp::Filter;
@@ -110,11 +110,13 @@ pub(crate) fn build_chat_completions_route(
         .and(warp::any().map(std::time::Instant::now))
         .and(bounded_chat_body())
         .and(warp::header::optional::<String>("x-kapsl-session"))
+        .and(priority_header())
         .and(api_principal())
         .and_then(
             move |ingress_started: std::time::Instant,
                   body: BoundedChatBody,
                   session_header: Option<String>,
+                  priority_header: Option<String>,
                   principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
@@ -124,6 +126,7 @@ pub(crate) fn build_chat_completions_route(
                             body,
                             ingress_started,
                             session_header,
+                            priority_header,
                             principal,
                             &models,
                             &inference,
@@ -142,12 +145,20 @@ async fn handle_chat_completion(
     body: BoundedChatBody,
     ingress_started: std::time::Instant,
     session_header: Option<String>,
+    priority_header: Option<String>,
     principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     managed_vllm_mode: ManagedVllmOpenAiMode,
 ) -> warp::reply::Response {
     use warp::http::StatusCode;
+
+    let explicit_priority = match parse_priority_header(priority_header.as_deref()) {
+        Ok(priority) => priority,
+        Err(message) => {
+            return openai_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
 
     let body = match body {
         BoundedChatBody::Bytes(body) => body,
@@ -262,7 +273,8 @@ async fn handle_chat_completion(
             inference: inference.clone(),
             model_id: resolved.id,
             normalized_body,
-            original_body_bytes: body.len(),
+            explicit_priority,
+            max_new_tokens: chat.max_new_tokens(),
             stream: chat.stream,
             request_id,
             session_id: scoped_session_id,
@@ -315,11 +327,15 @@ async fn handle_chat_completion(
 
     let mut metadata = chat.to_request_metadata();
     metadata.request_id = Some(request_id.clone());
+    metadata.priority = explicit_priority;
 
     let mut request = InferenceRequest::new(input).with_metadata(metadata);
     request.session_id = scoped_session_id;
 
-    let scheduler_priority = inference.priority_for_request(&request);
+    let scheduler_priority = inference.priority_for_request(
+        &request,
+        RequestLoad::generation(chat.stream, chat.max_new_tokens()),
+    );
 
     let cancellation = request
         .cancellation
@@ -400,7 +416,9 @@ struct ManagedVllmWireArgs {
     inference: Arc<InferenceService>,
     model_id: u32,
     normalized_body: serde_json::Value,
-    original_body_bytes: usize,
+    /// From `x-kapsl-priority`.
+    explicit_priority: Option<u8>,
+    max_new_tokens: Option<u32>,
     stream: bool,
     request_id: String,
     session_id: Option<String>,
@@ -411,7 +429,8 @@ async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Resp
         inference,
         model_id,
         mut normalized_body,
-        original_body_bytes,
+        explicit_priority,
+        max_new_tokens,
         stream,
         request_id,
         session_id,
@@ -420,9 +439,12 @@ async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Resp
     let metadata = OpenAiWireMetadata {
         request_id: Some(request_id),
         timeout_ms: None,
-        priority: None,
+        priority: explicit_priority,
     };
-    let priority = inference.priority_for_openai_wire_parts(original_body_bytes, Some(&metadata));
+    let priority = inference.priority_for_openai_wire(
+        Some(&metadata),
+        RequestLoad::generation(stream, max_new_tokens),
+    );
     let generation_cap = match inference.openai_wire_generation_cap(priority) {
         Ok(cap) => cap,
         Err(error) => {

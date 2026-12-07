@@ -17,7 +17,7 @@ test-util = []
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
-kapsl-scheduler = "0.5.0"
+kapsl-scheduler = "0.5.1"
 # The OpenAI routes apply the request size limit of the wire transports.
 kapsl-communication = "0.6.1"
 kapsl-monitor = "0.3.1"

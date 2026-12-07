@@ -11,7 +11,9 @@ use kapsl_auth::ApiPrincipal;
 use kapsl_engine_api::InferenceRequest;
 use kapsl_engine_core::runtime::config::validate_inference_request_against_model_info;
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
-use kapsl_engine_core::runtime::serving::{redact_identifier_for_logs, InferenceService};
+use kapsl_engine_core::runtime::serving::{
+    redact_identifier_for_logs, InferenceService, RequestLoad,
+};
 use kapsl_scheduler::ReplicaScheduler;
 use std::sync::Arc;
 use warp::Filter;
@@ -254,7 +256,8 @@ pub(crate) fn build_model_infer_route(
                         .unwrap_or("-");
                     let request_id_for_log =
                         redact_identifier_for_logs(request_id, log_sensitive_ids);
-                    let scheduler_priority = inference.priority_for_request(&request);
+                    let scheduler_priority = inference
+                        .priority_for_request(&request, RequestLoad::of_request(&request, false));
                     let force_cpu = request
                         .metadata
                         .as_ref()

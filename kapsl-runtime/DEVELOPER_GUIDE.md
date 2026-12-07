@@ -681,7 +681,7 @@ Each GPU worker has a dedicated `WorkQueue` with capacity set by `--scheduler-qu
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest waiting request is dropped (receives an overload error) and the new request is enqueued. |
 
-High-priority (latency-critical) requests are routed to a dedicated high-priority queue and dispatched immediately; throughput-class requests enter the low-priority queue and can be micro-batched up to `--scheduler-max-micro-batch` size within `--scheduler-queue-delay-ms`.
+High-priority (latency-critical) requests are routed to a dedicated high-priority queue and dispatched first; throughput-class requests enter the low-priority queue. A backend that coalesces requests batches from both queues, up to `--scheduler-max-micro-batch` requests within `--scheduler-queue-delay-ms` (or its own policy's delay); every other backend gets each request on its own. An explicit `metadata.priority` (0 = latency-critical, anything else = throughput) or the OpenAI routes' `X-Kapsl-Priority` header picks the queue; otherwise, in order, a deadline under 250 ms is latency-critical, a call with more than 4 items is throughput (streamed or not), a streamed response is latency-critical, and a generation of more than 1024 tokens is throughput; anything else is latency-critical (`kapsl_engine_core::runtime::serving::request_priority`).
 
 The policy is set programmatically via `Scheduler::with_queue_overflow_policy`; a CLI flag is planned for a future release.
 

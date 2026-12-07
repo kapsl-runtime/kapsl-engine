@@ -7,7 +7,7 @@
 
 use super::types::*;
 use crate::auth::api_principal;
-use crate::openai::{ensure_model_loaded, resolve_model};
+use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -15,7 +15,7 @@ use futures::StreamExt;
 use kapsl_auth::{now_unix_seconds, ApiPrincipal};
 use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest};
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Deserialize;
@@ -36,16 +36,26 @@ pub(crate) fn build_responses_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
+        .and(priority_header())
         .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
+                  priority_header: Option<String>,
                   principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
                     Ok::<_, warp::Rejection>(
-                        handle_response(body, session_header, principal, &models, &inference).await,
+                        handle_response(
+                            body,
+                            session_header,
+                            priority_header,
+                            principal,
+                            &models,
+                            &inference,
+                        )
+                        .await,
                     )
                 }
             },
@@ -256,11 +266,19 @@ struct ResponseContext {
 async fn handle_response(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
+    priority_header: Option<String>,
     principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
     use warp::http::StatusCode;
+
+    let explicit_priority = match parse_priority_header(priority_header.as_deref()) {
+        Ok(priority) => priority,
+        Err(message) => {
+            return openai_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
 
     let response_request: CreateResponseRequest = match serde_json::from_slice(body.as_ref()) {
         Ok(request) => request,
@@ -314,6 +332,7 @@ async fn handle_response(
     let message_id = random_id("msg_");
     let mut metadata = response_request.to_request_metadata();
     metadata.request_id = Some(response_id.clone());
+    metadata.priority = explicit_priority;
     let mut request = InferenceRequest::new(input).with_metadata(metadata);
     let client_session_id = session_header
         .map(|session| session.trim().to_string())
@@ -321,7 +340,10 @@ async fn handle_response(
         .or_else(|| response_request.session_key());
     request.session_id = principal.scope_session_id(client_session_id.as_deref());
 
-    let scheduler_priority = inference.priority_for_request(&request);
+    let scheduler_priority = inference.priority_for_request(
+        &request,
+        RequestLoad::generation(response_request.stream, response_request.max_output_tokens),
+    );
     let prompt_tokens = estimate_tokens(&prompt);
     let context = ResponseContext {
         response_id,
