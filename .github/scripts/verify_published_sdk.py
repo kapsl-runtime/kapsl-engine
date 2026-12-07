@@ -24,7 +24,7 @@ EXPECTED_VERSIONS = {
     "kapsl-kv-abi": "0.6.3",
     "kapsl-llama-cpp-2": "0.1.146-kapsl.3",
     "kapsl-llama-cpp-sys-2": "0.1.146-kapsl.2",
-    "kapsl-llm": "0.4.0",
+    "kapsl-llm": "0.4.1",
     "kapsl-loader": "0.3.2",
     "kapsl-monitor": "0.3.1",
     "kapsl-rag": "0.4.0",
