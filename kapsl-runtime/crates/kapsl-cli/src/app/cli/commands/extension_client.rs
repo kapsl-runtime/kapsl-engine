@@ -3,7 +3,6 @@
 
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
-use crate::app::terminal::Ansi;
 use crate::DynError;
 use kapsl_auth::format_authorization_header;
 use kapsl_engine_core::http_client::{
@@ -12,6 +11,7 @@ use kapsl_engine_core::http_client::{
 use kapsl_http::extension_service::{
     is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
 };
+use kapsl_terminal::Ansi;
 use std::time::Duration;
 
 /// Dispatches extension subcommands while leaving room for future operations.

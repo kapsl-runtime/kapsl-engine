@@ -2304,6 +2304,7 @@ dependencies = [
  "kapsl-mcp",
  "kapsl-monitor",
  "kapsl-scheduler",
+ "kapsl-terminal",
  "log",
  "ort",
  "parking_lot",
@@ -2769,6 +2770,13 @@ dependencies = [
  "rayon",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "kapsl-terminal"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

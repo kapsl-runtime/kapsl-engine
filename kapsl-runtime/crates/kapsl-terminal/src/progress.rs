@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::Ansi;
+use crate::ansi::Ansi;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -65,11 +65,13 @@ impl Spinner {
     }
 }
 
-pub(crate) fn run_with_loading<T, E, F>(label: &str, action: F) -> Result<T, E>
+/// Runs `action` behind a spinner labelled `label`, then marks it done or
+/// failed. With JSON logs there is no spinner, only a log event.
+pub fn run_with_loading<T, E, F>(label: &str, action: F) -> Result<T, E>
 where
     F: FnOnce() -> Result<T, E>,
 {
-    if crate::observability::uses_json_format() {
+    if crate::uses_json_format() {
         let result = action();
         tracing::info!(
             operation = label,
@@ -84,11 +86,12 @@ where
     result
 }
 
-pub(crate) async fn run_with_loading_async<T, E, Fut>(label: &str, future: Fut) -> Result<T, E>
+/// [`run_with_loading`] for a future.
+pub async fn run_with_loading_async<T, E, Fut>(label: &str, future: Fut) -> Result<T, E>
 where
     Fut: Future<Output = Result<T, E>>,
 {
-    if crate::observability::uses_json_format() {
+    if crate::uses_json_format() {
         let result = future.await;
         tracing::info!(
             operation = label,

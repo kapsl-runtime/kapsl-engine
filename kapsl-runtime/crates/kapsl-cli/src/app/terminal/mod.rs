@@ -1,9 +1,6 @@
-//! Terminal presentation and progress reporting.
+//! The startup banner and the ready-state lines. Styling and the loading
+//! spinner are in `kapsl-terminal`.
 
-mod ansi;
-mod progress;
 mod status;
 
-pub(crate) use ansi::*;
-pub(crate) use progress::*;
 pub(crate) use status::*;

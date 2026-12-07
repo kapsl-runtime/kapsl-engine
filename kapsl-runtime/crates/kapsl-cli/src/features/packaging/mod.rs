@@ -1,7 +1,6 @@
 mod archive;
 mod auth;
 mod build;
-mod commands;
 mod context;
 mod remote;
 mod staged_upload;
@@ -10,7 +9,6 @@ mod temp;
 mod transfer;
 mod types;
 
-use auth::perform_browser_login_flow;
 pub(crate) use auth::DEFAULT_REMOTE_URL;
 #[cfg(test)]
 pub(crate) use auth::{
@@ -18,14 +16,12 @@ pub(crate) use auth::{
     REMOTE_URL_ENV,
 };
 pub(crate) use auth::{
-    is_likely_headless_session, perform_device_code_login_flow, resolved_login_remote_url,
+    is_likely_headless_session, perform_browser_login_flow, perform_device_code_login_flow,
+    resolved_login_remote_url, OAuthProvider,
 };
 pub(crate) use build::create_kapsl_package;
 #[cfg(test)]
 pub(crate) use build::find_model_file_in_context;
-pub(crate) use commands::{
-    execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
-};
 pub(crate) use context::{create_kapsl_package_from_context, AxisOverrides, ContextPackageRequest};
 #[cfg(test)]
 pub(crate) use context::{

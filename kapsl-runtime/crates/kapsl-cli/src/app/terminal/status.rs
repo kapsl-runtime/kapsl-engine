@@ -1,9 +1,9 @@
 //! Startup banner and ready-state presentation.
 
-use super::Ansi;
+use kapsl_terminal::{uses_json_format, Ansi};
 
 pub(crate) fn print_startup_banner() {
-    if crate::observability::uses_json_format() {
+    if uses_json_format() {
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
             "Kapsl runtime starting"
@@ -27,7 +27,7 @@ pub(crate) fn print_startup_ready(
     http_ip: &str,
     http_port: u16,
 ) {
-    if crate::observability::uses_json_format() {
+    if uses_json_format() {
         tracing::info!(
             elapsed_ms = elapsed_ms as u64,
             serving_endpoint,

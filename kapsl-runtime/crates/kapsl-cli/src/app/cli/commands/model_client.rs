@@ -3,9 +3,9 @@
 
 use crate::app::cli::{AddModelCommandArgs, ListCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
-use crate::app::terminal::Ansi;
 use crate::DynError;
 use kapsl_engine_core::http_client::format_remote_http_error;
+use kapsl_terminal::Ansi;
 use std::collections::HashMap;
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]

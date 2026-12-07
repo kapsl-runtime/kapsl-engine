@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
+use crate::features::packaging::OAuthProvider;
 use kapsl_backend_host::BundleRequest;
 use kapsl_engine_core::runtime::model::ServingBackendPolicy;
 
@@ -177,8 +178,8 @@ pub(crate) struct LoginCommandArgs {
     pub(crate) remote_url: Option<String>,
 
     /// OAuth provider to use
-    #[arg(long, value_enum, default_value_t = OAuthProvider::GitHub)]
-    pub(crate) provider: OAuthProvider,
+    #[arg(long, value_enum, default_value_t = OAuthProviderArg::GitHub)]
+    pub(crate) provider: OAuthProviderArg,
 
     /// Local callback host for browser redirect
     #[arg(long, value_name = "HOST", default_value = "127.0.0.1")]
@@ -205,19 +206,21 @@ pub(crate) struct LoginCommandArgs {
     pub(crate) device_code: bool,
 }
 
+/// The values `--provider` accepts: the command-line form of the packaging
+/// feature's `OAuthProvider`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum OAuthProvider {
+pub(crate) enum OAuthProviderArg {
     #[value(name = "github", alias = "git-hub")]
     GitHub,
     #[value(name = "google")]
     Google,
 }
 
-impl OAuthProvider {
-    pub(crate) fn route_segment(self) -> &'static str {
-        match self {
-            Self::GitHub => "github",
-            Self::Google => "google",
+impl From<OAuthProviderArg> for OAuthProvider {
+    fn from(value: OAuthProviderArg) -> Self {
+        match value {
+            OAuthProviderArg::GitHub => Self::GitHub,
+            OAuthProviderArg::Google => Self::Google,
         }
     }
 }
