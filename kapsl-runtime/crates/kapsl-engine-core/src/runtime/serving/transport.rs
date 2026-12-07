@@ -355,6 +355,30 @@ mod tests {
             authorizer.authorize(Some("unknown"), remote).err(),
             Some(AuthorizationError::Unauthorized)
         );
+
+        // Without the dedicated token native TCP follows the API policy.
+        let (auth, _store) = auth_with_reader_token();
+        let authorizer = NativeAuthorizer(Arc::new(NativeAccess::new(auth, None)));
+        let loopback = Peer::Tcp(IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(
+            authorizer.authorize(None, loopback).err(),
+            Some(AuthorizationError::Unauthorized),
+            "loopback needs a credential while API authentication is enabled"
+        );
+        assert!(authorizer.authorize(Some("reader-token"), loopback).is_ok());
+
+        // API authentication disabled: loopback only, anything else is forbidden.
+        let store = tempfile::tempdir().expect("auth store directory");
+        let disabled = AuthService::from_store_path(
+            store.path().join("auth.json"),
+            ApiRoleTokenConfig::default(),
+        );
+        let authorizer = NativeAuthorizer(Arc::new(NativeAccess::new(disabled, None)));
+        assert!(authorizer.authorize(None, loopback).is_ok());
+        assert_eq!(
+            authorizer.authorize(None, remote).err(),
+            Some(AuthorizationError::Forbidden)
+        );
     }
 
     fn request_as(credential: Option<&str>) -> InferenceRequest {

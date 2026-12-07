@@ -83,23 +83,24 @@ requests included. The module decides from the request's credential and peer:
 |------|------------------------|----------|
 | Unix socket, named pipe, shared memory | not used | always; the operating system's permissions decide who can connect |
 | TCP | set | that token, or an API token or key with reader access and `api:read` scope |
-| TCP from loopback | not set | always |
+| TCP | not set | as the HTTP API: an API token or key with reader access and `api:read` scope; while API authentication is disabled, any loopback client |
 
-Without the token the TCP listener only binds loopback: a non-loopback bind
-is refused at startup unless `KAPSL_TCP_AUTH_TOKEN` is nonempty. Raw TCP is
-plaintext, so carry it over a trusted network or a TLS tunnel.
+Native TCP on loopback is therefore open only while API authentication is
+disabled. Once a role token or an active API key exists, a loopback client
+must send one too (the Python SDK's `api_token`), exactly as over HTTP and
+gRPC. Earlier releases admitted every local process on loopback native TCP
+regardless of API authentication.
+
+Without `KAPSL_TCP_AUTH_TOKEN` the TCP listener only binds loopback: a
+non-loopback bind is refused at startup unless the token is nonempty. Raw TCP
+is plaintext, so carry it over a trusted network or a TLS tunnel.
 
 A native request is served as the principal of the credential it presented,
 and as the local principal when it presented none. Its session IDs are scoped
 to that principal, so a client that sends its API key sees the same sessions
 over a native transport as over HTTP, gRPC and MCP, and nobody else's. A
-credential presented on a Unix socket, named pipe or loopback TCP without the
-token is not checked, because the peer is already admitted; it only selects
-the session namespace.
-
-Loopback native TCP without `KAPSL_TCP_AUTH_TOKEN` is open to every local
-process, also when API authentication is enabled. Set the token to require a
-credential there.
+credential presented on a Unix socket or named pipe is not checked, because
+the peer is already admitted; it only selects the session namespace.
 
 Authorization evaluations and completed HTTP/MCP requests use the shared
 logging pipeline. See [Logging](logging.md) for filtering and JSON output.

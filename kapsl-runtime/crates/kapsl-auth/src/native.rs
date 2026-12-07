@@ -9,8 +9,7 @@
 //! |---|---|---|
 //! | local socket, pipe or shared memory | not used | always: the operating system decides who can open it |
 //! | TCP | configured | that token, or an API credential with reader access |
-//! | TCP from loopback | none | always: without the token the listener only binds loopback |
-//! | TCP from elsewhere | none | an API credential with reader access |
+//! | TCP | none | as the HTTP API: an API credential with reader access, or any loopback peer while API authentication is disabled |
 //!
 //! Every admitted request is served as the principal of the credential it
 //! presented, and as the local principal when it presented none. So a client
@@ -80,24 +79,31 @@ impl NativeAccess {
         credential: Option<&str>,
         peer: NativePeer,
     ) -> Result<ApiPrincipal, ApiAuthorizationError> {
-        let admitted_by_transport = match peer {
-            NativePeer::Local => true,
-            NativePeer::Tcp(address) => match self.tcp_token.as_deref() {
-                Some(token) => {
-                    credential.is_some_and(|presented| constant_time_eq(presented, token))
-                }
-                None => address.is_loopback(),
-            },
+        let address = match peer {
+            // The operating system already decided who can open a socket,
+            // pipe or mapping. A credential only selects the session
+            // namespace here.
+            NativePeer::Local => return Ok(ApiPrincipal::from_authorization(credential)),
+            NativePeer::Tcp(address) => address,
         };
-        if admitted_by_transport {
-            return Ok(ApiPrincipal::from_authorization(credential));
-        }
-        // Not admitted by the transport's own rule: an API credential with
-        // reader access is. The API's loopback fallback does not apply here,
-        // or a local client could skip a configured token while API
-        // authentication is disabled.
-        self.auth
-            .authorize_credential(ApiRole::Reader, ApiScope::Read, credential)
-            .map(|access| access.principal)
+        let access = match self.tcp_token.as_deref() {
+            Some(token) if credential.is_some_and(|sent| constant_time_eq(sent, token)) => {
+                return Ok(ApiPrincipal::from_authorization(credential));
+            }
+            // Not the dedicated token: an API credential with reader access.
+            // The API's loopback fallback does not apply, or a local client
+            // could skip the configured token while API authentication is
+            // disabled.
+            Some(_) => self
+                .auth
+                .authorize_credential(ApiRole::Reader, ApiScope::Read, credential),
+            // No dedicated token: the API's own policy, as for HTTP and gRPC.
+            // An API credential with reader access when API authentication is
+            // enabled, loopback peers only when it is disabled.
+            None => self
+                .auth
+                .authorize(ApiRole::Reader, ApiScope::Read, credential, Some(address)),
+        };
+        access.map(|access| access.principal)
     }
 }

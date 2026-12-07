@@ -420,53 +420,74 @@ fn test_native_local_peers_are_admitted_and_served_as_their_credential() {
     }
 }
 
-#[test]
-fn test_native_tcp_without_a_token_is_open_to_loopback_only() {
-    let unauthorized = Err(ApiAuthorizationError::Unauthorized);
+/// An API key that is valid but lacks the read scope inference needs.
+fn metrics_only_key(auth: &AuthService) -> String {
+    auth.create_api_key(
+        "user-admin",
+        CreateApiKeyRequest {
+            name: "metrics-only".to_string(),
+            scopes: Some(vec!["metrics:read".to_string()]),
+            expires_in_days: None,
+        },
+    )
+    .expect("create key")
+    .raw_key
+}
 
-    // API authentication disabled.
-    let access = NativeAccess::new(AuthService::from_state(make_test_auth_state()), None);
-    for loopback in ["127.0.0.1", "::1"] {
+#[test]
+fn test_native_tcp_without_a_token_follows_the_api_policy() {
+    let loopback = native_tcp_peer("127.0.0.1");
+    let remote = native_tcp_peer("10.0.0.1");
+
+    // API authentication disabled: loopback peers only, as for HTTP. A blank
+    // token is no token, as for the exposure check.
+    for token in [None, Some("  ")] {
+        let access = NativeAccess::new(AuthService::from_state(make_test_auth_state()), token);
+        assert_eq!(access.authorize(None, loopback), native_caller(None));
         assert_eq!(
-            access.authorize(None, native_tcp_peer(loopback)),
+            access.authorize(None, native_tcp_peer("::1")),
             native_caller(None)
         );
+        assert_eq!(
+            access.authorize(Some("anything"), loopback),
+            native_caller(Some("anything"))
+        );
+        for credential in [None, Some("anything")] {
+            assert_eq!(
+                access.authorize(credential, remote),
+                Err(ApiAuthorizationError::LocalOnly),
+                "{credential:?}"
+            );
+        }
     }
-    assert_eq!(
-        access.authorize(Some("anything"), native_tcp_peer("127.0.0.1")),
-        native_caller(Some("anything"))
-    );
-    assert_eq!(
-        access.authorize(None, native_tcp_peer("10.0.0.1")),
-        unauthorized
-    );
-    assert_eq!(
-        access.authorize(Some("anything"), native_tcp_peer("10.0.0.1")),
-        unauthorized
-    );
 
-    // A blank token is no token, as for the exposure check.
-    let blank = NativeAccess::new(AuthService::from_state(make_test_auth_state()), Some("  "));
-    assert_eq!(
-        blank.authorize(None, native_tcp_peer("127.0.0.1")),
-        native_caller(None)
-    );
-
-    // API authentication enabled: loopback is still open, and any other peer
-    // needs an API credential.
-    let access = NativeAccess::new(auth_with_reader_token(), None);
-    assert_eq!(
-        access.authorize(None, native_tcp_peer("127.0.0.1")),
-        native_caller(None)
-    );
-    assert_eq!(
-        access.authorize(None, native_tcp_peer("10.0.0.1")),
-        unauthorized
-    );
-    assert_eq!(
-        access.authorize(Some("reader-token"), native_tcp_peer("10.0.0.1")),
-        native_caller(Some("reader-token"))
-    );
+    // API authentication enabled: an API credential with reader access, from
+    // loopback as from anywhere else.
+    let auth = auth_with_reader_token();
+    let store_path = auth.state().read().store_path.clone();
+    let metrics_only = metrics_only_key(&auth);
+    let access = NativeAccess::new(auth, None);
+    for peer in [loopback, remote] {
+        assert_eq!(
+            access.authorize(Some("reader-token"), peer),
+            native_caller(Some("Bearer reader-token")),
+            "the principal the other protocols derive for the same token"
+        );
+        assert_eq!(
+            access.authorize(None, peer),
+            Err(ApiAuthorizationError::Unauthorized),
+            "a local process gets no pass once API authentication is enabled"
+        );
+        assert_eq!(
+            access.authorize(Some("unknown"), peer),
+            Err(ApiAuthorizationError::Unauthorized)
+        );
+        assert_eq!(
+            access.authorize(Some(&metrics_only), peer),
+            Err(ApiAuthorizationError::Forbidden)
+        );
+    }
+    let _ = fs::remove_file(store_path);
 }
 
 #[test]
@@ -499,38 +520,24 @@ fn test_native_tcp_with_a_token_requires_it_or_an_api_credential() {
     // with reader access.
     let auth = auth_with_reader_token();
     let store_path = auth.state().read().store_path.clone();
-    let metrics_only = auth
-        .create_api_key(
-            "user-admin",
-            CreateApiKeyRequest {
-                name: "metrics-only".to_string(),
-                scopes: Some(vec!["metrics:read".to_string()]),
-                expires_in_days: None,
-            },
-        )
-        .expect("create key")
-        .raw_key;
+    let metrics_only = metrics_only_key(&auth);
     let access = NativeAccess::new(auth, Some("native-secret"));
-    let remote = native_tcp_peer("10.0.0.1");
-    assert_eq!(
-        access.authorize(Some("native-secret"), remote),
-        native_caller(Some("native-secret"))
-    );
-    assert_eq!(
-        access.authorize(Some("reader-token"), remote),
-        native_caller(Some("Bearer reader-token")),
-        "the principal the other protocols derive for the same token"
-    );
-    assert_eq!(
-        access.authorize(Some(&metrics_only), remote),
-        Err(ApiAuthorizationError::Forbidden)
-    );
-    assert_eq!(access.authorize(Some("unknown"), remote), unauthorized);
-    assert_eq!(access.authorize(None, remote), unauthorized);
-    assert_eq!(
-        access.authorize(None, native_tcp_peer("127.0.0.1")),
-        unauthorized,
-        "the API's loopback fallback must not skip a configured token"
-    );
+    for peer in ["127.0.0.1", "10.0.0.1"] {
+        let peer = native_tcp_peer(peer);
+        assert_eq!(
+            access.authorize(Some("native-secret"), peer),
+            native_caller(Some("native-secret"))
+        );
+        assert_eq!(
+            access.authorize(Some("reader-token"), peer),
+            native_caller(Some("Bearer reader-token"))
+        );
+        assert_eq!(
+            access.authorize(Some(&metrics_only), peer),
+            Err(ApiAuthorizationError::Forbidden)
+        );
+        assert_eq!(access.authorize(Some("unknown"), peer), unauthorized);
+        assert_eq!(access.authorize(None, peer), unauthorized);
+    }
     let _ = fs::remove_file(store_path);
 }
