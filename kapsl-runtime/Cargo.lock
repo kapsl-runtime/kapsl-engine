@@ -2293,6 +2293,7 @@ dependencies = [
  "kapsl-auth",
  "kapsl-backend-abi",
  "kapsl-backends",
+ "kapsl-communication",
  "kapsl-core",
  "kapsl-engine-api",
  "kapsl-engine-core",

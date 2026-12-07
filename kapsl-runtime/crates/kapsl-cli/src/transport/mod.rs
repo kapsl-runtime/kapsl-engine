@@ -6,3 +6,4 @@
 pub(crate) mod grpc;
 #[cfg(feature = "mcp-server")]
 pub(crate) mod mcp;
+pub(crate) mod native;

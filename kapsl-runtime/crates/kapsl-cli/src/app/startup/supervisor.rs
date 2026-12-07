@@ -1,8 +1,8 @@
 //! Ownership and shutdown coordination for long-lived runtime tasks.
 
+use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use kapsl_engine_core::runtime::resources::{RuntimeMonitor, RuntimeResources};
-use kapsl_engine_core::runtime::serving::RuntimeTransport;
 use kapsl_http::server::HttpServerHandle;
 use std::sync::Arc;
 

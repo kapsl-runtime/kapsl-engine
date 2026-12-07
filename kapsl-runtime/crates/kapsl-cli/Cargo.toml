@@ -28,6 +28,7 @@ kapsl-grpc = { version = "0.4.0", optional = true }
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
+kapsl-communication = "0.6.1"
 kapsl-backends = "0.6.0"
 kapsl-scheduler = "0.5.0"
 kapsl-monitor = "0.3.1"

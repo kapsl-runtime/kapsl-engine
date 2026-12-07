@@ -307,7 +307,7 @@ impl InferenceService {
     /// requests as `principal`, the caller the transport's authorization
     /// issued: it scopes their session ids to it, applies this service's
     /// policy and re-resolves the live pool at execution time.
-    pub(crate) fn scheduler_for_transport(
+    pub fn scheduler_for_transport(
         self: &Arc<Self>,
         principal: &ApiPrincipal,
         model_id: u32,
@@ -321,7 +321,7 @@ impl InferenceService {
         })
     }
 
-    pub(crate) fn scheduler_snapshot(
+    pub fn scheduler_snapshot(
         self: &Arc<Self>,
         principal: &ApiPrincipal,
     ) -> HashMap<u32, Arc<dyn ReplicaScheduler + Send + Sync>> {
@@ -592,9 +592,9 @@ impl ReplicaScheduler for InferenceServiceScheduler {
 }
 
 /// A service over one model whose engine records the session id of every
-/// request it serves. Shared with the native transport's tests.
-#[cfg(test)]
-pub(crate) mod test_support {
+/// request it serves. The native transport adapter's tests use it too.
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support {
     use super::InferenceService;
     use crate::runtime::model::ModelManager;
     use crate::runtime::resources::{
@@ -611,9 +611,9 @@ pub(crate) mod test_support {
     use std::sync::atomic::AtomicU8;
     use std::sync::Arc;
 
-    pub(crate) const MODEL_ID: u32 = 7;
+    pub const MODEL_ID: u32 = 7;
 
-    pub(crate) type SeenSessions = Arc<Mutex<Vec<Option<String>>>>;
+    pub type SeenSessions = Arc<Mutex<Vec<Option<String>>>>;
 
     struct SessionRecordingEngine {
         sessions: SeenSessions,
@@ -673,7 +673,7 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn session_recording_service() -> (Arc<InferenceService>, SeenSessions) {
+    pub fn session_recording_service() -> (Arc<InferenceService>, SeenSessions) {
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         let sessions = SeenSessions::default();
         let engine: EngineHandle = Arc::new(SessionRecordingEngine {
