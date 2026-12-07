@@ -10,20 +10,22 @@ use crate::app::config::constants::{
 use crate::app::config::model_loading::ModelLoadingConfig;
 use crate::app::config::performance::apply_performance_profile;
 use crate::app::terminal::print_startup_banner;
-use crate::backend::{
-    configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
-};
-use crate::runtime::config::{optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout};
-use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
-use crate::runtime::kv::KvControlConfig;
-use crate::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
-use crate::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
-use crate::runtime::serving::{
-    env_flag, parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode,
-};
 use crate::DynError;
 use clap::ArgMatches;
 use kapsl_auth::{ApiRoleTokenConfig, AuthService};
+use kapsl_engine_core::backend::{
+    configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
+};
+use kapsl_engine_core::runtime::config::{
+    optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
+};
+use kapsl_engine_core::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
+use kapsl_engine_core::runtime::kv::KvControlConfig;
+use kapsl_engine_core::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
+use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
+use kapsl_engine_core::runtime::serving::{
+    env_flag, parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode,
+};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
 use std::net::IpAddr;

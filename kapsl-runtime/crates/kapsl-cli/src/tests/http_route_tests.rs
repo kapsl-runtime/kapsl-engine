@@ -1,16 +1,4 @@
 use crate::features::rag::RagService;
-use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
-use crate::runtime::memory::{
-    DevicePoolError, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
-};
-use crate::runtime::model::{
-    IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
-};
-use crate::runtime::resources::{
-    ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
-    RuntimeResources, RuntimeSamples,
-};
-use crate::runtime::serving::InferenceService;
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
@@ -38,6 +26,18 @@ use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,
     InferenceRequest, TensorDtype,
 };
+use kapsl_engine_core::runtime::managed::managed_vllm_planner_load_error_for_tests;
+use kapsl_engine_core::runtime::memory::{
+    DevicePoolError, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+};
+use kapsl_engine_core::runtime::model::{
+    IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
+};
+use kapsl_engine_core::runtime::resources::{
+    ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
+    RuntimeResources, RuntimeSamples,
+};
+use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::FsDocStore;
@@ -1987,7 +1987,7 @@ const OVER_LONG_MESSAGE: &str = "prompt is 12002 tokens; this model's TensorRT p
 struct OverLongPackEngine;
 
 fn over_long_pack_error() -> EngineError {
-    crate::backend::status_engine_error(
+    kapsl_engine_core::backend::status_engine_error(
         kapsl_backend_abi::KAPSL_STATUS_BACKEND_ERROR,
         OVER_LONG_PACK_ERROR.to_string(),
     )

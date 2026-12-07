@@ -1,6 +1,5 @@
 use super::archive::{write_package_archive, PackageArchivePlan};
 use crate::app::terminal::{run_with_loading, Ansi};
-use crate::backend::apply_serving_backend_override;
 use crate::features::packaging::context::{
     default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
     prompt_non_empty_with_default, prompt_provider_with_default, prompt_select_with_default,
@@ -9,6 +8,7 @@ use crate::features::packaging::context::{
 };
 use crate::features::packaging::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
+use kapsl_engine_core::backend::apply_serving_backend_override;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;

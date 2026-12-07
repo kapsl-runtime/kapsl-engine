@@ -10,5 +10,5 @@ mod packaging_tests;
 #[path = "state_layout_tests.rs"]
 mod state_layout_tests;
 
-#[path = "gguf_auto_sizing_tests.rs"]
-mod gguf_auto_sizing_tests;
+#[path = "release_version_tests.rs"]
+mod release_version_tests;

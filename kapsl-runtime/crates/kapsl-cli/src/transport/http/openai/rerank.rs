@@ -15,8 +15,6 @@
 //! inputs, scores them in one call, and returns one score per document.
 
 use super::types::openai_error;
-use crate::runtime::model::ModelManager;
-use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
@@ -27,6 +25,8 @@ use kapsl_core::ModelInfo;
 use kapsl_engine_api::{
     BinaryTensorPacket, InferenceRequest, NamedTensor, RequestMetadata, TensorDtype,
 };
+use kapsl_engine_core::runtime::model::ModelManager;
+use kapsl_engine_core::runtime::serving::InferenceService;
 use rand::RngCore;
 use serde::Deserialize;
 use std::sync::Arc;

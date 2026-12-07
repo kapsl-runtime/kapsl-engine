@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 
-use crate::backend::{
+use kapsl_engine_core::backend::{
     BackendCommand, BackendEnsureRequest, BackendListRequest, BackendPlanRequest,
     BackendPruneRequest,
 };

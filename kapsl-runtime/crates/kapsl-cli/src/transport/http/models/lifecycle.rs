@@ -1,9 +1,9 @@
-use crate::runtime::config::DeviceUnavailable;
-use crate::runtime::memory::MemoryAdmissionFailure;
-use crate::runtime::model::load_plan::ModelLoadPlacement;
-use crate::runtime::model::ModelRuntime;
 use crate::transport::http::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
+use kapsl_engine_core::runtime::config::DeviceUnavailable;
+use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
+use kapsl_engine_core::runtime::model::load_plan::ModelLoadPlacement;
+use kapsl_engine_core::runtime::model::ModelRuntime;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;

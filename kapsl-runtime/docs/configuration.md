@@ -604,7 +604,7 @@ the config does not say. The pinned build used 0.40 GiB for a 24-layer model
 and 0.48 GiB for 28-layer models. The charge shows up as the `model-session`
 class of `kapsl_memory_authority_bytes`. After startup Kapsl logs the figure
 vLLM reported next to the charge at info level (for example
-`RUST_LOG=warn,kapsl::runtime::managed=info`), and warns at the default level
+`RUST_LOG=warn,kapsl_engine_core::runtime::managed=info`), and warns at the default level
 when vLLM used more.
 
 The deprecated top-level `gpu_memory_utilization` field and

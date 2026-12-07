@@ -5,8 +5,6 @@ use crate::features::rag::{
     parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
     RagService,
 };
-use crate::runtime::model::{IdleReloadError, ModelManager};
-use crate::runtime::serving::{redact_identifier_for_logs, InferenceService};
 use crate::transport::http::auth::api_principal;
 use crate::transport::http::reply::{
     idle_reload_error_response, reply_into_response, status_code_for_engine_error,
@@ -14,6 +12,8 @@ use crate::transport::http::reply::{
 use futures::StreamExt;
 use kapsl_auth::ApiPrincipal;
 use kapsl_engine_api::InferenceRequest;
+use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
+use kapsl_engine_core::runtime::serving::{redact_identifier_for_logs, InferenceService};
 use std::sync::Arc;
 use warp::Filter;
 

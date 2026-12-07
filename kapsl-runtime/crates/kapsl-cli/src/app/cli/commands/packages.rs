@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
-use crate::backend::{BundleRequest, ServingBackendPolicy};
+use kapsl_engine_core::backend::{BundleRequest, ServingBackendPolicy};
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]

@@ -1,8 +1,8 @@
 //! Replies shared by the HTTP routes: boxing a reply, and the status code
 //! and body for an engine error or a failed idle reload.
 
-use crate::runtime::model::IdleReloadError;
 use kapsl_engine_api::EngineError;
+use kapsl_engine_core::runtime::model::IdleReloadError;
 use warp::Reply;
 
 pub(crate) fn reply_into_response<R: Reply>(reply: R) -> warp::reply::Response {

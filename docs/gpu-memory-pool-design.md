@@ -447,16 +447,16 @@ address stability, cross-process isolation and resize behavior under load.
 
 ## Current implementation references
 
-- [Device pool ownership and lifecycle](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/device.rs)
-- [Common per-device pool and leases](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_pool.rs)
-- [Runtime region identity and snapshots](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_regions.rs)
-- [Region metrics](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_region_metrics.rs)
-- [Device budget ledger](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/device_budget.rs)
-- [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_shared_pool.rs)
-- [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-cli/src/runtime/memory/gpu_shared_pool/regions.rs)
-- [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-cli/src/runtime/kv/control/shared_pool.rs)
-- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-cli/src/backend/llama_cpp/shared_pool.rs)
-- [Native allocator bridge](../kapsl-runtime/crates/kapsl-cli/src/backend/native/allocator.rs)
+- [Device pool ownership and lifecycle](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/device.rs)
+- [Common per-device pool and leases](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_pool.rs)
+- [Runtime region identity and snapshots](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_regions.rs)
+- [Region metrics](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_region_metrics.rs)
+- [Device budget ledger](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/device_budget.rs)
+- [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
+- [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool/regions.rs)
+- [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/kv/control/shared_pool.rs)
+- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-engine-core/src/backend/llama_cpp/shared_pool.rs)
+- [Native allocator bridge](../kapsl-runtime/crates/kapsl-engine-core/src/backend/native/allocator.rs)
 
 In the sibling repositories, the extracted arena implementation is
 `kapsl-sdk/crates/kapsl-hal/src/memory/gpu_arena_region.rs`; the compatibility and
