@@ -1,17 +1,16 @@
-//! Extension command, marketplace, archive, and installation support.
+//! Extension marketplace, archive, and installation support.
 //!
-//! The CLI command sends an install request to a running engine. The engine
-//! performs marketplace I/O, safely extracts the archive, and installs it in
-//! the configured extension registry.
+//! The engine performs marketplace I/O, safely extracts the archive, and
+//! installs it in the configured extension registry. `kapsl extension`
+//! (`app/cli/commands/extension_client.rs`) only sends an install request to
+//! a running engine.
 
 mod archive;
-mod command;
 mod installer;
 mod marketplace;
 mod sync;
 mod types;
 
-pub(crate) use command::execute_extension_command;
 pub(crate) use installer::download_and_install_marketplace_extension;
 pub(crate) use marketplace::{fetch_extension_marketplace, EXTENSION_MARKETPLACE_URL};
 pub(crate) use sync::{extension_key, select_sync_source_id};

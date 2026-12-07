@@ -1,10 +1,10 @@
 use crate::app::cli::{
-    execute_add_model_command, execute_list_command, execute_remove_model_command,
-    parse_runtime_args_and_matches, runtime_argv_from_invocation, Cli, KapslCommand,
+    execute_add_model_command, execute_extension_command, execute_list_command,
+    execute_remove_model_command, parse_runtime_args_and_matches, runtime_argv_from_invocation,
+    Cli, KapslCommand,
 };
 use crate::app::config::resolve_runtime_config;
 use crate::app::startup::RuntimeBootstrap;
-use crate::features::extensions::execute_extension_command;
 use crate::features::packaging::{
     execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
 };

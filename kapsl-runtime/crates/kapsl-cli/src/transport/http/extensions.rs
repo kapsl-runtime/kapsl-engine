@@ -1,4 +1,4 @@
-use crate::features::extensions::{
+use crate::transport::http::extension_service::{
     download_and_install_marketplace_extension, extension_key, fetch_extension_marketplace,
     select_sync_source_id, ExtensionErrorResponse, ExtensionInstallRequest,
     ExtensionInstallResponse, SyncExtensionRequest,
