@@ -1,4 +1,4 @@
-use crate::features::rag::{RagAugmentError, RagQuery, RagQueryRequest, RagService};
+use crate::transport::http::rag_service::{RagAugmentError, RagQuery, RagQueryRequest, RagService};
 use crate::transport::http::reply::reply_into_response;
 use serde::Serialize;
 use serde_json::json;

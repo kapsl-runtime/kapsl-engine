@@ -1,10 +1,10 @@
-use crate::features::rag::{
-    parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
-    RagService,
-};
 use crate::transport::http::auth::api_principal;
 use crate::transport::http::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
+};
+use crate::transport::http::rag_service::{
+    parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
+    RagService,
 };
 use crate::transport::http::reply::{
     idle_reload_error_response, reply_into_response, status_code_for_engine_error,
