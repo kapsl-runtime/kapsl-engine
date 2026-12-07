@@ -3,9 +3,7 @@
 use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
 use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
-use crate::runtime::serving::support::{
-    scheduler_priority_for_openai_wire_parts, scheduler_priority_for_request,
-};
+use crate::runtime::serving::priority::{openai_wire_priority, request_priority, RequestLoad};
 use futures::StreamExt;
 use kapsl_auth::ApiPrincipal;
 use kapsl_engine_api::{
@@ -114,16 +112,19 @@ impl InferenceService {
         }
     }
 
-    pub fn priority_for_request(&self, request: &InferenceRequest) -> Priority {
-        scheduler_priority_for_request(request)
+    /// The scheduler queue for `request`: its explicit priority and
+    /// deadline, then the caller's `load` (see [`request_priority`]).
+    pub fn priority_for_request(&self, request: &InferenceRequest, load: RequestLoad) -> Priority {
+        request_priority(request.metadata.as_ref(), load)
     }
 
-    pub fn priority_for_openai_wire_parts(
+    /// The scheduler queue for an OpenAI wire request.
+    pub fn priority_for_openai_wire(
         &self,
-        body_bytes: usize,
         metadata: Option<&kapsl_engine_api::OpenAiWireMetadata>,
+        load: RequestLoad,
     ) -> Priority {
-        scheduler_priority_for_openai_wire_parts(body_bytes, metadata)
+        openai_wire_priority(metadata, load)
     }
 
     /// Resolve the current generation cap before the OpenAI route serializes

@@ -95,6 +95,24 @@ Replicas share a name with their primary; the primary is always chosen. If the
 name matches nothing, the error lists the models that are actually loaded
 rather than returning a bare "not found".
 
+## Request priority
+
+Every request goes to one of two scheduler queues. **Latency-critical** requests
+are taken first and keep being served under Emergency memory pressure.
+**Throughput** requests wait while latency-critical ones are queued, and are
+the ones rejected while the runtime is under Emergency pressure.
+
+Choose the queue with the `X-Kapsl-Priority` header on any of these routes:
+`latency` (or `0`) or `throughput` (or `1`). Any other value is rejected with
+`400`. Without the header the runtime decides, in this order:
+
+1. a call with more than 4 items (embedding inputs, rerank documents) is
+   throughput;
+2. a streamed response (`stream: true`) is latency-critical, however long;
+3. a generation asking for more than 1024 tokens (`max_tokens`,
+   `max_completion_tokens` or `max_output_tokens`) is throughput;
+4. anything else is latency-critical.
+
 ## Chat Completions parameters
 
 Honored, mapped onto the runtime sampler:

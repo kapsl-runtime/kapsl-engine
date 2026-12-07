@@ -29,7 +29,7 @@ EXPECTED_VERSIONS = {
     "kapsl-monitor": "0.3.1",
     "kapsl-rag": "0.4.0",
     "kapsl-rag-sdk": "0.4.0",
-    "kapsl-scheduler": "0.5.0",
+    "kapsl-scheduler": "0.5.1",
 }
 
 

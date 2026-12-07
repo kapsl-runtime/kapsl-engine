@@ -12,7 +12,9 @@
 
 use crate::auth::api_principal;
 use crate::openai::types::openai_error;
-use crate::openai::{ensure_model_loaded, resolve_model, ResolvedModel};
+use crate::openai::{
+    ensure_model_loaded, parse_priority_header, priority_header, resolve_model, ResolvedModel,
+};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -23,7 +25,7 @@ use kapsl_engine_api::{
     RequestMetadata, TensorDtype,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use kapsl_llm::model_paths::find_model_asset;
 use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;
@@ -57,10 +59,12 @@ pub(crate) fn build_embeddings_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
+        .and(priority_header())
         .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
+                  priority_header: Option<String>,
                   principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
@@ -70,6 +74,7 @@ pub(crate) fn build_embeddings_route(
                         handle_embeddings(
                             body,
                             session_header,
+                            priority_header,
                             principal,
                             &models,
                             &inference,
@@ -828,12 +833,20 @@ fn supports_embeddings(model: &ModelInfo) -> bool {
 async fn handle_embeddings(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
+    priority_header: Option<String>,
     principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     tokenizer_cache: &Arc<TokenizerCache>,
 ) -> warp::reply::Response {
     use warp::http::StatusCode;
+
+    let explicit_priority = match parse_priority_header(priority_header.as_deref()) {
+        Ok(priority) => priority,
+        Err(message) => {
+            return openai_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
 
     let embedding_request: CreateEmbeddingRequest = match serde_json::from_slice(body.as_ref()) {
         Ok(request) => request,
@@ -922,6 +935,7 @@ async fn handle_embeddings(
             embedding_request.dimensions,
             encoding,
             session_id,
+            explicit_priority,
             &resolved,
             inference,
         )
@@ -1009,8 +1023,15 @@ async fn handle_embeddings(
     };
 
     let mut embeddings = Vec::with_capacity(requests.len());
-    for request in requests {
-        let priority = inference.priority_for_request(&request);
+    let load = RequestLoad::items(requests.len());
+    for mut request in requests {
+        if explicit_priority.is_some() {
+            request
+                .metadata
+                .get_or_insert_with(RequestMetadata::default)
+                .priority = explicit_priority;
+        }
+        let priority = inference.priority_for_request(&request, load);
         let output = match inference.infer(resolved.id, request, priority, false).await {
             Ok(output) => output,
             Err(error) => return embedding_inference_error(resolved.id, &error),
@@ -1174,6 +1195,7 @@ async fn embed_with_text_contract(
     dimensions: Option<usize>,
     encoding: EmbeddingEncoding,
     session_id: Option<String>,
+    explicit_priority: Option<u8>,
     resolved: &ResolvedModel,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -1209,6 +1231,7 @@ async fn embed_with_text_contract(
     let first = inputs.next().expect("parsed input has at least one item");
     let mut request = InferenceRequest::new(first).with_metadata(RequestMetadata {
         request_id: Some(embedding_request_id()),
+        priority: explicit_priority,
         ..RequestMetadata::default()
     });
     request.session_id = session_id;
@@ -1220,7 +1243,7 @@ async fn embed_with_text_contract(
         })
         .collect();
 
-    let priority = inference.priority_for_request(&request);
+    let priority = inference.priority_for_request(&request, RequestLoad::items(count));
     let output = match inference.infer(resolved.id, request, priority, false).await {
         Ok(output) => output,
         Err(error) => return embedding_inference_error(resolved.id, &error),
