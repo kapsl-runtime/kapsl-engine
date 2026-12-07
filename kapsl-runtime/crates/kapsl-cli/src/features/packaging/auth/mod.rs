@@ -3,7 +3,7 @@
 use crate::app::cli::OAuthProvider;
 use crate::app::terminal::Ansi;
 use crate::features::packaging::transfer::RemoteHttpRequestError;
-use kapsl_engine_core::backend::http_client::{format_remote_http_error, native_tls_http_agent};
+use kapsl_engine_core::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;

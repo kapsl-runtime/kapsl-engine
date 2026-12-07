@@ -23,7 +23,7 @@ mod device_limits;
 mod domain;
 mod error;
 #[cfg(feature = "gpu-device-pool")]
-pub(crate) mod gpu_pool;
+pub mod gpu_pool;
 mod gpu_region_metrics;
 mod gpu_regions;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
@@ -50,7 +50,7 @@ pub(crate) use gpu_region_metrics::GpuRegionMetrics;
 pub(crate) use gpu_regions::GpuRegionSnapshot;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
 pub(crate) use gpu_shared_pool::GpuSharedPoolProvisioner;
-pub(crate) use lease::*;
+pub use lease::*;
 pub use plan::*;
 #[cfg(feature = "gpu-device-pool")]
 pub(crate) use pool_clients::PoolClientCleanup;

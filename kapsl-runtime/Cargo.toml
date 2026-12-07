@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/kapsl-auth",
+    "crates/kapsl-backend-host",
     "crates/kapsl-cli",
     "crates/kapsl-engine-core",
     "crates/kapsl-http",

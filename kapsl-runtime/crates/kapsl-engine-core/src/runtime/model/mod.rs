@@ -38,7 +38,7 @@ mod model_path;
 mod package_preflight;
 mod reclaim;
 mod replica;
-pub(crate) mod request_profile;
+pub mod request_profile;
 mod scaling;
 mod serving_backend;
 mod serving_policy;

@@ -16,7 +16,7 @@ pub fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn provider_policy() -> String {
+pub fn provider_policy() -> String {
     optional_env_var(PROVIDER_POLICY_ENV)
         .unwrap_or_else(|| "fastest".to_string())
         .trim()

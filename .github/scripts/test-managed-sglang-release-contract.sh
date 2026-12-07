@@ -101,7 +101,7 @@ fi
 
 require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = \"$adapter_version\";"
 require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = \"$sglang_version\";"
-require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_PACK_PROFILE: &str = \"$pack_profile\";"
+require_literal "$runtime" "pub const MANAGED_SGLANG_PACK_PROFILE: &str = \"$pack_profile\";"
 
 require_literal "$packager" ': "${KAPSL_SGLANG_INTEGRATIONS_REF:?'
 require_literal "$packager" 'verify-sglang-integration-checkout.sh "$integrations_dir" "$integrations_ref"'

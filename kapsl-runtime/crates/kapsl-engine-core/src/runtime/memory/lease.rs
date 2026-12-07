@@ -53,7 +53,7 @@ pub(super) fn external_cuda_report_from_backend(
 /// like any lease, so the host budget and pressure see it, and it is kept out
 /// of the backend's memory report so lease reconciliation never charges the
 /// same bytes again.
-pub(crate) struct GovernedHostLease {
+pub struct GovernedHostLease {
     pub(super) _lease: MemoryLease,
     pub(super) host: Arc<HostMemoryManager>,
     pub(super) bytes: usize,

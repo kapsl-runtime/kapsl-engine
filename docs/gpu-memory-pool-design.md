@@ -455,8 +455,8 @@ address stability, cross-process isolation and resize behavior under load.
 - [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
 - [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool/regions.rs)
 - [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/kv/control/shared_pool.rs)
-- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-engine-core/src/backend/llama_cpp/shared_pool.rs)
-- [Native allocator bridge](../kapsl-runtime/crates/kapsl-engine-core/src/backend/native/allocator.rs)
+- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/shared_pool.rs)
+- [Native allocator bridge](../kapsl-runtime/crates/kapsl-backend-host/src/native/allocator.rs)
 
 In the sibling repositories, the extracted arena implementation is
 `kapsl-sdk/crates/kapsl-hal/src/memory/gpu_arena_region.rs`; the compatibility and

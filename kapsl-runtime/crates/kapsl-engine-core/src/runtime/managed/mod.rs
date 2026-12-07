@@ -26,11 +26,12 @@ mod telemetry;
 mod wire;
 
 pub(crate) use self::server::ManagedServerDeployment;
+pub(crate) use self::sglang::create_managed_sglang_engine;
+pub use self::sglang::MANAGED_SGLANG_PACK_PROFILE;
 pub use self::sglang::{
     certified_managed_sglang_source, prepare_managed_sglang, validate_managed_sglang_launch_policy,
     CertifiedManagedSglangSource,
 };
-pub(crate) use self::sglang::{create_managed_sglang_engine, MANAGED_SGLANG_PACK_PROFILE};
 pub use deployment::*;
 pub(crate) use engine::*;
 pub use environment::*;
@@ -64,7 +65,7 @@ pub(crate) const MANAGED_VLLM_BACKEND_VERSION: &str = "0.26.1rc1.dev1130+g2ec6f0
 pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";
 pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";
 /// Profile of the signed pack that carries the certified vLLM environment.
-pub(crate) const MANAGED_VLLM_PACK_PROFILE: &str = "cu130-flash-attn";
+pub const MANAGED_VLLM_PACK_PROFILE: &str = "cu130-flash-attn";
 pub(crate) const MANAGED_VLLM_PYTHON_VERSION: &str = "3.12.3";
 pub(crate) const MANAGED_VLLM_TORCH_VERSION: &str = "2.13.0+cu130";
 pub(crate) const MANAGED_VLLM_TORCHVISION_VERSION: &str = "0.28.0+cu130";
