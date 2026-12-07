@@ -80,7 +80,9 @@ This engine also uses native `kapsl-transport`, `kapsl-ipc`, and `kapsl-shm`
 encodings are rejected before metadata decoding. SHM/hybrid require region and
 protocol version 3, with allocation leases and response mailboxes. Upgrade and
 restart Python clients and the engine together to recreate SHM regions. Native
-TCP retains its separately configured `KAPSL_TCP_AUTH_TOKEN` policy.
+TCP accepts API tokens and keys with reader access, and its dedicated
+`KAPSL_TCP_AUTH_TOKEN` when one is set; see
+[Authentication](authentication.md#native-transports).
 
 See the SDK's `docs/python-sdk-0.2.md` for the supported version matrix and
 stream ownership examples. No legacy request decoder or SHM notification queue

@@ -19,7 +19,7 @@ kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
 kapsl-scheduler = "0.5.0"
 # The OpenAI routes apply the request size limit of the wire transports.
-kapsl-communication = "0.5.0"
+kapsl-communication = "0.6.1"
 kapsl-monitor = "0.3.1"
 kapsl-llm = "0.4.0"
 kapsl-rag = "0.4.0"

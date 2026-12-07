@@ -1,8 +1,9 @@
 # Authentication
 
 `kapsl-runtime` supports role-based access control. Protected `/api` endpoints,
-`/metrics`, and MCP use one engine-owned authorization evaluator. The public
-`/api/auth/login` route validates credentials through that same evaluator.
+`/metrics`, gRPC, MCP and the native transports use one engine-owned
+authorization module. The public `/api/auth/login` route validates credentials
+through that same module.
 
 The shared policy enforces roles, API-key scopes, expiry, revocation, suspended
 users, and the authentication-disabled loopback fallback. Adapters supply the
@@ -71,16 +72,35 @@ client = KapslClient("tcp://127.0.0.1:9096", api_token="your-token")
 
 The SDK attaches the token to every inference request automatically.
 
-Native TCP currently uses the dedicated `KAPSL_TCP_AUTH_TOKEN`, verified by
-`kapsl-ipc` on each request. It does **not** consult the HTTP/MCP API-key store,
-roles, or scopes. The engine's central auth module also owns the native TCP
-exposure check: a non-loopback bind requires a nonempty dedicated token.
-Unix sockets and shared memory retain their local OS access controls.
+### Native transports
 
-Unifying native per-request API-key authorization requires an SDK transport
-callback carrying the credential and peer context before request dispatch
-(including OpenAI wire requests). The current `kapsl-ipc` dependency only
-provides a static token setter; the engine does not duplicate its wire server.
+The native transports are the Unix socket or Windows named pipe, shared memory,
+their hybrid, and native TCP. The transport server asks the engine's auth
+module about every request before it is dispatched, protocol-native OpenAI
+requests included. The module decides from the request's credential and peer:
+
+| Peer | `KAPSL_TCP_AUTH_TOKEN` | Admitted |
+|------|------------------------|----------|
+| Unix socket, named pipe, shared memory | not used | always; the operating system's permissions decide who can connect |
+| TCP | set | that token, or an API token or key with reader access and `api:read` scope |
+| TCP | not set | as the HTTP API: an API token or key with reader access and `api:read` scope; while API authentication is disabled, any loopback client |
+
+Native TCP on loopback is therefore open only while API authentication is
+disabled. Once a role token or an active API key exists, a loopback client
+must send one too (the Python SDK's `api_token`), exactly as over HTTP and
+gRPC. Earlier releases admitted every local process on loopback native TCP
+regardless of API authentication.
+
+Without `KAPSL_TCP_AUTH_TOKEN` the TCP listener only binds loopback: a
+non-loopback bind is refused at startup unless the token is nonempty. Raw TCP
+is plaintext, so carry it over a trusted network or a TLS tunnel.
+
+A native request is served as the principal of the credential it presented,
+and as the local principal when it presented none. Its session IDs are scoped
+to that principal, so a client that sends its API key sees the same sessions
+over a native transport as over HTTP, gRPC and MCP, and nobody else's. A
+credential presented on a Unix socket or named pipe is not checked, because
+the peer is already admitted; it only selects the session namespace.
 
 Authorization evaluations and completed HTTP/MCP requests use the shared
 logging pipeline. See [Logging](logging.md) for filtering and JSON output.

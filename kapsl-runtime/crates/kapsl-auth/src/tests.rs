@@ -8,7 +8,7 @@ use crate::{
     format_authorization_header, generate_random_id, key_scopes_allow, now_unix_seconds,
     parse_authorization_token, validate_native_tcp_exposure, ApiAuthGrant, ApiAuthGrantMatch,
     ApiAuthUser, ApiAuthorizationError, ApiPrincipal, ApiRole, ApiRoleTokenConfig, ApiScope,
-    ApiUserStatus, AuthService, CreateApiKeyRequest, TCP_AUTH_TOKEN_ENV,
+    ApiUserStatus, AuthService, CreateApiKeyRequest, NativeAccess, NativePeer, TCP_AUTH_TOKEN_ENV,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -375,4 +375,169 @@ fn test_generated_api_key_preserves_scopes_for_authorization() {
     assert!(!key_scopes_allow(&scopes, ApiScope::Write));
     assert!(!key_scopes_allow(&scopes, ApiScope::Admin));
     let _ = fs::remove_file(&state.store_path);
+}
+
+fn native_tcp_peer(address: &str) -> NativePeer {
+    NativePeer::Tcp(address.parse().unwrap())
+}
+
+/// The principal a native request is served as when it presented `credential`.
+fn native_caller(credential: Option<&str>) -> Result<ApiPrincipal, ApiAuthorizationError> {
+    Ok(ApiPrincipal::from_authorization(credential))
+}
+
+/// A service with one reader role token, so API authentication is enabled.
+fn auth_with_reader_token() -> AuthService {
+    let auth = AuthService::from_state(make_test_auth_state());
+    auth.state().write().role_tokens = ApiRoleTokenConfig {
+        reader_token: Some("reader-token".to_string()),
+        writer_token: None,
+        admin_token: None,
+    };
+    auth
+}
+
+#[test]
+fn test_native_local_peers_are_admitted_and_served_as_their_credential() {
+    // The operating system decides who can open a socket, pipe or mapping,
+    // whether or not API authentication is enabled.
+    for auth in [
+        AuthService::from_state(make_test_auth_state()),
+        auth_with_reader_token(),
+    ] {
+        let access = NativeAccess::new(auth, Some("native-secret"));
+        assert_eq!(
+            access.authorize(None, NativePeer::Local),
+            native_caller(None)
+        );
+        for credential in ["reader-token", "native-secret", "not-a-credential"] {
+            assert_eq!(
+                access.authorize(Some(credential), NativePeer::Local),
+                native_caller(Some(credential)),
+                "{credential}"
+            );
+        }
+    }
+}
+
+/// An API key that is valid but lacks the read scope inference needs.
+fn metrics_only_key(auth: &AuthService) -> String {
+    auth.create_api_key(
+        "user-admin",
+        CreateApiKeyRequest {
+            name: "metrics-only".to_string(),
+            scopes: Some(vec!["metrics:read".to_string()]),
+            expires_in_days: None,
+        },
+    )
+    .expect("create key")
+    .raw_key
+}
+
+#[test]
+fn test_native_tcp_without_a_token_follows_the_api_policy() {
+    let loopback = native_tcp_peer("127.0.0.1");
+    let remote = native_tcp_peer("10.0.0.1");
+
+    // API authentication disabled: loopback peers only, as for HTTP. A blank
+    // token is no token, as for the exposure check.
+    for token in [None, Some("  ")] {
+        let access = NativeAccess::new(AuthService::from_state(make_test_auth_state()), token);
+        assert_eq!(access.authorize(None, loopback), native_caller(None));
+        assert_eq!(
+            access.authorize(None, native_tcp_peer("::1")),
+            native_caller(None)
+        );
+        assert_eq!(
+            access.authorize(Some("anything"), loopback),
+            native_caller(Some("anything"))
+        );
+        for credential in [None, Some("anything")] {
+            assert_eq!(
+                access.authorize(credential, remote),
+                Err(ApiAuthorizationError::LocalOnly),
+                "{credential:?}"
+            );
+        }
+    }
+
+    // API authentication enabled: an API credential with reader access, from
+    // loopback as from anywhere else.
+    let auth = auth_with_reader_token();
+    let store_path = auth.state().read().store_path.clone();
+    let metrics_only = metrics_only_key(&auth);
+    let access = NativeAccess::new(auth, None);
+    for peer in [loopback, remote] {
+        assert_eq!(
+            access.authorize(Some("reader-token"), peer),
+            native_caller(Some("Bearer reader-token")),
+            "the principal the other protocols derive for the same token"
+        );
+        assert_eq!(
+            access.authorize(None, peer),
+            Err(ApiAuthorizationError::Unauthorized),
+            "a local process gets no pass once API authentication is enabled"
+        );
+        assert_eq!(
+            access.authorize(Some("unknown"), peer),
+            Err(ApiAuthorizationError::Unauthorized)
+        );
+        assert_eq!(
+            access.authorize(Some(&metrics_only), peer),
+            Err(ApiAuthorizationError::Forbidden)
+        );
+    }
+    let _ = fs::remove_file(store_path);
+}
+
+#[test]
+fn test_native_tcp_with_a_token_requires_it_or_an_api_credential() {
+    let unauthorized = Err(ApiAuthorizationError::Unauthorized);
+
+    // API authentication disabled: only the dedicated token, from loopback
+    // as from anywhere else.
+    let access = NativeAccess::new(
+        AuthService::from_state(make_test_auth_state()),
+        Some("native-secret"),
+    );
+    for peer in ["127.0.0.1", "10.0.0.1"] {
+        let peer = native_tcp_peer(peer);
+        assert_eq!(
+            access.authorize(Some("native-secret"), peer),
+            native_caller(Some("native-secret"))
+        );
+        for wrong in [
+            None,
+            Some("native-secre"),
+            Some("native-secret "),
+            Some("reader-token"),
+        ] {
+            assert_eq!(access.authorize(wrong, peer), unauthorized, "{wrong:?}");
+        }
+    }
+
+    // API authentication enabled: the dedicated token, or an API credential
+    // with reader access.
+    let auth = auth_with_reader_token();
+    let store_path = auth.state().read().store_path.clone();
+    let metrics_only = metrics_only_key(&auth);
+    let access = NativeAccess::new(auth, Some("native-secret"));
+    for peer in ["127.0.0.1", "10.0.0.1"] {
+        let peer = native_tcp_peer(peer);
+        assert_eq!(
+            access.authorize(Some("native-secret"), peer),
+            native_caller(Some("native-secret"))
+        );
+        assert_eq!(
+            access.authorize(Some("reader-token"), peer),
+            native_caller(Some("Bearer reader-token"))
+        );
+        assert_eq!(
+            access.authorize(Some(&metrics_only), peer),
+            Err(ApiAuthorizationError::Forbidden)
+        );
+        assert_eq!(access.authorize(Some("unknown"), peer), unauthorized);
+        assert_eq!(access.authorize(None, peer), unauthorized);
+    }
+    let _ = fs::remove_file(store_path);
 }

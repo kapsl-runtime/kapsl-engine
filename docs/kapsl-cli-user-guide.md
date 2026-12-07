@@ -179,8 +179,12 @@ kapsl run \
   --port 9096
 ```
 
-Loopback TCP does not require a token. Non-loopback TCP does, and the protocol
-is still plaintext; use it only on a trusted network or through a TLS tunnel.
+A non-loopback bind requires `KAPSL_TCP_AUTH_TOKEN`, and the protocol is still
+plaintext; use it only on a trusted network or through a TLS tunnel. Clients
+send that token or an API token or key with reader access. Loopback TCP needs
+no token while API authentication is disabled; once it is enabled, loopback
+clients need an API token or key too. See the
+[authentication guide](../kapsl-runtime/docs/authentication.md#native-transports).
 
 The stable CUDA application profile uses `gguf-cuda-shared-kv`. The explicit
 `gguf-cuda` feature remains available as the llama.cpp native-KV rollback profile.

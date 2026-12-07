@@ -7,6 +7,7 @@ use crate::runtime::serving::support::{
     scheduler_priority_for_openai_wire_parts, scheduler_priority_for_request,
 };
 use futures::StreamExt;
+use kapsl_auth::ApiPrincipal;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineMetrics, EngineModelInfo, InferenceRequest,
     OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse,
@@ -302,28 +303,33 @@ impl InferenceService {
         })
     }
 
-    /// Dynamic adapter used by socket/TCP/SHM. The returned scheduler applies
-    /// this service's policy and re-resolves the live pool at execution time.
+    /// Dynamic adapter used by socket/TCP/SHM. The returned scheduler serves
+    /// requests as `principal`, the caller the transport's authorization
+    /// issued: it scopes their session ids to it, applies this service's
+    /// policy and re-resolves the live pool at execution time.
     pub(crate) fn scheduler_for_transport(
         self: &Arc<Self>,
+        principal: &ApiPrincipal,
         model_id: u32,
     ) -> Option<Arc<dyn ReplicaScheduler + Send + Sync>> {
         self.models.can_serve(model_id).then(|| {
             Arc::new(InferenceServiceScheduler {
                 service: self.clone(),
                 model_id,
+                principal: principal.clone(),
             }) as Arc<dyn ReplicaScheduler + Send + Sync>
         })
     }
 
     pub(crate) fn scheduler_snapshot(
         self: &Arc<Self>,
+        principal: &ApiPrincipal,
     ) -> HashMap<u32, Arc<dyn ReplicaScheduler + Send + Sync>> {
         self.models
             .servable_model_ids()
             .into_iter()
             .filter_map(|model_id| {
-                self.scheduler_for_transport(model_id)
+                self.scheduler_for_transport(principal, model_id)
                     .map(|scheduler| (model_id, scheduler))
             })
             .collect()
@@ -487,6 +493,10 @@ fn effective_force_cpu(request: &InferenceRequest, adapter_force_cpu: bool) -> b
 struct InferenceServiceScheduler {
     service: Arc<InferenceService>,
     model_id: u32,
+    /// The caller every request through this scheduler is served as. A
+    /// client's session id is scoped to it before the request is dispatched,
+    /// as the HTTP, gRPC and MCP adapters do with theirs.
+    principal: ApiPrincipal,
 }
 
 #[async_trait::async_trait]
@@ -529,17 +539,24 @@ impl ReplicaScheduler for InferenceServiceScheduler {
         priority: Priority,
         force_cpu: bool,
     ) -> Result<BinaryTensorPacket, EngineError> {
+        let mut request = request.clone();
+        request.session_id = self
+            .principal
+            .scope_session_id(request.session_id.as_deref());
         self.service
-            .infer(self.model_id, request.clone(), priority, force_cpu)
+            .infer(self.model_id, request, priority, force_cpu)
             .await
     }
 
     async fn infer_openai_wire(
         &self,
-        request: OpenAiWireRequest,
+        mut request: OpenAiWireRequest,
         priority: Priority,
         force_cpu: bool,
     ) -> Result<OpenAiWireResponse, EngineError> {
+        request.session_id = self
+            .principal
+            .scope_session_id(request.session_id.as_deref());
         self.service
             .infer_openai_wire(self.model_id, request, priority, force_cpu)
             .await
@@ -547,10 +564,13 @@ impl ReplicaScheduler for InferenceServiceScheduler {
 
     async fn infer_openai_wire_stream(
         &self,
-        request: OpenAiWireRequest,
+        mut request: OpenAiWireRequest,
         priority: Priority,
         force_cpu: bool,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
+        request.session_id = self
+            .principal
+            .scope_session_id(request.session_id.as_deref());
         self.service
             .infer_openai_wire_stream(self.model_id, request, priority, force_cpu)
             .await
@@ -558,13 +578,131 @@ impl ReplicaScheduler for InferenceServiceScheduler {
 
     async fn infer_stream(
         &self,
-        request: InferenceRequest,
+        mut request: InferenceRequest,
         priority: Priority,
         force_cpu: bool,
     ) -> Result<InferenceStream, EngineError> {
+        request.session_id = self
+            .principal
+            .scope_session_id(request.session_id.as_deref());
         self.service
             .infer_stream(self.model_id, request, priority, force_cpu)
             .await
+    }
+}
+
+/// A service over one model whose engine records the session id of every
+/// request it serves. Shared with the native transport's tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::InferenceService;
+    use crate::runtime::model::ModelManager;
+    use crate::runtime::resources::{
+        ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
+    };
+    use kapsl_core::ModelRegistry;
+    use kapsl_engine_api::{
+        BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
+        OpenAiWireRequest, OpenAiWireResponse, OpenAiWireResponseHead, OpenAiWireStreamResponse,
+    };
+    use kapsl_scheduler::{ReplicaPool, Scheduler};
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU8;
+    use std::sync::Arc;
+
+    pub(crate) const MODEL_ID: u32 = 7;
+
+    pub(crate) type SeenSessions = Arc<Mutex<Vec<Option<String>>>>;
+
+    struct SessionRecordingEngine {
+        sessions: SeenSessions,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for SessionRecordingEngine {
+        async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+            self.sessions.lock().push(request.session_id.clone());
+            Ok(request.input.clone())
+        }
+
+        fn infer_stream(&self, request: &InferenceRequest) -> kapsl_engine_api::EngineStream {
+            self.sessions.lock().push(request.session_id.clone());
+            let packet = request.input.clone();
+            Box::pin(futures::stream::once(async move { Ok(packet) }))
+        }
+
+        fn supports_openai_wire(&self) -> bool {
+            true
+        }
+
+        async fn infer_openai_wire(
+            &self,
+            request: &OpenAiWireRequest,
+        ) -> Result<OpenAiWireResponse, EngineError> {
+            self.sessions.lock().push(request.session_id.clone());
+            Ok(OpenAiWireResponse {
+                head: OpenAiWireResponseHead::new(200, Vec::new())?,
+                body: b"{}".to_vec(),
+            })
+        }
+
+        async fn infer_openai_wire_stream(
+            &self,
+            request: &OpenAiWireRequest,
+        ) -> Result<OpenAiWireStreamResponse, EngineError> {
+            self.sessions.lock().push(request.session_id.clone());
+            Ok(OpenAiWireStreamResponse {
+                head: OpenAiWireResponseHead::new(200, Vec::new())?,
+                body: Box::pin(futures::stream::empty()),
+            })
+        }
+
+        fn unload(&mut self) {}
+
+        fn metrics(&self) -> EngineMetrics {
+            EngineMetrics::default()
+        }
+
+        fn health_check(&self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn session_recording_service() -> (Arc<InferenceService>, SeenSessions) {
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let sessions = SeenSessions::default();
+        let engine: EngineHandle = Arc::new(SessionRecordingEngine {
+            sessions: sessions.clone(),
+        });
+        let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
+        let pool = ReplicaPool::new();
+        pool.add_replica(0, scheduler);
+        models.install_loaded(
+            MODEL_ID,
+            PathBuf::from("/test/session-model"),
+            Arc::new(pool),
+            vec![],
+        );
+        let pressure = ResourcePressure::new(
+            Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8)),
+            Arc::new(RuntimePressureConfig {
+                memory_conserve_ratio: 0.8,
+                memory_emergency_ratio: 0.9,
+                gpu_util_conserve_ratio: 0.8,
+                gpu_util_emergency_ratio: 0.9,
+                gpu_mem_conserve_ratio: 0.8,
+                gpu_mem_emergency_ratio: 0.9,
+                conserve_max_new_tokens: Some(11),
+                emergency_max_new_tokens: Some(5),
+            }),
+        );
+        let service = InferenceService::new(models, pressure, Arc::new(ModelTelemetry::default()));
+        (service, sessions)
     }
 }
 
@@ -766,6 +904,11 @@ mod tests {
         );
     }
 
+    /// The caller of a local native request that presented no credential.
+    fn local_caller() -> ApiPrincipal {
+        ApiPrincipal::from_authorization(None)
+    }
+
     fn request(max_new_tokens: u32) -> InferenceRequest {
         InferenceRequest::new(BinaryTensorPacket {
             shape: vec![1],
@@ -783,7 +926,7 @@ mod tests {
         let state = Arc::new(AtomicU8::new(RuntimePressureState::Emergency as u8));
         let (service, seen_cap) = service(state.clone());
         let transport = service
-            .scheduler_for_transport(MODEL_ID)
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
             .expect("transport scheduler");
 
         let error = transport
@@ -896,7 +1039,9 @@ mod tests {
             .unwrap();
         assert_eq!(*ran_on_cpu_pool.lock(), Some(false), "metadata flag");
 
-        let transport = service.scheduler_for_transport(MODEL_ID).unwrap();
+        let transport = service
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
+            .unwrap();
         transport
             .infer(&request(10), Priority::Throughput, true)
             .await
@@ -1017,13 +1162,15 @@ mod tests {
         assert!(!models.contains_pool(MODEL_ID));
         // The transports still resolve the model, so their requests reload it too.
         let transport = service
-            .scheduler_for_transport(MODEL_ID)
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
             .expect("an idle-unloaded model stays addressable");
         assert!(
             transport.is_healthy(),
             "it can take a request, which reloads it"
         );
-        assert!(service.scheduler_snapshot().contains_key(&MODEL_ID));
+        assert!(service
+            .scheduler_snapshot(&local_caller())
+            .contains_key(&MODEL_ID));
 
         transport
             .infer(&request(10), Priority::LatencyCritical, false)
@@ -1081,7 +1228,9 @@ mod tests {
             .await
             .expect_err("nothing reloads the model");
         assert!(matches!(error, EngineError::ModelNotLoaded));
-        assert!(service.scheduler_for_transport(MODEL_ID).is_none());
+        assert!(service
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
+            .is_none());
     }
 
     #[tokio::test]
@@ -1096,7 +1245,9 @@ mod tests {
             pressure,
             Arc::new(ModelTelemetry::default()),
         );
-        assert!(service.scheduler_for_transport(MODEL_ID).is_none());
+        assert!(service
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
+            .is_none());
 
         let engine: EngineHandle = Arc::new(RecordingEngine {
             max_new_tokens: Arc::new(Mutex::new(None)),
@@ -1110,11 +1261,92 @@ mod tests {
             Arc::new(pool),
             vec![],
         );
-        assert!(service.scheduler_for_transport(MODEL_ID).is_some());
-        assert!(service.scheduler_snapshot().contains_key(&MODEL_ID));
+        assert!(service
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
+            .is_some());
+        assert!(service
+            .scheduler_snapshot(&local_caller())
+            .contains_key(&MODEL_ID));
 
         models.stop_runtime(MODEL_ID);
-        assert!(service.scheduler_for_transport(MODEL_ID).is_none());
-        assert!(!service.scheduler_snapshot().contains_key(&MODEL_ID));
+        assert!(service
+            .scheduler_for_transport(&local_caller(), MODEL_ID)
+            .is_none());
+        assert!(!service
+            .scheduler_snapshot(&local_caller())
+            .contains_key(&MODEL_ID));
+    }
+
+    #[tokio::test]
+    async fn transport_scheduler_scopes_every_operation_to_its_principal() {
+        let (service, sessions) = super::test_support::session_recording_service();
+        let wire = |format| {
+            OpenAiWireRequest::new(
+                OpenAiWireEndpoint::ChatCompletions,
+                format,
+                br#"{"max_completion_tokens":8}"#.to_vec(),
+            )
+            .with_session_id("chat")
+        };
+        let callers = [
+            ApiPrincipal::from_authorization(None),
+            ApiPrincipal::from_authorization(Some("key-a")),
+            ApiPrincipal::from_authorization(Some("key-b")),
+        ];
+
+        for principal in &callers {
+            let transport = service
+                .scheduler_for_transport(principal, MODEL_ID)
+                .expect("transport scheduler");
+            transport
+                .infer(
+                    &request(10).with_session_id("chat"),
+                    Priority::Throughput,
+                    false,
+                )
+                .await
+                .unwrap();
+            let mut stream = transport
+                .infer_stream(
+                    request(10).with_session_id("chat"),
+                    Priority::Throughput,
+                    false,
+                )
+                .await
+                .unwrap();
+            while stream.next().await.is_some() {}
+            transport
+                .infer_openai_wire(wire(OpenAiWireFormat::Json), Priority::Throughput, false)
+                .await
+                .unwrap();
+            let mut response = transport
+                .infer_openai_wire_stream(
+                    wire(OpenAiWireFormat::ServerSentEvents),
+                    Priority::Throughput,
+                    false,
+                )
+                .await
+                .unwrap();
+            while response.body.next().await.is_some() {}
+            // A request without a session id has none, whoever sent it.
+            transport
+                .infer(&request(10), Priority::Throughput, false)
+                .await
+                .unwrap();
+        }
+
+        let scoped: Vec<Option<String>> = callers
+            .iter()
+            .map(|principal| principal.scope_session_id(Some("chat")))
+            .collect();
+        assert!(scoped.iter().all(Option::is_some));
+        assert_ne!(scoped[0], scoped[1]);
+        assert_ne!(scoped[1], scoped[2]);
+        assert_ne!(scoped[0], scoped[2]);
+        let expected: Vec<Option<String>> = scoped
+            .iter()
+            .flat_map(|key| [key.clone(), key.clone(), key.clone(), key.clone(), None])
+            .collect();
+        assert_eq!(*sessions.lock(), expected);
     }
 }
