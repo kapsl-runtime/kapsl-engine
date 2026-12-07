@@ -125,7 +125,7 @@ class PublishedSdkTests(TestCase):
         sdk.verify_lockfile(ROOT / "kapsl-runtime/Cargo.lock")
         for name in ("kapsl-ipc", "kapsl-shm", "kapsl-transport"):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.5.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.3.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")

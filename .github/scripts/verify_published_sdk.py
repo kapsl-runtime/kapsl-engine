@@ -17,7 +17,7 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EXPECTED_VERSIONS = {
     "kapsl-backend-abi": "0.2.0",
     "kapsl-backends": "0.6.0",
-    "kapsl-communication": "0.5.0",
+    "kapsl-communication": "0.6.1",
     "kapsl-core": "0.4.0",
     "kapsl-engine-api": "0.3.1",
     "kapsl-hal": "0.3.4",
