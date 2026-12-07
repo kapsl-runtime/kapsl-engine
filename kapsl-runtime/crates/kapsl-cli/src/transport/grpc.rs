@@ -3,7 +3,7 @@
 use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest};
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use kapsl_grpc::tonic::Status;
 use kapsl_grpc::{EngineFacade, EngineStream, Principal, RequestAuthorizer};
 use kapsl_scheduler::ReplicaScheduler;
@@ -55,7 +55,9 @@ impl EngineFacade for GrpcEngine {
         mut request: InferenceRequest,
     ) -> Result<BinaryTensorPacket, EngineError> {
         request.session_id = scope_grpc_session_id(principal, request.session_id.as_deref())?;
-        let priority = self.inference.priority_for_request(&request);
+        let priority = self
+            .inference
+            .priority_for_request(&request, RequestLoad::of_request(&request, false));
         self.inference
             .infer(model_id, request, priority, false)
             .await
@@ -68,7 +70,9 @@ impl EngineFacade for GrpcEngine {
         mut request: InferenceRequest,
     ) -> Result<EngineStream, EngineError> {
         request.session_id = scope_grpc_session_id(principal, request.session_id.as_deref())?;
-        let priority = self.inference.priority_for_request(&request);
+        let priority = self
+            .inference
+            .priority_for_request(&request, RequestLoad::of_request(&request, true));
         self.inference
             .infer_stream(model_id, request, priority, false)
             .await

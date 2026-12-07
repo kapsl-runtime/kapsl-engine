@@ -3,8 +3,6 @@
 use crate::runtime::config::optional_env_var;
 use crate::runtime::env::PROVIDER_POLICY_ENV;
 use crate::DynError;
-use kapsl_engine_api::InferenceRequest;
-use kapsl_scheduler::{determine_priority, RequestMetadata as SchedulerRequestMetadata};
 use std::net::IpAddr;
 
 pub fn env_flag(name: &str) -> bool {
@@ -76,49 +74,4 @@ pub fn redact_identifier_for_logs(raw: &str, expose_sensitive: bool) -> String {
     }
     let prefix: String = raw.chars().take(4).collect();
     format!("{}...[redacted]", prefix)
-}
-
-pub(crate) fn inferred_batch_size(shape: &[i64]) -> usize {
-    shape
-        .first()
-        .copied()
-        .filter(|dim| *dim > 0)
-        .map(|dim| dim as usize)
-        .unwrap_or(1)
-}
-
-pub(crate) fn scheduler_priority_for_request(
-    request: &InferenceRequest,
-) -> kapsl_scheduler::Priority {
-    let scheduler_metadata = SchedulerRequestMetadata {
-        priority: request
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.priority)
-            .unwrap_or(1),
-        sla_deadline: request
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.timeout_ms),
-        batch_size: inferred_batch_size(&request.input.shape),
-        input_size_bytes: Some(request.input.data.len()),
-        estimated_flops: None,
-    };
-
-    determine_priority(&scheduler_metadata)
-}
-
-pub(crate) fn scheduler_priority_for_openai_wire_parts(
-    body_bytes: usize,
-    metadata: Option<&kapsl_engine_api::OpenAiWireMetadata>,
-) -> kapsl_scheduler::Priority {
-    let scheduler_metadata = SchedulerRequestMetadata {
-        priority: metadata.and_then(|metadata| metadata.priority).unwrap_or(1),
-        sla_deadline: metadata.and_then(|metadata| metadata.timeout_ms),
-        batch_size: 1,
-        input_size_bytes: Some(body_bytes),
-        estimated_flops: None,
-    };
-
-    determine_priority(&scheduler_metadata)
 }

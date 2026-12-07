@@ -1334,6 +1334,36 @@ async fn other_planner_failures_of_an_idle_reload_stay_500_without_retry_after()
     );
 }
 
+#[tokio::test]
+async fn an_unknown_priority_header_is_rejected_on_every_openai_route() {
+    let routes = test_openai_routes();
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        ("/v1/embeddings", r#"{"model":"test-model","input":"hi"}"#),
+        (
+            "/v1/rerank",
+            r#"{"model":"test-model","query":"q","documents":["d"]}"#,
+        ),
+        ("/v1/responses", r#"{"model":"test-model","input":"hi"}"#),
+    ] {
+        let response = warp::test::request()
+            .method("POST")
+            .path(path)
+            .header("content-type", "application/json")
+            .header("x-kapsl-priority", "urgent")
+            .body(body)
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains("x-kapsl-priority"), "{path}: {message}");
+    }
+}
+
 async fn post_chat_completion(body: &str) -> warp::http::Response<warp::hyper::body::Bytes> {
     warp::test::request()
         .method("POST")

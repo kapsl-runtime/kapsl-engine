@@ -141,7 +141,7 @@ The scheduler uses an internal `WorkQueue` per GPU worker with a fixed capacity 
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest queued request is evicted (and receives an overload error); the new request is enqueued. |
 
-The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue and may be micro-batched.
+The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
 
 Performance profile tuning (applies only when related flags are not explicitly passed):
 
