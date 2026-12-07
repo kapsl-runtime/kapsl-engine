@@ -6,7 +6,7 @@ use crate::features::packaging::{
     PullKapslResponse, PushKapslRequest, PushKapslResponse, RuntimeRemoteArtifactInventoryResponse,
     DEFAULT_REMOTE_URL,
 };
-use crate::transport::http::engine::PackageOperations;
+use kapsl_http::engine::PackageOperations;
 
 /// Lets the `/api/engine` routes build, push and pull packages with the code
 /// that `kapsl build`, `kapsl push` and `kapsl pull` run.

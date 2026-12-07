@@ -31,8 +31,8 @@ terminal cleanup failure retains its charge and storage until process teardown.
 From the repository root:
 
 ```sh
-cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl backend::native --locked
-cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl --features gpu-device-pool --locked -- --test-threads=1
+cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl-engine-core backend::native --locked
+cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-http --features gpu-device-pool --locked -- --test-threads=1
 ```
 
 Both commands are host-only. The second compiles the production CUDA pool
