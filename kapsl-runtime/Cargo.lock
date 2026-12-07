@@ -2374,9 +2374,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-communication"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c57d8c000615024e44b60711783bdc555461b010d325063cd21b64a7870eeb"
+checksum = "dd6c3c514b7c5e949eebbd4ca372586473144fc9c53d3ee80226c0eaf921a27a"
 dependencies = [
  "async-trait",
  "bincode",
