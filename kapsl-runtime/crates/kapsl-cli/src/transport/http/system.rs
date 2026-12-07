@@ -1,11 +1,11 @@
-use crate::runtime::memory::{
+use crate::transport::http::reply::reply_into_response;
+use kapsl_engine_core::runtime::memory::{
     MemoryDomain, MemoryOwner, MemorySnapshot, ReclaimModel, ReleaseLevel,
 };
-use crate::runtime::model::{reclaim_models, MemoryReclaimConfig, ModelManager};
-use crate::runtime::resources::{
+use kapsl_engine_core::runtime::model::{reclaim_models, MemoryReclaimConfig, ModelManager};
+use kapsl_engine_core::runtime::resources::{
     cuda_versions, CudaVersions, RuntimePressureState, RuntimeResources, RuntimeSamples,
 };
-use crate::transport::http::reply::reply_into_response;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;
@@ -468,8 +468,10 @@ pub(crate) fn build_system_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::memory::{KvTrimCandidate, MemoryDomainSnapshot, ReclaimReplica};
     use kapsl_core::ModelRegistry;
+    use kapsl_engine_core::runtime::memory::{
+        KvTrimCandidate, MemoryDomainSnapshot, ReclaimReplica,
+    };
     use std::time::Duration;
 
     #[test]
@@ -548,7 +550,7 @@ mod tests {
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         let response = summarize_memory_authority(&models, snapshot, |domain, available| {
             assert_eq!(domain, &cuda);
-            crate::runtime::memory::stricter_available(available, Some(LEDGER))
+            kapsl_engine_core::runtime::memory::stricter_available(available, Some(LEDGER))
         });
         assert_eq!(response.domains[0].available_bytes, LEDGER);
         assert_eq!(response.domains[0].authority_available_bytes, AUTHORITY);
@@ -557,7 +559,7 @@ mod tests {
 
     #[test]
     fn stricter_available_takes_the_smaller_gate() {
-        use crate::runtime::memory::stricter_available;
+        use kapsl_engine_core::runtime::memory::stricter_available;
         assert_eq!(stricter_available(10, Some(7)), 7);
         assert_eq!(stricter_available(5, Some(7)), 5);
         assert_eq!(stricter_available(10, None), 10);

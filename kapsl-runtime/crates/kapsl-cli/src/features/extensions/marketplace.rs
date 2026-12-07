@@ -1,6 +1,6 @@
 use crate::app::config::constants::{EXTENSION_MARKETPLACE_URL, EXTENSION_MARKETPLACE_URL_ENV};
-use crate::backend::http_client::{format_remote_http_error, native_tls_http_agent};
-use crate::runtime::config::optional_env_var;
+use kapsl_engine_core::backend::http_client::{format_remote_http_error, native_tls_http_agent};
+use kapsl_engine_core::runtime::config::optional_env_var;
 use sha2::{Digest, Sha256};
 
 /// Set to `1` to install marketplace archives whose catalog entry carries no

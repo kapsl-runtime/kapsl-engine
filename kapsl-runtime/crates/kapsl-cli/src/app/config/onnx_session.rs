@@ -11,10 +11,10 @@ use crate::app::config::constants::{
     ORT_DISABLE_CPU_MEM_ARENA_ENV, ORT_INTRA_OP_THREADS_ENV, ORT_MEMORY_PATTERN_ENV,
     ORT_SESSION_BUCKETS_ENV,
 };
-use crate::runtime::config::{logical_cpu_cores, optional_env_var};
-use crate::runtime::model::load_plan::{BackendLoadTuning, BackendTuningProvider};
 use kapsl_backends::OnnxRuntimeTuning;
 use kapsl_core::EngineKind;
+use kapsl_engine_core::runtime::config::{logical_cpu_cores, optional_env_var};
+use kapsl_engine_core::runtime::model::load_plan::{BackendLoadTuning, BackendTuningProvider};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]

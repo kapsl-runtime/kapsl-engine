@@ -1,5 +1,4 @@
-use crate::app::cli::{Cli, KapslCommand};
-use crate::backend::{inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy};
+use crate::app::cli::{Cli, KapslCommand, ServingBackendArg};
 use crate::features::packaging::{
     create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
     prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
@@ -7,7 +6,10 @@ use crate::features::packaging::{
     PackageKapslRequest, TempDirGuard,
 };
 use clap::Parser;
-use kapsl_core::EngineKind;
+use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_engine_core::backend::{
+    inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy,
+};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -216,6 +218,49 @@ fn test_context_build_preserves_axes_required_by_vllm_policy() {
 }
 
 #[test]
+fn test_context_build_packages_nested_files_under_their_relative_paths() {
+    let temp_dir = TempDirGuard::new("kapsl-build-nested-files").expect("temp dir");
+    let context_dir = temp_dir.path().join("source");
+    fs::create_dir_all(context_dir.join("graphs")).expect("graphs dir");
+    fs::create_dir_all(context_dir.join("assets")).expect("assets dir");
+    let files = [
+        ("graphs/model.onnx", "fake model"),
+        ("vocab.json", "root vocabulary"),
+        ("graphs/vocab.json", "graph vocabulary"),
+        ("assets/config.json", "model configuration"),
+    ];
+    for (relative, contents) in files {
+        fs::write(context_dir.join(relative), contents).expect("context file");
+    }
+    fs::write(
+        context_dir.join("metadata.json"),
+        r#"{
+  "project_name": "nested-files",
+  "framework": "onnx",
+  "version": "1.0",
+  "model_file": "graphs/model.onnx"
+}"#,
+    )
+    .expect("metadata file");
+    let package = temp_dir.path().join("model.aimod");
+
+    create_kapsl_package_from_context(ContextPackageRequest {
+        output_override: Some(&package),
+        ..ContextPackageRequest::new(&context_dir)
+    })
+    .expect("context package");
+
+    let loader = PackageLoader::load(&package).expect("load package");
+    assert_eq!(loader.manifest.model_file, "graphs/model.onnx");
+    for (relative, contents) in files {
+        assert_eq!(
+            fs::read_to_string(loader.extracted_path.join(relative)).expect(relative),
+            contents
+        );
+    }
+}
+
+#[test]
 fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
     for value in ["llama_cpp", "llama-cpp", "llama.cpp"] {
         let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--serving-backend", value])
@@ -223,7 +268,7 @@ fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
         let Some(KapslCommand::Build(args)) = cli.command else {
             panic!("expected build command");
         };
-        assert_eq!(args.serving_backend, Some(ServingBackendPolicy::LlamaCpp));
+        assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
     }
 }
 

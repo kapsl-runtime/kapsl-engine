@@ -799,17 +799,17 @@ shutdown.
 
 ### `kapsl-engine`
 
-- `kapsl-runtime/crates/kapsl-cli/src/runtime/managed_vllm.rs`
+- `kapsl-runtime/crates/kapsl-engine-core/src/runtime/managed_vllm.rs`
   - settings migration, exact command arguments, shared async bridge client,
     readiness generation, restart re-planning, and metrics;
-- `kapsl-runtime/crates/kapsl-cli/src/runtime/model/replica.rs`
+- `kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/replica.rs`
   - pass resolved concurrency and authority inputs; publish only active
     replicas;
-- `kapsl-runtime/crates/kapsl-cli/src/runtime/model.rs`
+- `kapsl-runtime/crates/kapsl-engine-core/src/runtime/model.rs`
   - aggregate startup preflight and concurrent-load behavior;
-- `kapsl-runtime/crates/kapsl-cli/src/runtime/memory.rs`
+- `kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory.rs`
   - provisional external-KV reservation and atomic transfer semantics;
-- `kapsl-runtime/crates/kapsl-cli/src/runtime/kv_control.rs`
+- `kapsl-runtime/crates/kapsl-engine-core/src/runtime/kv_control.rs`
   - token validation, topology/grant matching, activation readiness, and
     transfer to the provisioner;
 - CUDA-IPC provisioner code

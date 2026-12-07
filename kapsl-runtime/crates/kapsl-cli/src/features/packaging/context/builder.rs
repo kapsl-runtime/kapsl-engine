@@ -1,6 +1,5 @@
 use super::super::archive::{write_package_archive, PackageArchivePlan};
 use crate::app::terminal::{run_with_loading, Ansi};
-use crate::backend::{apply_serving_backend_override, ServingBackendPolicy};
 use crate::features::packaging::build::{
     find_model_file_in_context, infer_framework_from_model_path,
 };
@@ -19,6 +18,7 @@ use crate::features::packaging::context::prompts::{
 };
 use crate::features::packaging::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
+use kapsl_engine_core::backend::{apply_serving_backend_override, ServingBackendPolicy};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -56,6 +56,23 @@ impl<'a> ContextPackageRequest<'a> {
             interactive_metadata_setup: false,
         }
     }
+}
+
+/// The model path as the package manifest records it: relative to the build
+/// context and with forward slashes on every platform, the way the archive
+/// names its entries. A package built on Windows would otherwise name a nested
+/// model file with backslashes, which no other platform can resolve.
+fn manifest_model_file(model_path: &Path, context_dir: &Path) -> Result<String, String> {
+    let relative = model_path.strip_prefix(context_dir).map_err(|e| {
+        format!(
+            "Failed to compute model path relative to context {}: {}",
+            model_path.display(),
+            e
+        )
+    })?;
+    Ok(relative
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 pub(crate) fn create_kapsl_package_from_context(
@@ -154,17 +171,7 @@ pub(crate) fn create_kapsl_package_from_context(
         ));
     }
 
-    let mut model_file = model_path
-        .strip_prefix(&context_dir)
-        .map_err(|e| {
-            format!(
-                "Failed to compute model path relative to context {}: {}",
-                model_path.display(),
-                e
-            )
-        })?
-        .to_string_lossy()
-        .to_string();
+    let mut model_file = manifest_model_file(&model_path, &context_dir)?;
 
     let mut project_name = project_name_override
         .map(str::trim)
@@ -220,17 +227,7 @@ pub(crate) fn create_kapsl_package_from_context(
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         model_path = prompt_model_file_with_default(&mut reader, &context_dir, &model_file)?;
-        model_file = model_path
-            .strip_prefix(&context_dir)
-            .map_err(|e| {
-                format!(
-                    "Failed to compute model path relative to context {}: {}",
-                    model_path.display(),
-                    e
-                )
-            })?
-            .to_string_lossy()
-            .to_string();
+        model_file = manifest_model_file(&model_path, &context_dir)?;
 
         project_name = prompt_non_empty_with_default(&mut reader, "Project name", &project_name)?;
         let format_default = format_axis

@@ -7,10 +7,10 @@
 //! vLLM may use a typed byte-relay path after those policies have run; other
 //! engines retain the tensor translation path.
 
-use crate::runtime::model::{IdleReloadError, ModelManager};
-use crate::runtime::serving::InferenceService;
 use crate::transport::http::reply::reply_into_response;
 use kapsl_core::ModelInfo;
+use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
+use kapsl_engine_core::runtime::serving::InferenceService;
 use std::sync::Arc;
 use warp::Filter;
 

@@ -3,34 +3,6 @@
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::terminal::{print_startup_ready, run_with_loading_async};
-use crate::backend::{BackendManager, BackendTarget};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::config::without_cuda_when_none_usable;
-use crate::runtime::config::{
-    export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
-};
-use crate::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
-use crate::runtime::managed::{
-    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
-    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment,
-};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::memory::install_cuda_ordinal_map;
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
-use crate::runtime::model::load_plan::{
-    count_cpu_startup_replicas, ModelLoadPlan, ModelLoadPlanner,
-};
-use crate::runtime::model::{
-    run_worker, spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
-    AutoScalerTaskConfig, IdleReloader, IdleUnloadTaskConfig, MemoryReclaimTaskConfig,
-    ModelManager, ModelRuntime, WorkerRunConfig,
-};
-use crate::runtime::resources::{
-    cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
-};
-use crate::runtime::serving::{InferenceService, RuntimeTransport};
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 use crate::transport::http::server::{
@@ -41,6 +13,34 @@ use crate::transport::mcp::start_runtime_mcp_server;
 use crate::DynError;
 use futures::{stream, StreamExt};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
+use kapsl_engine_core::backend::{BackendManager, BackendTarget};
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
+use kapsl_engine_core::runtime::config::{
+    export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
+};
+use kapsl_engine_core::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
+use kapsl_engine_core::runtime::managed::{
+    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+    CertifiedManagedVllmSource, ManagedVllmDeployment,
+};
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::memory::install_cuda_ordinal_map;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::model::load_plan::device_memory_bootstrap_plan;
+use kapsl_engine_core::runtime::model::load_plan::{
+    count_cpu_startup_replicas, ModelLoadPlan, ModelLoadPlanner,
+};
+use kapsl_engine_core::runtime::model::{
+    run_worker, spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
+    AutoScalerTaskConfig, IdleReloader, IdleUnloadTaskConfig, MemoryReclaimTaskConfig,
+    ModelManager, ModelRuntime, WorkerRunConfig,
+};
+use kapsl_engine_core::runtime::resources::{
+    cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
+};
+use kapsl_engine_core::runtime::serving::{InferenceService, RuntimeTransport};
 use kapsl_hal::device::DeviceInfo;
 use parking_lot::RwLock;
 use prometheus::Registry;
@@ -99,8 +99,8 @@ impl RuntimeBootstrap {
                 );
                 self.device_info = Arc::new(cpu_only);
                 // The compiled-in llama.cpp would still target a CUDA device.
-                crate::backend::serve_gguf_without_cuda();
-                if crate::backend::lazy_llama_cpp_packs_enabled() {
+                kapsl_engine_core::backend::serve_gguf_without_cuda();
+                if kapsl_engine_core::backend::lazy_llama_cpp_packs_enabled() {
                     log::info!("GGUF models load through the signed llama.cpp CPU pack");
                 }
             }

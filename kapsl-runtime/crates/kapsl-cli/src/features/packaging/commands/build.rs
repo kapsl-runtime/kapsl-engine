@@ -6,8 +6,8 @@ use super::output::print_build_summary;
 use crate::app::cli::BuildCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::{cli_stdin_is_tty, run_with_loading};
-use crate::backend::looks_like_model_file_path;
 use crate::DynError;
+use kapsl_engine_core::backend::looks_like_model_file_path;
 use std::path::{Path, PathBuf};
 
 fn context_metadata_missing(context_path: &Path) -> bool {
@@ -41,7 +41,7 @@ fn context_package_request<'a>(
         framework_override: args.framework.as_deref(),
         version_override: args.version.as_deref(),
         metadata_override: metadata,
-        serving_backend_override: args.serving_backend,
+        serving_backend_override: args.serving_backend.map(Into::into),
         axes: AxisOverrides {
             format: args.format.as_deref(),
             model_type: args.model_type.as_deref(),
@@ -67,7 +67,7 @@ fn file_package_request(
         format: args.format.clone(),
         model_type: args.model_type.clone(),
         task: args.task.clone(),
-        serving_backend: args.serving_backend,
+        serving_backend: args.serving_backend.map(Into::into),
         version: args.version.clone(),
         metadata: metadata.cloned(),
     }

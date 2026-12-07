@@ -2,6 +2,7 @@
 members = [
     "crates/kapsl-auth",
     "crates/kapsl-cli",
+    "crates/kapsl-engine-core",
     "crates/kapsl-mcp",
 ]
 exclude = [
