@@ -60,6 +60,12 @@ impl ApiRole {
     }
 }
 
+/// Environment variables that hold the three role tokens of the HTTP API. The
+/// application reads them into an [`ApiRoleTokenConfig`].
+pub const API_READER_TOKEN_ENV: &str = "KAPSL_API_TOKEN_READER";
+pub const API_WRITER_TOKEN_ENV: &str = "KAPSL_API_TOKEN_WRITER";
+pub const API_ADMIN_TOKEN_ENV: &str = "KAPSL_API_TOKEN_ADMIN";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiRoleTokenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]

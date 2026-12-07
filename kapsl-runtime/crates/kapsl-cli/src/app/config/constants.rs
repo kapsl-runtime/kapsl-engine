@@ -1,24 +1,17 @@
-//! Environment-variable names and application defaults.
-
-// Hosted service defaults.
-pub(crate) const DEFAULT_REMOTE_URL: &str = "https://api.kapsl.net/v1";
-pub(crate) const EXTENSION_MARKETPLACE_URL: &str =
-    "https://api.kapsl.net/api/v1/extensions/marketplace";
+//! Environment-variable names the application reads.
+//!
+//! A name that one feature or crate owns is defined there: the remote
+//! registry's in `features/packaging/auth`, the extension marketplace's in
+//! `features/extensions/marketplace.rs`, the runtime's in
+//! `kapsl_engine_core::runtime::env`.
 
 // HTTP and native transport authentication.
-pub(crate) const API_READER_TOKEN_ENV: &str = "KAPSL_API_TOKEN_READER";
-pub(crate) const API_WRITER_TOKEN_ENV: &str = "KAPSL_API_TOKEN_WRITER";
-pub(crate) const API_ADMIN_TOKEN_ENV: &str = "KAPSL_API_TOKEN_ADMIN";
 pub(crate) const LOG_SENSITIVE_IDS_ENV: &str = "KAPSL_LOG_SENSITIVE_IDS";
 pub(crate) const ALLOW_INSECURE_HTTP_ENV: &str = "KAPSL_ALLOW_INSECURE_HTTP";
-// Defined by the auth crate, which names it in an error message.
-pub(crate) use kapsl_auth::TCP_AUTH_TOKEN_ENV;
-
-// Runtime storage and external services.
-pub(crate) const REMOTE_URL_ENV: &str = "KAPSL_REMOTE_URL";
-pub(crate) const REMOTE_TOKEN_ENV: &str = "KAPSL_REMOTE_TOKEN";
-pub(crate) const REMOTE_TOKEN_STORE_PATH_ENV: &str = "KAPSL_REMOTE_TOKEN_STORE_PATH";
-pub(crate) const EXTENSION_MARKETPLACE_URL_ENV: &str = "KAPSL_EXTENSION_MARKETPLACE_URL";
+// Defined by the auth crate, which checks the tokens they hold.
+pub(crate) use kapsl_auth::{
+    API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV, TCP_AUTH_TOKEN_ENV,
+};
 
 // Inference backend tuning.
 pub(crate) const ORT_MEMORY_PATTERN_ENV: &str = "KAPSL_ORT_MEMORY_PATTERN";

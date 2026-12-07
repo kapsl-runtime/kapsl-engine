@@ -1,9 +1,7 @@
 //! HTTP API composition and server lifecycle.
 
-use crate::app::config::constants::{
-    API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV, DEFAULT_REMOTE_URL,
-    EXTENSION_MARKETPLACE_URL,
-};
+use crate::features::extensions::EXTENSION_MARKETPLACE_URL;
+use crate::features::packaging::DEFAULT_REMOTE_URL;
 use crate::features::rag::RagService;
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::transport::http::engine::build_engine_routes;
@@ -16,7 +14,9 @@ use crate::transport::http::reply::reply_into_response;
 use crate::transport::http::static_files::build_static_routes;
 use crate::transport::http::system::build_system_routes;
 use crate::DynError;
-use kapsl_auth::{ApiRole, ApiScope, AuthService};
+use kapsl_auth::{
+    ApiRole, ApiScope, AuthService, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
+};
 use kapsl_core::AutoScaler;
 use kapsl_engine_core::runtime::config::RuntimeStateLayout;
 use kapsl_engine_core::runtime::model::ModelRuntime;
@@ -32,6 +32,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use warp::Filter;
 
@@ -188,7 +189,7 @@ pub(crate) fn start_http_server(
         .or(auth_routes.login)
         .or(api_routes)
         .with(warp::log::custom(|info| {
-            crate::observability::record_request(
+            record_request(
                 "http",
                 info.method().as_str(),
                 info.status().as_u16(),
@@ -209,6 +210,19 @@ pub(crate) fn start_http_server(
     let task = tokio::spawn(server);
 
     Ok(HttpServerHandle { bound_addr, task })
+}
+
+/// Log completed ingress requests without headers, paths, query strings, or
+/// payloads. Paths can contain user-controlled identifiers and secrets.
+fn record_request(protocol: &'static str, method: &str, status: u16, elapsed: Duration) {
+    tracing::info!(
+        target: "kapsl::access",
+        protocol,
+        method,
+        status,
+        elapsed_us = elapsed.as_micros() as u64,
+        "request completed"
+    );
 }
 
 fn log_http_endpoints(bound_addr: std::net::SocketAddr, auth: &AuthService) {

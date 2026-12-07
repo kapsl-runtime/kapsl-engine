@@ -13,7 +13,7 @@ mod types;
 
 pub(crate) use command::execute_extension_command;
 pub(crate) use installer::download_and_install_marketplace_extension;
-pub(crate) use marketplace::fetch_extension_marketplace;
+pub(crate) use marketplace::{fetch_extension_marketplace, EXTENSION_MARKETPLACE_URL};
 pub(crate) use sync::{extension_key, select_sync_source_id};
 pub(crate) use types::{
     ExtensionErrorResponse, ExtensionInstallRequest, ExtensionInstallResponse, SyncExtensionRequest,

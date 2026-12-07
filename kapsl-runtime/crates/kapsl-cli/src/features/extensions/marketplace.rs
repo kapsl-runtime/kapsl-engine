@@ -1,7 +1,12 @@
-use crate::app::config::constants::{EXTENSION_MARKETPLACE_URL, EXTENSION_MARKETPLACE_URL_ENV};
 use kapsl_engine_core::backend::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
 use sha2::{Digest, Sha256};
+
+/// The hosted marketplace catalog, used when
+/// `KAPSL_EXTENSION_MARKETPLACE_URL` names no other.
+pub(crate) const EXTENSION_MARKETPLACE_URL: &str =
+    "https://api.kapsl.net/api/v1/extensions/marketplace";
+const EXTENSION_MARKETPLACE_URL_ENV: &str = "KAPSL_EXTENSION_MARKETPLACE_URL";
 
 /// Set to `1` to install marketplace archives whose catalog entry carries no
 /// SHA-256 pin. A pin that is present is always enforced.
