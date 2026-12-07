@@ -1,6 +1,7 @@
 pub(crate) mod auth;
 pub(crate) mod engine;
 pub(crate) mod extensions;
+pub(crate) mod infer_adapter;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub(crate) mod openai;

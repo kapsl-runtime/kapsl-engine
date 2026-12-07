@@ -70,7 +70,7 @@ impl InferPayloadEnvelope<kapsl_engine_api::InferenceRequest> {
         self,
     ) -> (Option<InferRagOptions>, kapsl_engine_api::InferenceRequest) {
         let mut request = self.request;
-        crate::features::infer_adapter::apply_top_level_generation_params(
+        crate::transport::http::infer_adapter::apply_top_level_generation_params(
             &mut request,
             self.max_tokens,
             self.min_tokens.or(self.min_new_tokens),
