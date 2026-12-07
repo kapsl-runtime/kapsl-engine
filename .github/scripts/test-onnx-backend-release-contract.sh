@@ -57,7 +57,9 @@ require_literal "$activator" 'activate_native_backend_pack(&selection.manifest, 
 require_literal "$runtime_backend" 'LLMBackend::with_device(provider.to_owned(), device_id as i32)'
 require_literal "$runtime_backend" 'OnnxBackendRoute::SignedPack { identity, reason }'
 require_literal "$runtime_backend" 'OnnxBackendRoute::EmbeddedRollback { reason }'
-require_literal "$runtime_backend" 'return create_native_backend_pack_engine('
+require_literal "$runtime_backend" '.create_onnx_engine('
+require_literal "$activator" 'pub(crate) fn create_onnx_pack_engine('
+require_literal "$activator" 'create_native_backend_pack_engine('
 require_literal "$native_host" 'pub(crate) const GENERIC_NATIVE_PACKS_ENV: &str = "KAPSL_GENERIC_NATIVE_PACKS";'
 require_literal "$native_host" 'KAPSL_BACKEND_ENTRYPOINT_SYMBOL'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR'
@@ -69,7 +71,7 @@ require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
 require_literal "$native_instance" '"pack_root": pack.root'
 require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
-require_literal "$runtime_backend" 'onnx_adapter_options(&identity.profile, tuning)'
+require_literal "$activator" 'onnx_adapter_options(&identity.profile, tuning)'
 for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
   if [ ! -f "$native_source" ]; then
     echo "$native_source is missing from the native host sources" >&2

@@ -5,7 +5,7 @@ use crate::runtime::managed::{ManagedServerDeployment, ManagedVllmDeployment};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
 use crate::runtime::memory::{MemoryAuthority, MemoryOwner, PriorityArbiter};
-use crate::runtime::model::ResolvedServingBackend;
+use crate::runtime::model::{BackendPacks, ResolvedServingBackend};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
@@ -67,6 +67,8 @@ pub struct RuntimeResources {
     cpu_pool: CpuPool,
     /// Threads for the models that execute on the CPU, fixed on first use.
     cpu_threads: std::sync::OnceLock<CpuThreadBudget>,
+    /// The host of signed backend packs, given by the process entry point.
+    backend_packs: Arc<dyn BackendPacks>,
 }
 
 /// Sized by Rayon's default: the logical CPU count, or `RAYON_NUM_THREADS`.
@@ -76,10 +78,17 @@ fn shared_cpu_pool() -> Result<CpuPool, String> {
 
 impl RuntimeResources {
     #[cfg_attr(feature = "gpu-device-pool", allow(dead_code))]
-    pub fn new(device_info: &DeviceInfo) -> Result<Arc<Self>, String> {
+    pub fn new(
+        device_info: &DeviceInfo,
+        backend_packs: Arc<dyn BackendPacks>,
+    ) -> Result<Arc<Self>, String> {
         #[cfg(feature = "gpu-device-pool")]
         {
-            Self::new_with_device_memory_plan(device_info, &DeviceMemoryBootstrapPlan::default())
+            Self::new_with_device_memory_plan(
+                device_info,
+                &DeviceMemoryBootstrapPlan::default(),
+                backend_packs,
+            )
         }
         #[cfg(not(feature = "gpu-device-pool"))]
         {
@@ -93,6 +102,7 @@ impl RuntimeResources {
                 managed_servers: RwLock::new(Vec::new()),
                 cpu_pool: shared_cpu_pool()?,
                 cpu_threads: std::sync::OnceLock::new(),
+                backend_packs,
             }))
         }
     }
@@ -101,6 +111,7 @@ impl RuntimeResources {
     pub fn new_with_device_memory_plan(
         device_info: &DeviceInfo,
         bootstrap: &DeviceMemoryBootstrapPlan,
+        backend_packs: Arc<dyn BackendPacks>,
     ) -> Result<Arc<Self>, String> {
         let memory = MemoryAuthority::new_with_cuda_plan(device_info, bootstrap)?;
         // Placement of unpinned models reads the room left under the ledger.
@@ -120,11 +131,16 @@ impl RuntimeResources {
             managed_servers: RwLock::new(Vec::new()),
             cpu_pool: shared_cpu_pool()?,
             cpu_threads: std::sync::OnceLock::new(),
+            backend_packs,
         }))
     }
 
     pub(crate) fn kv(&self) -> &KvCoordinator {
         &self.kv
+    }
+
+    pub(crate) fn backend_packs(&self) -> &dyn BackendPacks {
+        self.backend_packs.as_ref()
     }
 
     pub fn pressure(&self) -> &Arc<ResourcePressure> {

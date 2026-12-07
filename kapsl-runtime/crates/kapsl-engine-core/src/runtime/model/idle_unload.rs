@@ -127,6 +127,7 @@ pub(crate) fn unload_idle_models(
 mod tests {
     use super::*;
     use crate::runtime::model::manager::IdleUnloadConfig;
+    use crate::runtime::model::NoBackendPacks;
     use kapsl_core::{ModelInfo, ModelRegistry, ModelStatus};
     use kapsl_hal::device::DeviceInfo;
     use kapsl_scheduler::ReplicaPool;
@@ -188,7 +189,8 @@ mod tests {
         for model_id in model_ids {
             load(&models, *model_id);
         }
-        let resources = RuntimeResources::new(&test_device_info()).expect("runtime resources");
+        let resources = RuntimeResources::new(&test_device_info(), NoBackendPacks::shared())
+            .expect("runtime resources");
         (models, resources)
     }
 

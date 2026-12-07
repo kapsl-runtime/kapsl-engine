@@ -4,9 +4,6 @@
 //! `ordinal_pci` list handed to `CudaOrdinalMap::build`, exactly what the
 //! engine enumerates at startup.
 
-use crate::backend::{
-    onnx_pack_profile_for_manifest, BackendAccelerator, BackendTarget, OnnxBackendPackProfile,
-};
 use crate::runtime::config::{
     check_requested_device_usable, select_mesh_devices_with, without_cuda_when_none_usable,
     MeshDeviceSelection,
@@ -324,14 +321,6 @@ fn a_build_without_cuda_plans_a_gpu_machine_as_a_cpu_only_host() {
     let probed = gpu_workstation();
     let selection = select_mesh_devices_with(requirements, &probed, None).unwrap();
     assert_eq!(selection.logical_provider, "cuda");
-    assert_eq!(
-        onnx_pack_profile_for_manifest(&manifest, &probed),
-        Ok(Some(OnnxBackendPackProfile::Cuda12))
-    );
-    assert_eq!(
-        BackendTarget::current(&probed).accelerator,
-        BackendAccelerator::Cuda
-    );
 
     let mut info = gpu_workstation();
     let ignored = restrict_to_build(&mut info, false);
@@ -346,22 +335,14 @@ fn a_build_without_cuda_plans_a_gpu_machine_as_a_cpu_only_host() {
     assert_eq!(info.devices.len(), 1);
     assert_eq!(info.devices[0].backend, DeviceBackend::Cpu);
 
-    // Provider selection, the ONNX pack profile and the backend-pack target
-    // now agree on the CPU.
+    // Provider selection now plans for the CPU. The pack host's reading of
+    // the same inventory is checked in `backend/inventory_tests.rs`.
     let selection = select_mesh_devices_with(requirements, &info, None).unwrap();
     assert_eq!(selection.logical_provider, "cpu");
     assert!(selection
         .devices
         .iter()
         .all(|device| device.backend == DeviceBackend::Cpu));
-    assert_eq!(
-        onnx_pack_profile_for_manifest(&manifest, &info),
-        Ok(Some(OnnxBackendPackProfile::Cpu))
-    );
-    let target = BackendTarget::current(&info);
-    assert_eq!(target.accelerator, BackendAccelerator::Cpu);
-    assert_eq!(target.cuda_version, None);
-    assert_eq!(target.driver_version, None);
     assert!(
         BackendFactory::validate_requirements(requirements, &info).is_ok(),
         "a package that names no provider loads on the CPU"
@@ -404,10 +385,6 @@ fn a_cuda_build_that_sees_no_gpu_plans_as_a_cpu_only_host() {
     let cpu_only =
         without_cuda_when_none_usable(&info, Some(&hidden)).expect("no CUDA device is usable");
     assert!(!cpu_only.has_cuda);
-    assert_eq!(
-        BackendTarget::current(&cpu_only).accelerator,
-        BackendAccelerator::Cpu
-    );
     let selection =
         select_mesh_devices_with(&manifest.hardware_requirements, &cpu_only, Some(&hidden))
             .unwrap();

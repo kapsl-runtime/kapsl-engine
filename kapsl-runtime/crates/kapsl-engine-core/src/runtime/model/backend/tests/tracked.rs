@@ -6,6 +6,7 @@ use crate::runtime::memory::{
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
 use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
+use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
 use kapsl_core::EngineKind;
@@ -149,7 +150,7 @@ async fn pool_registration_survives_planning_and_releases_after_backend_destruct
         LoadFailure::Cancellation,
         LoadFailure::Reconciliation,
     ] {
-        let resources = RuntimeResources::new(&device_info()).unwrap();
+        let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
         let clients = Arc::new(PoolClients::default());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cleanup_events = events.clone();
@@ -465,7 +466,7 @@ impl kapsl_engine_api::Engine for PeakThenSettledSwapEngine {
 
 #[tokio::test]
 async fn live_backend_reports_resize_the_persistent_lease() {
-    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
     let owner = MemoryOwner::new(41, 0);
     let mut plan = MemoryPlan::new();
     plan.push(MemoryClaim::runtime(
@@ -528,7 +529,7 @@ async fn live_backend_reports_resize_the_persistent_lease() {
 
 #[tokio::test]
 async fn deferred_request_lease_tracks_active_slot_not_waiting_stream() {
-    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
     let owner = MemoryOwner::new(43, 0);
     let activate = Arc::new(tokio::sync::Notify::new());
     let acquired = Arc::new(tokio::sync::Notify::new());
@@ -589,7 +590,7 @@ async fn deferred_request_lease_tracks_active_slot_not_waiting_stream() {
 
 #[tokio::test]
 async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
-    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
     let owner = MemoryOwner::new(44, 0);
     let lease = resources
         .memory()
@@ -649,7 +650,7 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
 #[cfg(feature = "gpu-device-pool")]
 #[tokio::test]
 async fn swap_resamples_and_contracts_activation_peak_before_returning() {
-    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
     let owner = MemoryOwner::new(42, 0);
     let backend = PeakThenSettledSwapEngine {
         swapped: AtomicBool::new(false),
