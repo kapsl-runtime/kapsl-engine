@@ -1,0 +1,57 @@
+[package]
+name = "kapsl-http"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "The HTTP adapter of kapsl-engine: the REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard"
+license = "Apache-2.0"
+# The dashboard it embeds is outside the crate directory (`kapsl-runtime/ui`).
+publish = false
+
+[features]
+# Makes the auth filter and the auth routes available to the tests of the
+# `kapsl` package that check one policy across protocols. For tests only.
+test-util = []
+
+[dependencies]
+kapsl-core = "=0.4.0"
+kapsl-hal = "=0.3.4"
+kapsl-engine-api = "0.3.0"
+kapsl-scheduler = "0.5.0"
+# The OpenAI routes apply the request size limit of the wire transports.
+kapsl-communication = "0.5.0"
+kapsl-monitor = "0.3.1"
+kapsl-llm = "0.4.0"
+kapsl-rag = "0.4.0"
+kapsl-rag-sdk = "0.4.0"
+kapsl-engine-core = { path = "../kapsl-engine-core" }
+kapsl-auth = { path = "../kapsl-auth" }
+warp = "0.3"
+prometheus = "0.14"
+parking_lot = "0.12"
+tokio = { version = "1.0", features = ["full"] }
+log = "0.4"
+tracing = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures = "0.3"
+async-trait = "0.1"
+flate2 = "1.0"
+tar = "0.4"
+base64 = "0.22"
+tokenizers = "0.20"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
+rand = "0.8"
+sha2 = "0.10"
+rust-embed = "8.0"
+mime_guess = "2.0"
+dirs = "6.0.0"
+tempfile = "3.10"
+
+[dev-dependencies]
+# The route tests build and edit auth state by hand.
+kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
+# They also use constructors and probes the core keeps for tests.
+kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
+kapsl-backend-abi = "=0.2.0"

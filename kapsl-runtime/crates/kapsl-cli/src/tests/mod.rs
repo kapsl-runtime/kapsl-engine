@@ -1,8 +1,9 @@
 #[path = "security_tests.rs"]
 mod security_tests;
 
-#[path = "http_route_tests.rs"]
-mod http_route_tests;
+#[cfg(feature = "grpc-server")]
+#[path = "grpc_tests.rs"]
+mod grpc_tests;
 
 #[path = "packaging_tests.rs"]
 mod packaging_tests;

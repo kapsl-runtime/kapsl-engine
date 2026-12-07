@@ -4,13 +4,13 @@
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::Ansi;
-use crate::transport::http::extension_service::{
-    is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
-};
 use crate::DynError;
 use kapsl_auth::format_authorization_header;
 use kapsl_engine_core::backend::http_client::{
     format_remote_http_error, native_tls_http_agent_with_timeout,
+};
+use kapsl_http::extension_service::{
+    is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
 };
 use std::time::Duration;
 
