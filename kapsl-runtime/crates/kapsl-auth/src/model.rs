@@ -33,10 +33,9 @@ pub struct AuthorizedAccess {
     pub grant: ApiAuthGrant,
     pub mode: &'static str,
     /// Hashed identity of the authorizing credential, for session scoping.
-    /// The MCP adapter carries it to its tools. An HTTP route gets the same
-    /// principal for the same header from the `api_principal` filter, and gRPC
-    /// scopes through `scope_session_id_for_authorization`, because the SDK's
-    /// authorizer trait hands it the raw header.
+    /// The MCP and gRPC adapters carry it to their engine facades. An HTTP
+    /// route gets the same principal for the same header from the
+    /// `api_principal` filter.
     pub principal: ApiPrincipal,
 }
 

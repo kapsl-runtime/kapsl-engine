@@ -1,16 +1,26 @@
 //! Compose the gRPC adapter with the runtime's policy and inference services.
 
-use kapsl_auth::{
-    scope_session_id_for_authorization, ApiAuthorizationError, ApiRole, ApiScope, AuthService,
-};
+use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest};
 use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_grpc::tonic::Status;
-use kapsl_grpc::{EngineFacade, EngineStream, RequestAuthorizer};
+use kapsl_grpc::{EngineFacade, EngineStream, Principal, RequestAuthorizer};
 use kapsl_scheduler::ReplicaScheduler;
 use std::net::IpAddr;
 use std::sync::Arc;
+
+/// Scopes a gRPC client's session id to the principal issued by
+/// [`GrpcAuthorizer`], using the same derivation as HTTP and MCP.
+pub(crate) fn scope_grpc_session_id(
+    principal: &Principal,
+    session_id: Option<&str>,
+) -> Result<Option<String>, EngineError> {
+    let principal = principal.downcast_ref::<ApiPrincipal>().ok_or_else(|| {
+        EngineError::backend("gRPC request principal was not issued by the engine")
+    })?;
+    Ok(principal.scope_session_id(session_id))
+}
 
 pub(crate) struct GrpcEngine {
     pub(crate) models: Arc<ModelManager>,
@@ -40,9 +50,11 @@ impl EngineFacade for GrpcEngine {
 
     async fn infer(
         &self,
+        principal: &Principal,
         model_id: u32,
-        request: InferenceRequest,
+        mut request: InferenceRequest,
     ) -> Result<BinaryTensorPacket, EngineError> {
+        request.session_id = scope_grpc_session_id(principal, request.session_id.as_deref())?;
         let priority = self.inference.priority_for_request(&request);
         self.inference
             .infer(model_id, request, priority, false)
@@ -51,9 +63,11 @@ impl EngineFacade for GrpcEngine {
 
     async fn infer_stream(
         &self,
+        principal: &Principal,
         model_id: u32,
-        request: InferenceRequest,
+        mut request: InferenceRequest,
     ) -> Result<EngineStream, EngineError> {
+        request.session_id = scope_grpc_session_id(principal, request.session_id.as_deref())?;
         let priority = self.inference.priority_for_request(&request);
         self.inference
             .infer_stream(model_id, request, priority, false)
@@ -68,10 +82,10 @@ impl RequestAuthorizer for GrpcAuthorizer {
         &self,
         authorization: Option<&str>,
         remote_ip: Option<IpAddr>,
-    ) -> Result<(), Status> {
+    ) -> Result<Principal, Status> {
         self.0
             .authorize(ApiRole::Reader, ApiScope::Read, authorization, remote_ip)
-            .map(|_| ())
+            .map(|access| Principal::new(access.principal))
             .map_err(|error| match error {
                 ApiAuthorizationError::Unauthorized => {
                     Status::unauthenticated("Invalid or missing API token")
@@ -83,13 +97,5 @@ impl RequestAuthorizer for GrpcAuthorizer {
                     Status::permission_denied("Authentication is disabled; loopback clients only")
                 }
             })
-    }
-
-    fn scope_session_id(
-        &self,
-        session_id: Option<&str>,
-        authorization: Option<&str>,
-    ) -> Option<String> {
-        scope_session_id_for_authorization(session_id, authorization)
     }
 }
