@@ -11,9 +11,11 @@ mod transfer;
 mod types;
 
 use auth::perform_browser_login_flow;
+pub(crate) use auth::DEFAULT_REMOTE_URL;
 #[cfg(test)]
 pub(crate) use auth::{
     auth_base_url_from_remote_url, resolved_remote_token, store_remote_token_for_remote,
+    REMOTE_URL_ENV,
 };
 pub(crate) use auth::{
     is_likely_headless_session, perform_device_code_login_flow, resolved_login_remote_url,

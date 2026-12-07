@@ -1,11 +1,13 @@
 use super::auth_base_url_from_remote_url;
-use crate::app::config::constants::{REMOTE_TOKEN_ENV, REMOTE_TOKEN_STORE_PATH_ENV};
 use kapsl_auth::format_authorization_header;
 use kapsl_engine_core::runtime::config::optional_env_var;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const REMOTE_TOKEN_ENV: &str = "KAPSL_REMOTE_TOKEN";
+const REMOTE_TOKEN_STORE_PATH_ENV: &str = "KAPSL_REMOTE_TOKEN_STORE_PATH";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct RemoteTokenStoreFile {
