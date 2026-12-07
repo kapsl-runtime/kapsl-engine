@@ -46,7 +46,7 @@ pub(crate) struct BuildCommandArgs {
     /// Deployment backend policy: auto, llama_cpp, vllm, or sglang.
     /// Stored as metadata.serving.backend; omitted for legacy behavior.
     #[arg(long, value_enum, value_name = "BACKEND")]
-    pub(crate) serving_backend: Option<ServingBackendPolicy>,
+    pub(crate) serving_backend: Option<ServingBackendArg>,
 
     /// Override the version string embedded in the package
     #[arg(long)]
@@ -55,6 +55,29 @@ pub(crate) struct BuildCommandArgs {
     /// Arbitrary JSON object merged into the package manifest metadata
     #[arg(long, value_name = "JSON")]
     pub(crate) metadata_json: Option<String>,
+}
+
+/// The values `--serving-backend` accepts. The backend's own
+/// `ServingBackendPolicy` carries no command-line types; this is its
+/// command-line form, with the same names and aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ServingBackendArg {
+    Auto,
+    #[value(name = "llama_cpp", alias = "llama-cpp", alias = "llama.cpp")]
+    LlamaCpp,
+    Vllm,
+    Sglang,
+}
+
+impl From<ServingBackendArg> for ServingBackendPolicy {
+    fn from(value: ServingBackendArg) -> Self {
+        match value {
+            ServingBackendArg::Auto => Self::Auto,
+            ServingBackendArg::LlamaCpp => Self::LlamaCpp,
+            ServingBackendArg::Vllm => Self::Vllm,
+            ServingBackendArg::Sglang => Self::Sglang,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
