@@ -30,18 +30,12 @@ kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
 kapsl-backends = "0.6.0"
 kapsl-scheduler = "0.5.0"
-# TCP, local IPC and shared-memory transports (default "hybrid" feature).
-kapsl-communication = "0.5.0"
 kapsl-monitor = "0.3.1"
-kapsl-llm = "0.4.0"
-kapsl-rag = "0.4.0"
-kapsl-rag-sdk = "0.4.0"
 kapsl-backend-abi = "=0.2.0"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
+kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
-warp = "0.3"
-hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
 prometheus = "0.14"
 parking_lot = "0.12"
 clap = { version = "4.4", features = ["derive"] }
@@ -56,15 +50,9 @@ serde_yaml = "0.9"
 async-trait = "0.1"
 flate2 = "1.0"
 tar = "0.4"
-base64 = "0.22"
-tokenizers = "0.20"
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
 rand = "0.8"
 sha2 = "0.10"
-rust-embed = "8.0"
-mime_guess = "2.0"
-dirs = "6.0.0"
 tempfile = "3.10"
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
 
@@ -73,3 +61,7 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", 
 kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
 # They also use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
+# One test checks a key's policy over gRPC and over the HTTP auth filter,
+# which it drives with warp's test requests.
+kapsl-http = { path = "../kapsl-http", features = ["test-util"] }
+warp = "0.3"

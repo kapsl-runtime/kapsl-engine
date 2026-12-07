@@ -1,11 +1,5 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=KAPSL_VERSION");
-    // rust-embed consumes files outside this crate directory. Register the
-    // dashboard explicitly for ordinary incremental builds. Timestamp-
-    // preserving deployment syncs should use scripts/build-with-embedded-ui.sh,
-    // which invalidates the Rust embedding module before invoking Cargo.
-    println!("cargo:rerun-if-changed=../../ui");
-
     // The glibc and posix_memalign compatibility shims are built by
     // kapsl-engine-core, which links the libraries that need them.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {

@@ -1,11 +1,11 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
-use crate::features::infer_adapter::{
-    default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
-};
 use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
 use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_http::infer_adapter::{
+    default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
+};
 use kapsl_mcp::{
     AuthorizationError as McpAuthorizationError, EngineFacade, McpServerConfig, McpServerHandle,
     Principal, RequestAuthorizer,

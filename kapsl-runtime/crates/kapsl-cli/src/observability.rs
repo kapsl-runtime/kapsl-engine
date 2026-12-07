@@ -4,7 +4,6 @@
 //! subscriber also bridges `log` records, so existing SDK logs use this sink.
 
 use std::io;
-use std::time::Duration;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 pub(crate) fn uses_json_format() -> bool {
@@ -31,17 +30,4 @@ pub(crate) fn init() -> Result<(), crate::DynError> {
         registry.with(layer).try_init()?;
     }
     Ok(())
-}
-
-/// Log completed ingress requests without headers, paths, query strings, or
-/// payloads. Paths can contain user-controlled identifiers and secrets.
-pub(crate) fn record_request(protocol: &'static str, method: &str, status: u16, elapsed: Duration) {
-    tracing::info!(
-        target: "kapsl::access",
-        protocol,
-        method,
-        status,
-        elapsed_us = elapsed.as_micros() as u64,
-        "request completed"
-    );
 }

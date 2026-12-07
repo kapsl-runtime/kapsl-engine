@@ -1,7 +1,6 @@
 //! Remote registry authentication used by package push, pull, and login.
 
 use crate::app::cli::OAuthProvider;
-use crate::app::config::constants::{DEFAULT_REMOTE_URL, REMOTE_URL_ENV};
 use crate::app::terminal::Ansi;
 use crate::features::packaging::transfer::RemoteHttpRequestError;
 use kapsl_engine_core::backend::http_client::{format_remote_http_error, native_tls_http_agent};
@@ -16,6 +15,11 @@ mod token_store;
 use callback::{open_browser, percent_encode_query_component, wait_for_login_callback_token};
 use token_store::read_last_remote_url_from_store;
 pub(crate) use token_store::{resolved_remote_token, store_remote_token_for_remote};
+
+/// The hosted registry that `kapsl login`, `push` and `pull` talk to when
+/// neither the request nor `KAPSL_REMOTE_URL` names another.
+pub(crate) const DEFAULT_REMOTE_URL: &str = "https://api.kapsl.net/v1";
+pub(crate) const REMOTE_URL_ENV: &str = "KAPSL_REMOTE_URL";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct LoginResponse {
