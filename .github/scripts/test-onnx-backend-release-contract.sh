@@ -10,11 +10,11 @@ require_literal() {
   fi
 }
 
-manager="kapsl-runtime/crates/kapsl-engine-core/src/backend/manager.rs"
-manager_manifest="kapsl-runtime/crates/kapsl-engine-core/src/backend/manager/manifest.rs"
-manager_select="kapsl-runtime/crates/kapsl-engine-core/src/backend/manager/select.rs"
-manager_command="kapsl-runtime/crates/kapsl-engine-core/src/backend/manager/command.rs"
-activator="kapsl-runtime/crates/kapsl-engine-core/src/backend/onnx.rs"
+manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
+manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.rs"
+manager_select="kapsl-runtime/crates/kapsl-backend-host/src/manager/select.rs"
+manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
+activator="kapsl-runtime/crates/kapsl-backend-host/src/onnx.rs"
 packager=".github/scripts/package-linux-onnx-backend-packs.sh"
 cpu_packager=".github/scripts/package-linux-ort-cpu-backend.sh"
 accelerator_packager=".github/scripts/package-linux-ort-accelerator-backends.sh"
@@ -34,11 +34,11 @@ installer_workflow=".github/workflows/installer-smoke.yml"
 release_workflow=".github/workflows/release-runtime-installers.yml"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
 runtime_backend="kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/backend.rs"
-native_host="kapsl-runtime/crates/kapsl-engine-core/src/backend/native.rs"
-native_host_dir="kapsl-runtime/crates/kapsl-engine-core/src/backend/native"
+native_host="kapsl-runtime/crates/kapsl-backend-host/src/native.rs"
+native_host_dir="kapsl-runtime/crates/kapsl-backend-host/src/native"
 native_instance="$native_host_dir/instance.rs"
-native_allocator="kapsl-runtime/crates/kapsl-engine-core/src/backend/native/allocator.rs"
-bundle="kapsl-runtime/crates/kapsl-engine-core/src/backend/bundle.rs"
+native_allocator="kapsl-runtime/crates/kapsl-backend-host/src/native/allocator.rs"
+bundle="kapsl-runtime/crates/kapsl-backend-host/src/bundle.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
 
 require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";'
@@ -123,7 +123,7 @@ require_literal "$manager_manifest" 'execution_provider: Option<String>'
 require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle" 'manager.verify_pack_archive(pack, &candidate)?;'
-require_literal "$manager_command" 'let model_paths = crate::backend::expand_run_bundles(&args.model, &device_info)?;'
+require_literal "$manager_command" 'let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;'
 require_literal "$parity_certifier" '--target linux-x86_64-cpu'
 require_literal "$parity_certifier" 'KAPSL_GENERIC_NATIVE_PACKS=1'
 require_literal "$parity_certifier" 'PYTHONDONTWRITEBYTECODE=1'

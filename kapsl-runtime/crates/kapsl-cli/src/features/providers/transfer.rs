@@ -1,5 +1,5 @@
 use crate::DynError;
-use kapsl_engine_core::backend::http_client::{
+use kapsl_engine_core::http_client::{
     format_remote_http_error, http_agent_for_transfer, native_tls_http_agent,
 };
 use sha2::{Digest, Sha256};

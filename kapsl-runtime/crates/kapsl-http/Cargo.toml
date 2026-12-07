@@ -54,4 +54,6 @@ tempfile = "3.10"
 kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
 # They also use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
+# One route test classifies a pack's error as the pack host does.
+kapsl-backend-host = { path = "../kapsl-backend-host" }
 kapsl-backend-abi = "=0.2.0"

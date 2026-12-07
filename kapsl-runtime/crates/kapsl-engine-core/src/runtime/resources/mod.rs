@@ -247,7 +247,7 @@ impl RuntimeResources {
     }
 
     #[cfg(feature = "gpu-device-pool")]
-    pub(crate) fn device_pool(
+    pub fn device_pool(
         &self,
         device_id: usize,
     ) -> Option<Arc<kapsl_hal::gpu_arena::GpuDevicePool>> {

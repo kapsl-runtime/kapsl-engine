@@ -755,8 +755,8 @@ class CpuSmokeWorkflowTests(TestCase):
         for path in (
             "rust-toolchain.toml", ".cargo/config.toml", "kapsl-runtime/Cargo.lock",
             "kapsl-runtime/Cargo.toml", "kapsl-runtime/crates/kapsl-cli/Cargo.toml",
-            "kapsl-runtime/crates/kapsl-engine-core/src/backend/native.rs",
-            "kapsl-runtime/crates/kapsl-engine-core/src/backend/resolver.rs",
+            "kapsl-runtime/crates/kapsl-backend-host/src/native.rs",
+            "kapsl-runtime/crates/kapsl-backend-host/src/resolver.rs",
             "kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/lifecycle.rs",
             "kapsl-runtime/crates/kapsl-backends/src/onnx.rs",
             ".github/ort-integration.lock", ".github/ort-cpu-parity.lock.json",
@@ -880,7 +880,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             for path in (
                 "rust-toolchain.toml", ".cargo/config.toml", "kapsl-runtime/Cargo.lock",
                 "kapsl-runtime/Cargo.toml", "kapsl-runtime/crates/kapsl-cli/Cargo.toml",
-                "kapsl-runtime/crates/kapsl-engine-core/src/backend/llama_cpp/mod.rs",
+                "kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/mod.rs",
                 "kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/backend.rs",
                 ".github/llama-cpp-integration.lock",
                 ".github/scripts/verify-llama-cpp-integration-checkout.sh",

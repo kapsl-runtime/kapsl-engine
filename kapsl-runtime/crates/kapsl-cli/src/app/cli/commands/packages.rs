@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
-use kapsl_engine_core::backend::BundleRequest;
+use kapsl_backend_host::BundleRequest;
 use kapsl_engine_core::runtime::model::ServingBackendPolicy;
 
 #[derive(clap::Args, Debug)]

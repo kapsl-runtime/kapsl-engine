@@ -6,7 +6,7 @@ use crate::features::packaging::temp::{replace_output_file, staged_output_path};
 use crate::features::packaging::types::{
     RemoteArtifactInventoryResponse, RuntimeRemoteArtifactInventoryResponse,
 };
-use kapsl_engine_core::backend::http_client::{
+use kapsl_engine_core::http_client::{
     format_remote_http_error, http_agent_for_transfer, native_tls_http_agent,
 };
 use std::fs::{self, File};

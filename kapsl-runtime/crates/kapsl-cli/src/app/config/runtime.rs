@@ -13,7 +13,7 @@ use crate::app::terminal::print_startup_banner;
 use crate::DynError;
 use clap::ArgMatches;
 use kapsl_auth::{ApiRoleTokenConfig, AuthService};
-use kapsl_engine_core::backend::{
+use kapsl_backend_host::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
 use kapsl_engine_core::runtime::config::{

@@ -18,7 +18,7 @@ pub fn runtime_release_version() -> String {
         .to_string()
 }
 
-pub(crate) fn backend_cache_root() -> Option<PathBuf> {
+pub fn backend_cache_root() -> Option<PathBuf> {
     std::env::var_os(BACKEND_CACHE_ENV)
         .map(PathBuf::from)
         .or_else(|| dirs::data_local_dir().map(|path| path.join("kapsl/backends")))

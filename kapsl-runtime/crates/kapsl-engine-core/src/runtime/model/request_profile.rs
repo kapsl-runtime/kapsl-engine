@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const LIMIT: usize = 8192;
 const MAX_PHASES: usize = 16;
 
-pub(crate) struct RequestProfile {
+pub struct RequestProfile {
     component: &'static str,
     model_id: u32,
     replica_id: u32,
@@ -38,7 +38,7 @@ struct Phase {
     wall_ns: u64,
 }
 
-pub(crate) struct RequestTiming<'a> {
+pub struct RequestTiming<'a> {
     active: Option<ActiveTiming<'a>>,
 }
 
@@ -54,7 +54,7 @@ fn ns(value: std::time::Duration) -> u64 {
 }
 
 impl RequestProfile {
-    pub(crate) fn new(component: &'static str, model_id: u32, replica_id: u32) -> Self {
+    pub fn new(component: &'static str, model_id: u32, replica_id: u32) -> Self {
         Self::with_limit(
             component,
             model_id,
@@ -67,12 +67,8 @@ impl RequestProfile {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn enabled_for_test(
-        component: &'static str,
-        model_id: u32,
-        replica_id: u32,
-    ) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn enabled_for_test(component: &'static str, model_id: u32, replica_id: u32) -> Self {
         Self::with_limit(component, model_id, replica_id, LIMIT)
     }
 
@@ -92,7 +88,7 @@ impl RequestProfile {
         }
     }
 
-    pub(crate) fn start(&self, operation: &'static str, request_id: u64) -> RequestTiming<'_> {
+    pub fn start(&self, operation: &'static str, request_id: u64) -> RequestTiming<'_> {
         if self.limit == 0 {
             return RequestTiming { active: None };
         }
@@ -122,7 +118,7 @@ impl RequestProfile {
 
     /// Call only after inference has drained. Keep one lifetime-wide sample
     /// budget across reloads; flushing cannot start unbounded new collection.
-    pub(crate) fn flush(&self, mut emit: impl FnMut(&str)) {
+    pub fn flush(&self, mut emit: impl FnMut(&str)) {
         let records = std::mem::take(&mut *self.records.lock().unwrap_or_else(|p| p.into_inner()));
         for chunk in records.chunks(128) {
             let report = serde_json::json!({
@@ -142,13 +138,13 @@ impl RequestProfile {
 }
 
 impl RequestTiming<'_> {
-    pub(crate) fn request_id(&mut self, id: u64) {
+    pub fn request_id(&mut self, id: u64) {
         if let Some(active) = &mut self.active {
             active.record.request_id = id;
         }
     }
 
-    pub(crate) fn mark(&mut self, name: &'static str) {
+    pub fn mark(&mut self, name: &'static str) {
         if let Some(active) = &mut self.active {
             let now = Instant::now();
             if active.record.phases.len() < MAX_PHASES {

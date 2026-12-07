@@ -2292,6 +2292,7 @@ dependencies = [
  "futures",
  "kapsl-auth",
  "kapsl-backend-abi",
+ "kapsl-backend-host",
  "kapsl-backends",
  "kapsl-communication",
  "kapsl-core",
@@ -2340,6 +2341,40 @@ name = "kapsl-backend-abi"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
+
+[[package]]
+name = "kapsl-backend-host"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "cudarc",
+ "ed25519-dalek",
+ "flate2",
+ "fs2",
+ "futures",
+ "kapsl-backend-abi",
+ "kapsl-backends",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-engine-core",
+ "kapsl-hal",
+ "kapsl-llm",
+ "kapsl-loader",
+ "kapsl-native-test-adapter",
+ "libloading",
+ "log",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "kapsl-backends"
@@ -2430,20 +2465,15 @@ dependencies = [
 name = "kapsl-engine-core"
 version = "0.1.0"
 dependencies = [
- "async-channel",
  "async-trait",
  "base64 0.22.1",
- "blake3",
  "cc",
  "cudarc",
  "dirs",
- "ed25519-dalek",
  "flate2",
- "fs2",
  "futures",
  "hyper 0.14.32",
  "kapsl-auth",
- "kapsl-backend-abi",
  "kapsl-backends",
  "kapsl-communication",
  "kapsl-core",
@@ -2451,12 +2481,9 @@ dependencies = [
  "kapsl-hal",
  "kapsl-kv-abi",
  "kapsl-llm",
- "kapsl-loader",
  "kapsl-monitor",
- "kapsl-native-test-adapter",
  "kapsl-scheduler",
  "libc",
- "libloading",
  "log",
  "nvml-wrapper",
  "nvml-wrapper-sys",
@@ -2464,7 +2491,6 @@ dependencies = [
  "parking_lot",
  "prometheus",
  "rand 0.8.7",
- "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2528,6 +2554,7 @@ dependencies = [
  "image",
  "kapsl-auth",
  "kapsl-backend-abi",
+ "kapsl-backend-host",
  "kapsl-communication",
  "kapsl-core",
  "kapsl-engine-api",

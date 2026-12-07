@@ -10,7 +10,7 @@ use crate::features::packaging::{
 };
 use crate::features::providers::execute_provider_command;
 use clap::Parser;
-use kapsl_engine_core::backend::{
+use kapsl_backend_host::{
     execute_backend_command, execute_backend_plan_command, execute_bundle_command,
 };
 use kapsl_engine_core::runtime::resources::probe_devices;

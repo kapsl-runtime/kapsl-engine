@@ -22,7 +22,7 @@ impl MemoryAuthority {
 
     /// Reserve host memory for one allocation the runtime makes on a native
     /// backend's behalf, before the allocation exists.
-    pub(crate) fn admit_governed_host(
+    pub fn admit_governed_host(
         self: &Arc<Self>,
         owner: MemoryOwner,
         class: MemoryAllocationClass,

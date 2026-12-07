@@ -905,7 +905,7 @@ fn candidate_providers(
 /// Deny a request that names a CUDA device this process cannot use. The
 /// request is checked whatever the topology: a pool or data-parallel strategy
 /// does not make an explicit `device_id` optional.
-pub(crate) fn check_requested_device_usable(
+pub fn check_requested_device_usable(
     requirements: &kapsl_core::HardwareRequirements,
     device_info: &DeviceInfo,
     map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,

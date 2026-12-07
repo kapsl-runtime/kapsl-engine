@@ -14,8 +14,8 @@ grpc-server = ["dep:kapsl-grpc"]
 cuda = ["gguf-cuda-shared-kv"]
 
 # The CUDA profiles are implemented in kapsl-engine-core. Its manifest says
-# what each one selects.
-gpu-device-pool = ["kapsl-engine-core/gpu-device-pool"]
+# what each one selects. The pack host follows the core's memory authority.
+gpu-device-pool = ["kapsl-engine-core/gpu-device-pool", "kapsl-backend-host/gpu-device-pool"]
 
 # Advanced backend profiles used by development and targeted deployments.
 native = ["gpu-device-pool", "kapsl-engine-core/native"]
@@ -34,6 +34,7 @@ kapsl-scheduler = "0.5.0"
 kapsl-monitor = "0.3.1"
 kapsl-backend-abi = "=0.2.0"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
+kapsl-backend-host = { path = "../kapsl-backend-host" }
 kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
