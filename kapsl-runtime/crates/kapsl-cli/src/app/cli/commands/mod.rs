@@ -1,11 +1,16 @@
-//! Schemas for commands that do not start the inference runtime, and the
-//! client side of the commands that manage models in a running runtime.
+//! Schemas for commands that do not start the inference runtime, the client
+//! side of the commands that manage models in a running runtime, and the
+//! `build`, `push`, `pull` and `login` commands over the packaging feature.
 
 mod backends;
 mod extension_client;
 mod extensions;
 mod model_client;
 mod models;
+mod package_build;
+mod package_login;
+mod package_output;
+mod package_transfer;
 mod packages;
 
 pub(crate) use backends::*;
@@ -13,4 +18,7 @@ pub(crate) use extension_client::*;
 pub(crate) use extensions::*;
 pub(crate) use model_client::*;
 pub(crate) use models::*;
+pub(crate) use package_build::execute_build_command;
+pub(crate) use package_login::execute_login_command;
+pub(crate) use package_transfer::{execute_pull_command, execute_push_command};
 pub(crate) use packages::*;

@@ -1,10 +1,9 @@
 //! Remote registry authentication used by package push, pull, and login.
 
-use crate::app::cli::OAuthProvider;
-use crate::app::terminal::Ansi;
 use crate::features::packaging::transfer::RemoteHttpRequestError;
 use kapsl_engine_core::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
+use kapsl_terminal::Ansi;
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -20,6 +19,22 @@ pub(crate) use token_store::{resolved_remote_token, store_remote_token_for_remot
 /// neither the request nor `KAPSL_REMOTE_URL` names another.
 pub(crate) const DEFAULT_REMOTE_URL: &str = "https://api.kapsl.net/v1";
 pub(crate) const REMOTE_URL_ENV: &str = "KAPSL_REMOTE_URL";
+
+/// The identity providers a registry login can go through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthProvider {
+    GitHub,
+    Google,
+}
+
+impl OAuthProvider {
+    pub(crate) fn route_segment(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::Google => "google",
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct LoginResponse {

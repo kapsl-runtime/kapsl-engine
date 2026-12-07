@@ -3,7 +3,7 @@
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
 use crate::app::startup::PackagingOperations;
-use crate::app::terminal::{print_startup_ready, run_with_loading_async};
+use crate::app::terminal::print_startup_ready;
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 #[cfg(feature = "mcp-server")]
@@ -44,6 +44,7 @@ use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
 };
+use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;
 use prometheus::Registry;
 use std::path::{Path, PathBuf};

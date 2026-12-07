@@ -6,6 +6,7 @@ members = [
     "crates/kapsl-engine-core",
     "crates/kapsl-http",
     "crates/kapsl-mcp",
+    "crates/kapsl-terminal",
 ]
 exclude = [
     "patches/esaxx-rs",

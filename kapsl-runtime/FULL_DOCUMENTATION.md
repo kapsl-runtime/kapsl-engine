@@ -27,6 +27,7 @@ Top-level runtime paths:
 - `kapsl-runtime/crates/kapsl-http`: HTTP server (REST and OpenAI-compatible API, dashboard).
 - `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.
 - `kapsl-runtime/crates/kapsl-mcp`: optional MCP adapter.
+- `kapsl-runtime/crates/kapsl-terminal`: terminal styling and the loading spinner for the command line.
 - `kapsl-runtime/ui`: web dashboard static files.
 - `kapsl-runtime/docs`: runtime-specific documentation.
 - `kapsl-runtime/patches`: active third-party patches used by this workspace.

@@ -37,6 +37,7 @@ kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-backend-host = { path = "../kapsl-backend-host" }
 kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
+kapsl-terminal = { path = "../kapsl-terminal" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
 prometheus = "0.14"
 parking_lot = "0.12"

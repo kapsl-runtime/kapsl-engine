@@ -55,6 +55,7 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 - `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard
 - `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
 - `kapsl-runtime/crates/kapsl-mcp/`: optional backend-neutral MCP Streamable HTTP adapter
+- `kapsl-runtime/crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, the loading spinner, terminal detection
 - `kapsl-runtime/ui/`: embedded web dashboard assets
 - `kapsl-runtime/docs/`: runtime-specific user and API docs
 - `kapsl-runtime/patches/`: active third-party crate patches used only by this workspace

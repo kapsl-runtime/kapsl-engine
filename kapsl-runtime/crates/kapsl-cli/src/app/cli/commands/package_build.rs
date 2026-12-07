@@ -1,13 +1,13 @@
-use super::super::{
+use super::package_output::print_build_summary;
+use crate::app::cli::BuildCommandArgs;
+use crate::app::error::dyn_error_from_message;
+use crate::features::packaging::{
     create_kapsl_package, create_kapsl_package_from_context, AxisOverrides, ContextPackageRequest,
     PackageKapslRequest, PackageKapslResponse,
 };
-use super::output::print_build_summary;
-use crate::app::cli::BuildCommandArgs;
-use crate::app::error::dyn_error_from_message;
-use crate::app::terminal::{cli_stdin_is_tty, run_with_loading};
 use crate::DynError;
 use kapsl_engine_core::runtime::model::looks_like_model_file_path;
+use kapsl_terminal::{cli_stdin_is_tty, run_with_loading};
 use std::path::{Path, PathBuf};
 
 fn context_metadata_missing(context_path: &Path) -> bool {

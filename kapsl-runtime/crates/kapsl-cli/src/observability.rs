@@ -6,10 +6,6 @@
 use std::io;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
-pub(crate) fn uses_json_format() -> bool {
-    std::env::var("KAPSL_LOG_FORMAT").is_ok_and(|format| format == "json")
-}
-
 pub(crate) fn init() -> Result<(), crate::DynError> {
     let format = std::env::var("KAPSL_LOG_FORMAT").unwrap_or_else(|_| "text".to_string());
     let json = match format.as_str() {

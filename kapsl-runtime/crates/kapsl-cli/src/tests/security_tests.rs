@@ -1,6 +1,5 @@
 use crate::app::cli::{
-    parse_runtime_args_and_matches, AppliedPerformanceTuning, Args, OAuthProvider,
-    PerformanceProfile,
+    parse_runtime_args_and_matches, AppliedPerformanceTuning, Args, PerformanceProfile,
 };
 use crate::app::config::constants::{
     MODEL_PEAK_CONCURRENCY_ENV, ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV,
@@ -12,7 +11,7 @@ use crate::app::config::onnx_session::{
 use crate::app::config::performance::apply_performance_profile;
 use crate::features::packaging::{
     auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
-    resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
+    resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote, OAuthProvider,
     DEFAULT_REMOTE_URL, REMOTE_URL_ENV,
 };
 #[cfg(feature = "grpc-server")]

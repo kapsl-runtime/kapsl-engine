@@ -1,0 +1,11 @@
+[package]
+name = "kapsl-terminal"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Terminal presentation for the kapsl command line: ANSI styling, the loading spinner and terminal detection"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+tracing = "0.1"
