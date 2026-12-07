@@ -49,7 +49,7 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 ## Repository Layout
 
 - `kapsl-runtime/`: main Rust workspace for the runtime binary
-- `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC and MCP adapters, and runtime entry point
+- `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
 - `kapsl-runtime/crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving) and the backends (selection, signed packs, offline bundles, native pack host) that the executable is built on
 - `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard
 - `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter

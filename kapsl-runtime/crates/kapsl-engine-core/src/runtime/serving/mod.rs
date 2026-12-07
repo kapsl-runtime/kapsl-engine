@@ -1,4 +1,4 @@
-//! Inference serving, the native transport, and worker processes.
+//! Inference serving, the native transport's settings, and worker processes.
 
 mod inference;
 mod support;

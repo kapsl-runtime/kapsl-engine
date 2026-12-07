@@ -85,9 +85,8 @@ graph TB
 | `kapsl-backends` | SDK crate for backend implementations and provider selection |
 | `kapsl-hal` | SDK crate for hardware detection and device management |
 | `kapsl-scheduler` | SDK crate for request prioritization, batching, and routing |
-| `kapsl-transport` | SDK crate for transport abstractions |
-| `kapsl-ipc` | SDK crate for Unix socket and TCP protocol servers |
-| `kapsl-shm` | SDK crate for shared-memory transport primitives |
+| `kapsl-communication` | SDK crate for the native transports: Unix socket, named pipe and TCP protocol servers, shared memory, and their clients (it replaced `kapsl-transport`, `kapsl-ipc` and `kapsl-shm`) |
+| `kapsl-grpc` | SDK crate for the gRPC service and server |
 | `kapsl-pyo3` | SDK crate for the Python package, exported as `kapsl_sdk` |
 | `kapsl-monitor` | SDK crate for Prometheus metrics and instrumentation |
 | `kapsl-core` | SDK crate for core types, model registry, and package loading |

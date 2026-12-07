@@ -8,6 +8,7 @@ use crate::app::terminal::{print_startup_ready, run_with_loading_async};
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 #[cfg(feature = "mcp-server")]
 use crate::transport::mcp::start_runtime_mcp_server;
+use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use futures::{stream, StreamExt};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
@@ -38,7 +39,7 @@ use kapsl_engine_core::runtime::model::{
 use kapsl_engine_core::runtime::resources::{
     cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
 };
-use kapsl_engine_core::runtime::serving::{InferenceService, RuntimeTransport};
+use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
