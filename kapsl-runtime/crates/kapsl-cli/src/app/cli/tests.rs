@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::{Cli, KapslCommand};
+use super::{Cli, KapslCommand, ServingBackendArg};
 
 #[test]
 fn run_accepts_positional_and_backward_compatible_model_paths() {
@@ -197,4 +197,16 @@ fn backend_ensure_target_is_optional() {
         panic!("expected backend ensure");
     };
     assert_eq!(args.target, None);
+}
+
+#[test]
+fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
+    for value in ["llama_cpp", "llama-cpp", "llama.cpp"] {
+        let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--serving-backend", value])
+            .expect("build CLI");
+        let Some(KapslCommand::Build(args)) = cli.command else {
+            panic!("expected build command");
+        };
+        assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
+    }
 }

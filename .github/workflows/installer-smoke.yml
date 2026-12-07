@@ -51,6 +51,7 @@ on:
       - "kapsl-runtime/crates/kapsl-engine-core/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-backend-host/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-http/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-packaging/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-terminal/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-cli/src/app/cli/commands/backends.rs"
       - "kapsl-runtime/crates/kapsl-cli/src/app/cli/commands/packages.rs"

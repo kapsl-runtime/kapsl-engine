@@ -19,6 +19,7 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 - `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, RAG and extension services, embedded dashboard
 - `crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
 - `crates/kapsl-mcp/`: optional MCP Streamable HTTP adapter
+- `crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
 - `crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, loading spinner, terminal detection
 - `docs/`: runtime API and operations docs
 - `ui/`: embedded web dashboard assets

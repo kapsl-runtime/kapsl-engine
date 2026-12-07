@@ -1,40 +1,40 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct PushKapslRequest {
-    pub(crate) kapsl_path: String,
-    pub(crate) target: String,
-    pub(crate) remote_url: Option<String>,
-    pub(crate) remote_token: Option<String>,
+pub struct PushKapslRequest {
+    pub kapsl_path: String,
+    pub target: String,
+    pub remote_url: Option<String>,
+    pub remote_token: Option<String>,
     #[serde(default)]
-    pub(crate) interactive_login: bool,
+    pub interactive_login: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct PushKapslResponse {
+pub struct PushKapslResponse {
     pub(crate) status: String,
     pub(crate) remote_url: String,
-    pub(crate) artifact_url: String,
-    pub(crate) bytes_uploaded: u64,
+    pub artifact_url: String,
+    pub bytes_uploaded: u64,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct PullKapslRequest {
-    pub(crate) target: String,
-    pub(crate) destination_dir: Option<String>,
-    pub(crate) remote_url: Option<String>,
-    pub(crate) remote_token: Option<String>,
+pub struct PullKapslRequest {
+    pub target: String,
+    pub destination_dir: Option<String>,
+    pub remote_url: Option<String>,
+    pub remote_token: Option<String>,
     #[serde(default)]
-    pub(crate) interactive_login: bool,
+    pub interactive_login: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct PullKapslResponse {
+pub struct PullKapslResponse {
     pub(crate) status: String,
     pub(crate) remote_url: String,
     pub(crate) artifact_url: String,
-    pub(crate) kapsl_path: String,
-    pub(crate) bytes_downloaded: u64,
+    pub kapsl_path: String,
+    pub bytes_downloaded: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ pub(crate) struct RemoteArtifactInventoryResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct RuntimeRemoteArtifactInventoryResponse {
+pub struct RuntimeRemoteArtifactInventoryResponse {
     pub(crate) status: String,
     pub(crate) remote_url: String,
     pub(crate) repo: String,

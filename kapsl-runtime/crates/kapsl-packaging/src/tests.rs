@@ -1,11 +1,9 @@
-use crate::app::cli::{Cli, KapslCommand, ServingBackendArg};
-use crate::features::packaging::{
+use crate::{
     create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
     prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
     prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
     PackageKapslRequest, TempDirGuard,
 };
-use clap::Parser;
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy,
@@ -257,18 +255,6 @@ fn test_context_build_packages_nested_files_under_their_relative_paths() {
             fs::read_to_string(loader.extracted_path.join(relative)).expect(relative),
             contents
         );
-    }
-}
-
-#[test]
-fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
-    for value in ["llama_cpp", "llama-cpp", "llama.cpp"] {
-        let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--serving-backend", value])
-            .expect("build CLI");
-        let Some(KapslCommand::Build(args)) = cli.command else {
-            panic!("expected build command");
-        };
-        assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
     }
 }
 

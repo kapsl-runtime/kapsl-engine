@@ -1,11 +1,11 @@
 use super::archive::{write_package_archive, PackageArchivePlan};
-use crate::features::packaging::context::{
+use crate::context::{
     default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
     prompt_non_empty_with_default, prompt_provider_with_default, prompt_select_with_default,
     prompt_task_for_model_type, resolve_axis_triple, AxisOverrides, FORMAT_OPTIONS,
     MODEL_TYPE_OPTIONS,
 };
-use crate::features::packaging::types::{PackageKapslRequest, PackageKapslResponse};
+use crate::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::apply_serving_backend_override;
 use kapsl_terminal::{run_with_loading, Ansi};
@@ -30,7 +30,7 @@ pub(crate) fn infer_framework_from_model_path(model_path: &Path) -> String {
     }
 }
 
-pub(crate) fn create_kapsl_package(
+pub fn create_kapsl_package(
     request: &PackageKapslRequest,
     interactive_metadata_setup: bool,
 ) -> Result<PackageKapslResponse, String> {

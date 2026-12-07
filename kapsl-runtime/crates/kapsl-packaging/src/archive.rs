@@ -1,5 +1,5 @@
-use crate::features::packaging::context::create_source_metadata_if_missing;
-use crate::features::packaging::types::PackageKapslResponse;
+use crate::context::create_source_metadata_if_missing;
+use crate::types::PackageKapslResponse;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::loader::Manifest;
