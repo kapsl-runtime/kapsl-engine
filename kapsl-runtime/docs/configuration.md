@@ -732,13 +732,16 @@ metadata:
   one token as one block: it grows when a request is turned away for lack of
   KV capacity or leased utilization reaches `grow_utilization_percent`, by one
   full context or a quarter of the pool, or by the shortfall when that is
-  more. Unlike vLLM, a growth that does not fit does not ask other models for
-  memory.
+  more. As for vLLM, if the GPU has no room, Kapsl grows by only what the
+  waiting request needs, and if that does not fit either, asks for that much
+  from other models (see "Releasing memory when it is short").
 - It shrinks after utilization has stayed at or below
   `shrink_utilization_percent` for `shrink_idle_seconds`, and only while the
   server holds no lease: SGLang places tokens anywhere in the pool and cannot
   drain its tail while requests run. An idle pool therefore shrinks straight
-  to its smallest size.
+  to its smallest size. The same rule applies when another model needs the
+  memory: Kapsl trims the pool, by the weights in "Which models give up
+  memory", only while the server holds no lease.
 - `kv_pool_bytes` sizes the opaque pool only and is refused with
   `live_resize`.
 

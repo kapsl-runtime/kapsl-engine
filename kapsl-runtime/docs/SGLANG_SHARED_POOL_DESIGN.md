@@ -271,14 +271,16 @@ Done in phase 4 (#350), not yet run on a GPU:
   supervision calls it after every routable health probe and whenever a
   reservation is turned away. Its sizing rules are the ones vLLM uses
   (`runtime/managed/kv_sizing.rs`).
+- **Reclaim** (added 2026-12-07). The hook returns a growth the coordinator
+  turned away while a reservation waits, and the managed server deployment
+  reports it to the reclaim task, as managed vLLM does. An idle SGLang pool
+  is also a trim candidate when another model needs memory.
 
 Still open:
 
 - vLLM still runs its own loop (`start_managed_vllm_supervisor`). Moving it
   onto the driver hook is the rest of the backend strategy refactor (#274 was
   the first step).
-- A growth that does not fit is not reported to reclaim, so an SGLang replica
-  cannot take memory from other models the way a vLLM replica can.
 
 ### Later: mapping by page
 

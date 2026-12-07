@@ -451,3 +451,12 @@ Changed for issues #326 and #327 (unit-tested, not GPU-verified):
   utilization threshold, with no reservation waiting, asks reclaim for
   nothing.
 - L1 is still tail-only: a pool is trimmed only while it holds no sequence.
+
+Managed SGLang joined on 2026-12-07 (unit-tested, not GPU-verified):
+
+- An elastic SGLang pool (`metadata.serving.sglang.live_resize`) reports a
+  refused growth on the same channel and by the same rule
+  (`PoolReading::reclaim_growth`), so it can take memory from other models.
+- It is also an L1 candidate, trimmed only while the server holds no lease,
+  as its own supervisor shrinks it. The trim goes to whichever managed
+  deployment registered the participant.

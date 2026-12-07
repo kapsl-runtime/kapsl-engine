@@ -93,6 +93,15 @@ impl PoolReading {
         };
         (keep < self.current).then_some(keep)
     }
+
+    /// Blocks to ask reclaim for after the coordinator turned away every
+    /// growth target, `refused` being the last one tried: the least a waiting
+    /// reservation needs. `None` unless a reservation is in fact waiting:
+    /// room for requests that may come is not worth another model's KV.
+    pub(super) fn reclaim_growth(&self, refused: Option<u64>) -> Option<u64> {
+        let target = refused.filter(|target| *target > self.current)?;
+        (self.unmet != 0).then(|| target - self.current)
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +216,24 @@ mod tests {
             let utilization = active * 100 / kept;
             assert!(utilization < 80, "{active} of {kept} would grow again");
         }
+    }
+
+    #[test]
+    fn reclaim_is_asked_for_the_least_a_waiting_reservation_needs() {
+        let reading = pool(320, 300, 40);
+        let targets = reading.growth_targets();
+        let least = *targets.last().expect("a growth target");
+        assert_eq!(least, 384);
+        assert_eq!(reading.reclaim_growth(Some(least)), Some(64));
+    }
+
+    #[test]
+    fn reclaim_is_not_asked_without_a_waiting_reservation_or_a_growth() {
+        // Use at the grow threshold alone is not worth another model's KV.
+        assert_eq!(pool(320, 300, 0).reclaim_growth(Some(640)), None);
+        // Nothing was refused, or the refused target was a shrink.
+        assert_eq!(pool(320, 300, 40).reclaim_growth(None), None);
+        assert_eq!(pool(640, 0, 40).reclaim_growth(Some(320)), None);
+        assert_eq!(pool(320, 0, 40).reclaim_growth(Some(320)), None);
     }
 }
