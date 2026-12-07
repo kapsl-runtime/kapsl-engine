@@ -70,13 +70,16 @@ other published SDK crates.
 
 ## Python SDK and native transport upgrade
 
-Python `kapsl-sdk` 0.2.0 bundles `KapslGrpcClient` and `AsyncKapslGrpcClient`
-behind the `grpc` extra. They provide discovery, unary inference, typed server
+Python `kapsl-sdk` 0.2.0 and later bundle `KapslGrpcClient` and
+`AsyncKapslGrpcClient` behind the `grpc` extra. They provide discovery, unary
+inference, typed server
 streaming, deadlines, and cancellation without consumer-side proto generation.
 Use the configured gRPC port when constructing either client.
 
-This engine also uses native `kapsl-transport`, `kapsl-ipc`, and `kapsl-shm`
-0.4.0. Native tensor requests require the versioned `KIRQ` envelope; old
+The engine's native transports come from `kapsl-communication` 0.6.1, which
+replaced `kapsl-transport`, `kapsl-ipc`, and `kapsl-shm`. They speak the wire
+formats of Python `kapsl-sdk` 0.2.0 and 0.3.0: request envelope version 1 and
+SHM version 3. Native tensor requests require the versioned `KIRQ` envelope; old
 encodings are rejected before metadata decoding. SHM/hybrid require region and
 protocol version 3, with allocation leases and response mailboxes. Upgrade and
 restart Python clients and the engine together to recreate SHM regions. Native

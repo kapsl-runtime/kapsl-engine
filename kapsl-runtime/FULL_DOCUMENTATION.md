@@ -21,7 +21,11 @@ Core capabilities:
 Top-level runtime paths:
 
 - `kapsl-runtime/Cargo.toml`: workspace manifest.
-- `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI and HTTP server.
+- `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI, startup, and the gRPC, MCP and native transport adapters.
+- `kapsl-runtime/crates/kapsl-engine-core`: the runtime (model lifecycle, memory, serving) and the backends.
+- `kapsl-runtime/crates/kapsl-http`: HTTP server (REST and OpenAI-compatible API, dashboard).
+- `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.
+- `kapsl-runtime/crates/kapsl-mcp`: optional MCP adapter.
 - `kapsl-runtime/ui`: web dashboard static files.
 - `kapsl-runtime/docs`: runtime-specific documentation.
 - `kapsl-runtime/patches`: active third-party patches used by this workspace.
@@ -32,9 +36,8 @@ Shared Rust crates live in the separate `kapsl-sdk` repository:
 - `kapsl-engine-api`: shared engine/request/response types.
 - `kapsl-backends`: backend selection and provider factory.
 - `kapsl-scheduler`: scheduler queues and priority routing.
-- `kapsl-ipc`: socket/TCP protocol server.
-- `kapsl-shm`: shared memory transport primitives.
-- `kapsl-transport`: common transport abstractions.
+- `kapsl-communication`: native transports (socket/TCP protocol servers, shared memory, their clients). It replaced `kapsl-transport`, `kapsl-ipc` and `kapsl-shm`.
+- `kapsl-grpc`: gRPC service and server.
 - `kapsl-pyo3`: Python extension package (`kapsl_sdk`).
 - `kapsl-llm`: LLM backend and RAG prompt composition.
 - `kapsl-rag`: extension runtime, doc store, vector store.
