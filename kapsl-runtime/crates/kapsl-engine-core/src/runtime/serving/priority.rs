@@ -108,10 +108,11 @@ pub fn openai_wire_priority(metadata: Option<&OpenAiWireMetadata>, load: Request
 }
 
 /// In order: an explicit priority (0 = latency-critical, anything else =
-/// throughput); a deadline under [`LATENCY_DEADLINE_MS`]; a streamed
-/// response; more than [`BULK_ITEMS`] items or more than
-/// [`LONG_GENERATION_TOKENS`] requested tokens for throughput; latency-critical
-/// otherwise.
+/// throughput); a deadline under [`LATENCY_DEADLINE_MS`] for latency-critical;
+/// more than [`BULK_ITEMS`] items for throughput, streamed or not (a streamed
+/// batch is still bulk work); a streamed response for latency-critical, however
+/// long (someone is reading the tokens); more than [`LONG_GENERATION_TOKENS`]
+/// requested tokens for throughput; latency-critical otherwise.
 fn classify(explicit: Option<u8>, timeout_ms: Option<u64>, load: RequestLoad) -> Priority {
     match explicit {
         Some(0) => return Priority::LatencyCritical,
@@ -121,13 +122,15 @@ fn classify(explicit: Option<u8>, timeout_ms: Option<u64>, load: RequestLoad) ->
     if timeout_ms.is_some_and(|ms| ms > 0 && ms < LATENCY_DEADLINE_MS) {
         return Priority::LatencyCritical;
     }
+    if load.items > BULK_ITEMS {
+        return Priority::Throughput;
+    }
     if load.streaming {
         return Priority::LatencyCritical;
     }
-    if load.items > BULK_ITEMS
-        || load
-            .max_new_tokens
-            .is_some_and(|tokens| tokens > LONG_GENERATION_TOKENS)
+    if load
+        .max_new_tokens
+        .is_some_and(|tokens| tokens > LONG_GENERATION_TOKENS)
     {
         return Priority::Throughput;
     }
@@ -219,6 +222,12 @@ mod tests {
     fn streams_and_short_deadlines_stay_latency_critical() {
         let long_stream = RequestLoad::generation(true, Some(8192));
         assert_eq!(request_priority(None, long_stream), LC);
+        // A streamed batch is still bulk work.
+        let streamed_batch = RequestLoad {
+            streaming: true,
+            ..RequestLoad::items(BULK_ITEMS + 1)
+        };
+        assert_eq!(request_priority(None, streamed_batch), TP);
         let short_deadline = metadata(None, Some(LATENCY_DEADLINE_MS - 1));
         assert_eq!(
             request_priority(Some(&short_deadline), RequestLoad::items(64)),

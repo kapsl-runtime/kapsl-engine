@@ -165,10 +165,11 @@ Full optional fields:
 
 `metadata.priority` picks the scheduler queue: `0` is latency-critical, any
 other value is throughput (served after latency-critical work and rejected
-under Emergency memory pressure). Without it, a `timeout_ms` under 250, the
-streaming route, or a small request is latency-critical; a batch of more than
-4 rows or numbered inputs (`text.1`, ...) or a `max_new_tokens` above 1024 is
-throughput.
+under Emergency memory pressure). Without it, in order: a `timeout_ms` under
+250 is latency-critical; a batch of more than 4 rows or numbered inputs
+(`text.1`, ...) is throughput, on either route; the streaming route is
+latency-critical; a `max_new_tokens` above 1024 is throughput; anything else
+is latency-critical.
 
 `metadata.force_cpu` is ignored unless the runtime was started with
 `KAPSL_ALLOW_CLIENT_FORCE_CPU=1`.

@@ -106,9 +106,9 @@ Choose the queue with the `X-Kapsl-Priority` header on any of these routes:
 `latency` (or `0`) or `throughput` (or `1`). Any other value is rejected with
 `400`. Without the header the runtime decides, in this order:
 
-1. a streamed response (`stream: true`) is latency-critical;
-2. a call with more than 4 items (embedding inputs, rerank documents) is
+1. a call with more than 4 items (embedding inputs, rerank documents) is
    throughput;
+2. a streamed response (`stream: true`) is latency-critical, however long;
 3. a generation asking for more than 1024 tokens (`max_tokens`,
    `max_completion_tokens` or `max_output_tokens`) is throughput;
 4. anything else is latency-critical.
