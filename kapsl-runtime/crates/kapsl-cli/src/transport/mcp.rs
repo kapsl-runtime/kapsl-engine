@@ -2,7 +2,7 @@
 
 use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use kapsl_http::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
 };
@@ -82,7 +82,9 @@ impl EngineFacade for RuntimeMcpEngine {
         .map_err(|error| error.to_string())?;
 
         request.session_id = scope_mcp_session_id(principal, request.session_id.as_deref())?;
-        let priority = self.inference.priority_for_request(&request);
+        let priority = self
+            .inference
+            .priority_for_request(&request, RequestLoad::of_request(&request, false));
         let force_cpu = request
             .metadata
             .as_ref()
