@@ -1,4 +1,4 @@
-use kapsl_engine_core::backend::http_client::{format_remote_http_error, native_tls_http_agent};
+use kapsl_engine_core::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
 use sha2::{Digest, Sha256};
 

@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) enum ExportCapacity {
+pub enum ExportCapacity {
     Fixed { bytes: usize },
     Elastic { maximum_bytes: usize },
 }
@@ -29,7 +29,7 @@ pub(crate) enum ExportCapacity {
 /// A local request reuses ready arena capacity. Export requests are explicit
 /// capacity operations and always own dedicated backing for their isolation.
 #[derive(Debug, Clone)]
-pub(crate) enum GpuRegionRequest {
+pub enum GpuRegionRequest {
     Local {
         owner: PoolOwner,
         bytes: usize,
@@ -118,7 +118,7 @@ impl GpuRegionSource for RegionRecord {
     }
 }
 
-pub(crate) struct GpuDevicePool {
+pub struct GpuDevicePool {
     /// Inventory (NVML) id: the key the runtime uses everywhere else.
     device_id: usize,
     /// CUDA runtime ordinal of the opened device (differs from `device_id` when
@@ -131,7 +131,7 @@ pub(crate) struct GpuDevicePool {
 }
 
 impl GpuDevicePool {
-    pub(crate) fn new(device: Arc<CudaDevice>, device_id: usize) -> Arc<Self> {
+    pub fn new(device: Arc<CudaDevice>, device_id: usize) -> Arc<Self> {
         Arc::new(Self {
             device_id,
             ordinal: device.ordinal(),
@@ -142,7 +142,7 @@ impl GpuDevicePool {
         })
     }
 
-    pub(crate) fn device(&self) -> &Arc<CudaDevice> {
+    pub fn device(&self) -> &Arc<CudaDevice> {
         self.device
             .as_ref()
             .expect("production pool owns its CUDA context")
@@ -169,7 +169,7 @@ impl GpuDevicePool {
         }
     }
 
-    pub(crate) fn install_arena(
+    pub fn install_arena(
         self: &Arc<Self>,
         arena: Arc<GpuArenaRegion>,
     ) -> Result<GpuRegionLease, String> {
@@ -191,7 +191,7 @@ impl GpuDevicePool {
     /// admitted yet. The binding refuses a device without a local arena now,
     /// so a missing pool still fails at construction, and leaves admission to
     /// [`LocalArenaBinding::acquire`], which requires it as before.
-    pub(crate) fn bind_local_arena(
+    pub fn bind_local_arena(
         self: &Arc<Self>,
         owner: PoolOwner,
     ) -> Result<LocalArenaBinding, String> {
@@ -211,7 +211,7 @@ impl GpuDevicePool {
         })
     }
 
-    pub(crate) fn acquire_region(
+    pub fn acquire_region(
         self: &Arc<Self>,
         request: GpuRegionRequest,
     ) -> Result<GpuRegionLease, String> {
@@ -324,7 +324,7 @@ impl GpuDevicePool {
 
     /// Called with the manager's sole compatibility lease, after admissions and
     /// backend clients retire. Snapshot readers and other leases make it wait.
-    pub(crate) fn retire_arena(&self, lease: &GpuRegionLease) -> Result<bool, String> {
+    pub fn retire_arena(&self, lease: &GpuRegionLease) -> Result<bool, String> {
         self.validate(lease)?;
         if lease.record.storage.kind() != GpuRegionKind::Arena {
             return Err("expected local arena".into());
@@ -348,20 +348,20 @@ impl GpuDevicePool {
 /// region lease once the backend's load admission exists. It holds no lease
 /// and no capacity: it neither pins the arena nor admits its owner.
 #[derive(Clone)]
-pub(crate) struct LocalArenaBinding {
+pub struct LocalArenaBinding {
     pool: Arc<GpuDevicePool>,
     owner: PoolOwner,
 }
 
 impl LocalArenaBinding {
-    pub(crate) fn owner(&self) -> PoolOwner {
+    pub fn owner(&self) -> PoolOwner {
         self.owner
     }
 
     /// Lease the local arena for this owner. Refused, exactly as a direct
     /// `Local` request is, unless load admission has admitted the owner's
     /// workload on an arena that is still installed.
-    pub(crate) fn acquire(&self) -> Result<GpuRegionLease, String> {
+    pub fn acquire(&self) -> Result<GpuRegionLease, String> {
         self.pool
             .acquire_region(GpuRegionRequest::Local {
                 owner: self.owner,
@@ -378,7 +378,7 @@ impl LocalArenaBinding {
 }
 
 #[derive(Clone)]
-pub(crate) struct GpuRegionLease {
+pub struct GpuRegionLease {
     pool: Arc<GpuDevicePool>,
     id: GpuRegionId,
     record: Arc<RegionRecord>,
@@ -386,14 +386,14 @@ pub(crate) struct GpuRegionLease {
 }
 
 impl GpuRegionLease {
-    pub(crate) fn arena(&self) -> Result<&Arc<GpuArenaRegion>, String> {
+    pub fn arena(&self) -> Result<&Arc<GpuArenaRegion>, String> {
         self.pool.validate(self)?;
         self.record
             .storage
             .arena()
             .ok_or_else(|| "region is not a local arena".into())
     }
-    pub(crate) fn allocate(
+    pub fn allocate(
         &self,
         owner: PoolOwner,
         bytes: usize,
@@ -430,7 +430,7 @@ impl GpuRegionLease {
     }
 }
 
-pub(crate) struct GpuAllocationLease {
+pub struct GpuAllocationLease {
     region: GpuRegionLease,
     owner: PoolOwner,
     sequence: u64,
@@ -438,7 +438,7 @@ pub(crate) struct GpuAllocationLease {
 }
 
 impl GpuAllocationLease {
-    pub(crate) fn pointer(&self) -> Result<usize, String> {
+    pub fn pointer(&self) -> Result<usize, String> {
         self.region.pool.validate(&self.region)?;
         self.storage
             .lock()
@@ -446,12 +446,12 @@ impl GpuAllocationLease {
             .map(|s| s.pointer())
             .ok_or_else(|| "allocation lease was released".into())
     }
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.storage.lock().as_ref().map(|s| s.bytes()).unwrap_or(0)
     }
     /// # Safety
     /// Every stream that could reference the allocation must be fenced.
-    pub(crate) unsafe fn release_after_fence(&self) -> Result<(), String> {
+    pub unsafe fn release_after_fence(&self) -> Result<(), String> {
         self.region.pool.validate(&self.region)?;
         let mut storage = self.storage.lock();
         storage
@@ -612,6 +612,10 @@ impl AllocationStorage for ArenaExtent {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+#[path = "gpu_pool_fixture.rs"]
+pub mod fixture;
+
 #[cfg(test)]
 #[path = "gpu_pool_tests.rs"]
-pub(crate) mod tests;
+mod tests;

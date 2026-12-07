@@ -35,7 +35,7 @@ pub enum ServingBackendPolicy {
 }
 
 impl ServingBackendPolicy {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::LlamaCpp => "llama_cpp",
@@ -58,7 +58,7 @@ impl ServingBackendPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ResolvedServingBackend {
+pub enum ResolvedServingBackend {
     /// Preserve the backend factory behavior used by packages created before
     /// `metadata.serving.backend` existed, and for formats outside this policy.
     Builtin,
@@ -68,7 +68,7 @@ pub(crate) enum ResolvedServingBackend {
 }
 
 impl ResolvedServingBackend {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
             Self::LlamaCpp => "llama_cpp",
@@ -79,16 +79,16 @@ impl ResolvedServingBackend {
 
     /// Whether Kapsl launches and supervises this backend as a child server
     /// that owns its own GPU memory.
-    pub(crate) fn is_managed_server(self) -> bool {
+    pub fn is_managed_server(self) -> bool {
         matches!(self, Self::Vllm | Self::Sglang)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ServingBackendDecision {
-    pub(crate) requested: Option<ServingBackendPolicy>,
-    pub(crate) selected: ResolvedServingBackend,
-    pub(crate) reason: &'static str,
+pub struct ServingBackendDecision {
+    pub requested: Option<ServingBackendPolicy>,
+    pub selected: ResolvedServingBackend,
+    pub reason: &'static str,
 }
 
 /// Validate the model format at the CLI boundary before either packaging or
@@ -175,7 +175,7 @@ pub fn manifest_serving_backend(
 /// This is separate from `metadata.serving.backend`, which still selects a
 /// managed/built-in serving process during the bridge release. Pack IDs are
 /// opaque to the engine and are matched against signed descriptors.
-pub(crate) fn manifest_backend_pack_pin(manifest: &Manifest) -> Result<Option<String>, String> {
+pub fn manifest_backend_pack_pin(manifest: &Manifest) -> Result<Option<String>, String> {
     let Some(metadata) = manifest.metadata.as_ref() else {
         return Ok(None);
     };
@@ -262,7 +262,7 @@ pub fn validate_serving_backend_declaration(manifest: &Manifest) -> Result<(), S
 }
 
 /// Resolve a package policy for the hardware visible to the deployment.
-pub(crate) fn resolve_serving_backend(
+pub fn resolve_serving_backend(
     manifest: &Manifest,
     has_cuda: bool,
 ) -> Result<ServingBackendDecision, String> {
@@ -324,7 +324,7 @@ pub(crate) fn resolve_serving_backend(
 }
 
 /// Enforce the execution boundary of the current runtime build.
-pub(crate) fn validate_runtime_serving_backend(
+pub fn validate_runtime_serving_backend(
     manifest: &Manifest,
     decision: ServingBackendDecision,
 ) -> Result<(), String> {

@@ -1894,7 +1894,7 @@ const OVER_LONG_MESSAGE: &str = "prompt is 12002 tokens; this model's TensorRT p
 struct OverLongPackEngine;
 
 fn over_long_pack_error() -> EngineError {
-    kapsl_engine_core::backend::status_engine_error(
+    kapsl_backend_host::status_engine_error(
         kapsl_backend_abi::KAPSL_STATUS_BACKEND_ERROR,
         OVER_LONG_PACK_ERROR.to_string(),
     )

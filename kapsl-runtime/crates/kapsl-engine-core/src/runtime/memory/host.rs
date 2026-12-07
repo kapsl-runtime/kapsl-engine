@@ -103,7 +103,7 @@ impl HostMemoryManager {
         self.governed_bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn with_budget(budget: HostMemoryBudget) -> Arc<Self> {
         Arc::new(Self {
             budget,

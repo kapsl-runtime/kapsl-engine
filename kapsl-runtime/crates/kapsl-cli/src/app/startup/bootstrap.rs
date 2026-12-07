@@ -11,8 +11,8 @@ use crate::transport::mcp::start_runtime_mcp_server;
 use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use futures::{stream, StreamExt};
+use kapsl_backend_host::{BackendManager, BackendTarget, SignedBackendPacks};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
-use kapsl_engine_core::backend::{BackendManager, BackendTarget, SignedBackendPacks};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
 use kapsl_engine_core::runtime::config::{
@@ -101,8 +101,8 @@ impl RuntimeBootstrap {
                 );
                 self.device_info = Arc::new(cpu_only);
                 // The compiled-in llama.cpp would still target a CUDA device.
-                kapsl_engine_core::backend::serve_gguf_without_cuda();
-                if kapsl_engine_core::backend::lazy_llama_cpp_packs_enabled() {
+                kapsl_backend_host::serve_gguf_without_cuda();
+                if kapsl_backend_host::lazy_llama_cpp_packs_enabled() {
                     log::info!("GGUF models load through the signed llama.cpp CPU pack");
                 }
             }

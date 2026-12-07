@@ -52,7 +52,7 @@ impl fmt::Display for GpuRegionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GpuRegionIsolation {
+pub enum GpuRegionIsolation {
     /// In-process consumers may share this backing. It is never an isolated
     /// participant export, regardless of how many of its extents are free.
     Local,

@@ -144,11 +144,20 @@ pub(crate) fn fill_cuda_versions<'a>(
 /// Whether this binary can run models on CUDA devices. Only a build with the
 /// CUDA memory authority can (`gpu-device-pool`, which the `cuda` profile
 /// turns on): every other build refuses any CUDA memory claim at admission.
-pub(crate) const BUILD_USES_CUDA: bool = cfg!(feature = "gpu-device-pool");
+pub const BUILD_USES_CUDA: bool = cfg!(feature = "gpu-device-pool");
+
+/// Whether this binary carries its own llama.cpp (one of the `gguf-*`
+/// profiles). A build without one serves GGUF models from the signed
+/// llama.cpp pack.
+pub const BUILD_CARRIES_LLAMA_CPP: bool = cfg!(any(
+    feature = "gguf-native",
+    feature = "gguf-cuda",
+    feature = "gguf-cuda-shared-kv"
+));
 
 /// Why a model that needs CUDA cannot have it, for an error message: on a
 /// machine with a GPU, a build without CUDA must not report "no CUDA device".
-pub(crate) fn no_cuda_reason(build_uses_cuda: bool) -> &'static str {
+pub fn no_cuda_reason(build_uses_cuda: bool) -> &'static str {
     if build_uses_cuda {
         "no CUDA device is available"
     } else {
@@ -165,7 +174,7 @@ pub(crate) fn no_cuda_reason(build_uses_cuda: bool) -> &'static str {
 /// with `CUDA_VISIBLE_DEVICES` changes nothing because `nvidia-smi` and NVML
 /// ignore it. With the devices gone the build sees the CPU-only host it can
 /// actually serve from.
-pub(crate) fn restrict_to_build(
+pub fn restrict_to_build(
     device_info: &mut kapsl_hal::device::DeviceInfo,
     build_uses_cuda: bool,
 ) -> Vec<kapsl_hal::device::Device> {

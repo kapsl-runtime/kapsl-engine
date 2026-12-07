@@ -54,7 +54,7 @@ pub(crate) const MANAGED_SGLANG_ADAPTER_ID: &str = "kapsl-sglang-adapter";
 pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = "0.3.0";
 pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = "0.5.23";
 /// Profile of the signed pack that carries the certified SGLang environment.
-pub(crate) const MANAGED_SGLANG_PACK_PROFILE: &str = "cu130";
+pub const MANAGED_SGLANG_PACK_PROFILE: &str = "cu130";
 /// Profile the adapter claims for the elastic shared-pool tier.
 pub(crate) const MANAGED_SGLANG_SHARED_POOL_PROFILE_ID: &str =
     "sglang-v1-striped-cuda-vmm/mha-nhd-token";

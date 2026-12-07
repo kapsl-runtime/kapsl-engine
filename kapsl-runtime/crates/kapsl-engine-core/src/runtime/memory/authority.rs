@@ -192,8 +192,8 @@ impl MemoryAuthority {
     }
 
     /// A host-only authority whose host budget is exactly `safe_bytes`.
-    #[cfg(test)]
-    pub(crate) fn with_host_budget_for_test(safe_bytes: usize) -> Arc<Self> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_host_budget_for_test(safe_bytes: usize) -> Arc<Self> {
         let host = HostMemoryManager::with_budget(host::HostMemoryBudget {
             limit_bytes: safe_bytes,
             safe_bytes,
@@ -310,7 +310,7 @@ impl MemoryAuthority {
     }
 
     #[cfg(feature = "gpu-device-pool")]
-    pub(crate) fn gpu_device_pool(
+    pub fn gpu_device_pool(
         &self,
         device_id: usize,
     ) -> Result<Arc<gpu_pool::GpuDevicePool>, String> {
