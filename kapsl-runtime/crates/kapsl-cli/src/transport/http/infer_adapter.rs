@@ -49,5 +49,4 @@ pub(crate) fn parse_inference_request_with_registry(
 }
 
 #[cfg(test)]
-#[path = "../tests/infer_adapter_tests.rs"]
 mod tests;

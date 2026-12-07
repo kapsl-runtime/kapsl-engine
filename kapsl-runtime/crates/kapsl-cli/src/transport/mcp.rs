@@ -1,6 +1,6 @@
 //! Runtime adapters for the backend-neutral MCP ingress crate.
 
-use crate::features::infer_adapter::{
+use crate::transport::http::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry, RequestAdapterRegistry,
 };
 use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
