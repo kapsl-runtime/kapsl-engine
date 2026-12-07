@@ -5,10 +5,6 @@ use crate::app::config::constants::{
     EXTENSION_MARKETPLACE_URL,
 };
 use crate::features::rag::RagService;
-use crate::runtime::config::RuntimeStateLayout;
-use crate::runtime::model::ModelRuntime;
-use crate::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
-use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::transport::http::engine::build_engine_routes;
 use crate::transport::http::extensions::build_extension_routes;
@@ -22,6 +18,10 @@ use crate::transport::http::system::build_system_routes;
 use crate::DynError;
 use kapsl_auth::{ApiRole, ApiScope, AuthService};
 use kapsl_core::AutoScaler;
+use kapsl_engine_core::runtime::config::RuntimeStateLayout;
+use kapsl_engine_core::runtime::model::ModelRuntime;
+use kapsl_engine_core::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
+use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::{ConnectorClient, FsDocStore};

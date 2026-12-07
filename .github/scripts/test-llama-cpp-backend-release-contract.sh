@@ -11,8 +11,8 @@ require_literal() {
 }
 
 header="kapsl-runtime/include/kapsl_llama_cpp_backend.h"
-manager="kapsl-runtime/crates/kapsl-cli/src/backend/manager.rs"
-loader="kapsl-runtime/crates/kapsl-cli/src/backend/llama_cpp/mod.rs"
+manager="kapsl-runtime/crates/kapsl-engine-core/src/backend/manager.rs"
+loader="kapsl-runtime/crates/kapsl-engine-core/src/backend/llama_cpp/mod.rs"
 packager=".github/scripts/package-linux-llama-cpp-backend-packs.sh"
 integration_lock=".github/llama-cpp-integration.lock"
 integration_verifier=".github/scripts/verify-llama-cpp-integration-checkout.sh"

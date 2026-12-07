@@ -1,9 +1,6 @@
 //! `POST /v1/chat/completions`.
 
 use super::types::*;
-use crate::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
-use crate::runtime::model::ModelManager;
-use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model};
 use crate::transport::http::reply::{reply_into_response, status_code_for_engine_error};
@@ -14,6 +11,9 @@ use kapsl_engine_api::{
     OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest, OpenAiWireResponse,
     OpenAiWireResponseHead, OpenAiWireStreamResponse,
 };
+use kapsl_engine_core::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
+use kapsl_engine_core::runtime::model::ModelManager;
+use kapsl_engine_core::runtime::serving::InferenceService;
 use std::sync::Arc;
 use warp::hyper::body::Buf;
 use warp::Filter;

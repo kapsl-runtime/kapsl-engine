@@ -15,19 +15,6 @@ use crate::features::packaging::{
     auth_base_url_from_remote_url, is_likely_headless_session, perform_device_code_login_flow,
     resolved_login_remote_url, resolved_remote_token, store_remote_token_for_remote,
 };
-use crate::runtime::config::{
-    auto_tuned_gguf_prefill_chunk_size, manifest_llm_pipeline_stages,
-    manifest_queue_overflow_policy, parse_queue_overflow_policy_literal,
-    resolve_effective_topology_choice, select_mesh_devices,
-    validate_inference_request_against_model_info,
-};
-use crate::runtime::env::GGUF_PREFILL_CHUNK_SIZE_ENV;
-use crate::runtime::memory::{MemoryDomain, MemoryDomainSnapshot, MemorySnapshot};
-use crate::runtime::resources::{
-    evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,
-    RuntimePressureState,
-};
-use crate::runtime::serving::redact_identifier_for_logs;
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::GrpcAuthorizer;
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes};
@@ -44,6 +31,19 @@ use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, TensorDtype,
 };
+use kapsl_engine_core::runtime::config::{
+    auto_tuned_gguf_prefill_chunk_size, manifest_llm_pipeline_stages,
+    manifest_queue_overflow_policy, parse_queue_overflow_policy_literal,
+    resolve_effective_topology_choice, select_mesh_devices,
+    validate_inference_request_against_model_info,
+};
+use kapsl_engine_core::runtime::env::GGUF_PREFILL_CHUNK_SIZE_ENV;
+use kapsl_engine_core::runtime::memory::{MemoryDomain, MemoryDomainSnapshot, MemorySnapshot};
+use kapsl_engine_core::runtime::resources::{
+    evaluate_authority_pressure_state, system_memory_bytes_from_sysinfo, RuntimePressureConfig,
+    RuntimePressureState,
+};
+use kapsl_engine_core::runtime::serving::redact_identifier_for_logs;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
 use std::fs::{self, File};

@@ -1,7 +1,7 @@
-use crate::runtime::model::ModelManager;
-use crate::runtime::resources::{update_throughput, ModelTelemetry};
 use crate::transport::http::reply::reply_into_response;
 use kapsl_core::ModelInfo;
+use kapsl_engine_core::runtime::model::ModelManager;
+use kapsl_engine_core::runtime::resources::{update_throughput, ModelTelemetry};
 use kapsl_scheduler::ReplicaScheduler;
 use serde::Serialize;
 use std::collections::HashSet;

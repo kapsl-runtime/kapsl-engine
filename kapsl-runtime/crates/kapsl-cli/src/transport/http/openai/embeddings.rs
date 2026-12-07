@@ -10,8 +10,6 @@
 //! with their embedded vocabulary, and embed all inputs of a request in one
 //! call. Their usage counts only token-ID inputs.
 
-use crate::runtime::model::ModelManager;
-use crate::runtime::serving::InferenceService;
 use crate::transport::http::auth::api_principal;
 use crate::transport::http::openai::types::openai_error;
 use crate::transport::http::openai::{ensure_model_loaded, resolve_model, ResolvedModel};
@@ -24,6 +22,8 @@ use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineModelInfo, InferenceRequest, NamedTensor,
     RequestMetadata, TensorDtype,
 };
+use kapsl_engine_core::runtime::model::ModelManager;
+use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_llm::model_paths::find_model_asset;
 use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;

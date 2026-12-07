@@ -1,6 +1,6 @@
-use crate::runtime::model::ModelManager;
 use crate::transport::http::reply::reply_into_response;
 use kapsl_engine_api::EngineHandle;
+use kapsl_engine_core::runtime::model::ModelManager;
 use serde::Serialize;
 use std::sync::Arc;
 use warp::Filter;

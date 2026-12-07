@@ -56,7 +56,7 @@ jobs:
       - name: Test GPU device pool feature
         if: runner.os == 'Linux'
         run: >-
-          cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl
+          cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core
           --features gpu-device-pool -- --test-threads=1
 
       - name: Verify stable CUDA profile uses shared KV
@@ -146,4 +146,4 @@ jobs:
         shell: pwsh
         env:
           INCLUDE: ${{ github.workspace }}/kapsl-runtime/crates/kapsl-cli;$env:INCLUDE
-        run: cargo test --manifest-path kapsl-runtime/Cargo.toml --target x86_64-pc-windows-msvc -p kapsl -p kapsl-auth --features grpc-server,mcp-server
+        run: cargo test --manifest-path kapsl-runtime/Cargo.toml --target x86_64-pc-windows-msvc -p kapsl -p kapsl-auth -p kapsl-engine-core --features grpc-server,mcp-server

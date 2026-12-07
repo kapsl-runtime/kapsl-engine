@@ -6,7 +6,7 @@
 
 use crate::app::cli::Args;
 use crate::app::config::onnx_session::build_onnx_session_config_profile;
-use crate::runtime::model::load_plan::{
+use kapsl_engine_core::runtime::model::load_plan::{
     BackendTuningProvider, ModelLoadDefaults, ModelLoadPlacement, ModelLoadPlanner,
 };
 use kapsl_hal::device::DeviceInfo;

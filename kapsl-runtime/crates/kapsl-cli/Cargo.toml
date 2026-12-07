@@ -13,38 +13,20 @@ mcp-server = ["dep:kapsl-mcp"]
 grpc-server = ["dep:kapsl-grpc"]
 cuda = ["gguf-cuda-shared-kv"]
 
-# Shared implementation switch for runtime-owned CUDA memory. It remains a
-# separate feature so CI can type-check the memory authority without compiling
-# a GGUF CUDA backend.
-gpu-device-pool = [
-    "dep:cudarc",
-    # cudarc 0.12 only publishes bindings through CUDA 12.6. Pin that stable
-    # driver API instead of rejecting newer, backward-compatible toolkits at
-    # build time (the conformance image currently carries CUDA 13.0).
-    "cudarc/cuda-12060",
-    "kapsl-backends/onnx-cuda-pool",
-    "kapsl-hal/cuda",
-    # Probe CUDA devices through NVML. `nvidia-smi` takes 1.4-1.8 s on Cloud
-    # Run L4, past the 800 ms probe timeout, which reported has_cuda=false.
-    # NVML failure falls back to the nvidia-smi probe.
-    "kapsl-hal/nvml",
-]
+# The CUDA profiles are implemented in kapsl-engine-core. Its manifest says
+# what each one selects.
+gpu-device-pool = ["kapsl-engine-core/gpu-device-pool"]
 
 # Advanced backend profiles used by development and targeted deployments.
-native = ["gpu-device-pool", "kapsl-backends/native"]
-gguf-native = ["gpu-device-pool", "kapsl-backends/gguf-native"]
-gguf-cuda = ["gpu-device-pool", "kapsl-backends/gguf-cuda", "kapsl-llm/gguf-cuda"]
-gguf-cuda-shared-kv = ["gpu-device-pool", "kapsl-backends/gguf-cuda-shared-kv", "kapsl-llm/gguf-cuda-shared-kv"]
-
-[build-dependencies]
-cc = "1"
+native = ["gpu-device-pool", "kapsl-engine-core/native"]
+gguf-native = ["gpu-device-pool", "kapsl-engine-core/gguf-native"]
+gguf-cuda = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda"]
+gguf-cuda-shared-kv = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda-shared-kv"]
 
 [dependencies]
 kapsl-grpc = { version = "0.3.1", optional = true }
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
-nvml-wrapper = "0.10"
-nvml-wrapper-sys = "0.8"
 kapsl-engine-api = "0.3.0"
 kapsl-backends = "0.6.0"
 kapsl-scheduler = "0.5.0"
@@ -52,11 +34,10 @@ kapsl-scheduler = "0.5.0"
 kapsl-communication = "0.5.0"
 kapsl-monitor = "0.3.1"
 kapsl-llm = "0.4.0"
-kapsl-kv-abi = "0.6.3"
-kapsl-loader = "0.3.2"
 kapsl-rag = "0.4.0"
 kapsl-rag-sdk = "0.4.0"
 kapsl-backend-abi = "=0.2.0"
+kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
 warp = "0.3"
@@ -73,8 +54,6 @@ serde_json = "1.0"
 futures = "0.3"
 serde_yaml = "0.9"
 async-trait = "0.1"
-async-channel = "2.3"
-sysinfo = "0.30"
 flate2 = "1.0"
 tar = "0.4"
 base64 = "0.22"
@@ -83,20 +62,14 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
 rand = "0.8"
 sha2 = "0.10"
-blake3 = "=1.8.7"
 rust-embed = "8.0"
 mime_guess = "2.0"
 dirs = "6.0.0"
-cudarc = { version = "0.12", optional = true }
-libc = "0.2"
-ed25519-dalek = "2.1"
-fs2 = "0.4"
-semver = "1.0"
 tempfile = "3.10"
-libloading = "0.8"
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
 
 [dev-dependencies]
 # The engine's tests build and edit auth state by hand.
 kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
-kapsl-native-test-adapter = { path = "../../tests/native-adapter" }
+# They also use constructors and probes the core keeps for tests.
+kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }

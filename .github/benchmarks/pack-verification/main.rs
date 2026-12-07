@@ -1,6 +1,6 @@
 //! Manual CPU-only timing of the production installed-file verifier.
 
-#[path = "../../../kapsl-runtime/crates/kapsl-cli/src/backend/manager/checksums.rs"]
+#[path = "../../../kapsl-runtime/crates/kapsl-engine-core/src/backend/manager/checksums.rs"]
 mod checksums;
 
 use std::collections::BTreeMap;

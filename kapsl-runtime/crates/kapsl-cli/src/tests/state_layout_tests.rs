@@ -1,6 +1,6 @@
 use crate::app::cli::{Args, PerformanceProfile};
-use crate::runtime::config::resolve_runtime_state_layout;
-use crate::runtime::env::DEFAULT_AUTH_STORE_FILENAME;
+use kapsl_engine_core::runtime::config::resolve_runtime_state_layout;
+use kapsl_engine_core::runtime::env::DEFAULT_AUTH_STORE_FILENAME;
 use std::path::PathBuf;
 
 #[test]

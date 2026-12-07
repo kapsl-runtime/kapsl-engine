@@ -1,6 +1,5 @@
 use super::super::archive::{write_package_archive, PackageArchivePlan};
 use crate::app::terminal::{run_with_loading, Ansi};
-use crate::backend::{apply_serving_backend_override, ServingBackendPolicy};
 use crate::features::packaging::build::{
     find_model_file_in_context, infer_framework_from_model_path,
 };
@@ -19,6 +18,7 @@ use crate::features::packaging::context::prompts::{
 };
 use crate::features::packaging::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
+use kapsl_engine_core::backend::{apply_serving_backend_override, ServingBackendPolicy};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;

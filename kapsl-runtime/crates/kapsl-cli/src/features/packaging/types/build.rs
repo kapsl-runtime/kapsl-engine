@@ -1,4 +1,4 @@
-use crate::backend::ServingBackendPolicy;
+use kapsl_engine_core::backend::ServingBackendPolicy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]

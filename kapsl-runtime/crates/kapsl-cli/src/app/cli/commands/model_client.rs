@@ -4,8 +4,8 @@
 use crate::app::cli::{AddModelCommandArgs, ListCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::Ansi;
-use crate::backend::http_client::format_remote_http_error;
 use crate::DynError;
+use kapsl_engine_core::backend::http_client::format_remote_http_error;
 use std::collections::HashMap;
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
@@ -1030,7 +1030,8 @@ mod tests {
     fn an_onnx_peak_plan_denial_reads_needs_the_peak_and_the_free_bytes() {
         // ONNX on ORT's own arena is admitted at its peak plan: YOLOX-nano at 4 sessions is
         // 1,625,423,128 B, and the 409 body carries that figure as the cuda:0 request.
-        let peak = crate::runtime::model::load_plan::onnx_arena_peak_bytes(3_702_598, 4);
+        let peak =
+            kapsl_engine_core::runtime::model::load_plan::onnx_arena_peak_bytes(3_702_598, 4);
         assert_eq!(peak, 1_625_423_128);
         let body = format!(
             r#"{{"status":"denied","reason":"memory_admission","requested":[{{"domain":"cuda:0","bytes":{peak}}}]}}"#
@@ -1062,7 +1063,7 @@ mod tests {
     #[test]
     fn a_pool_floor_refusal_and_a_hidden_device_reach_the_cli_as_a_failure_reason() {
         // Opt-in path: the pool refusal is a plain error, not a memory denial.
-        let reason = crate::runtime::memory::pool_floor_refusal(
+        let reason = kapsl_engine_core::runtime::memory::pool_floor_refusal(
             0,
             268_435_456,
             1_088_552_216,
@@ -1080,7 +1081,7 @@ mod tests {
             "  ✗  yolox-nano-cuda-0.aimod  (automatic CUDA pool on device 0 is 268435456 bytes but the dynamic load requires at least 1088552216 bytes; the pool has admitted workloads and cannot be rematerialized)"
         );
         // A device this process cannot use: HTTP 409 with reason device_unavailable (not memory_admission).
-        let error = crate::runtime::config::DeviceUnavailable {
+        let error = kapsl_engine_core::runtime::config::DeviceUnavailable {
             device_id: 1,
             detail: "engine CUDA device 1 is not visible to this process; CUDA devices this process can use: [0] (set CUDA_VISIBLE_DEVICES to include it, or request one of those devices)".to_string(),
         }

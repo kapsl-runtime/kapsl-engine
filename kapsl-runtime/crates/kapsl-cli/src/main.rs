@@ -4,27 +4,25 @@ use crate::app::cli::{
 };
 use crate::app::config::resolve_runtime_config;
 use crate::app::startup::RuntimeBootstrap;
-use crate::backend::{
-    execute_backend_command, execute_backend_plan_command, execute_bundle_command,
-};
 use crate::features::extensions::execute_extension_command;
 use crate::features::packaging::{
     execute_build_command, execute_login_command, execute_pull_command, execute_push_command,
 };
 use crate::features::providers::execute_provider_command;
-use crate::runtime::resources::probe_devices;
 use clap::Parser;
+use kapsl_engine_core::backend::{
+    execute_backend_command, execute_backend_plan_command, execute_bundle_command,
+};
+use kapsl_engine_core::runtime::resources::probe_devices;
+use kapsl_engine_core::DynError;
 use std::sync::Arc;
 use std::time::Instant;
 
 mod app;
-mod backend;
 mod features;
 mod observability;
-mod runtime;
 mod transport;
 
-type DynError = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(test)]
 mod tests;
 
