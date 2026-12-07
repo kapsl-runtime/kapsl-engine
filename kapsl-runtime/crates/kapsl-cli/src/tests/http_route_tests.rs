@@ -1,3 +1,4 @@
+use crate::app::startup::PackagingOperations;
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{GrpcAuthorizer, GrpcEngine};
 use crate::transport::http::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
@@ -619,7 +620,7 @@ async fn test_engine_browse_route_lists_model_relevant_files() {
     fs::write(browse_root.join("model.gguf"), b"test").expect("write model file");
     fs::write(browse_root.join("notes.txt"), b"ignore").expect("write ignored file");
 
-    let routes = build_engine_routes().admin;
+    let routes = build_engine_routes(Arc::new(PackagingOperations)).admin;
     let response = warp::test::request()
         .path(&format!(
             "/api/engine/browse?path={}",

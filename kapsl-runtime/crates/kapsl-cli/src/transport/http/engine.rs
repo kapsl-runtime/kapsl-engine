@@ -1,23 +1,54 @@
-use crate::features::packaging::{
-    create_kapsl_package, fetch_remote_artifact_inventory, pull_kapsl_from_remote,
-    push_kapsl_to_remote, PackageKapslRequest, PullKapslRequest, PushKapslRequest,
-};
 use crate::transport::http::reply::reply_into_response;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 use warp::Filter;
+
+/// The packaging operations behind the `/api/engine` routes.
+///
+/// The application supplies them. This adapter decodes a request, calls the
+/// operation and encodes the answer; it does not know how a package is built
+/// or how one travels to and from a registry. The request and response types
+/// are the implementation's own, so the JSON bodies are whatever it defines.
+pub(crate) trait PackageOperations: Send + Sync + 'static {
+    type PackageRequest: DeserializeOwned + Send + 'static;
+    type PackageResponse: Serialize;
+    type PushRequest: DeserializeOwned + Send + 'static;
+    type PushResponse: Serialize;
+    type PullRequest: DeserializeOwned + Send + 'static;
+    type PullResponse: Serialize;
+    type RemoteArtifacts: Serialize;
+
+    /// The registry a push goes to when the request names none. The server
+    /// shows it in the endpoint list it logs at start.
+    fn default_remote_url(&self) -> &str;
+
+    /// Builds a package from a model file, without prompting.
+    fn package(&self, request: &Self::PackageRequest) -> Result<Self::PackageResponse, String>;
+
+    /// Uploads a package to a registry.
+    fn push(&self, request: &Self::PushRequest) -> Result<Self::PushResponse, String>;
+
+    /// Downloads a package from a registry.
+    fn pull(&self, request: &Self::PullRequest) -> Result<Self::PullResponse, String>;
+
+    /// Lists what a registry holds; `None` asks the default one.
+    fn remote_artifacts(&self, remote_url: Option<&str>) -> Result<Self::RemoteArtifacts, String>;
+}
 
 pub(crate) struct EngineRoutes {
     pub(crate) reader: warp::filters::BoxedFilter<(warp::reply::Response,)>,
     pub(crate) admin: warp::filters::BoxedFilter<(warp::reply::Response,)>,
 }
 
-pub(crate) fn build_engine_routes() -> EngineRoutes {
+pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> EngineRoutes {
     // Engine packaging + remote registry endpoints.
+    let package_operations = packages.clone();
     let package_kapsl = warp::path!("api" / "engine" / "package")
         .and(warp::post())
         .and(warp::body::json())
-        .map(|request: PackageKapslRequest| {
+        .map(move |request: P::PackageRequest| {
             use warp::http::StatusCode;
 
             #[derive(Serialize)]
@@ -25,7 +56,7 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
                 error: String,
             }
 
-            match create_kapsl_package(&request, false) {
+            match package_operations.package(&request) {
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
                 }
@@ -36,10 +67,11 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
             }
         });
 
+    let push_operations = packages.clone();
     let push_kapsl = warp::path!("api" / "engine" / "push")
         .and(warp::post())
         .and(warp::body::json())
-        .map(|request: PushKapslRequest| {
+        .map(move |request: P::PushRequest| {
             use warp::http::StatusCode;
 
             #[derive(Serialize)]
@@ -47,7 +79,7 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
                 error: String,
             }
 
-            match push_kapsl_to_remote(&request) {
+            match push_operations.push(&request) {
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
                 }
@@ -58,10 +90,11 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
             }
         });
 
+    let pull_operations = packages.clone();
     let pull_kapsl = warp::path!("api" / "engine" / "pull")
         .and(warp::post())
         .and(warp::body::json())
-        .map(|request: PullKapslRequest| {
+        .map(move |request: P::PullRequest| {
             use warp::http::StatusCode;
 
             #[derive(Serialize)]
@@ -69,7 +102,7 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
                 error: String,
             }
 
-            match pull_kapsl_from_remote(&request) {
+            match pull_operations.pull(&request) {
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
                 }
@@ -83,7 +116,7 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
     let list_remote_artifacts = warp::path!("api" / "engine" / "remote-artifacts")
         .and(warp::get())
         .and(warp::query::<HashMap<String, String>>())
-        .map(|query: HashMap<String, String>| {
+        .map(move |query: HashMap<String, String>| {
             use warp::http::StatusCode;
 
             #[derive(Serialize)]
@@ -91,7 +124,7 @@ pub(crate) fn build_engine_routes() -> EngineRoutes {
                 error: String,
             }
 
-            match fetch_remote_artifact_inventory(query.get("remote_url").map(String::as_str)) {
+            match packages.remote_artifacts(query.get("remote_url").map(String::as_str)) {
                 Ok(response) => {
                     warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
                 }
