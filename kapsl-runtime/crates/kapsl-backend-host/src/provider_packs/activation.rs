@@ -1,5 +1,5 @@
 use super::pack::{ProviderPack, ProviderPackManifest};
-use crate::DynError;
+use kapsl_engine_core::DynError;
 use std::collections::HashSet;
 use std::fs;
 use std::io;

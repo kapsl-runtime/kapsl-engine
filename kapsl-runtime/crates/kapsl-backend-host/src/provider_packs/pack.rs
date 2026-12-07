@@ -1,3 +1,4 @@
+use kapsl_engine_core::runtime::release::runtime_release_version;
 use serde::Deserialize;
 
 const DEFAULT_DOWNLOAD_BASE_URL: &str = "https://downloads.kapsl.net";
@@ -61,11 +62,7 @@ pub(super) fn release_version() -> String {
     std::env::var(RELEASE_VERSION_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| {
-            option_env!("KAPSL_VERSION")
-                .unwrap_or(env!("CARGO_PKG_VERSION"))
-                .to_string()
-        })
+        .unwrap_or_else(runtime_release_version)
 }
 
 pub(super) fn provider_release_url(base_url: &str, version: &str) -> String {
