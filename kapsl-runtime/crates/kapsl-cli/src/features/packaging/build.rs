@@ -8,7 +8,7 @@ use crate::features::packaging::context::{
 };
 use crate::features::packaging::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::backend::apply_serving_backend_override;
+use kapsl_engine_core::runtime::model::apply_serving_backend_override;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;

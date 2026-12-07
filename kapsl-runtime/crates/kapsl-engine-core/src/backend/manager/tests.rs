@@ -6,9 +6,9 @@ use crate::backend::manager::{
     BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
     BackendTarget, InstalledPackRecord, LlamaCppBackendPackProfile, OnnxBackendPackProfile,
     BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE, MAX_MANIFEST_BYTES,
-    ONNX_CPU_PACK_PROFILE, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
+    MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
 };
+use crate::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};

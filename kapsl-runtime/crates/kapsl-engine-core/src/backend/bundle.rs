@@ -5,19 +5,14 @@
 //! `BackendManager`; there is no weaker import-only verification path.
 
 use crate::backend::{
-    backend_cache_root, current_platform, runtime_release_version, safe_extract_tar_gz,
-    sha256_file, BackendAccelerator, BackendIndex, BackendManager, BackendPackManifest,
-    BackendTarget, LlamaCppBackendPackProfile, OnnxBackendPackProfile, GENERIC_NATIVE_PACKS_ENV,
-    MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
+    current_platform, safe_extract_tar_gz, sha256_file, BackendAccelerator, BackendIndex,
+    BackendManager, BackendPackManifest, BackendTarget, LlamaCppBackendPackProfile,
+    OnnxBackendPackProfile, GENERIC_NATIVE_PACKS_ENV,
 };
 use crate::backend::{
     embedded_onnx_rollback_reason, generic_native_backend_packs_enabled,
     generic_native_backend_packs_enabled_for, onnx_backend_pack_requirements,
     onnx_lazy_packs_supported_for_platform, onnx_pack_profile_for_target,
-};
-use crate::backend::{
-    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration, ResolvedServingBackend,
 };
 use crate::backend::{
     llama_cpp_lazy_packs_supported_for_platform, llama_cpp_pack_profile_for_target,
@@ -27,6 +22,12 @@ use crate::backend::{
     BackendAcceleratorRequirements, BackendMemoryBehavior, BackendPackCapabilities,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
+use crate::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use crate::runtime::model::{
+    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
+    validate_serving_backend_declaration, ResolvedServingBackend,
+};
+use crate::runtime::release::{backend_cache_root, runtime_release_version};
 use crate::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use crate::DynError;
 use flate2::read::GzDecoder;
@@ -1186,11 +1187,11 @@ fn bundle_process_path_lock(path: &Path) -> Arc<Mutex<()>> {
 mod tests {
     use super::*;
     use crate::backend::test_package::write_test_package;
-    use crate::backend::{apply_serving_backend_override, ServingBackendPolicy};
     use crate::backend::{
         BackendExecutionMode, BackendInstaller, BackendMemoryManifest,
         BACKEND_INDEX_SCHEMA_VERSION, BACKEND_PACK_SCHEMA_VERSION, BACKEND_RUNTIME_ABI,
     };
+    use crate::runtime::model::{apply_serving_backend_override, ServingBackendPolicy};
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use ed25519_dalek::{Signer, SigningKey};

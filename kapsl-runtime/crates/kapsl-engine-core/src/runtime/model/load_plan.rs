@@ -1,8 +1,3 @@
-use crate::backend::{
-    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
-    ServingBackendDecision,
-};
 use crate::runtime::config::{
     check_requested_device_usable, export_gguf_auto_sizing_hint, log_queue_policy_caveat,
     manifest_llm_pipeline_stages, pin_default_cuda_device, resolve_effective_topology_choice,
@@ -14,6 +9,11 @@ use crate::runtime::config::{
 use crate::runtime::memory::DeviceMemoryBootstrapPlan;
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::model::{
+    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
+    validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
+    ServingBackendDecision,
+};
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
 };

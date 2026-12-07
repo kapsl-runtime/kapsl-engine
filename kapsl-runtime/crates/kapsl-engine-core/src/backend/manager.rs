@@ -4,6 +4,7 @@
 //! executable or URL.  Those deployment details come only from the signed
 //! runtime-specific backend index handled here.
 
+use crate::runtime::release::{backend_cache_root, runtime_release_version};
 use ed25519_dalek::VerifyingKey;
 use std::fmt;
 use std::path::PathBuf;
@@ -34,8 +35,6 @@ use validate::*;
 pub(crate) const BACKEND_INDEX_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_PACK_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_RUNTIME_ABI: u32 = 1;
-pub(crate) const MANAGED_VLLM_PACK_PROFILE: &str = "cu130-flash-attn";
-pub(crate) const MANAGED_SGLANG_PACK_PROFILE: &str = "cu130";
 pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";
 pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";
 pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";
@@ -43,7 +42,6 @@ pub(crate) const STANDARD_NATIVE_ADAPTER_ABI: &str = "kapsl-backend-v1";
 pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";
 pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str = "cuda12";
 
-const BACKEND_CACHE_ENV: &str = "KAPSL_BACKEND_CACHE_DIR";
 const BACKEND_INDEX_URL_ENV: &str = "KAPSL_BACKEND_INDEX_URL";
 const BACKEND_INDEX_PATH_ENV: &str = "KAPSL_BACKEND_INDEX_PATH";
 const BACKEND_PUBLIC_KEYS_ENV: &str = "KAPSL_BACKEND_PUBLIC_KEYS";
@@ -165,23 +163,6 @@ impl BackendManager {
             .join(&pack.backend)
             .join(&pack.profile))
     }
-}
-
-pub fn runtime_release_version() -> String {
-    // The release workflow injects KAPSL_VERSION at compile time. Never accept
-    // a process-time override here: cache namespaces, signed indexes, and ABI
-    // compatibility must describe the binary that is actually executing.
-    // Without one, the version is that of the `kapsl` package, which the build
-    // script reads from its manifest.
-    option_env!("KAPSL_VERSION")
-        .unwrap_or(env!("KAPSL_ENGINE_PACKAGE_VERSION"))
-        .to_string()
-}
-
-pub(crate) fn backend_cache_root() -> Option<PathBuf> {
-    std::env::var_os(BACKEND_CACHE_ENV)
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_local_dir().map(|path| path.join("kapsl/backends")))
 }
 
 pub(crate) fn current_platform() -> String {

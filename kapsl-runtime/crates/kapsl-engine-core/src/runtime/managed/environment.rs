@@ -1,7 +1,7 @@
 //! The certified Python environment a managed vLLM runs in: where it is
 //! found and how it is checked.
 
-use crate::backend::{backend_cache_root, runtime_release_version, MANAGED_VLLM_PACK_PROFILE};
+use crate::runtime::managed::MANAGED_VLLM_PACK_PROFILE;
 use crate::runtime::managed::{
     MANAGED_VLLM_ADAPTER_ID, MANAGED_VLLM_ADAPTER_VERSION, MANAGED_VLLM_BACKEND_VERSION,
     MANAGED_VLLM_BUNDLE_ENV, MANAGED_VLLM_CUDA_RUNTIME_VERSION, MANAGED_VLLM_ELASTIC_PROFILE_ID,
@@ -9,6 +9,7 @@ use crate::runtime::managed::{
     MANAGED_VLLM_PYTHON_ENV, MANAGED_VLLM_PYTHON_VERSION, MANAGED_VLLM_TORCHAUDIO_VERSION,
     MANAGED_VLLM_TORCHVISION_VERSION, MANAGED_VLLM_TORCH_VERSION,
 };
+use crate::runtime::release::{backend_cache_root, runtime_release_version};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;

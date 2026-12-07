@@ -7,7 +7,7 @@ use crate::features::packaging::{
 };
 use clap::Parser;
 use kapsl_core::{EngineKind, PackageLoader};
-use kapsl_engine_core::backend::{
+use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy,
 };
 use std::fs;

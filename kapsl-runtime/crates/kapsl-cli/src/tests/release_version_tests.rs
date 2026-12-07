@@ -1,4 +1,4 @@
-use kapsl_engine_core::backend::runtime_release_version;
+use kapsl_engine_core::runtime::release::runtime_release_version;
 
 /// The core takes the engine's version from this package's manifest when it
 /// is built. Backend cache namespaces and signed indexes rely on the two

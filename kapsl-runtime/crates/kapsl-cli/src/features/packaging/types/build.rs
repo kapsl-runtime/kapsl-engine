@@ -1,4 +1,4 @@
-use kapsl_engine_core::backend::ServingBackendPolicy;
+use kapsl_engine_core::runtime::model::ServingBackendPolicy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]

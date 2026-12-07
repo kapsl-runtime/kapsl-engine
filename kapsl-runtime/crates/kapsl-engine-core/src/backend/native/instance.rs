@@ -6,7 +6,7 @@ use crate::backend::native::{
     native_bridge_runtime, read_ffi_error, status_engine_error, take_owned_buffer,
     ActiveNativePack, NativeCancelTarget, NativeCancellationWatches,
 };
-use crate::backend::request_profile::RequestProfile;
+use crate::runtime::model::request_profile::RequestProfile;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;

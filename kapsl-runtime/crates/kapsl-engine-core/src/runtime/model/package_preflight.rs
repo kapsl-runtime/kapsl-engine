@@ -14,7 +14,6 @@
 //! target the host, a raw model file or a directory (nothing to unpack) are not
 //! checked.
 
-use crate::backend::inspect_package_header;
 use crate::runtime::config::{
     manifest_llm_pipeline_stages, resolve_model_priority_weight, select_mesh_devices,
 };
@@ -22,6 +21,7 @@ use crate::runtime::memory::{
     CudaSamplingState, MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain,
     MemoryOwner, MemoryPlan,
 };
+use crate::runtime::model::inspect_package_header;
 use crate::runtime::model::load_plan::ModelLoadPlacement;
 use crate::runtime::model::ModelRuntime;
 use crate::DynError;

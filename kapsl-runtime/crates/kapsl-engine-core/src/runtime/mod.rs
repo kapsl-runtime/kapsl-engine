@@ -4,5 +4,6 @@ pub mod kv;
 pub mod managed;
 pub mod memory;
 pub mod model;
+pub mod release;
 pub mod resources;
 pub mod serving;

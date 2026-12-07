@@ -2,7 +2,7 @@
 //! it out (a gzip-compressed tar with `metadata.json` first, then the files),
 //! so that the tests of this layer need no packaging code from the layers
 //! above it.
-use crate::backend::{validate_model_contract, validate_serving_backend_declaration};
+use crate::runtime::model::{validate_model_contract, validate_serving_backend_declaration};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::Manifest;

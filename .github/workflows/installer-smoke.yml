@@ -72,6 +72,7 @@ on:
       - ".github/scripts/verify-sglang-integration-checkout.sh"
       - ".github/scripts/test-managed-sglang-release-contract.sh"
       - ".github/sglang-integration.lock"
+      - "kapsl-runtime/crates/kapsl-engine-core/src/runtime/managed/mod.rs"
       - "kapsl-runtime/crates/kapsl-engine-core/src/runtime/managed/sglang.rs"
       - ".github/scripts/certify-managed-sglang-pack.sh"
       - ".github/scripts/managed_sglang_gpu_conformance.py"

@@ -19,10 +19,6 @@ use super::server::{
     ManagedKvStatus, ManagedServerDriver, ManagedServerEngine, ManagedServerProcess,
     ManagedServerSpec,
 };
-use crate::backend::{
-    backend_cache_root, runtime_release_version, ResolvedServingBackend,
-    MANAGED_SGLANG_PACK_PROFILE,
-};
 use crate::runtime::kv::{
     ExternalKvCoordinator, ProvisionalKvCandidate, ProvisionalKvGrantRequest,
 };
@@ -35,6 +31,8 @@ use crate::runtime::managed::{
     DEFAULT_KV_SHRINK_UTILIZATION_PERCENT, DEFAULT_STARTUP_TIMEOUT, MANAGED_VLLM_KV_ABI_MAJOR,
     MANAGED_VLLM_KV_ABI_MINOR,
 };
+use crate::runtime::model::ResolvedServingBackend;
+use crate::runtime::release::{backend_cache_root, runtime_release_version};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     Engine, EngineError, MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
@@ -55,6 +53,8 @@ use std::time::{Duration, Instant};
 pub(crate) const MANAGED_SGLANG_ADAPTER_ID: &str = "kapsl-sglang-adapter";
 pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = "0.3.0";
 pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = "0.5.23";
+/// Profile of the signed pack that carries the certified SGLang environment.
+pub(crate) const MANAGED_SGLANG_PACK_PROFILE: &str = "cu130";
 /// Profile the adapter claims for the elastic shared-pool tier.
 pub(crate) const MANAGED_SGLANG_SHARED_POOL_PROFILE_ID: &str =
     "sglang-v1-striped-cuda-vmm/mha-nhd-token";
