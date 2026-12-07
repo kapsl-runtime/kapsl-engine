@@ -1,12 +1,12 @@
 //! The packaging feature as the HTTP adapter sees it.
 
-use crate::features::packaging::{
+use kapsl_http::engine::PackageOperations;
+use kapsl_packaging::{
     create_kapsl_package, fetch_remote_artifact_inventory, pull_kapsl_from_remote,
     push_kapsl_to_remote, PackageKapslRequest, PackageKapslResponse, PullKapslRequest,
     PullKapslResponse, PushKapslRequest, PushKapslResponse, RuntimeRemoteArtifactInventoryResponse,
     DEFAULT_REMOTE_URL,
 };
-use kapsl_http::engine::PackageOperations;
 
 /// Lets the `/api/engine` routes build, push and pull packages with the code
 /// that `kapsl build`, `kapsl push` and `kapsl pull` run.

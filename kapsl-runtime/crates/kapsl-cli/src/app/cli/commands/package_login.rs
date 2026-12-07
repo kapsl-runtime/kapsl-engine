@@ -1,10 +1,10 @@
 use crate::app::cli::LoginCommandArgs;
 use crate::app::error::dyn_error_from_message;
-use crate::features::packaging::{
+use crate::DynError;
+use kapsl_packaging::{
     is_likely_headless_session, perform_browser_login_flow, perform_device_code_login_flow,
     resolved_login_remote_url, OAuthProvider,
 };
-use crate::DynError;
 use kapsl_terminal::Ansi;
 
 pub(crate) fn execute_login_command(args: LoginCommandArgs) -> Result<(), DynError> {

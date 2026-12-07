@@ -1,6 +1,6 @@
 //! Remote registry authentication used by package push, pull, and login.
 
-use crate::features::packaging::transfer::RemoteHttpRequestError;
+use crate::transfer::RemoteHttpRequestError;
 use kapsl_engine_core::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
 use kapsl_terminal::Ansi;
@@ -17,12 +17,12 @@ pub(crate) use token_store::{resolved_remote_token, store_remote_token_for_remot
 
 /// The hosted registry that `kapsl login`, `push` and `pull` talk to when
 /// neither the request nor `KAPSL_REMOTE_URL` names another.
-pub(crate) const DEFAULT_REMOTE_URL: &str = "https://api.kapsl.net/v1";
+pub const DEFAULT_REMOTE_URL: &str = "https://api.kapsl.net/v1";
 pub(crate) const REMOTE_URL_ENV: &str = "KAPSL_REMOTE_URL";
 
 /// The identity providers a registry login can go through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OAuthProvider {
+pub enum OAuthProvider {
     GitHub,
     Google,
 }
@@ -37,14 +37,14 @@ impl OAuthProvider {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct LoginResponse {
+pub struct LoginResponse {
     pub(crate) status: String,
-    pub(crate) remote_url: String,
+    pub remote_url: String,
     pub(crate) auth_base_url: String,
-    pub(crate) provider: String,
+    pub provider: String,
     pub(crate) login_method: String,
     pub(crate) callback_url: String,
-    pub(crate) token_store_path: String,
+    pub token_store_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) verification_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,7 +89,7 @@ pub(crate) fn resolved_remote_url(custom_url: Option<&str>) -> String {
 
 /// As [`resolved_remote_url`], but falls back to the last remote recorded by a
 /// previous login before giving up on the default.
-pub(crate) fn resolved_login_remote_url(custom_url: Option<&str>) -> String {
+pub fn resolved_login_remote_url(custom_url: Option<&str>) -> String {
     remote_url_from_arg_or_env(custom_url)
         .or_else(read_last_remote_url_from_store)
         .unwrap_or_else(|| DEFAULT_REMOTE_URL.to_string())
@@ -119,7 +119,7 @@ pub(crate) fn auth_base_url_from_remote_url(remote_url: &str) -> Result<String, 
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn perform_browser_login_flow(
+pub fn perform_browser_login_flow(
     remote_url: &str,
     provider: OAuthProvider,
     callback_host: &str,
@@ -180,7 +180,7 @@ pub(crate) fn perform_browser_login_flow(
     })
 }
 
-pub(crate) fn perform_device_code_login_flow(
+pub fn perform_device_code_login_flow(
     remote_url: &str,
     provider: OAuthProvider,
     timeout_seconds: u64,
@@ -423,8 +423,11 @@ pub(crate) fn maybe_auto_login_for_remote(
     Ok(remote_token.is_some())
 }
 
-pub(crate) fn is_likely_headless_session() -> bool {
+pub fn is_likely_headless_session() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
         || std::env::var_os("SSH_CLIENT").is_some()
         || std::env::var_os("SSH_TTY").is_some()
 }
+
+#[cfg(test)]
+mod tests;

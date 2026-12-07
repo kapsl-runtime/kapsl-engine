@@ -4,7 +4,7 @@
 //! `latest`, so `kapsl pull qwen3-4b` means `kapsl pull kapsl/qwen3-4b:latest`.
 
 /// Repo used when a reference names no repo: Kapsl Hub's official public library.
-pub(crate) const DEFAULT_REPO: &str = "kapsl";
+pub const DEFAULT_REPO: &str = "kapsl";
 /// Label used when a reference names no label.
 pub(crate) const DEFAULT_LABEL: &str = "latest";
 
@@ -12,14 +12,14 @@ pub(crate) const DEFAULT_LABEL: &str = "latest";
 pub(crate) const TARGET_FORMAT: &str = "[<repo>/]<model>[:<label>]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ModelTargetRef {
+pub struct ModelTargetRef {
     pub(crate) repo: String,
     pub(crate) model: String,
     pub(crate) label: String,
 }
 
 impl ModelTargetRef {
-    pub(crate) fn as_string(&self) -> String {
+    pub fn as_string(&self) -> String {
         format!("{}/{}:{}", self.repo, self.model, self.label)
     }
 }
@@ -32,11 +32,11 @@ pub(crate) fn is_valid_target_part(part: &str) -> bool {
 }
 
 /// Whether a raw reference relies on the default repo (it names no repo).
-pub(crate) fn target_uses_default_repo(raw: &str) -> bool {
+pub fn target_uses_default_repo(raw: &str) -> bool {
     !raw.trim().contains('/')
 }
 
-pub(crate) fn parse_model_target(raw: &str) -> Result<ModelTargetRef, String> {
+pub fn parse_model_target(raw: &str) -> Result<ModelTargetRef, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!(

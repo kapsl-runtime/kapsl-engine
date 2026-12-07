@@ -1,10 +1,8 @@
 use super::staged_upload::{self, StagedUploadError};
-use crate::features::packaging::auth::{resolved_login_remote_url, resolved_remote_token};
-use crate::features::packaging::target::ModelTargetRef;
-use crate::features::packaging::temp::{replace_output_file, staged_output_path};
-use crate::features::packaging::types::{
-    RemoteArtifactInventoryResponse, RuntimeRemoteArtifactInventoryResponse,
-};
+use crate::auth::{resolved_login_remote_url, resolved_remote_token};
+use crate::target::ModelTargetRef;
+use crate::temp::{replace_output_file, staged_output_path};
+use crate::types::{RemoteArtifactInventoryResponse, RuntimeRemoteArtifactInventoryResponse};
 use kapsl_engine_core::http_client::{
     format_remote_http_error, http_agent_for_transfer, native_tls_http_agent,
 };
@@ -352,7 +350,7 @@ impl ArtifactTransport for HttpArtifactTransport {
     }
 }
 
-pub(crate) fn fetch_remote_artifact_inventory(
+pub fn fetch_remote_artifact_inventory(
     custom_remote_url: Option<&str>,
 ) -> Result<RuntimeRemoteArtifactInventoryResponse, String> {
     fetch_remote_artifact_inventory_with_transport(

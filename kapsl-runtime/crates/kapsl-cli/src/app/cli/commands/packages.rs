@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
-use crate::features::packaging::OAuthProvider;
 use kapsl_backend_host::BundleRequest;
 use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+use kapsl_packaging::OAuthProvider;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]

@@ -1,21 +1,19 @@
 use super::super::archive::{write_package_archive, PackageArchivePlan};
-use crate::features::packaging::build::{
-    find_model_file_in_context, infer_framework_from_model_path,
-};
-use crate::features::packaging::context::axes::{
+use crate::build::{find_model_file_in_context, infer_framework_from_model_path};
+use crate::context::axes::{
     default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
     resolve_axis_triple, AxisOverrides, FORMAT_OPTIONS, MODEL_TYPE_OPTIONS,
 };
-use crate::features::packaging::context::files::{
+use crate::context::files::{
     collect_context_files, collect_existing_file_references_from_metadata,
     normalize_output_path_for_context,
 };
-use crate::features::packaging::context::manifest::parse_context_manifest;
-use crate::features::packaging::context::prompts::{
+use crate::context::manifest::parse_context_manifest;
+use crate::context::prompts::{
     prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
     prompt_select_with_default, prompt_task_for_model_type,
 };
-use crate::features::packaging::types::PackageKapslResponse;
+use crate::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::{apply_serving_backend_override, ServingBackendPolicy};
 use kapsl_terminal::{run_with_loading, Ansi};
@@ -28,21 +26,21 @@ use std::time::UNIX_EPOCH;
 /// Keeping these values together prevents CLI arguments from being threaded as
 /// a long positional list while preserving their independent override meaning.
 #[derive(Clone, Copy)]
-pub(crate) struct ContextPackageRequest<'a> {
-    pub(crate) context_path: &'a Path,
-    pub(crate) model_override: Option<&'a Path>,
-    pub(crate) output_override: Option<&'a Path>,
-    pub(crate) project_name_override: Option<&'a str>,
-    pub(crate) framework_override: Option<&'a str>,
-    pub(crate) version_override: Option<&'a str>,
-    pub(crate) metadata_override: Option<&'a serde_json::Value>,
-    pub(crate) serving_backend_override: Option<ServingBackendPolicy>,
-    pub(crate) axes: AxisOverrides<'a>,
-    pub(crate) interactive_metadata_setup: bool,
+pub struct ContextPackageRequest<'a> {
+    pub context_path: &'a Path,
+    pub model_override: Option<&'a Path>,
+    pub output_override: Option<&'a Path>,
+    pub project_name_override: Option<&'a str>,
+    pub framework_override: Option<&'a str>,
+    pub version_override: Option<&'a str>,
+    pub metadata_override: Option<&'a serde_json::Value>,
+    pub serving_backend_override: Option<ServingBackendPolicy>,
+    pub axes: AxisOverrides<'a>,
+    pub interactive_metadata_setup: bool,
 }
 
 impl<'a> ContextPackageRequest<'a> {
-    pub(crate) fn new(context_path: &'a Path) -> Self {
+    pub fn new(context_path: &'a Path) -> Self {
         Self {
             context_path,
             model_override: None,
@@ -75,7 +73,7 @@ fn manifest_model_file(model_path: &Path, context_dir: &Path) -> Result<String, 
         .replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
-pub(crate) fn create_kapsl_package_from_context(
+pub fn create_kapsl_package_from_context(
     request: ContextPackageRequest<'_>,
 ) -> Result<PackageKapslResponse, String> {
     let ContextPackageRequest {

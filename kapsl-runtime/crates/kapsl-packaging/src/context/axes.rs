@@ -86,10 +86,10 @@ pub(crate) fn legacy_framework_for(format: &str, _model_type: &str, task: &str) 
 /// CLI overrides for the orthogonal model axes (`--format` / `--model-type` /
 /// `--task`).
 #[derive(Default, Clone, Copy)]
-pub(crate) struct AxisOverrides<'a> {
-    pub(crate) format: Option<&'a str>,
-    pub(crate) model_type: Option<&'a str>,
-    pub(crate) task: Option<&'a str>,
+pub struct AxisOverrides<'a> {
+    pub format: Option<&'a str>,
+    pub model_type: Option<&'a str>,
+    pub task: Option<&'a str>,
 }
 
 impl AxisOverrides<'_> {

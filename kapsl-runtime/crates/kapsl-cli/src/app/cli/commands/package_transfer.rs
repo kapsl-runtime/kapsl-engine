@@ -1,11 +1,11 @@
 use super::package_output::print_transfer_summary;
 use crate::app::cli::{PullCommandArgs, PushCommandArgs};
 use crate::app::error::dyn_error_from_message;
-use crate::features::packaging::{
+use crate::DynError;
+use kapsl_packaging::{
     parse_model_target, pull_kapsl_from_remote, push_kapsl_to_remote, target_uses_default_repo,
     PullKapslRequest, PushKapslRequest, DEFAULT_REPO,
 };
-use crate::DynError;
 use kapsl_terminal::run_with_loading;
 use std::fs;
 use std::path::PathBuf;

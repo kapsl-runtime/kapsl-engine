@@ -1,19 +1,13 @@
-use crate::features::packaging::auth::{
-    maybe_auto_login_for_remote, resolved_remote_token, resolved_remote_url,
-};
-use crate::features::packaging::target::parse_model_target;
-use crate::features::packaging::transfer::{
+use crate::auth::{maybe_auto_login_for_remote, resolved_remote_token, resolved_remote_url};
+use crate::target::parse_model_target;
+use crate::transfer::{
     artifact_url_for_remote, ArtifactTransport, HttpArtifactTransport, RemoteHttpRequestError,
 };
-use crate::features::packaging::types::{
-    PullKapslRequest, PullKapslResponse, PushKapslRequest, PushKapslResponse,
-};
+use crate::types::{PullKapslRequest, PullKapslResponse, PushKapslRequest, PushKapslResponse};
 use std::fs;
 use std::path::PathBuf;
 
-pub(crate) fn push_kapsl_to_remote(
-    request: &PushKapslRequest,
-) -> Result<PushKapslResponse, String> {
+pub fn push_kapsl_to_remote(request: &PushKapslRequest) -> Result<PushKapslResponse, String> {
     push_kapsl_to_remote_with_transport(request, &HttpArtifactTransport::default())
 }
 
@@ -101,9 +95,7 @@ fn push_kapsl_to_remote_with_transport(
     })
 }
 
-pub(crate) fn pull_kapsl_from_remote(
-    request: &PullKapslRequest,
-) -> Result<PullKapslResponse, String> {
+pub fn pull_kapsl_from_remote(request: &PullKapslRequest) -> Result<PullKapslResponse, String> {
     pull_kapsl_from_remote_with_transport(request, &HttpArtifactTransport::default())
 }
 
@@ -159,8 +151,8 @@ fn pull_kapsl_from_remote_with_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::packaging::temp::TempDirGuard;
-    use crate::features::packaging::types::RemoteArtifactInventoryResponse;
+    use crate::temp::TempDirGuard;
+    use crate::types::RemoteArtifactInventoryResponse;
     use std::path::Path;
     use std::sync::Mutex;
 

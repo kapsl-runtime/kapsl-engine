@@ -5,9 +5,6 @@ mod security_tests;
 #[path = "grpc_tests.rs"]
 mod grpc_tests;
 
-#[path = "packaging_tests.rs"]
-mod packaging_tests;
-
 #[path = "state_layout_tests.rs"]
 mod state_layout_tests;
 

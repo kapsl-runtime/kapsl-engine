@@ -37,6 +37,7 @@ kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-backend-host = { path = "../kapsl-backend-host" }
 kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
+kapsl-packaging = { path = "../kapsl-packaging" }
 kapsl-terminal = { path = "../kapsl-terminal" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
 prometheus = "0.14"
@@ -49,12 +50,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 futures = "0.3"
-serde_yaml = "0.9"
 async-trait = "0.1"
-flate2 = "1.0"
-tar = "0.4"
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
-rand = "0.8"
 sha2 = "0.10"
 tempfile = "3.10"
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
@@ -68,3 +65,5 @@ kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 # which it drives with warp's test requests.
 kapsl-http = { path = "../kapsl-http", features = ["test-util"] }
 warp = "0.3"
+# Manifest metadata is YAML; only the tests build it by hand here.
+serde_yaml = "0.9"

@@ -2288,7 +2288,6 @@ version = "0.3.1"
 dependencies = [
  "async-trait",
  "clap",
- "flate2",
  "futures",
  "kapsl-auth",
  "kapsl-backend-abi",
@@ -2303,18 +2302,17 @@ dependencies = [
  "kapsl-http",
  "kapsl-mcp",
  "kapsl-monitor",
+ "kapsl-packaging",
  "kapsl-scheduler",
  "kapsl-terminal",
  "log",
  "ort",
  "parking_lot",
  "prometheus",
- "rand 0.8.7",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "tar",
  "tempfile",
  "tokio",
  "tracing",
@@ -2716,6 +2714,24 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-engine-api",
  "serde_json",
+]
+
+[[package]]
+name = "kapsl-packaging"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "kapsl-auth",
+ "kapsl-core",
+ "kapsl-engine-core",
+ "kapsl-terminal",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
