@@ -3,7 +3,9 @@ use crate::features::packaging::types::PackageKapslResponse;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::backend::{validate_model_contract, validate_serving_backend_declaration};
+use kapsl_engine_core::runtime::model::{
+    validate_model_contract, validate_serving_backend_declaration,
+};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;

@@ -4,10 +4,8 @@ mod bundle;
 pub mod http_client;
 mod llama_cpp;
 mod manager;
-mod model_path;
 mod native;
 mod onnx;
-pub(crate) mod request_profile;
 mod selection;
 #[cfg(test)]
 mod test_package;
@@ -15,7 +13,6 @@ mod test_package;
 pub use bundle::*;
 pub use llama_cpp::*;
 pub use manager::*;
-pub use model_path::*;
 pub use native::*;
 pub use onnx::*;
 pub use selection::*;

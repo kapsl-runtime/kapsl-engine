@@ -10,7 +10,6 @@
 //! the parent module. The HTTP bridge, the readiness fence, and the process
 //! helpers are shared with it from there.
 
-use crate::backend::ResolvedServingBackend;
 use crate::runtime::kv::ExternalKvCoordinator;
 use crate::runtime::managed::bridge::{
     map_ureq_body_error, ManagedVllmBridgeError, ManagedVllmByteStream, ManagedVllmHttpBridge,
@@ -27,6 +26,7 @@ use crate::runtime::managed::{
     SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
 };
 use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+use crate::runtime::model::ResolvedServingBackend;
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
     BatchingPolicy, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineMetrics,

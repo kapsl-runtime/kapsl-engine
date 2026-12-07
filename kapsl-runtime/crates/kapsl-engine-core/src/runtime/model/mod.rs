@@ -33,11 +33,14 @@ mod idle_unload;
 mod lifecycle;
 pub mod load_plan;
 mod manager;
+mod model_path;
 mod package_preflight;
 mod reclaim;
 mod replica;
+pub(crate) mod request_profile;
 mod scaling;
 mod serving_backend;
+mod serving_policy;
 
 pub(crate) use activity::*;
 pub use autoscaler::*;
@@ -47,9 +50,11 @@ pub use idle_reload::*;
 pub use idle_unload::*;
 pub(crate) use lifecycle::*;
 pub use manager::*;
+pub use model_path::*;
 pub use reclaim::*;
 use replica::*;
 use serving_backend::*;
+pub use serving_policy::*;
 
 /// Worker-only values translated from CLI arguments at the application edge.
 ///

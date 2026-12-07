@@ -23,7 +23,7 @@ pub(super) struct MemoryTrackedEngine {
     resources: Arc<RuntimeResources>,
     owner: MemoryOwner,
     engine_kind: EngineKind,
-    request_profile: Arc<crate::backend::request_profile::RequestProfile>,
+    request_profile: Arc<crate::runtime::model::request_profile::RequestProfile>,
     priority_lease: std::sync::Mutex<Option<ModelPriorityLease>>,
     reconciliation_error: std::sync::Mutex<Option<String>>,
     #[cfg(feature = "gpu-device-pool")]
@@ -45,7 +45,7 @@ impl MemoryTrackedEngine {
             resources,
             owner,
             engine_kind,
-            request_profile: Arc::new(crate::backend::request_profile::RequestProfile::new(
+            request_profile: Arc::new(crate::runtime::model::request_profile::RequestProfile::new(
                 "engine.dispatch",
                 owner.model_id,
                 owner.replica_id,

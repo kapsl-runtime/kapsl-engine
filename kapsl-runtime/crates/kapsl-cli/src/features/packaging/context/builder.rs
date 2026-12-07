@@ -18,7 +18,7 @@ use crate::features::packaging::context::prompts::{
 };
 use crate::features::packaging::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::backend::{apply_serving_backend_override, ServingBackendPolicy};
+use kapsl_engine_core::runtime::model::{apply_serving_backend_override, ServingBackendPolicy};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;

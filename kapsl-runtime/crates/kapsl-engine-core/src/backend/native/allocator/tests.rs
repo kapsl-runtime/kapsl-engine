@@ -3,12 +3,12 @@ use crate::backend::native::allocator::GpuAllocator;
 use crate::backend::native::allocator::{
     AllocationLedger, DeviceAllocation, DeviceAllocator, HostAllocator, NativeBackendHost,
 };
-use crate::backend::request_profile::RequestProfile;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::gpu_pool::GpuDevicePool;
 use crate::runtime::memory::{
     MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
+use crate::runtime::model::request_profile::RequestProfile;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};

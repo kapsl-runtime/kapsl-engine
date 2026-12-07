@@ -5,8 +5,9 @@ use crate::backend::manager::{
     signed_contract_contains, BackendAccelerator, BackendExecutionMode, BackendIndex,
     BackendManager, BackendManagerError, BackendPackManifest, BackendPackRequirements,
     BackendPackSelection, BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
-    OnnxBackendPackProfile, MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
+    OnnxBackendPackProfile,
 };
+use crate::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]

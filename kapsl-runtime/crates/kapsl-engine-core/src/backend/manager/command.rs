@@ -3,8 +3,9 @@
 use crate::backend::manager::{
     describe_pack_constraints, ensure_has_cuda, ensure_llama_profile, ensure_onnx_profile,
     BackendManager, BackendManagerError, BackendTarget, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile, MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
+    OnnxBackendPackProfile,
 };
+use crate::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -65,10 +66,10 @@ pub fn execute_backend_command(command: BackendCommand) -> Result<(), crate::Dyn
                         model.display()
                     ))
                 })?;
-                let manifest = crate::backend::inspect_serving_manifest(&absolute)?;
-                crate::backend::validate_model_contract(&manifest)?;
-                let decision = crate::backend::resolve_serving_backend(&manifest, has_cuda)?;
-                crate::backend::validate_runtime_serving_backend(&manifest, decision)?;
+                let manifest = crate::runtime::model::inspect_serving_manifest(&absolute)?;
+                crate::runtime::model::validate_model_contract(&manifest)?;
+                let decision = crate::runtime::model::resolve_serving_backend(&manifest, has_cuda)?;
+                crate::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
                 let memory = crate::backend::preliminary_memory_admission(
                     &absolute,
                     &manifest,
@@ -124,7 +125,7 @@ pub fn execute_backend_command(command: BackendCommand) -> Result<(), crate::Dyn
                 } else {
                     None
                 };
-                if decision.selected == crate::backend::ResolvedServingBackend::Vllm
+                if decision.selected == crate::runtime::model::ResolvedServingBackend::Vllm
                     && ensured.insert(("vllm".to_string(), MANAGED_VLLM_PACK_PROFILE.to_string()))
                 {
                     let installed = manager.ensure_vllm(&target)?;
@@ -133,7 +134,7 @@ pub fn execute_backend_command(command: BackendCommand) -> Result<(), crate::Dyn
                         MANAGED_VLLM_PACK_PROFILE,
                         installed.display()
                     );
-                } else if decision.selected == crate::backend::ResolvedServingBackend::Sglang
+                } else if decision.selected == crate::runtime::model::ResolvedServingBackend::Sglang
                     && ensured.insert((
                         "sglang".to_string(),
                         MANAGED_SGLANG_PACK_PROFILE.to_string(),

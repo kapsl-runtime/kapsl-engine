@@ -7,7 +7,7 @@ use crate::app::cli::BuildCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::app::terminal::{cli_stdin_is_tty, run_with_loading};
 use crate::DynError;
-use kapsl_engine_core::backend::looks_like_model_file_path;
+use kapsl_engine_core::runtime::model::looks_like_model_file_path;
 use std::path::{Path, PathBuf};
 
 fn context_metadata_missing(context_path: &Path) -> bool {

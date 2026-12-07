@@ -10,7 +10,6 @@
 //! A new backend adds a variant to [`ResolvedServingBackend`] and a strategy
 //! here. The planner, the replica loader and the autoscaler do not change.
 
-use crate::backend::ResolvedServingBackend;
 use crate::runtime::config::{select_mesh_devices, EffectiveTopologyChoice};
 use crate::runtime::managed::{create_managed_sglang_engine, ManagedVllmEngine};
 use crate::runtime::memory::MemoryDomain;
@@ -22,6 +21,7 @@ use crate::runtime::model::replica::{
     load_in_process_replica, model_info_for_plan, LoadedReplica, ReplicaLoadRole,
 };
 use crate::runtime::model::select_managed_server_device_ids;
+use crate::runtime::model::ResolvedServingBackend;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
 use kapsl_core::EngineKind;

@@ -2,10 +2,10 @@
 //! in host-only tests; ABI validation, attribution and lifecycle are shared.
 
 use crate::backend::native::host_log;
-use crate::backend::request_profile::RequestProfile;
 use crate::runtime::memory::{
     GovernedHostLease, MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
+use crate::runtime::model::request_profile::RequestProfile;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, EngineError, MemoryReport};

@@ -7,14 +7,14 @@
 
 use crate::backend::{
     activate_native_backend_pack, generic_native_backend_packs_enabled, guarded_host_memory_bytes,
-    manifest_backend_pack_pin, BackendAccelerator, BackendExecutionMode, BackendManager,
-    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendTarget,
-    NativeBackendPackIdentity, OnnxBackendPackProfile, GENERIC_NATIVE_PACKS_ENV,
-    ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE,
-    STANDARD_NATIVE_ADAPTER_ABI,
+    BackendAccelerator, BackendExecutionMode, BackendManager, BackendPackCapabilities,
+    BackendPackManifest, BackendPackRequirements, BackendTarget, NativeBackendPackIdentity,
+    OnnxBackendPackProfile, GENERIC_NATIVE_PACKS_ENV, ONNX_CPU_PACK_PROFILE,
+    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::{MemoryDomain, MemorySnapshot};
+use crate::runtime::model::manifest_backend_pack_pin;
 use crate::runtime::serving::provider_policy;
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_hal::device::DeviceInfo;
@@ -107,7 +107,7 @@ pub fn configure_onnx_backend_packs(offline: bool) -> Result<(), String> {
     if !lazy_onnx_packs_enabled() {
         return Ok(());
     }
-    let cache_root = crate::backend::backend_cache_root()
+    let cache_root = crate::runtime::release::backend_cache_root()
         .ok_or_else(|| "resolve the Kapsl backend cache directory".to_string())?;
     let cache_root = if cache_root.is_absolute() {
         cache_root
@@ -117,7 +117,7 @@ pub fn configure_onnx_backend_packs(offline: bool) -> Result<(), String> {
             .join(cache_root)
     };
     let onnx_root = cache_root
-        .join(crate::backend::runtime_release_version())
+        .join(crate::runtime::release::runtime_release_version())
         .join("onnx");
     // Register all stable profile roots before model loading can become
     // parallel. The directories may not exist yet; the signed manager creates

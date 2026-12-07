@@ -568,8 +568,8 @@ fn log_package_plan(plan: &ModelLoadPlan) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{ResolvedServingBackend, ServingBackendDecision};
     use crate::runtime::model::load_plan::BackendLoadTuning;
+    use crate::runtime::model::{ResolvedServingBackend, ServingBackendDecision};
     use kapsl_core::PackageLoader;
     use std::path::PathBuf;
 
