@@ -7,7 +7,7 @@ use crate::features::packaging::{
     PackageKapslRequest, TempDirGuard,
 };
 use clap::Parser;
-use kapsl_core::EngineKind;
+use kapsl_core::{EngineKind, PackageLoader};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -213,6 +213,49 @@ fn test_context_build_preserves_axes_required_by_vllm_policy() {
         manifest_serving_backend(&manifest).expect("backend policy"),
         Some(ServingBackendPolicy::Vllm)
     );
+}
+
+#[test]
+fn test_context_build_packages_nested_files_under_their_relative_paths() {
+    let temp_dir = TempDirGuard::new("kapsl-build-nested-files").expect("temp dir");
+    let context_dir = temp_dir.path().join("source");
+    fs::create_dir_all(context_dir.join("graphs")).expect("graphs dir");
+    fs::create_dir_all(context_dir.join("assets")).expect("assets dir");
+    let files = [
+        ("graphs/model.onnx", "fake model"),
+        ("vocab.json", "root vocabulary"),
+        ("graphs/vocab.json", "graph vocabulary"),
+        ("assets/config.json", "model configuration"),
+    ];
+    for (relative, contents) in files {
+        fs::write(context_dir.join(relative), contents).expect("context file");
+    }
+    fs::write(
+        context_dir.join("metadata.json"),
+        r#"{
+  "project_name": "nested-files",
+  "framework": "onnx",
+  "version": "1.0",
+  "model_file": "graphs/model.onnx"
+}"#,
+    )
+    .expect("metadata file");
+    let package = temp_dir.path().join("model.aimod");
+
+    create_kapsl_package_from_context(ContextPackageRequest {
+        output_override: Some(&package),
+        ..ContextPackageRequest::new(&context_dir)
+    })
+    .expect("context package");
+
+    let loader = PackageLoader::load(&package).expect("load package");
+    assert_eq!(loader.manifest.model_file, "graphs/model.onnx");
+    for (relative, contents) in files {
+        assert_eq!(
+            fs::read_to_string(loader.extracted_path.join(relative)).expect(relative),
+            contents
+        );
+    }
 }
 
 #[test]

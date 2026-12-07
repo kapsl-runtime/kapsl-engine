@@ -11,6 +11,8 @@ pub(crate) use native::status_engine_error;
 mod onnx;
 pub(crate) mod request_profile;
 mod selection;
+#[cfg(test)]
+mod test_package;
 
 pub(crate) use bundle::*;
 pub(crate) use llama_cpp::*;
