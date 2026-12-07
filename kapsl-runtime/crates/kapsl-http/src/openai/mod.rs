@@ -22,6 +22,33 @@ pub(crate) mod types;
 
 use types::openai_error;
 
+/// A client's explicit queue choice on the OpenAI routes: `latency` (or `0`)
+/// asks for the latency-critical queue, `throughput` (or `1`) for the
+/// throughput queue. Without it the engine decides from the request's
+/// deadline, streaming, item count and generation length
+/// (`kapsl_engine_core::runtime::serving::request_priority`).
+pub(crate) const PRIORITY_HEADER: &str = "x-kapsl-priority";
+
+pub(crate) fn priority_header(
+) -> impl Filter<Extract = (Option<String>,), Error = warp::Rejection> + Clone {
+    warp::header::optional::<String>(PRIORITY_HEADER)
+}
+
+/// The explicit priority in an `x-kapsl-priority` value, in the engine-api
+/// convention (0 = latency-critical, 1 = throughput); `None` when absent.
+pub(crate) fn parse_priority_header(value: Option<&str>) -> Result<Option<u8>, String> {
+    let Some(value) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "latency" | "latency-critical" | "0" => Ok(Some(0)),
+        "throughput" | "1" => Ok(Some(1)),
+        _ => Err(format!(
+            "{PRIORITY_HEADER} must be `latency` or `throughput`, got `{value}`"
+        )),
+    }
+}
+
 pub(crate) struct OpenAiRoutesConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
@@ -249,6 +276,23 @@ pub(crate) fn build_openai_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_header_values() {
+        assert_eq!(parse_priority_header(None), Ok(None));
+        assert_eq!(parse_priority_header(Some("latency")), Ok(Some(0)));
+        assert_eq!(
+            parse_priority_header(Some(" Latency-Critical ")),
+            Ok(Some(0))
+        );
+        assert_eq!(parse_priority_header(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_priority_header(Some("THROUGHPUT")), Ok(Some(1)));
+        assert_eq!(parse_priority_header(Some("1")), Ok(Some(1)));
+        let error = parse_priority_header(Some("urgent")).unwrap_err();
+        assert!(error.contains("x-kapsl-priority"), "{error}");
+        assert!(parse_priority_header(Some("2")).is_err());
+        assert!(parse_priority_header(Some("")).is_err());
+    }
 
     fn model(id: u32, name: &str, version: &str) -> ModelInfo {
         ModelInfo::new(

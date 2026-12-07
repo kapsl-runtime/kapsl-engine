@@ -16,7 +16,7 @@
 
 use super::types::openai_error;
 use crate::auth::api_principal;
-use crate::openai::{ensure_model_loaded, resolve_model};
+use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -26,7 +26,7 @@ use kapsl_engine_api::{
     BinaryTensorPacket, InferenceRequest, NamedTensor, RequestMetadata, TensorDtype,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
 use rand::RngCore;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -53,16 +53,26 @@ pub(crate) fn build_rerank_route(
         .and(warp::post())
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
+        .and(priority_header())
         .and(api_principal())
         .and_then(
             move |body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
+                  priority_header: Option<String>,
                   principal: ApiPrincipal| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
                     Ok::<_, warp::Rejection>(
-                        handle_rerank(body, session_header, principal, &models, &inference).await,
+                        handle_rerank(
+                            body,
+                            session_header,
+                            priority_header,
+                            principal,
+                            &models,
+                            &inference,
+                        )
+                        .await,
                     )
                 }
             },
@@ -211,11 +221,19 @@ fn ranked_results(request: &RerankRequest, scores: &[f32]) -> Vec<serde_json::Va
 async fn handle_rerank(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
+    priority_header: Option<String>,
     principal: ApiPrincipal,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
     use warp::http::StatusCode;
+
+    let explicit_priority = match parse_priority_header(priority_header.as_deref()) {
+        Ok(priority) => priority,
+        Err(message) => {
+            return openai_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
 
     let request: RerankRequest = match serde_json::from_slice(body.as_ref()) {
         Ok(request) => request,
@@ -270,14 +288,23 @@ async fn handle_rerank(
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty());
     let session_id = principal.scope_session_id(client_session_id.as_deref());
-    let inference_request = match build_rerank_request(&request, session_id) {
+    let mut inference_request = match build_rerank_request(&request, session_id) {
         Ok(inference_request) => inference_request,
         Err(message) => {
             return openai_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
         }
     };
 
-    let priority = inference.priority_for_request(&inference_request);
+    if explicit_priority.is_some() {
+        inference_request
+            .metadata
+            .get_or_insert_with(RequestMetadata::default)
+            .priority = explicit_priority;
+    }
+    let priority = inference.priority_for_request(
+        &inference_request,
+        RequestLoad::items(request.documents.len()),
+    );
     let output = match inference
         .infer(resolved.id, inference_request, priority, false)
         .await
