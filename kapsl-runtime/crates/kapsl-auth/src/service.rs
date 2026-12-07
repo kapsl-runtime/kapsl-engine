@@ -2,8 +2,9 @@
 //!
 //! [`AuthService`] owns the shared auth state and its lock. A protocol
 //! adapter (HTTP, gRPC, MCP) holds a clone, passes in the credential and the
-//! peer address it extracted, and maps the result to its own protocol. No
-//! code outside this module locks the state.
+//! peer address it extracted, and maps the result to its own protocol. The
+//! native transports go through [`NativeAccess`](crate::NativeAccess), which
+//! holds a clone too. No code outside this module locks the state.
 
 use crate::contracts::{
     ApiAuthKeyView, ApiAuthStatusResponse, ApiAuthUserView, ApiRoleSummary, CreateApiKeyRequest,
@@ -85,6 +86,22 @@ impl AuthService {
         result
     }
 
+    /// Authorize by the presented credential alone, without the loopback
+    /// fallback of [`Self::authorize`]: while authentication is disabled no
+    /// credential can be accepted, so the request is unauthorized.
+    ///
+    /// For a listener with its own rule for callers that present no API
+    /// credential, such as the native transports.
+    pub(crate) fn authorize_credential(
+        &self,
+        required_role: ApiRole,
+        required_scope: ApiScope,
+        authorization: Option<&str>,
+    ) -> Result<AuthorizedAccess, ApiAuthorizationError> {
+        self.evaluate_credential(required_role, required_scope, authorization)
+            .unwrap_or(Err(ApiAuthorizationError::Unauthorized))
+    }
+
     fn evaluate_api_access(
         &self,
         required_role: ApiRole,
@@ -92,38 +109,52 @@ impl AuthService {
         authorization: Option<&str>,
         remote_ip: Option<IpAddr>,
     ) -> Result<AuthorizedAccess, ApiAuthorizationError> {
+        match self.evaluate_credential(required_role, required_scope, authorization) {
+            Some(result) => result,
+            // Authentication is disabled: loopback clients only.
+            None if remote_ip.is_some_and(|ip| ip.is_loopback()) => Ok(AuthorizedAccess {
+                grant: ApiAuthGrant {
+                    role: ApiRole::Admin,
+                    scopes: None,
+                },
+                mode: "local-loopback",
+                principal: ApiPrincipal::from_authorization(authorization),
+            }),
+            None => Err(ApiAuthorizationError::LocalOnly),
+        }
+    }
+
+    /// Evaluate the presented credential against the role tokens and API
+    /// keys. `None` while authentication is disabled, when there is nothing
+    /// to evaluate it against; the state is read once, so the answer and the
+    /// evaluation agree.
+    fn evaluate_credential(
+        &self,
+        required_role: ApiRole,
+        required_scope: ApiScope,
+        authorization: Option<&str>,
+    ) -> Option<Result<AuthorizedAccess, ApiAuthorizationError>> {
         let auth_state = &self.state;
         let grant_match = {
             let state = auth_state.read();
             if !state.auth_enabled() {
-                return if remote_ip.is_some_and(|ip| ip.is_loopback()) {
-                    Ok(AuthorizedAccess {
-                        grant: ApiAuthGrant {
-                            role: ApiRole::Admin,
-                            scopes: None,
-                        },
-                        mode: "local-loopback",
-                        principal: ApiPrincipal::from_authorization(authorization),
-                    })
-                } else {
-                    Err(ApiAuthorizationError::LocalOnly)
-                };
+                return None;
             }
             state.grant_from_authorization_header_read(authorization)
         };
 
         let Some(grant_match) = grant_match else {
-            return Err(ApiAuthorizationError::Unauthorized);
+            return Some(Err(ApiAuthorizationError::Unauthorized));
         };
         if !grant_match.grant.allows(required_role, required_scope) {
-            return Err(ApiAuthorizationError::Forbidden);
+            return Some(Err(ApiAuthorizationError::Forbidden));
         }
         if let Some(key_index) = grant_match.matched_key_index {
             if let Some(mut state) = auth_state.try_write() {
                 state.touch_key_last_used_by_index(key_index, now_unix_seconds());
             }
         }
-        Ok(AuthorizedAccess {
+        Some(Ok(AuthorizedAccess {
             mode: if grant_match.matched_key_index.is_some() {
                 "api-key"
             } else {
@@ -131,7 +162,7 @@ impl AuthService {
             },
             grant: grant_match.grant,
             principal: ApiPrincipal::from_authorization(authorization),
-        })
+        }))
     }
 
     /// Whether a role token or an active API key exists. Without one the API

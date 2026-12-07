@@ -7,10 +7,9 @@ use std::net::IpAddr;
 /// Environment variable that holds the token of the native TCP transport.
 pub const TCP_AUTH_TOKEN_ENV: &str = "KAPSL_TCP_AUTH_TOKEN";
 
-/// Native TCP currently delegates per-frame token verification to the TCP
-/// transport in kapsl-communication.
-/// Keep its exposure policy here beside the API policy until the SDK exposes
-/// a dynamic authorization callback. Local IPC/SHM use OS access controls.
+/// The startup check of the native TCP listener: without the dedicated token
+/// it may only bind loopback. Requests are authorized one by one by
+/// [`NativeAccess`](crate::NativeAccess).
 pub fn validate_native_tcp_exposure(
     bind_ip: IpAddr,
     auth_token: Option<&str>,

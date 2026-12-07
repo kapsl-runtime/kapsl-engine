@@ -274,8 +274,12 @@ impl PreparedServerRuntime {
             )
         });
 
-        let transport =
-            RuntimeTransport::build(&config.transport, inference.clone(), registry.clone())?;
+        let transport = RuntimeTransport::build(
+            &config.transport,
+            inference.clone(),
+            config.auth.clone(),
+            registry.clone(),
+        )?;
         let serving_endpoint = transport.endpoint().to_owned();
         log::info!("✓ Server ready\n");
         log::info!("🎉 kapsl-runtime is running!");
