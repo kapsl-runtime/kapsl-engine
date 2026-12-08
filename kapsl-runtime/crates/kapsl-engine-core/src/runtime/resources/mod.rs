@@ -1,7 +1,6 @@
 //! Process-scoped resource ownership and resource-pressure monitoring.
 
 use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
-use crate::runtime::managed::{ManagedServerDeployment, ManagedVllmDeployment};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
 use crate::runtime::memory::{MemoryAuthority, MemoryOwner, PriorityArbiter};
@@ -15,11 +14,13 @@ use std::sync::Arc;
 mod cpu_threads;
 mod cuda_versions;
 mod gpu_sampler;
+mod managed_servers;
 mod monitor;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
+pub use managed_servers::*;
 pub use monitor::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
@@ -59,9 +60,9 @@ pub struct RuntimeResources {
     memory: Arc<MemoryAuthority>,
     priority: Arc<PriorityArbiter>,
     pressure: Arc<ResourcePressure>,
-    managed_vllm: RwLock<Option<Arc<ManagedVllmDeployment>>>,
-    /// Managed backends on the neutral launcher, at most one per backend.
-    managed_servers: RwLock<Vec<Arc<ManagedServerDeployment>>>,
+    /// Managed server deployments in the order they were installed, at most
+    /// one per backend.
+    managed_servers: RwLock<Vec<Arc<dyn ManagedDeployment>>>,
     /// Runs `force_cpu` requests for every replica, so their combined CPU
     /// work is bounded by one thread count instead of one pool per replica.
     cpu_pool: CpuPool,
@@ -98,7 +99,6 @@ impl RuntimeResources {
                 memory,
                 priority: PriorityArbiter::new(),
                 pressure: ResourcePressure::from_env(),
-                managed_vllm: RwLock::new(None),
                 managed_servers: RwLock::new(Vec::new()),
                 cpu_pool: shared_cpu_pool()?,
                 cpu_threads: std::sync::OnceLock::new(),
@@ -127,7 +127,6 @@ impl RuntimeResources {
             memory,
             priority: PriorityArbiter::new(),
             pressure: ResourcePressure::from_env(),
-            managed_vllm: RwLock::new(None),
             managed_servers: RwLock::new(Vec::new()),
             cpu_pool: shared_cpu_pool()?,
             cpu_threads: std::sync::OnceLock::new(),
@@ -184,25 +183,9 @@ impl RuntimeResources {
         self.plan_cpu_threads(1, false)
     }
 
-    pub fn install_managed_vllm(
-        &self,
-        deployment: Arc<ManagedVllmDeployment>,
-    ) -> Result<(), String> {
-        let mut current = self.managed_vllm.write();
-        if current.is_some() {
-            return Err("managed vLLM deployment is already configured".to_string());
-        }
-        *current = Some(deployment);
-        Ok(())
-    }
-
-    pub fn managed_vllm(&self) -> Option<Arc<ManagedVllmDeployment>> {
-        self.managed_vllm.read().clone()
-    }
-
     pub fn install_managed_server(
         &self,
-        deployment: Arc<ManagedServerDeployment>,
+        deployment: Arc<dyn ManagedDeployment>,
     ) -> Result<(), String> {
         let mut current = self.managed_servers.write();
         if current
@@ -221,7 +204,7 @@ impl RuntimeResources {
     pub(crate) fn managed_server(
         &self,
         backend: ResolvedServingBackend,
-    ) -> Option<Arc<ManagedServerDeployment>> {
+    ) -> Option<Arc<dyn ManagedDeployment>> {
         self.managed_servers
             .read()
             .iter()
@@ -229,17 +212,15 @@ impl RuntimeResources {
             .cloned()
     }
 
-    pub fn managed_servers(&self) -> Vec<Arc<ManagedServerDeployment>> {
+    /// Every installed deployment, in installation order.
+    pub fn managed_servers(&self) -> Vec<Arc<dyn ManagedDeployment>> {
         self.managed_servers.read().clone()
     }
 
     /// The ledger owner each managed replica's KV pool is charged to, as
     /// `(model ID, replica ID, owner)`, across every managed deployment.
     pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
-        let mut owners = self
-            .managed_vllm()
-            .map(|deployment| deployment.external_kv_owners())
-            .unwrap_or_default();
+        let mut owners = Vec::new();
         for deployment in self.managed_servers() {
             owners.extend(deployment.external_kv_owners());
         }
@@ -277,7 +258,7 @@ impl RuntimeResources {
     }
 
     pub fn refresh_managed_vllm_metrics(&self) {
-        if let Some(deployment) = self.managed_vllm() {
+        for deployment in self.managed_servers() {
             deployment.refresh_kv_gauges();
         }
     }

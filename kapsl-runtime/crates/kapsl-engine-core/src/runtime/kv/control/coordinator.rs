@@ -58,7 +58,7 @@ impl Drop for PendingRegistration<'_> {
 /// participants are accepted only when a transport-specific provisioner is
 /// installed; the ordinary listener therefore remains fail-closed until its
 /// physical data plane is configured.
-pub(crate) struct ExternalKvCoordinator {
+pub struct ExternalKvCoordinator {
     pub(super) memory: Arc<MemoryAuthority>,
     pub(super) state: Mutex<CoordinatorState>,
     /// Signalled whenever an entry leaves `CoordinatorState::registering`.

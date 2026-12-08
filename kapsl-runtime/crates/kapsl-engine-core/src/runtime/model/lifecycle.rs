@@ -29,23 +29,6 @@ pub(crate) fn stop_model_and_replicas(
     // complete process group has exited and retire the participant before
     // removing scheduler/engine handles that release ordinary model authority.
     // If the fence fails, preserve the existing runtime and its charges.
-    if let Some(deployment) = resources.managed_vllm() {
-        match deployment.shutdown_model(base_model_id) {
-            Ok(count) if count > 0 => log::info!(
-                "Stopped {} managed vLLM runtime(s) for model {}",
-                count,
-                base_model_id
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                return Err(format!(
-                    "managed vLLM teardown for model {} did not complete: {}",
-                    base_model_id, error
-                ));
-            }
-        }
-    }
-
     for deployment in resources.managed_servers() {
         match deployment.shutdown_model(base_model_id) {
             Ok(count) if count > 0 => log::info!(

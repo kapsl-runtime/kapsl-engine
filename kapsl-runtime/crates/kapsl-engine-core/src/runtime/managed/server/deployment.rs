@@ -6,6 +6,8 @@ use crate::runtime::managed::server::ManagedServerRuntime;
 use crate::runtime::managed::{absolute_path, kv_block_bytes, kv_trim_candidate, trim_kv_pool};
 use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
 use crate::runtime::model::ResolvedServingBackend;
+use crate::runtime::resources::{ManagedDeployment, ManagedReplicaRequest};
+use kapsl_engine_api::Engine;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -16,10 +18,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+/// Builds the engine of one replica for the backend a deployment serves.
+pub(in crate::runtime::managed) type ManagedEngineFactory =
+    fn(Arc<ManagedServerDeployment>, &ManagedReplicaRequest<'_>) -> Result<Box<dyn Engine>, String>;
+
 /// Runtime-wide state shared by every replica of one managed server backend.
 pub struct ManagedServerDeployment {
     backend: ResolvedServingBackend,
     name: &'static str,
+    create_engine: ManagedEngineFactory,
     pub(in crate::runtime::managed) python: PathBuf,
     pub(in crate::runtime::managed) control_endpoint: String,
     pub(in crate::runtime::managed) runtime_root: PathBuf,
@@ -47,6 +54,7 @@ impl ManagedServerDeployment {
     pub(in crate::runtime::managed) fn prepare(
         backend: ResolvedServingBackend,
         name: &'static str,
+        create_engine: ManagedEngineFactory,
         python: PathBuf,
         state_dir: Option<&Path>,
         requested_control_socket: Option<&Path>,
@@ -86,6 +94,7 @@ impl ManagedServerDeployment {
         let deployment = Arc::new(Self {
             backend,
             name,
+            create_engine,
             python,
             control_endpoint: format!("unix://{}", control_socket.display()),
             runtime_root,
@@ -99,32 +108,6 @@ impl ManagedServerDeployment {
             control_socket,
             shared_pool_profiles,
         })
-    }
-
-    pub(crate) fn backend(&self) -> ResolvedServingBackend {
-        self.backend
-    }
-
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    pub(crate) fn install_coordinator(
-        &self,
-        coordinator: Arc<ExternalKvCoordinator>,
-    ) -> Result<(), String> {
-        let mut installed = self.coordinator.write();
-        if let Some(current) = installed.as_ref() {
-            if Arc::ptr_eq(current, &coordinator) {
-                return Ok(());
-            }
-            return Err(format!(
-                "managed {} control coordinator is already installed",
-                self.name
-            ));
-        }
-        *installed = Some(coordinator);
-        Ok(())
     }
 
     pub(in crate::runtime::managed) fn coordinator(
@@ -161,81 +144,6 @@ impl ManagedServerDeployment {
             .collect()
     }
 
-    /// The ledger owner each live replica's KV is charged to, as
-    /// `(model ID, replica ID, owner)`.
-    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
-        let Ok(coordinator) = self.coordinator() else {
-            return Vec::new();
-        };
-        self.live_runtimes(None)
-            .into_iter()
-            .filter_map(|runtime| {
-                let spec = &runtime.process.spec;
-                let owner = coordinator
-                    .managed_participant_owner(&spec.participant_base)
-                    .ok()??;
-                Some((runtime.model_id, spec.replica_id, owner))
-            })
-            .collect()
-    }
-
-    /// KV pools of this model's replicas that can be trimmed right now, by
-    /// replica ID, each with the floor it may be trimmed to. Only a pool the
-    /// driver resizes qualifies, and only while its participant holds no
-    /// lease: then the tail is known to be free.
-    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
-        let Ok(coordinator) = self.coordinator() else {
-            return Vec::new();
-        };
-        self.live_runtimes(Some(model_id))
-            .into_iter()
-            .filter(|runtime| {
-                runtime.process.driver.supervises_kv() && !*runtime.participant_retired.lock()
-            })
-            .filter_map(|runtime| {
-                let spec = &runtime.process.spec;
-                let resize = coordinator
-                    .managed_vllm_resize_snapshot(&spec.participant_base)
-                    .ok()??;
-                let devices = coordinator
-                    .managed_vllm_kv_snapshot(&spec.participant_base)
-                    .ok()?;
-                let candidate = kv_trim_candidate(&spec.participant_base, &resize, &devices)?;
-                Some((spec.replica_id, candidate))
-            })
-            .collect()
-    }
-
-    /// Shrink one replica's KV pool to `target_block_count` and wait until
-    /// the pages are unmapped and their charge is released. Returns the
-    /// block count reached. Fails when a lease was taken in the meantime.
-    pub(crate) async fn trim_kv(
-        &self,
-        participant_id: &str,
-        target_block_count: u64,
-        timeout: Duration,
-    ) -> Result<u64, String> {
-        trim_kv_pool(
-            self.coordinator()?,
-            participant_id,
-            target_block_count,
-            timeout,
-        )
-        .await
-    }
-
-    /// Whether a live replica of this deployment registered `participant_id`.
-    pub(crate) fn has_kv_participant(&self, participant_id: &str) -> bool {
-        self.live_runtimes(None)
-            .iter()
-            .any(|runtime| runtime.process.spec.participant_base == participant_id)
-    }
-
-    /// Send refused KV growth to the reclaim task from now on.
-    pub fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
-        *self.kv_growth_demand.lock() = Some(sender);
-    }
-
     /// A replica's pool could not grow by `blocks` because the GPU had no
     /// room. Tell the reclaim task how many bytes that is. Never blocks: a
     /// full channel drops the report, and the supervisor repeats it on its
@@ -266,10 +174,119 @@ impl ManagedServerDeployment {
             bytes,
         });
     }
+}
+
+#[async_trait::async_trait]
+impl ManagedDeployment for ManagedServerDeployment {
+    fn backend(&self) -> ResolvedServingBackend {
+        self.backend
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn install_coordinator(&self, coordinator: Arc<ExternalKvCoordinator>) -> Result<(), String> {
+        let mut installed = self.coordinator.write();
+        if let Some(current) = installed.as_ref() {
+            if Arc::ptr_eq(current, &coordinator) {
+                return Ok(());
+            }
+            return Err(format!(
+                "managed {} control coordinator is already installed",
+                self.name
+            ));
+        }
+        *installed = Some(coordinator);
+        Ok(())
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    fn create_engine(
+        self: Arc<Self>,
+        replica: ManagedReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let create_engine = self.create_engine;
+        create_engine(self, &replica)
+    }
+
+    /// The ledger owner each live replica's KV is charged to, as
+    /// `(model ID, replica ID, owner)`.
+    fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(None)
+            .into_iter()
+            .filter_map(|runtime| {
+                let spec = &runtime.process.spec;
+                let owner = coordinator
+                    .managed_participant_owner(&spec.participant_base)
+                    .ok()??;
+                Some((runtime.model_id, spec.replica_id, owner))
+            })
+            .collect()
+    }
+
+    /// KV pools of this model's replicas that can be trimmed right now, by
+    /// replica ID, each with the floor it may be trimmed to. Only a pool the
+    /// driver resizes qualifies, and only while its participant holds no
+    /// lease: then the tail is known to be free.
+    fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Ok(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.live_runtimes(Some(model_id))
+            .into_iter()
+            .filter(|runtime| {
+                runtime.process.driver.supervises_kv() && !*runtime.participant_retired.lock()
+            })
+            .filter_map(|runtime| {
+                let spec = &runtime.process.spec;
+                let resize = coordinator
+                    .managed_vllm_resize_snapshot(&spec.participant_base)
+                    .ok()??;
+                let devices = coordinator
+                    .managed_vllm_kv_snapshot(&spec.participant_base)
+                    .ok()?;
+                let candidate = kv_trim_candidate(&spec.participant_base, &resize, &devices)?;
+                Some((spec.replica_id, candidate))
+            })
+            .collect()
+    }
+
+    /// Whether a live replica of this deployment registered `participant_id`.
+    fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.live_runtimes(None)
+            .iter()
+            .any(|runtime| runtime.process.spec.participant_base == participant_id)
+    }
+
+    /// Shrink one replica's KV pool to `target_block_count` and wait until
+    /// the pages are unmapped and their charge is released. Returns the
+    /// block count reached. Fails when a lease was taken in the meantime.
+    async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        trim_kv_pool(
+            self.coordinator()?,
+            participant_id,
+            target_block_count,
+            timeout,
+        )
+        .await
+    }
 
     /// Stop every replica of a logical model at the lifecycle boundary and
     /// retire its participants, without waiting for scheduler handles to drop.
-    pub(crate) fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
+    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
         let runtimes = self
             .runtimes
             .lock()
@@ -302,7 +319,7 @@ impl ManagedServerDeployment {
     }
 
     /// Fence every managed process group before the core runtime exits.
-    pub fn shutdown_all(&self) -> Result<usize, String> {
+    fn shutdown_all(&self) -> Result<usize, String> {
         let model_ids = self.runtimes.lock().keys().copied().collect::<Vec<_>>();
         let mut stopped = 0usize;
         let mut failures = Vec::new();
