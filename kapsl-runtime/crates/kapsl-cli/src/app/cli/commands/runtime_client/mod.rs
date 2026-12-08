@@ -6,12 +6,15 @@
 
 mod error;
 
-pub(crate) use error::{api_error, check_status, ApiError};
+pub(crate) use error::{
+    api_error, retry_after_seconds, runtime_response, Access, ApiError, Response,
+};
 
 use crate::app::config::role_tokens_from_env;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::{format_authorization_header, ApiRole, ApiRoleTokenConfig};
+use std::time::Duration;
 
 // The flags that locate a running runtime and authenticate to it, flattened
 // into each client command. Each command keeps its own `--timeout-ms`, since
@@ -79,11 +82,25 @@ impl RuntimeConnectionArgs {
     }
 }
 
-/// An agent for one request/response call: `timeout_ms` bounds the whole
-/// call, the response body included.
-pub(super) fn runtime_http_agent(timeout_ms: u64) -> ureq::Agent {
-    let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
+/// How long a client command waits to connect to the runtime. Bounding the
+/// connection on its own tells a runtime that cannot be reached from one
+/// that is slow to answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connection bound for a call that may take `timeout` in all: strictly
+/// shorter, so that the whole-call bound only runs out after the runtime
+/// was reached (see [`ApiError::from_request`]).
+fn connect_timeout(timeout: Duration) -> Duration {
+    CONNECT_TIMEOUT.min(timeout / 2)
+}
+
+/// An agent for one request/response call: `timeout` bounds the whole call,
+/// the response body included. Error statuses come back as responses, so
+/// their bodies, which carry the runtime's message, can be read.
+pub(super) fn runtime_http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect_timeout(timeout)))
         .timeout_global(Some(timeout))
         .timeout_per_call(Some(timeout))
         .build()
@@ -94,10 +111,10 @@ pub(super) fn runtime_http_agent(timeout_ms: u64) -> ureq::Agent {
 /// response headers; the body then streams for as long as it takes, so the
 /// caller must give the person a way to stop it. Error statuses come back as
 /// responses, so their bodies, which carry the runtime's message, can be read.
-pub(super) fn runtime_stream_agent(response_timeout: std::time::Duration) -> ureq::Agent {
+pub(super) fn runtime_stream_agent(response_timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(response_timeout))
         .build()
         .into()
@@ -116,8 +133,27 @@ pub(super) fn with_authorization<B>(
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeConnectionArgs;
+    use super::{connect_timeout, RuntimeConnectionArgs};
     use kapsl_auth::{ApiRole, ApiRoleTokenConfig};
+    use std::time::Duration;
+
+    #[test]
+    fn the_connection_bound_is_always_shorter_than_the_whole_call() {
+        assert_eq!(
+            connect_timeout(Duration::from_secs(600)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            connect_timeout(Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+        // A short --timeout-ms: a connection that hangs must still read as
+        // unreachable, not as a runtime slow to answer.
+        for timeout_ms in [1, 2_000, 10_000, 20_000] {
+            let timeout = Duration::from_millis(timeout_ms);
+            assert!(connect_timeout(timeout) < timeout, "{timeout_ms} ms");
+        }
+    }
 
     fn connection(
         http_url: Option<&str>,

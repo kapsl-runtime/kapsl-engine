@@ -5,7 +5,8 @@
 use super::conversation::Message;
 use super::sse::EventReader;
 use crate::app::cli::commands::runtime_client::{
-    check_status, runtime_stream_agent, with_authorization, ApiError, RuntimeConnectionArgs,
+    runtime_response, runtime_stream_agent, with_authorization, Access, ApiError, Response,
+    RuntimeConnectionArgs,
 };
 use crate::DynError;
 use kapsl_auth::ApiRole;
@@ -83,12 +84,8 @@ impl ChatClient {
             .agent
             .get(format!("{}/v1/models", self.base_url))
             .header("Accept", "application/json");
-        let response = with_authorization(request, self.authorization.as_deref())
-            .call()
-            .map_err(|error| {
-                ApiError::from_request(error, &self.base_url, self.response_timeout)
-            })?;
-        let mut response = check_status(response)?;
+        let sent = with_authorization(request, self.authorization.as_deref()).call();
+        let mut response = self.response(sent)?;
         let body = response
             .body_mut()
             .read_to_string()
@@ -120,14 +117,20 @@ impl ChatClient {
             .post(format!("{}/v1/chat/completions", self.base_url))
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json");
-        let response = with_authorization(request, self.authorization.as_deref())
-            .send(payload.as_str())
-            .map_err(|error| {
-                ApiError::from_request(error, &self.base_url, self.response_timeout)
-            })?;
-        let response = check_status(response)?;
-        let reader = response.into_body().into_reader();
+        let sent =
+            with_authorization(request, self.authorization.as_deref()).send(payload.as_str());
+        let reader = self.response(sent)?.into_body().into_reader();
         Ok(EventReader::new(BufReader::new(reader)))
+    }
+
+    /// The 2xx response to a call, or its [`ApiError`]; chat needs a reader
+    /// token.
+    fn response(&self, sent: Result<Response, ureq::Error>) -> Result<Response, ApiError> {
+        let access = Access {
+            required: ApiRole::Reader,
+            token_sent: self.authorization.is_some(),
+        };
+        runtime_response(sent, &self.base_url, self.response_timeout, access)
     }
 }
 

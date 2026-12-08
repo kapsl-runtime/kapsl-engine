@@ -3,8 +3,8 @@
 
 use crate::app::cli::commands::model_list::{fetch_models, ListedModel};
 use crate::app::cli::commands::runtime_client::{
-    check_status, runtime_http_agent, runtime_stream_agent, with_authorization, ApiError,
-    RuntimeConnectionArgs,
+    api_error, runtime_http_agent, runtime_response, runtime_stream_agent, with_authorization,
+    Access, ApiError, RuntimeConnectionArgs,
 };
 use crate::DynError;
 use kapsl_auth::ApiRole;
@@ -41,9 +41,14 @@ impl TryClient {
 
     /// The runtime's models, as `kapsl list` reads them.
     pub(super) fn list_models(&self) -> Result<Vec<ListedModel>, DynError> {
-        let timeout_ms = u64::try_from(self.response_timeout.as_millis()).unwrap_or(u64::MAX);
-        let agent = runtime_http_agent(timeout_ms);
-        let (_, models) = fetch_models(&agent, &self.base_url, self.authorization.as_deref())?;
+        let agent = runtime_http_agent(self.response_timeout);
+        let (_, models) = fetch_models(
+            &agent,
+            &self.base_url,
+            self.authorization.as_deref(),
+            self.response_timeout,
+        )
+        .map_err(api_error)?;
         Ok(models)
     }
 
@@ -83,12 +88,12 @@ impl TryClient {
             .post(format!("{}{}", self.base_url, path))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json");
-        let response = with_authorization(request, self.authorization.as_deref())
-            .send(body)
-            .map_err(|error| {
-                ApiError::from_request(error, &self.base_url, self.response_timeout)
-            })?;
-        check_status(response)?
+        let sent = with_authorization(request, self.authorization.as_deref()).send(body);
+        let access = Access {
+            required: ApiRole::Reader,
+            token_sent: self.authorization.is_some(),
+        };
+        runtime_response(sent, &self.base_url, self.response_timeout, access)?
             .body_mut()
             .read_to_string()
             .map_err(|error| ApiError::InvalidResponse(error.to_string()))

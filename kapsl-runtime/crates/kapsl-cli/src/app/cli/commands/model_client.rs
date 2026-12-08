@@ -2,30 +2,17 @@
 //! memory-view helpers they share with `kapsl list`. Each command calls the
 //! HTTP API of a running runtime.
 
-use super::runtime_client::{runtime_http_agent, with_authorization};
+use super::runtime_client::{
+    retry_after_seconds, runtime_http_agent, runtime_response, with_authorization, Access, ApiError,
+};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
-use kapsl_engine_core::http_client::format_remote_http_error;
 use kapsl_terminal::Ansi;
 use std::collections::HashMap;
-
-fn remove_model_error_detail(model_id: u32, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
-            "the running engine rejected the request; pass an admin token with --auth-token \
-             or set KAPSL_API_TOKEN_ADMIN"
-                .to_string()
-        }
-        ureq::Error::StatusCode(404) => format!("model {} was not found", model_id),
-        ureq::Error::StatusCode(status) => {
-            format!("the running engine returned HTTP {}", status)
-        }
-        other => other.to_string(),
-    }
-}
+use std::time::Duration;
 
 /// Memory-authority view from `GET /api/system/stats`, reduced to what the
 /// model commands print. Every field is optional so older runtimes still parse.
@@ -115,20 +102,23 @@ pub(super) fn is_host_memory_domain(domain: &str) -> bool {
 pub(crate) fn execute_remove_model_command(args: RemoveModelCommandArgs) -> Result<(), DynError> {
     let base_url = args.connection.base_url()?;
     let remove_url = format!("{}/api/models/{}/remove", base_url, args.model_id);
-    let agent = runtime_http_agent(args.timeout_ms);
+    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    let agent = runtime_http_agent(timeout);
     let request = agent.post(&remove_url).header("Accept", "application/json");
 
     let authorization = args.connection.authorization(ApiRole::Admin);
+    let access = Access {
+        required: ApiRole::Admin,
+        token_sent: authorization.is_some(),
+    };
 
-    with_authorization(request, authorization.as_deref())
-        .send_empty()
-        .map_err(|error| {
-            let detail = remove_model_error_detail(args.model_id, error);
-            dyn_error_from_message(format!(
-                "Failed to remove model {} from {}: {}",
-                args.model_id, base_url, detail
-            ))
-        })?;
+    let sent = with_authorization(request, authorization.as_deref()).send_empty();
+    runtime_response(sent, &base_url, timeout, access).map_err(|error| {
+        dyn_error_from_message(format!(
+            "Failed to remove model {}: {}",
+            args.model_id, error
+        ))
+    })?;
 
     let a = Ansi::new();
     eprintln!("  {}  Model {} removed", a.green("✓"), args.model_id);
@@ -163,8 +153,6 @@ struct StartModelReply {
     status: Option<String>,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
     #[serde(default)]
     requested: Vec<RequestedMemory>,
 }
@@ -209,8 +197,15 @@ fn denial_from_reply(reply: &StartModelReply, memory: Option<&MemoryView>) -> Ad
 }
 
 /// Maps a start reply (any status) onto a result. `memory` is a stats snapshot
-/// taken after the reply, used for the granted lease or the free figure.
-fn add_model_result(status: u16, body: &str, memory: Option<&MemoryView>) -> AddModelResult {
+/// taken after the reply, used for the granted lease or the free figure;
+/// `retry_after_seconds` and `access` word any other failure.
+fn add_model_result(
+    status: u16,
+    body: &str,
+    memory: Option<&MemoryView>,
+    retry_after_seconds: Option<u64>,
+    access: Access,
+) -> AddModelResult {
     let reply: StartModelReply = serde_json::from_str(body).unwrap_or_default();
     match (status, reply.status.as_deref()) {
         (200, Some("active")) => {
@@ -230,9 +225,7 @@ fn add_model_result(status: u16, body: &str, memory: Option<&MemoryView>) -> Add
             },
         },
         _ => AddModelResult::Failed {
-            reason: reply
-                .error
-                .unwrap_or_else(|| format!("the running engine returned HTTP {}", status)),
+            reason: ApiError::from_status(status, body, retry_after_seconds, access).to_string(),
         },
     }
 }
@@ -355,14 +348,10 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
     }
 
     let base_url = args.connection.base_url()?;
-    // Status codes are results here (409 = denied), so read every body.
-    let timeout = std::time::Duration::from_millis(args.timeout_ms.max(1));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_per_call(Some(timeout))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    // Status codes are results here (409 = denied); the agent returns every
+    // response, so each body is read.
+    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    let agent = runtime_http_agent(timeout);
     let start_url = if args.no_wait {
         format!("{}/api/models/start", base_url)
     } else {
@@ -370,6 +359,10 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
     };
     let authorization = args.connection.authorization(ApiRole::Admin);
     let authorization = authorization.as_deref();
+    let access = Access {
+        required: ApiRole::Admin,
+        token_sent: authorization.is_some(),
+    };
 
     let a = Ansi::new();
     let mut any_error = false;
@@ -409,9 +402,10 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
         let result = match with_authorization(request, authorization).send(payload_str) {
             Ok(mut response) => {
                 let status = response.status().as_u16();
+                let retry_after = retry_after_seconds(&response);
                 let body = response.body_mut().read_to_string().unwrap_or_default();
                 let memory = fetch_memory_view(&agent, &base_url, authorization);
-                match add_model_result(status, &body, memory.as_ref()) {
+                match add_model_result(status, &body, memory.as_ref(), retry_after, access) {
                     AddModelResult::Queued { model_id } if !args.no_wait => {
                         poll_until_settled(&agent, &base_url, authorization, model_id, timeout)
                     }
@@ -419,7 +413,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
                 }
             }
             Err(e) => AddModelResult::Failed {
-                reason: format_remote_http_error(e),
+                reason: ApiError::from_request(e, &base_url, timeout).to_string(),
             },
         };
         if matches!(
@@ -446,6 +440,16 @@ mod tests {
     use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
+
+    /// The result of a start reply without Retry-After, to a call sent
+    /// without a token.
+    fn start_result(status: u16, body: &str, memory: Option<&MemoryView>) -> AddModelResult {
+        let access = Access {
+            required: ApiRole::Admin,
+            token_sent: false,
+        };
+        add_model_result(status, body, memory, None, access)
+    }
 
     #[test]
     fn remove_model_command_parses_id_and_runtime_options() {
@@ -490,15 +494,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn remove_model_errors_explain_not_found_and_admin_auth() {
-        assert_eq!(
-            remove_model_error_detail(42, ureq::Error::StatusCode(404)),
-            "model 42 was not found"
-        );
-        assert!(remove_model_error_detail(42, ureq::Error::StatusCode(403)).contains("admin token"));
-    }
-
     const STATS: &str = r#"{"memory_authority":{"models":[
         {"model_id":1,"name":"chat","reserved_bytes":980000000,"committed_bytes":970000000,"observed_bytes":0,"used_bytes":975000000},
         {"model_id":2,"name":"summarizer","reserved_bytes":0,"committed_bytes":960000000,"observed_bytes":966000000,"used_bytes":0}],
@@ -539,7 +534,7 @@ mod tests {
     #[test]
     fn waited_start_reports_the_granted_lease() {
         let view = parse_memory_view(STATS).expect("parse stats");
-        let result = add_model_result(
+        let result = start_result(
             200,
             r#"{"message":"Model loaded","model_id":2,"status":"active"}"#,
             Some(&view),
@@ -562,7 +557,7 @@ mod tests {
     #[test]
     fn admission_denial_names_the_blocking_accelerator_domain() {
         let view = parse_memory_view(STATS).expect("parse stats");
-        let result = add_model_result(
+        let result = start_result(
             409,
             r#"{"error":"memory admission failed","model_id":3,"status":"denied","reason":"memory_admission",
                 "requested":[{"domain":"host","bytes":120000000},{"domain":"cuda:0","bytes":5300000000}]}"#,
@@ -601,7 +596,7 @@ mod tests {
     #[test]
     fn unwaited_or_legacy_start_is_queued_and_other_errors_fail() {
         assert_eq!(
-            add_model_result(
+            start_result(
                 202,
                 r#"{"message":"Model load started","model_id":4}"#,
                 None
@@ -609,16 +604,57 @@ mod tests {
             AddModelResult::Queued { model_id: 4 }
         );
         assert_eq!(
-            add_model_result(400, r#"{"error":"Model path does not exist"}"#, None),
+            start_result(400, r#"{"error":"Model path does not exist"}"#, None),
             AddModelResult::Failed {
                 reason: "Model path does not exist".to_string()
             }
         );
         assert_eq!(
-            add_model_result(500, "", None),
+            start_result(500, "", None),
             AddModelResult::Failed {
-                reason: "the running engine returned HTTP 500".to_string()
+                reason: "the runtime returned HTTP 500.".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn a_refused_start_asks_for_an_admin_token() {
+        let AddModelResult::Failed { reason } =
+            start_result(401, r#"{"error":"Unauthorized"}"#, None)
+        else {
+            panic!("a 401 is a failure");
+        };
+        assert_eq!(
+            reason,
+            "the runtime requires an API token: pass an admin token with --auth-token or set \
+             KAPSL_API_TOKEN_ADMIN."
+        );
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_retry_hint_and_the_sent_token() {
+        let sent = Access {
+            required: ApiRole::Admin,
+            token_sent: true,
+        };
+        let reason = |status, body, retry_after| match add_model_result(
+            status,
+            body,
+            None,
+            retry_after,
+            sent,
+        ) {
+            AddModelResult::Failed { reason } => reason,
+            other => panic!("HTTP {status} is a failure, not {other:?}"),
+        };
+        assert_eq!(
+            reason(503, r#"{"error":"The runtime is starting."}"#, Some(5)),
+            "The runtime is starting. Try again in 5 s."
+        );
+        assert_eq!(
+            reason(401, r#"{"error":"Unauthorized"}"#, None),
+            "the runtime refused the API token: check --auth-token or KAPSL_API_TOKEN_ADMIN; \
+             an admin token is needed."
         );
     }
 
@@ -626,7 +662,7 @@ mod tests {
     fn denial_under_a_narrower_budget_never_claims_enough_free_memory() {
         let view = parse_memory_view(STATS).expect("parse stats");
         // 0.30 GB requested, 1.09 GB free on cuda:0: a class budget blocked it.
-        let result = add_model_result(
+        let result = start_result(
             409,
             r#"{"status":"denied","reason":"memory_admission","requested":[{"domain":"cuda:0","bytes":300000000}]}"#,
             Some(&view),
@@ -659,7 +695,7 @@ mod tests {
         let view = parse_memory_view(STATS).expect("parse stats");
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &add_model_result(409, &body, Some(&view)),
+            &start_result(409, &body, Some(&view)),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -669,7 +705,7 @@ mod tests {
         // A class budget narrower than the free bytes: no free figure, the budget is named.
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &add_model_result(409, &body, None),
+            &start_result(409, &body, None),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -693,7 +729,7 @@ mod tests {
             serde_json::json!({"error": reason, "model_id": 1, "status": "failed"}).to_string();
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &add_model_result(500, &body, None),
+            &start_result(500, &body, None),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -709,7 +745,7 @@ mod tests {
         let body = serde_json::json!({"error": error, "model_id": 2, "status": "denied", "reason": "device_unavailable", "device_id": 1}).to_string();
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-1.aimod",
-            &add_model_result(409, &body, None),
+            &start_result(409, &body, None),
             &Ansi::new(),
         ));
         assert_eq!(

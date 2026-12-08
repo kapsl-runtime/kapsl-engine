@@ -5,13 +5,16 @@
 //! bare table so scripts can read it; `--json` prints the API response.
 
 use super::model_client::{fetch_memory_view, is_host_memory_domain, MemoryView};
-use super::runtime_client::{runtime_http_agent, with_authorization};
+use super::runtime_client::{
+    api_error, runtime_http_agent, runtime_response, with_authorization, Access, ApiError,
+};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::ListCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
+use std::time::Duration;
 
 /// A model in `GET /api/models`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
@@ -83,13 +86,9 @@ fn status_look(status: &str) -> (&'static str, Style) {
     }
 }
 
-fn parse_listed_models(body: &str) -> Result<Vec<ListedModel>, DynError> {
-    serde_json::from_str(body).map_err(|error| {
-        dyn_error_from_message(format!(
-            "The running engine returned an invalid model list: {}",
-            error
-        ))
-    })
+fn parse_listed_models(body: &str) -> Result<Vec<ListedModel>, ApiError> {
+    serde_json::from_str(body)
+        .map_err(|error| ApiError::InvalidResponse(format!("model list: {error}")))
 }
 
 /// A cell for an optional value: `-`, dimmed, when there is nothing to show.
@@ -235,35 +234,27 @@ fn summary_line(models: &[&ListedModel], memory: &MemoryView) -> String {
     parts.join(" · ")
 }
 
-/// `GET /api/models`: the response body and the models in it.
+/// `GET /api/models`: the response body and the models in it. `agent` is a
+/// [`runtime_http_agent`] with `timeout`.
 pub(super) fn fetch_models(
     agent: &ureq::Agent,
     base_url: &str,
     authorization: Option<&str>,
-) -> Result<(String, Vec<ListedModel>), DynError> {
-    let models_url = format!("{}/api/models", base_url);
-    let request = agent.get(&models_url).header("Accept", "application/json");
-
-    let mut response = with_authorization(request, authorization)
-        .call()
-        .map_err(|error| {
-            let detail = match error {
-                ureq::Error::StatusCode(status) => {
-                    format!("the running engine returned HTTP {}", status)
-                }
-                other => other.to_string(),
-            };
-            dyn_error_from_message(format!(
-                "Failed to list models from {}: {}",
-                models_url, detail
-            ))
-        })?;
-    let body = response.body_mut().read_to_string().map_err(|error| {
-        dyn_error_from_message(format!(
-            "Failed to read the model list from {}: {}",
-            models_url, error
-        ))
-    })?;
+    timeout: Duration,
+) -> Result<(String, Vec<ListedModel>), ApiError> {
+    let request = agent
+        .get(format!("{base_url}/api/models"))
+        .header("Accept", "application/json");
+    let sent = with_authorization(request, authorization).call();
+    let access = Access {
+        required: ApiRole::Reader,
+        token_sent: authorization.is_some(),
+    };
+    let mut response = runtime_response(sent, base_url, timeout, access)?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| ApiError::InvalidResponse(format!("model list: {error}")))?;
 
     let models = parse_listed_models(&body)?;
     Ok((body, models))
@@ -272,8 +263,10 @@ pub(super) fn fetch_models(
 pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
     let base_url = args.connection.base_url()?;
     let authorization = args.connection.authorization(ApiRole::Reader);
-    let agent = runtime_http_agent(args.timeout_ms);
-    let (body, models) = fetch_models(&agent, &base_url, authorization.as_deref())?;
+    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    let agent = runtime_http_agent(timeout);
+    let (body, models) =
+        fetch_models(&agent, &base_url, authorization.as_deref(), timeout).map_err(api_error)?;
     if args.json {
         let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
             dyn_error_from_message(format!(
