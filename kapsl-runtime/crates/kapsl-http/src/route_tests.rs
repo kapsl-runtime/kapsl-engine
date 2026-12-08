@@ -92,11 +92,44 @@ fn unique_temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("kapsl-route-test-{}-{}", name, std::process::id()))
 }
 
+/// API authentication disabled, as on an engine without API keys or role
+/// tokens: loopback clients only.
+fn open_auth() -> AuthService {
+    AuthService::from_state(ApiAuthState {
+        role_tokens: ApiRoleTokenConfig::default(),
+        store_path: unique_temp_path("open-auth").join("auth-store.json"),
+        store: ApiAuthStoreFile::default(),
+        key_hash_index: HashMap::new(),
+    })
+}
+
+/// API authentication enabled by two role tokens, `reader-token` and
+/// `admin-token`.
+fn token_auth() -> AuthService {
+    AuthService::from_state(ApiAuthState {
+        role_tokens: ApiRoleTokenConfig {
+            reader_token: Some("reader-token".to_string()),
+            writer_token: None,
+            admin_token: Some("admin-token".to_string()),
+        },
+        store_path: unique_temp_path("token-auth").join("auth-store.json"),
+        store: ApiAuthStoreFile::default(),
+        key_hash_index: HashMap::new(),
+    })
+}
+
+/// A request from a loopback client. The inference routes authorize their
+/// callers, and while API authentication is disabled only loopback clients
+/// pass.
+fn local_request() -> warp::test::RequestBuilder {
+    warp::test::request().remote_addr(SocketAddr::from(([127, 0, 0, 1], 45_000)))
+}
+
 #[tokio::test]
 async fn test_static_routes_serve_embedded_index() {
     let routes = build_static_routes();
 
-    let response = warp::test::request().path("/").reply(&routes).await;
+    let response = local_request().path("/").reply(&routes).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = String::from_utf8_lossy(response.body());
@@ -178,10 +211,7 @@ async fn test_system_routes_report_health_and_pressure_state() {
         resources,
     );
 
-    let health = warp::test::request()
-        .path("/api/health")
-        .reply(&routes)
-        .await;
+    let health = local_request().path("/api/health").reply(&routes).await;
     assert_eq!(health.status(), StatusCode::OK);
     let health_json: serde_json::Value =
         serde_json::from_slice(health.body()).expect("health json");
@@ -189,7 +219,7 @@ async fn test_system_routes_report_health_and_pressure_state() {
     assert_eq!(health_json["total_models"], 2);
     assert_eq!(health_json["failed_models"], 0);
 
-    let stats = warp::test::request()
+    let stats = local_request()
         .path("/api/system/stats")
         .reply(&routes)
         .await;
@@ -284,10 +314,7 @@ async fn health_reports_a_model_whose_startup_load_failed() {
         resources,
     );
 
-    let health = warp::test::request()
-        .path("/api/health")
-        .reply(&routes)
-        .await;
+    let health = local_request().path("/api/health").reply(&routes).await;
     assert_eq!(health.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_slice(health.body()).expect("health json");
     assert_eq!(body["status"], "degraded", "{body}");
@@ -304,10 +331,7 @@ async fn health_reports_a_model_whose_startup_load_failed() {
         "a stop alone keeps the reason"
     );
     models.remove(2);
-    let health = warp::test::request()
-        .path("/api/health")
-        .reply(&routes)
-        .await;
+    let health = local_request().path("/api/health").reply(&routes).await;
     let body: serde_json::Value = serde_json::from_slice(health.body()).expect("health json");
     assert_eq!(body["status"], "healthy", "{body}");
     assert_eq!(body["failed_models"], 0);
@@ -323,7 +347,7 @@ async fn test_auth_login_route_allows_local_loopback_when_auth_disabled() {
     });
     let routes = build_auth_routes(auth).login;
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/api/auth/login")
         .remote_addr(SocketAddr::from(([127, 0, 0, 1], 45_001)))
@@ -407,7 +431,7 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
         .or_else(map_api_auth_rejection);
     let routes = metrics_route.or(login_route).or(api_routes);
 
-    let login = warp::test::request()
+    let login = local_request()
         .method("POST")
         .path("/api/auth/login")
         .remote_addr(SocketAddr::from(([127, 0, 0, 1], 45_002)))
@@ -421,21 +445,21 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
     assert_eq!(login_body["role"], "reader");
     assert_eq!(login_body["mode"], "api-key");
 
-    let reader = warp::test::request()
+    let reader = local_request()
         .path("/api/reader-probe")
         .header("authorization", "Bearer reader-api-key")
         .reply(&routes)
         .await;
     assert_eq!(reader.status(), StatusCode::OK);
 
-    let writer_read = warp::test::request()
+    let writer_read = local_request()
         .path("/api/reader-probe")
         .header("authorization", "Bearer writer-api-key")
         .reply(&routes)
         .await;
     assert_eq!(writer_read.status(), StatusCode::OK);
 
-    let writer = warp::test::request()
+    let writer = local_request()
         .method("POST")
         .path("/api/writer-probe")
         .header("authorization", "Bearer writer-api-key")
@@ -443,7 +467,7 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
         .await;
     assert_eq!(writer.status(), StatusCode::OK);
 
-    let reader_write = warp::test::request()
+    let reader_write = local_request()
         .method("POST")
         .path("/api/writer-probe")
         .header("authorization", "Bearer reader-api-key")
@@ -451,7 +475,7 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
         .await;
     assert_eq!(reader_write.status(), StatusCode::FORBIDDEN);
 
-    let reader_metrics = warp::test::request()
+    let reader_metrics = local_request()
         .path("/metrics")
         .header("authorization", "Bearer reader-api-key")
         .reply(&routes)
@@ -472,7 +496,7 @@ async fn test_rag_query_route_rejects_missing_workspace_before_store_access() {
     );
     let routes = build_rag_routes(rag);
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/api/rag/query")
         .header("content-type", "application/json")
@@ -527,7 +551,7 @@ async fn test_engine_browse_route_lists_model_relevant_files() {
     fs::write(browse_root.join("notes.txt"), b"ignore").expect("write ignored file");
 
     let routes = build_engine_routes(Arc::new(NoPackaging)).admin;
-    let response = warp::test::request()
+    let response = local_request()
         .path(&format!(
             "/api/engine/browse?path={}",
             browse_root.to_string_lossy()
@@ -561,13 +585,14 @@ async fn test_infer_stream_route_returns_not_found_for_unknown_model() {
 
     let models = ModelManager::new(Arc::new(ModelRegistry::new()));
     let route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
         log_sensitive_ids: false,
         rag,
     });
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/api/models/0/infer/stream")
         .header("content-type", "application/json")
@@ -663,6 +688,7 @@ async fn the_infer_route_delivers_top_level_generation_parameters_to_the_backend
     let seen = Arc::new(Mutex::new(Vec::new()));
     let models = generation_models(seen.clone());
     let route = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
         log_sensitive_ids: false,
@@ -671,7 +697,7 @@ async fn the_infer_route_delivers_top_level_generation_parameters_to_the_backend
     let post = |body: String| {
         let route = route.clone();
         async move {
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/api/models/4/infer")
                 .header("content-type", "application/json")
@@ -710,12 +736,13 @@ async fn the_infer_stream_route_delivers_top_level_generation_parameters_to_the_
     let seen = Arc::new(Mutex::new(Vec::new()));
     let models = generation_models(seen.clone());
     let route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
         log_sensitive_ids: false,
         rag: generation_rag("gen-stream-rag"),
     });
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/api/models/4/infer/stream")
         .header("content-type", "application/json")
@@ -733,6 +760,7 @@ async fn the_infer_stream_route_delivers_top_level_generation_parameters_to_the_
 fn test_openai_routes() -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     let models = ModelManager::new(Arc::new(ModelRegistry::new()));
     build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
     })
@@ -911,6 +939,7 @@ fn test_openai_routes_with_model() -> warp::filters::BoxedFilter<(warp::reply::R
         vec![],
     );
     build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
     })
@@ -942,6 +971,7 @@ fn test_openai_routes_with_session_capture(
         vec![],
     );
     build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
     })
@@ -949,6 +979,16 @@ fn test_openai_routes_with_session_capture(
 
 fn test_openai_routes_with_embedding_model(
     model_path: PathBuf,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+    embedding_routes(model_path, RuntimePressureState::Normal, open_auth())
+}
+
+/// The OpenAI routes over one embedding model, under `pressure`, with
+/// callers authorized by `auth`.
+fn embedding_routes(
+    model_path: PathBuf,
+    pressure: RuntimePressureState,
+    auth: AuthService,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     const MODEL_ID: u32 = 8;
     let registry = Arc::new(ModelRegistry::new());
@@ -975,9 +1015,18 @@ fn test_openai_routes_with_embedding_model(
     let pool = ReplicaPool::new();
     pool.add_replica(0, scheduler);
     models.install_loaded(MODEL_ID, model_path, Arc::new(pool), vec![]);
+    let inference = InferenceService::new(
+        models.clone(),
+        ResourcePressure::new(
+            Arc::new(AtomicU8::new(pressure as u8)),
+            test_pressure_config(),
+        ),
+        Arc::new(ModelTelemetry::default()),
+    );
     build_openai_routes(OpenAiRoutesConfig {
-        models: models.clone(),
-        inference: test_inference_service(models),
+        models,
+        inference,
+        auth,
     })
 }
 
@@ -1062,19 +1111,17 @@ fn memory_held_by_training() -> IdleReloadError {
 async fn an_idle_unloaded_model_stays_advertised_and_a_chat_request_reloads_it() {
     let (models, inference) = idle_unloaded_model(Ok(()));
     let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference,
     });
 
-    let listed = warp::test::request()
-        .path("/v1/models")
-        .reply(&routes)
-        .await;
+    let listed = local_request().path("/v1/models").reply(&routes).await;
     let listed: serde_json::Value = serde_json::from_slice(listed.body()).expect("models json");
     assert_eq!(listed["data"].as_array().expect("data array").len(), 1);
     assert!(!models.contains_pool(7));
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/chat/completions")
         .header("content-type", "application/json")
@@ -1092,6 +1139,7 @@ async fn an_idle_unloaded_model_stays_advertised_and_a_chat_request_reloads_it()
 async fn openai_requests_get_503_and_retry_after_when_the_idle_reload_is_denied() {
     let (models, inference) = idle_unloaded_model(Err(memory_held_by_training()));
     let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference,
     });
@@ -1103,7 +1151,7 @@ async fn openai_requests_get_503_and_retry_after_when_the_idle_reload_is_denied(
         ),
         ("/v1/responses", r#"{"model":"test-model","input":"hi"}"#),
     ] {
-        let response = warp::test::request()
+        let response = local_request()
             .method("POST")
             .path(path)
             .header("content-type", "application/json")
@@ -1126,12 +1174,14 @@ async fn openai_requests_get_503_and_retry_after_when_the_idle_reload_is_denied(
 async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
     let (models, inference) = idle_unloaded_model(Err(memory_held_by_training()));
     let infer = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: inference.clone(),
         log_sensitive_ids: false,
         rag: generation_rag("idle-reload-infer-rag"),
     });
     let stream = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference,
         log_sensitive_ids: false,
@@ -1139,14 +1189,14 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
     });
 
     let responses = [
-        warp::test::request()
+        local_request()
             .method("POST")
             .path("/api/models/7/infer")
             .header("content-type", "application/json")
             .body(format!(r#"{{{GEN_INPUT}}}"#))
             .reply(&infer)
             .await,
-        warp::test::request()
+        local_request()
             .method("POST")
             .path("/api/models/7/infer/stream")
             .header("content-type", "application/json")
@@ -1168,7 +1218,7 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
     }
 
     // A model that is simply unknown keeps its 404.
-    let unknown = warp::test::request()
+    let unknown = local_request()
         .method("POST")
         .path("/api/models/99/infer")
         .header("content-type", "application/json")
@@ -1191,13 +1241,14 @@ async fn a_planner_out_of_memory_idle_reload_is_503_with_retry_after_also_when_c
         IdleReloadError::from_load_error(7, load_error.as_ref()),
     ));
     let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: inference.clone(),
     });
 
     // The first request runs the reload; the second gets its cached failure.
     for attempt in 1..=2 {
-        let response = warp::test::request()
+        let response = local_request()
             .method("POST")
             .path("/v1/chat/completions")
             .header("content-type", "application/json")
@@ -1222,12 +1273,13 @@ async fn a_planner_out_of_memory_idle_reload_is_503_with_retry_after_also_when_c
     assert_eq!(loads.load(Ordering::SeqCst), 1);
 
     let infer = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference,
         log_sensitive_ids: false,
         rag: generation_rag("idle-reload-planner-oom-rag"),
     });
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/api/models/7/infer")
         .header("content-type", "application/json")
@@ -1253,13 +1305,14 @@ async fn a_pool_sizing_refusal_of_an_idle_reload_is_503_with_retry_after_also_wh
         IdleReloadError::from_load_error(7, load_error.as_ref()),
     ));
     let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: inference.clone(),
     });
 
     // The first request runs the reload; the second gets its cached failure.
     for attempt in 1..=2 {
-        let response = warp::test::request()
+        let response = local_request()
             .method("POST")
             .path("/v1/chat/completions")
             .header("content-type", "application/json")
@@ -1288,9 +1341,13 @@ async fn an_internal_device_pool_fault_of_an_idle_reload_stays_500_without_retry
         7,
         load_error.as_ref(),
     )));
-    let routes = build_openai_routes(OpenAiRoutesConfig { models, inference });
+    let routes = build_openai_routes(OpenAiRoutesConfig {
+        models,
+        inference,
+        auth: open_auth(),
+    });
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/chat/completions")
         .header("content-type", "application/json")
@@ -1314,9 +1371,13 @@ async fn other_planner_failures_of_an_idle_reload_stay_500_without_retry_after()
         7,
         load_error.as_ref(),
     )));
-    let routes = build_openai_routes(OpenAiRoutesConfig { models, inference });
+    let routes = build_openai_routes(OpenAiRoutesConfig {
+        models,
+        inference,
+        auth: open_auth(),
+    });
 
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/chat/completions")
         .header("content-type", "application/json")
@@ -1349,7 +1410,7 @@ async fn an_unknown_priority_header_is_rejected_on_every_openai_route() {
         ),
         ("/v1/responses", r#"{"model":"test-model","input":"hi"}"#),
     ] {
-        let response = warp::test::request()
+        let response = local_request()
             .method("POST")
             .path(path)
             .header("content-type", "application/json")
@@ -1364,8 +1425,137 @@ async fn an_unknown_priority_header_is_rejected_on_every_openai_route() {
     }
 }
 
+/// Every inference route authorizes its caller after its path and method and
+/// before its body: without a credential the answer is 401 even for a body
+/// that is not JSON, and a reader gets past authorization.
+#[tokio::test]
+async fn every_inference_route_authorizes_its_caller_before_reading_the_body() {
+    let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+    let inference = test_inference_service(models.clone());
+    let auth = token_auth();
+    let infer = build_model_infer_route(ModelInferRouteConfig {
+        models: models.clone(),
+        inference: inference.clone(),
+        log_sensitive_ids: false,
+        rag: generation_rag("auth-before-body-infer-rag"),
+        auth: auth.clone(),
+    });
+    let stream = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+        models: models.clone(),
+        inference: inference.clone(),
+        log_sensitive_ids: false,
+        rag: generation_rag("auth-before-body-stream-rag"),
+        auth: auth.clone(),
+    });
+    let openai = build_openai_routes(OpenAiRoutesConfig {
+        models,
+        inference,
+        auth,
+    });
+    let routes = infer
+        .or(stream)
+        .unify()
+        .or(openai)
+        .unify()
+        .or_else(map_api_auth_rejection);
+
+    for path in [
+        "/api/models/7/infer",
+        "/api/models/7/infer/stream",
+        "/v1/chat/completions",
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/responses",
+    ] {
+        let anonymous = local_request()
+            .method("POST")
+            .path(path)
+            .header("content-type", "application/json")
+            .body("{not json")
+            .reply(&routes)
+            .await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+        let reader = local_request()
+            .method("POST")
+            .path(path)
+            .header("authorization", "Bearer reader-token")
+            .header("content-type", "application/json")
+            .body("{not json")
+            .reply(&routes)
+            .await;
+        assert!(
+            !matches!(
+                reader.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "{path}: {}",
+            reader.status()
+        );
+    }
+}
+
+/// Emergency memory pressure turns throughput work away, so whether a call
+/// is served shows its queue. Eight inputs are bulk work: throughput, unless
+/// a caller that may raise its priority asks for `latency`.
+#[tokio::test]
+async fn only_a_caller_allowed_to_raise_priority_moves_bulk_work_with_the_header() {
+    async fn embed(
+        routes: &warp::filters::BoxedFilter<(warp::reply::Response,)>,
+        token: &str,
+        priority: Option<&str>,
+        input: &str,
+    ) -> StatusCode {
+        let mut request = local_request()
+            .method("POST")
+            .path("/v1/embeddings")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"model":"test-embedding-model","input":{input},"encoding_format":"float"}}"#
+            ));
+        if let Some(priority) = priority {
+            request = request.header("x-kapsl-priority", priority);
+        }
+        request.reply(routes).await.status()
+    }
+
+    let routes = embedding_routes(
+        PathBuf::from("/tmp/priority-embedding.onnx"),
+        RuntimePressureState::Emergency,
+        token_auth(),
+    );
+    let bulk = "[[1],[2],[3],[4],[5],[6],[7],[8]]";
+    let single = "[[1]]";
+    assert_eq!(
+        embed(&routes, "reader-token", Some("latency"), bulk).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a reader may not raise bulk work"
+    );
+    assert_eq!(
+        embed(&routes, "admin-token", Some("latency"), bulk).await,
+        StatusCode::OK,
+        "an admin may"
+    );
+    assert_eq!(
+        embed(&routes, "admin-token", None, bulk).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "bulk work without the header is throughput for everyone"
+    );
+    assert_eq!(
+        embed(&routes, "reader-token", None, single).await,
+        StatusCode::OK,
+        "small work is latency-critical for everyone"
+    );
+    assert_eq!(
+        embed(&routes, "reader-token", Some("throughput"), single).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "anyone may lower"
+    );
+}
+
 async fn post_chat_completion(body: &str) -> warp::http::Response<warp::hyper::body::Bytes> {
-    warp::test::request()
+    local_request()
         .method("POST")
         .path("/v1/chat/completions")
         .header("content-type", "application/json")
@@ -1375,7 +1565,7 @@ async fn post_chat_completion(body: &str) -> warp::http::Response<warp::hyper::b
 }
 
 async fn post_response(body: &str) -> warp::http::Response<warp::hyper::body::Bytes> {
-    warp::test::request()
+    local_request()
         .method("POST")
         .path("/v1/responses")
         .header("content-type", "application/json")
@@ -1385,7 +1575,7 @@ async fn post_response(body: &str) -> warp::http::Response<warp::hyper::body::By
 }
 
 async fn post_embeddings(body: &str) -> warp::http::Response<warp::hyper::body::Bytes> {
-    warp::test::request()
+    local_request()
         .method("POST")
         .path("/v1/embeddings")
         .header("content-type", "application/json")
@@ -1396,7 +1586,7 @@ async fn post_embeddings(body: &str) -> warp::http::Response<warp::hyper::body::
 
 #[tokio::test]
 async fn test_openai_models_route_returns_an_empty_list_shape() {
-    let response = warp::test::request()
+    let response = local_request()
         .path("/v1/models")
         .reply(&test_openai_routes())
         .await;
@@ -1464,7 +1654,7 @@ async fn test_openai_chat_scopes_same_session_id_to_authorization_credential() {
     let body = r#"{"model":"session-test-model","messages":[{"role":"user","content":"hi"}]}"#;
 
     for credential in ["Bearer key-a", "Bearer key-b"] {
-        let response = warp::test::request()
+        let response = local_request()
             .method("POST")
             .path("/v1/chat/completions")
             .header("content-type", "application/json")
@@ -1526,7 +1716,7 @@ async fn test_openai_responses_returns_not_found_for_unknown_model() {
 
 #[tokio::test]
 async fn test_openai_responses_non_streaming_uses_response_object_shape() {
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/responses")
         .header("content-type", "application/json")
@@ -1548,7 +1738,7 @@ async fn test_openai_responses_non_streaming_uses_response_object_shape() {
 
 #[tokio::test]
 async fn test_openai_responses_streams_typed_lifecycle_events() {
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/responses")
         .header("content-type", "application/json")
@@ -1615,7 +1805,7 @@ async fn test_openai_embeddings_returns_not_found_for_unknown_model() {
 
 #[tokio::test]
 async fn test_openai_embeddings_rejects_a_generation_model() {
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/embeddings")
         .header("content-type", "application/json")
@@ -1634,7 +1824,7 @@ async fn test_openai_embeddings_rejects_a_generation_model() {
 #[tokio::test]
 async fn test_openai_embeddings_accepts_token_arrays_and_preserves_order() {
     let route = test_openai_routes_with_embedding_model(PathBuf::from("/tmp/embedding.onnx"));
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/embeddings")
         .header("content-type", "application/json")
@@ -1684,7 +1874,7 @@ async fn test_openai_embeddings_tokenizes_strings_with_packaged_tokenizer() {
         .expect("save tokenizer fixture");
 
     let route = test_openai_routes_with_embedding_model(model_path);
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/embeddings")
         .header("content-type", "application/json")
@@ -1702,7 +1892,7 @@ async fn test_openai_embeddings_tokenizes_strings_with_packaged_tokenizer() {
 #[tokio::test]
 async fn test_openai_embeddings_base64_encodes_requested_dimensions() {
     let route = test_openai_routes_with_embedding_model(PathBuf::from("/tmp/embedding.onnx"));
-    let response = warp::test::request()
+    let response = local_request()
         .method("POST")
         .path("/v1/embeddings")
         .header("content-type", "application/json")
@@ -1739,7 +1929,7 @@ async fn test_role_token_routes_never_return_token_values() {
     });
     let routes = build_auth_routes(auth).admin;
 
-    let read = warp::test::request()
+    let read = local_request()
         .method("GET")
         .path("/api/auth/roles")
         .reply(&routes)
@@ -1754,7 +1944,7 @@ async fn test_role_token_routes_never_return_token_values() {
     assert_eq!(json["writer"]["configured"], false);
     assert_eq!(json["admin"]["configured"], true);
 
-    let update = warp::test::request()
+    let update = local_request()
         .method("POST")
         .path("/api/auth/roles")
         .json(&serde_json::json!({
@@ -1787,7 +1977,7 @@ async fn test_refused_role_token_update_keeps_the_tokens_in_force() {
     });
     let routes = build_auth_routes(auth.clone()).admin;
 
-    let refused = warp::test::request()
+    let refused = local_request()
         .method("POST")
         .path("/api/auth/roles")
         .json(&serde_json::json!({ "reader_token": "new-reader" }))
@@ -1899,7 +2089,7 @@ async fn test_access_routes_tell_a_missing_user_or_key_from_a_refused_request() 
         ),
     ];
     for (method, path, body, status, error) in cases {
-        let request = warp::test::request().method(method).path(path);
+        let request = local_request().method(method).path(path);
         let request = match &body {
             Some(body) => request.json(body),
             None => request,
@@ -1967,7 +2157,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_400_with_its_message_when_the_
     let replies = [
         (
             "/api/models/12/infer",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/api/models/12/infer")
                 .header("content-type", "application/json")
@@ -1977,7 +2167,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_400_with_its_message_when_the_
         ),
         (
             "/v1/chat/completions",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/v1/chat/completions")
                 .header("content-type", "application/json")
@@ -1987,7 +2177,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_400_with_its_message_when_the_
         ),
         (
             "/v1/responses",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/v1/responses")
                 .header("content-type", "application/json")
@@ -2023,7 +2213,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_delivered_inside_the_stream_on
     let replies = [
         (
             "/api/models/12/infer/stream",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/api/models/12/infer/stream")
                 .header("content-type", "application/json")
@@ -2033,7 +2223,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_delivered_inside_the_stream_on
         ),
         (
             "/v1/chat/completions (stream)",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/v1/chat/completions")
                 .header("content-type", "application/json")
@@ -2043,7 +2233,7 @@ async fn an_over_long_prompt_refused_by_a_pack_is_delivered_inside_the_stream_on
         ),
         (
             "/v1/responses (stream)",
-            warp::test::request()
+            local_request()
                 .method("POST")
                 .path("/v1/responses")
                 .header("content-type", "application/json")
@@ -2100,17 +2290,23 @@ fn over_long_routes() -> (TestRoute, TestRoute, TestRoute) {
     );
     let inference = test_inference_service(models.clone());
     let infer = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: inference.clone(),
         log_sensitive_ids: false,
         rag: generation_rag("over-long-infer-rag"),
     });
     let stream = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+        auth: open_auth(),
         models: models.clone(),
         inference: inference.clone(),
         log_sensitive_ids: false,
         rag: generation_rag("over-long-stream-rag"),
     });
-    let openai = build_openai_routes(OpenAiRoutesConfig { models, inference });
+    let openai = build_openai_routes(OpenAiRoutesConfig {
+        models,
+        inference,
+        auth: open_auth(),
+    });
     (infer, stream, openai)
 }

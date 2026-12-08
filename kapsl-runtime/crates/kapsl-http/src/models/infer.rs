@@ -1,4 +1,4 @@
-use crate::auth::api_principal;
+use crate::auth::reader_caller;
 use crate::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
 };
@@ -7,7 +7,7 @@ use crate::rag_service::{
     RagService,
 };
 use crate::reply::{idle_reload_error_response, reply_into_response, status_code_for_engine_error};
-use kapsl_auth::ApiPrincipal;
+use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_engine_api::InferenceRequest;
 use kapsl_engine_core::runtime::config::validate_inference_request_against_model_info;
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
@@ -23,6 +23,8 @@ pub(crate) struct ModelInferRouteConfig {
     pub(crate) inference: Arc<InferenceService>,
     pub(crate) log_sensitive_ids: bool,
     pub(crate) rag: RagService,
+    /// Authorizes the route's callers.
+    pub(crate) auth: AuthService,
 }
 
 pub(crate) fn build_model_infer_route(
@@ -33,6 +35,7 @@ pub(crate) fn build_model_infer_route(
         inference,
         log_sensitive_ids: log_sensitive_ids_for_api,
         rag,
+        auth,
     } = config;
 
     // POST /api/models/:id/infer - Synchronous inference
@@ -43,9 +46,9 @@ pub(crate) fn build_model_infer_route(
     let rag_for_infer = rag.clone();
     let infer_route = warp::path!("api" / "models" / u32 / "infer")
     .and(warp::post())
-    .and(api_principal())
+    .and(reader_caller(auth))
     .and(warp::body::bytes())
-    .and_then(move |model_id: u32, principal: ApiPrincipal, body: warp::hyper::body::Bytes| {
+    .and_then(move |model_id: u32, caller: ApiCaller, body: warp::hyper::body::Bytes| {
         let models = models_for_infer.clone();
         let inference = inference_for_infer.clone();
         let request_adapters = request_adapters_for_infer.clone();
@@ -248,7 +251,7 @@ pub(crate) fn build_model_infer_route(
                             }
                         }
                     }
-                    request.session_id = principal.scope_session_id(request.session_id.as_deref());
+                    request.session_id = caller.scope_session_id(request.session_id.as_deref());
                     let request_id = request
                         .metadata
                         .as_ref()
@@ -257,7 +260,7 @@ pub(crate) fn build_model_infer_route(
                     let request_id_for_log =
                         redact_identifier_for_logs(request_id, log_sensitive_ids);
                     let scheduler_priority = inference
-                        .priority_for_request(&request, RequestLoad::of_request(&request, false));
+                        .priority_for_request(&caller, &request, RequestLoad::of_request(&request, false));
                     let force_cpu = request
                         .metadata
                         .as_ref()

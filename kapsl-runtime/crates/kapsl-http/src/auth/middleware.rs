@@ -1,6 +1,6 @@
 //! Warp authentication middleware and rejection mapping.
 
-use kapsl_auth::{ApiAuthorizationError, ApiPrincipal, ApiRole, ApiScope, AuthService};
+use kapsl_auth::{ApiAuthorizationError, ApiCaller, ApiRole, ApiScope, AuthService};
 use serde_json::json;
 use warp::{Filter, Reply};
 
@@ -19,11 +19,32 @@ pub(crate) struct ApiLocalOnly;
 
 impl warp::reject::Reject for ApiLocalOnly {}
 
+/// Admit a request whose credential and peer pass the API policy for
+/// `required_role` and `required_scope`; reject it otherwise
+/// ([`map_api_auth_rejection`] answers the rejection).
 pub fn api_auth_filter(
     required_role: ApiRole,
     required_scope: ApiScope,
     auth: AuthService,
 ) -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
+    authorized_caller(required_role, required_scope, auth)
+        .map(|_: ApiCaller| ())
+        .untuple_one()
+}
+
+/// As [`api_auth_filter`], and hand the route the caller the auth module
+/// issued: its principal scopes the client's session ids, and its credential
+/// decides whether the client may choose the latency-critical queue itself.
+/// The credential itself does not travel into route code.
+///
+/// An inference route puts this after its path and method and before its
+/// body, so a client that may not call it is refused before the body is
+/// read.
+pub(crate) fn authorized_caller(
+    required_role: ApiRole,
+    required_scope: ApiScope,
+    auth: AuthService,
+) -> impl Filter<Extract = (ApiCaller,), Error = warp::Rejection> + Clone {
     warp::header::optional::<String>("authorization")
         .and(warp::addr::remote())
         .and_then(
@@ -36,7 +57,7 @@ pub fn api_auth_filter(
                         authorization.as_deref(),
                         remote.map(|address| address.ip()),
                     )
-                    .map(|_| ())
+                    .map(|access| access.caller())
                     .map_err(|error| match error {
                         ApiAuthorizationError::Unauthorized => {
                             warp::reject::custom(ApiUnauthorized)
@@ -47,20 +68,13 @@ pub fn api_auth_filter(
                 }
             },
         )
-        .untuple_one()
 }
 
-/// The principal of the request's credential, for a route that scopes a
-/// client session id.
-///
-/// The handler receives this in place of the `Authorization` header, so the
-/// credential itself does not travel into route code. The auth filter of the
-/// route's group has authorized the same header.
-pub(crate) fn api_principal(
-) -> impl Filter<Extract = (ApiPrincipal,), Error = warp::Rejection> + Clone {
-    warp::header::optional::<String>("authorization").map(|authorization: Option<String>| {
-        ApiPrincipal::from_authorization(authorization.as_deref())
-    })
+/// A reader's caller, for the inference routes.
+pub(crate) fn reader_caller(
+    auth: AuthService,
+) -> impl Filter<Extract = (ApiCaller,), Error = warp::Rejection> + Clone {
+    authorized_caller(ApiRole::Reader, ApiScope::Read, auth)
 }
 
 pub(crate) async fn map_api_auth_rejection(

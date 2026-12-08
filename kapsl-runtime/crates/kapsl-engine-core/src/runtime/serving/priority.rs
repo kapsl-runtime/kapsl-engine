@@ -3,8 +3,15 @@
 //! Latency-critical requests are taken first, never wait behind throughput
 //! work at admission, and are served under Emergency memory pressure.
 //! Throughput requests wait while latency-critical ones are queued and are the
-//! ones rejected under Emergency pressure. An explicit priority always wins;
-//! otherwise the request's deadline and shape decide.
+//! ones rejected under Emergency pressure.
+//!
+//! Any caller may lower its request to throughput. Raising it with an
+//! explicit latency-critical priority is kept only for callers whose
+//! credential allows it (`ApiCaller::may_raise_priority`); for everyone else
+//! the request's deadline and shape decide, as they do for requests without
+//! an explicit priority. How many latency-critical requests one caller may
+//! have in flight is limited afterwards, at admission (see
+//! [`AdmittedPriority`](super::AdmittedPriority)).
 
 use kapsl_engine_api::{InferenceRequest, OpenAiWireMetadata, RequestMetadata};
 use kapsl_scheduler::Priority;
@@ -89,35 +96,76 @@ fn is_numbered_input(name: &str) -> bool {
     })
 }
 
-/// The queue for a request with this metadata and load.
-pub fn request_priority(metadata: Option<&RequestMetadata>, load: RequestLoad) -> Priority {
+/// The queue for a request with this metadata and load, from a caller that
+/// may (`may_raise`) or may not ask for latency-critical itself.
+pub fn request_priority(
+    metadata: Option<&RequestMetadata>,
+    load: RequestLoad,
+    may_raise: bool,
+) -> Priority {
     classify(
         metadata.and_then(|metadata| metadata.priority),
         metadata.and_then(|metadata| metadata.timeout_ms),
         load,
+        may_raise,
     )
 }
 
 /// The queue for an OpenAI wire request with this metadata and load.
-pub fn openai_wire_priority(metadata: Option<&OpenAiWireMetadata>, load: RequestLoad) -> Priority {
+pub fn openai_wire_priority(
+    metadata: Option<&OpenAiWireMetadata>,
+    load: RequestLoad,
+    may_raise: bool,
+) -> Priority {
     classify(
         metadata.and_then(|metadata| metadata.priority),
         metadata.and_then(|metadata| metadata.timeout_ms),
         load,
+        may_raise,
     )
 }
 
-/// In order: an explicit priority (0 = latency-critical, anything else =
-/// throughput); a deadline under [`LATENCY_DEADLINE_MS`] for latency-critical;
-/// more than [`BULK_ITEMS`] items for throughput, streamed or not (a streamed
-/// batch is still bulk work); a streamed response for latency-critical, however
-/// long (someone is reading the tokens); more than [`LONG_GENERATION_TOKENS`]
-/// requested tokens for throughput; latency-critical otherwise.
-fn classify(explicit: Option<u8>, timeout_ms: Option<u64>, load: RequestLoad) -> Priority {
+/// The queue for a request of a native transport, which has already chosen
+/// `requested`: the request's explicit priority, or without one
+/// latency-critical for a stream and throughput otherwise. `explicit` and
+/// `timeout_ms` are the request's metadata, if it has any.
+///
+/// Throughput stays. Latency-critical is the caller's own choice when the
+/// request carried priority 0 or is not streamed (shared memory carries its
+/// priority in the frame, not in metadata) and then needs `may_raise`; a
+/// stream's default is not a choice, so the rules below decide it.
+pub(crate) fn native_priority(
+    requested: Priority,
+    explicit: Option<u8>,
+    timeout_ms: Option<u64>,
+    load: RequestLoad,
+    may_raise: bool,
+) -> Priority {
+    if requested == Priority::Throughput {
+        return Priority::Throughput;
+    }
+    let chosen = explicit == Some(0) || !load.streaming;
+    classify(chosen.then_some(0), timeout_ms, load, may_raise)
+}
+
+/// In order: an explicit throughput priority (anything but 0); an explicit
+/// latency-critical one (0) when the caller `may_raise`, while for other
+/// callers it counts as no explicit priority; a deadline under
+/// [`LATENCY_DEADLINE_MS`] for latency-critical; more than [`BULK_ITEMS`]
+/// items for throughput, streamed or not (a streamed batch is still bulk
+/// work); a streamed response for latency-critical, however long (someone is
+/// reading the tokens); more than [`LONG_GENERATION_TOKENS`] requested tokens
+/// for throughput; latency-critical otherwise.
+fn classify(
+    explicit: Option<u8>,
+    timeout_ms: Option<u64>,
+    load: RequestLoad,
+    may_raise: bool,
+) -> Priority {
     match explicit {
-        Some(0) => return Priority::LatencyCritical,
+        Some(0) if may_raise => return Priority::LatencyCritical,
+        Some(0) | None => {}
         Some(_) => return Priority::Throughput,
-        None => {}
     }
     if timeout_ms.is_some_and(|ms| ms > 0 && ms < LATENCY_DEADLINE_MS) {
         return Priority::LatencyCritical;
@@ -144,6 +192,15 @@ mod tests {
 
     const LC: Priority = Priority::LatencyCritical;
     const TP: Priority = Priority::Throughput;
+
+    /// The rules for a caller that may raise its own priority.
+    fn entitled(metadata: Option<&RequestMetadata>, load: RequestLoad) -> Priority {
+        request_priority(metadata, load, true)
+    }
+
+    fn entitled_wire(metadata: Option<&OpenAiWireMetadata>, load: RequestLoad) -> Priority {
+        openai_wire_priority(metadata, load, true)
+    }
 
     fn metadata(priority: Option<u8>, timeout_ms: Option<u64>) -> RequestMetadata {
         RequestMetadata {
@@ -172,11 +229,78 @@ mod tests {
     fn explicit_priority_wins_both_ways() {
         let bulk = RequestLoad::items(64);
         let stream = RequestLoad::generation(true, None);
-        assert_eq!(request_priority(Some(&metadata(Some(0), None)), bulk), LC);
-        assert_eq!(request_priority(Some(&metadata(Some(1), None)), stream), TP);
+        assert_eq!(entitled(Some(&metadata(Some(0), None)), bulk), LC);
+        assert_eq!(entitled(Some(&metadata(Some(1), None)), stream), TP);
+        assert_eq!(entitled(Some(&metadata(Some(7), Some(10))), stream), TP);
+    }
+
+    #[test]
+    fn without_permission_an_explicit_raise_falls_to_the_automatic_rules() {
+        let raise = metadata(Some(0), None);
+        // Bulk work stays throughput, small work is latency-critical anyway.
         assert_eq!(
-            request_priority(Some(&metadata(Some(7), Some(10))), stream),
+            request_priority(Some(&raise), RequestLoad::items(64), false),
             TP
+        );
+        assert_eq!(
+            request_priority(Some(&raise), RequestLoad::items(1), false),
+            LC
+        );
+        assert_eq!(
+            request_priority(
+                Some(&raise),
+                RequestLoad::generation(false, Some(LONG_GENERATION_TOKENS + 1)),
+                false
+            ),
+            TP
+        );
+        // Lowering needs no permission.
+        let lower = metadata(Some(1), None);
+        assert_eq!(
+            request_priority(Some(&lower), RequestLoad::generation(true, None), false),
+            TP
+        );
+        let wire = OpenAiWireMetadata {
+            request_id: None,
+            timeout_ms: None,
+            priority: Some(0),
+        };
+        let long = RequestLoad::generation(false, Some(4096));
+        assert_eq!(openai_wire_priority(Some(&wire), long, false), TP);
+        assert_eq!(openai_wire_priority(Some(&wire), long, true), LC);
+    }
+
+    #[test]
+    fn native_requests_keep_throughput_and_need_permission_to_raise() {
+        let bulk = RequestLoad::items(64);
+        let small = RequestLoad::items(1);
+        let bulk_stream = RequestLoad {
+            streaming: true,
+            ..bulk
+        };
+        let stream = RequestLoad::generation(true, Some(8192));
+        for may_raise in [false, true] {
+            for load in [bulk, small, bulk_stream, stream] {
+                assert_eq!(native_priority(TP, None, None, load, may_raise), TP);
+                assert_eq!(native_priority(TP, Some(1), None, load, may_raise), TP);
+            }
+        }
+        // Not streamed: latency-critical was the caller's choice (shared
+        // memory carries it without metadata).
+        assert_eq!(native_priority(LC, None, None, bulk, true), LC);
+        assert_eq!(native_priority(LC, None, None, bulk, false), TP);
+        assert_eq!(native_priority(LC, None, None, small, false), LC);
+        assert_eq!(native_priority(LC, Some(0), None, bulk, false), TP);
+        // A stream's default is the automatic rules', even for an entitled
+        // caller; priority 0 on a stream is a choice.
+        assert_eq!(native_priority(LC, None, None, bulk_stream, true), TP);
+        assert_eq!(native_priority(LC, None, None, stream, false), LC);
+        assert_eq!(native_priority(LC, Some(0), None, bulk_stream, true), LC);
+        assert_eq!(native_priority(LC, Some(0), None, bulk_stream, false), TP);
+        // A short deadline is an automatic rule, for everyone.
+        assert_eq!(
+            native_priority(LC, None, Some(LATENCY_DEADLINE_MS - 1), bulk, false),
+            LC
         );
     }
 
@@ -184,33 +308,27 @@ mod tests {
     fn small_unmarked_requests_are_latency_critical() {
         // The old heuristic's "light input" rule put these first; they still
         // are, now because they are small and not because of their bytes.
-        assert_eq!(request_priority(None, RequestLoad::items(1)), LC);
-        assert_eq!(request_priority(None, RequestLoad::items(BULK_ITEMS)), LC);
+        assert_eq!(entitled(None, RequestLoad::items(1)), LC);
+        assert_eq!(entitled(None, RequestLoad::items(BULK_ITEMS)), LC);
         assert_eq!(
-            request_priority(None, RequestLoad::generation(false, Some(256))),
+            entitled(None, RequestLoad::generation(false, Some(256))),
             LC
         );
-        assert_eq!(
-            request_priority(None, RequestLoad::generation(false, None)),
-            LC
-        );
+        assert_eq!(entitled(None, RequestLoad::generation(false, None)), LC);
     }
 
     #[test]
     fn bulk_unmarked_requests_are_throughput() {
+        assert_eq!(entitled(None, RequestLoad::items(BULK_ITEMS + 1)), TP);
         assert_eq!(
-            request_priority(None, RequestLoad::items(BULK_ITEMS + 1)),
-            TP
-        );
-        assert_eq!(
-            request_priority(
+            entitled(
                 None,
                 RequestLoad::generation(false, Some(LONG_GENERATION_TOKENS + 1))
             ),
             TP
         );
         assert_eq!(
-            request_priority(
+            entitled(
                 None,
                 RequestLoad::generation(false, Some(LONG_GENERATION_TOKENS))
             ),
@@ -221,26 +339,20 @@ mod tests {
     #[test]
     fn streams_and_short_deadlines_stay_latency_critical() {
         let long_stream = RequestLoad::generation(true, Some(8192));
-        assert_eq!(request_priority(None, long_stream), LC);
+        assert_eq!(entitled(None, long_stream), LC);
         // A streamed batch is still bulk work.
         let streamed_batch = RequestLoad {
             streaming: true,
             ..RequestLoad::items(BULK_ITEMS + 1)
         };
-        assert_eq!(request_priority(None, streamed_batch), TP);
+        assert_eq!(entitled(None, streamed_batch), TP);
         let short_deadline = metadata(None, Some(LATENCY_DEADLINE_MS - 1));
-        assert_eq!(
-            request_priority(Some(&short_deadline), RequestLoad::items(64)),
-            LC
-        );
+        assert_eq!(entitled(Some(&short_deadline), RequestLoad::items(64)), LC);
         // A deadline at the limit, or a zero (unset) one, decides nothing.
         let at_limit = metadata(None, Some(LATENCY_DEADLINE_MS));
-        assert_eq!(
-            request_priority(Some(&at_limit), RequestLoad::items(64)),
-            TP
-        );
+        assert_eq!(entitled(Some(&at_limit), RequestLoad::items(64)), TP);
         let zero = metadata(None, Some(0));
-        assert_eq!(request_priority(Some(&zero), RequestLoad::items(64)), TP);
+        assert_eq!(entitled(Some(&zero), RequestLoad::items(64)), TP);
     }
 
     #[test]
@@ -251,10 +363,10 @@ mod tests {
             priority: Some(1),
         };
         let short = RequestLoad::generation(false, Some(16));
-        assert_eq!(openai_wire_priority(Some(&explicit), short), TP);
-        assert_eq!(openai_wire_priority(None, short), LC);
+        assert_eq!(entitled_wire(Some(&explicit), short), TP);
+        assert_eq!(entitled_wire(None, short), LC);
         assert_eq!(
-            openai_wire_priority(None, RequestLoad::generation(false, Some(4096))),
+            entitled_wire(None, RequestLoad::generation(false, Some(4096))),
             TP
         );
     }
@@ -302,9 +414,9 @@ mod tests {
         let load = RequestLoad::of_request(&request, true);
         assert!(load.streaming);
         assert_eq!(load.max_new_tokens, Some(2048));
-        assert_eq!(request_priority(request.metadata.as_ref(), load), LC);
+        assert_eq!(entitled(request.metadata.as_ref(), load), LC);
         assert_eq!(
-            request_priority(
+            entitled(
                 request.metadata.as_ref(),
                 RequestLoad::of_request(&request, false)
             ),

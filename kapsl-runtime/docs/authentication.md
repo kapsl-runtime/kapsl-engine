@@ -99,11 +99,48 @@ A native request is served as the principal of the credential it presented,
 and as the local principal when it presented none. Its session IDs are scoped
 to that principal, so a client that sends its API key sees the same sessions
 over a native transport as over HTTP, gRPC and MCP, and nobody else's. A
-credential presented on a Unix socket or named pipe is not checked, because
-the peer is already admitted; it only selects the session namespace.
+credential presented on a Unix socket, named pipe or shared memory never
+refuses the request, because the peer is already admitted. It selects the
+session namespace, and when it is an API credential with reader access it also
+decides the request's priority as it would over HTTP (see
+[Choosing the latency-critical queue](#choosing-the-latency-critical-queue)).
+The dedicated `KAPSL_TCP_AUTH_TOKEN` is shared by everyone who holds it, so it
+neither raises priority nor gets a latency budget of its own.
 
 Authorization evaluations and completed HTTP/MCP requests use the shared
 logging pipeline. See [Logging](logging.md) for filtering and JSON output.
+
+## Choosing the latency-critical queue
+
+Requests go to a latency-critical or a throughput scheduler queue (see
+[Request priority](../../docs/openai-compatible-api.md#request-priority)). Any
+client may put its request in the throughput queue (`metadata.priority: 1`,
+`X-Kapsl-Priority: throughput`). Asking for the latency-critical queue
+(`metadata.priority: 0`, `X-Kapsl-Priority: latency`, native priority `0`)
+counts only for:
+
+- an admin role token, or an API key with admin access;
+- an API key with the `priority:latency` scope (or the `*` wildcard);
+- a loopback client while API authentication is disabled.
+
+For everyone else the runtime decides the queue from the request itself, as if
+no priority had been sent. The `priority:latency` scope grants no API access
+on its own; give the key `read` as well:
+
+```bash
+curl -X POST http://127.0.0.1:9095/api/auth/access/users/{user_id}/keys \
+  -H "Authorization: Bearer <admin-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "interactive-frontend", "scopes": ["read", "priority:latency"]}'
+```
+
+Each client that sends its own API key or role token may have at most
+`KAPSL_LATENCY_SLOTS_PER_CALLER` latency-critical requests in flight across all
+models (default 16, `0` for no limit), whoever chose the queue. Its further
+requests are served as throughput until one finishes; a stream holds its slot
+until it ends or the client disconnects. Requests without a credential of
+their own (API authentication disabled, local native clients without an API
+credential, the shared `KAPSL_TCP_AUTH_TOKEN`) have no such limit.
 
 ## Managing users and API keys
 

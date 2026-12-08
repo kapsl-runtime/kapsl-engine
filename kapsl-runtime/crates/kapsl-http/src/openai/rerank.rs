@@ -15,12 +15,12 @@
 //! inputs, scores them in one call, and returns one score per document.
 
 use super::types::openai_error;
-use crate::auth::api_principal;
+use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use kapsl_auth::ApiPrincipal;
+use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_core::ModelInfo;
 use kapsl_engine_api::{
     BinaryTensorPacket, InferenceRequest, NamedTensor, RequestMetadata, TensorDtype,
@@ -43,23 +43,29 @@ fn rerank_request_id() -> String {
 pub(crate) struct RerankConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
+    /// Authorizes the route's callers.
+    pub(crate) auth: AuthService,
 }
 
 pub(crate) fn build_rerank_route(
     config: RerankConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let RerankConfig { models, inference } = config;
+    let RerankConfig {
+        models,
+        inference,
+        auth,
+    } = config;
     warp::path!("v1" / "rerank")
         .and(warp::post())
+        .and(reader_caller(auth))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
         .and(priority_header())
-        .and(api_principal())
         .and_then(
-            move |body: warp::hyper::body::Bytes,
+            move |caller: ApiCaller,
+                  body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  priority_header: Option<String>,
-                  principal: ApiPrincipal| {
+                  priority_header: Option<String>| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
@@ -68,7 +74,7 @@ pub(crate) fn build_rerank_route(
                             body,
                             session_header,
                             priority_header,
-                            principal,
+                            caller,
                             &models,
                             &inference,
                         )
@@ -222,7 +228,7 @@ async fn handle_rerank(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
     priority_header: Option<String>,
-    principal: ApiPrincipal,
+    caller: ApiCaller,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -287,7 +293,7 @@ async fn handle_rerank(
     let client_session_id = session_header
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty());
-    let session_id = principal.scope_session_id(client_session_id.as_deref());
+    let session_id = caller.scope_session_id(client_session_id.as_deref());
     let mut inference_request = match build_rerank_request(&request, session_id) {
         Ok(inference_request) => inference_request,
         Err(message) => {
@@ -302,6 +308,7 @@ async fn handle_rerank(
             .priority = explicit_priority;
     }
     let priority = inference.priority_for_request(
+        &caller,
         &inference_request,
         RequestLoad::items(request.documents.len()),
     );

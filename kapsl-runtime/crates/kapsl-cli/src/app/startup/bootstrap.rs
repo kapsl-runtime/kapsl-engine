@@ -214,6 +214,7 @@ impl RuntimeBootstrap {
             monitor.telemetry(),
             model_runtime.shared_metrics().clone(),
             self.config.allow_client_force_cpu,
+            self.config.latency_slots_per_caller,
             self.config
                 .idle_unload
                 .reload_on_request

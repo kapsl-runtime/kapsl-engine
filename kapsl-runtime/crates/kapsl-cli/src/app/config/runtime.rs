@@ -19,12 +19,13 @@ use kapsl_backend_host::{
 use kapsl_engine_core::runtime::config::{
     optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
 };
-use kapsl_engine_core::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
+use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
 use kapsl_engine_core::runtime::kv::KvControlConfig;
 use kapsl_engine_core::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
 use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
 use kapsl_engine_core::runtime::serving::{
     env_flag, parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode,
+    DEFAULT_LATENCY_SLOTS_PER_CALLER,
 };
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
@@ -40,6 +41,9 @@ pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) auth: AuthService,
     pub(crate) log_sensitive_ids: bool,
     pub(crate) allow_client_force_cpu: bool,
+    /// Latency-critical requests one caller with its own API credential may
+    /// have in flight; 0 means no limit.
+    pub(crate) latency_slots_per_caller: usize,
     pub(crate) http_bind_addr: IpAddr,
     pub(crate) http_port: u16,
     #[cfg(feature = "mcp-server")]
@@ -222,6 +226,9 @@ pub(crate) fn resolve_runtime_config(
         AuthService::from_store_path(state_layout.auth_store_path.clone(), role_tokens_from_env());
     let log_sensitive_ids = env_flag(LOG_SENSITIVE_IDS_ENV);
     let allow_client_force_cpu = env_flag(ALLOW_CLIENT_FORCE_CPU_ENV);
+    let latency_slots_per_caller = resolve_latency_slots_per_caller(
+        std::env::var(LATENCY_SLOTS_PER_CALLER_ENV).ok().as_deref(),
+    )?;
     let http_bind_addr = parse_bind_ip(&args.http_bind, IpAddr::from([127, 0, 0, 1]), "http_bind");
     #[cfg(feature = "mcp-server")]
     let mcp_allowed_hosts = std::env::var("KAPSL_MCP_ALLOWED_HOSTS")
@@ -299,6 +306,7 @@ pub(crate) fn resolve_runtime_config(
         auth,
         log_sensitive_ids,
         allow_client_force_cpu,
+        latency_slots_per_caller,
         http_bind_addr,
         http_port: args.metrics_port,
         #[cfg(feature = "mcp-server")]
@@ -321,6 +329,20 @@ pub(crate) fn resolve_runtime_config(
         worker_model_id: args.worker_model_id,
         startup_summary,
     })
+}
+
+/// Resolve how many latency-critical requests one caller with its own API
+/// credential may have in flight: a whole number, 0 for no limit, and
+/// [`DEFAULT_LATENCY_SLOTS_PER_CALLER`] when unset.
+fn resolve_latency_slots_per_caller(env_value: Option<&str>) -> Result<usize, String> {
+    match env_value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER),
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            format!(
+                "{LATENCY_SLOTS_PER_CALLER_ENV} must be a whole number (0 for no limit), got {raw:?}"
+            )
+        }),
+    }
 }
 
 /// Resolve the opt-in idle unload timeout. The CLI flag wins over the
@@ -520,6 +542,24 @@ mod tests {
         assert_eq!(resolve_reclaim_idle_floor(None, Some("0")), Ok(None));
         let error = resolve_reclaim_idle_floor(None, Some("5m")).unwrap_err();
         assert!(error.contains(RECLAIM_IDLE_FLOOR_SECONDS_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_latency_budget_defaults_to_sixteen_and_zero_turns_it_off() {
+        assert_eq!(
+            resolve_latency_slots_per_caller(None),
+            Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER)
+        );
+        assert_eq!(DEFAULT_LATENCY_SLOTS_PER_CALLER, 16);
+        assert_eq!(
+            resolve_latency_slots_per_caller(Some(" ")),
+            Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER)
+        );
+        assert_eq!(resolve_latency_slots_per_caller(Some(" 4 ")), Ok(4));
+        assert_eq!(resolve_latency_slots_per_caller(Some("0")), Ok(0));
+        let error = resolve_latency_slots_per_caller(Some("-1")).unwrap_err();
+        assert!(error.contains(LATENCY_SLOTS_PER_CALLER_ENV), "{error}");
+        assert!(resolve_latency_slots_per_caller(Some("many")).is_err());
     }
 
     #[test]

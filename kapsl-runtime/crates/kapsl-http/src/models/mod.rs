@@ -1,5 +1,6 @@
 use crate::rag_service::RagService;
 use crate::reply::reply_into_response;
+use kapsl_auth::AuthService;
 use kapsl_core::AutoScaler;
 use kapsl_engine_core::runtime::model::ModelRuntime;
 use kapsl_engine_core::runtime::resources::ModelTelemetry;
@@ -34,6 +35,8 @@ pub(crate) struct ModelRoutesConfig {
     pub(crate) rag: RagService,
     pub(crate) auto_scaler: Arc<RwLock<AutoScaler>>,
     pub(crate) log_sensitive_ids: bool,
+    /// Authorizes the inference routes' callers.
+    pub(crate) auth: AuthService,
 }
 
 pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
@@ -44,6 +47,7 @@ pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
         rag,
         auto_scaler: auto_scaler_api,
         log_sensitive_ids: log_sensitive_ids_for_api,
+        auth,
     } = config;
     let models = model_runtime.models().clone();
     let shared_metrics_clone = model_runtime.shared_metrics().clone();
@@ -67,6 +71,7 @@ pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
         inference: inference.clone(),
         log_sensitive_ids: log_sensitive_ids_for_api,
         rag: rag.clone(),
+        auth: auth.clone(),
     });
 
     let infer_stream_route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
@@ -74,6 +79,7 @@ pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
         inference,
         log_sensitive_ids: log_sensitive_ids_for_api,
         rag,
+        auth,
     });
 
     let scaling_routes = build_model_scaling_routes(ModelScalingRoutesConfig {

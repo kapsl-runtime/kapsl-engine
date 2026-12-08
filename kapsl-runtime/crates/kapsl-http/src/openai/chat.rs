@@ -1,11 +1,11 @@
 //! `POST /v1/chat/completions`.
 
 use super::types::*;
-use crate::auth::api_principal;
+use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use futures::StreamExt;
-use kapsl_auth::{now_unix_seconds, ApiPrincipal};
+use kapsl_auth::{now_unix_seconds, ApiCaller, AuthService};
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, InferenceRequest, OpenAiWireEndpoint, OpenAiWireFormat,
     OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest, OpenAiWireResponse,
@@ -13,7 +13,7 @@ use kapsl_engine_api::{
 };
 use kapsl_engine_core::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
+use kapsl_engine_core::runtime::serving::{AdmittedPriority, InferenceService, RequestLoad};
 use std::sync::Arc;
 use warp::hyper::body::Buf;
 use warp::Filter;
@@ -56,6 +56,8 @@ impl ManagedVllmOpenAiMode {
 pub(crate) struct ChatCompletionsConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
+    /// Authorizes the route's callers.
+    pub(crate) auth: AuthService,
 }
 
 enum BoundedChatBody {
@@ -102,22 +104,26 @@ where
 pub(crate) fn build_chat_completions_route(
     config: ChatCompletionsConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let ChatCompletionsConfig { models, inference } = config;
+    let ChatCompletionsConfig {
+        models,
+        inference,
+        auth,
+    } = config;
     let managed_vllm_mode = ManagedVllmOpenAiMode::from_environment();
 
     warp::path!("v1" / "chat" / "completions")
         .and(warp::post())
         .and(warp::any().map(std::time::Instant::now))
+        .and(reader_caller(auth))
         .and(bounded_chat_body())
         .and(warp::header::optional::<String>("x-kapsl-session"))
         .and(priority_header())
-        .and(api_principal())
         .and_then(
             move |ingress_started: std::time::Instant,
+                  caller: ApiCaller,
                   body: BoundedChatBody,
                   session_header: Option<String>,
-                  priority_header: Option<String>,
-                  principal: ApiPrincipal| {
+                  priority_header: Option<String>| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
@@ -127,7 +133,7 @@ pub(crate) fn build_chat_completions_route(
                             ingress_started,
                             session_header,
                             priority_header,
-                            principal,
+                            caller,
                             &models,
                             &inference,
                             managed_vllm_mode,
@@ -146,7 +152,7 @@ async fn handle_chat_completion(
     ingress_started: std::time::Instant,
     session_header: Option<String>,
     priority_header: Option<String>,
-    principal: ApiPrincipal,
+    caller: ApiCaller,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
     managed_vllm_mode: ManagedVllmOpenAiMode,
@@ -254,7 +260,7 @@ async fn handle_chat_completion(
                 .map(|user| user.trim().to_string())
                 .filter(|user| !user.is_empty())
         });
-    let scoped_session_id = principal.scope_session_id(client_session_id.as_deref());
+    let scoped_session_id = caller.scope_session_id(client_session_id.as_deref());
 
     if is_managed_server && managed_vllm_mode == ManagedVllmOpenAiMode::Wire {
         if let Some(object) = normalized_body.as_object_mut() {
@@ -278,6 +284,7 @@ async fn handle_chat_completion(
             stream: chat.stream,
             request_id,
             session_id: scoped_session_id,
+            caller,
         })
         .await;
     }
@@ -333,6 +340,7 @@ async fn handle_chat_completion(
     request.session_id = scoped_session_id;
 
     let scheduler_priority = inference.priority_for_request(
+        &caller,
         &request,
         RequestLoad::generation(chat.stream, chat.max_new_tokens()),
     );
@@ -422,6 +430,7 @@ struct ManagedVllmWireArgs {
     stream: bool,
     request_id: String,
     session_id: Option<String>,
+    caller: ApiCaller,
 }
 
 async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Response {
@@ -434,6 +443,7 @@ async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Resp
         stream,
         request_id,
         session_id,
+        caller,
     } = args;
 
     let metadata = OpenAiWireMetadata {
@@ -442,10 +452,11 @@ async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Resp
         priority: explicit_priority,
     };
     let priority = inference.priority_for_openai_wire(
+        &caller,
         Some(&metadata),
         RequestLoad::generation(stream, max_new_tokens),
     );
-    let generation_cap = match inference.openai_wire_generation_cap(priority) {
+    let generation_cap = match inference.openai_wire_generation_cap(priority.priority()) {
         Ok(cap) => cap,
         Err(error) => {
             return logged_wire_error(model_id, error, "admission");
@@ -588,7 +599,7 @@ fn wire_stream_response(
 struct StreamChatArgs {
     inference: Arc<InferenceService>,
     request: InferenceRequest,
-    scheduler_priority: kapsl_scheduler::Priority,
+    scheduler_priority: AdmittedPriority,
     cancellation: kapsl_engine_api::CancellationToken,
     model_id: u32,
     model_name: String,

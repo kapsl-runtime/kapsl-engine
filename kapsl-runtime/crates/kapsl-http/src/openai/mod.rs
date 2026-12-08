@@ -8,6 +8,7 @@
 //! engines retain the tensor translation path.
 
 use crate::reply::reply_into_response;
+use kapsl_auth::AuthService;
 use kapsl_core::ModelInfo;
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
 use kapsl_engine_core::runtime::serving::InferenceService;
@@ -24,7 +25,9 @@ use types::openai_error;
 
 /// A client's explicit queue choice on the OpenAI routes: `latency` (or `0`)
 /// asks for the latency-critical queue, `throughput` (or `1`) for the
-/// throughput queue. Without it the engine decides from the request's
+/// throughput queue. Anyone may ask for throughput; `latency` counts only
+/// for a caller whose credential allows it (an admin, or an API key with the
+/// `priority:latency` scope). Otherwise the engine decides from the request's
 /// deadline, streaming, item count and generation length
 /// (`kapsl_engine_core::runtime::serving::request_priority`).
 pub(crate) const PRIORITY_HEADER: &str = "x-kapsl-priority";
@@ -52,6 +55,8 @@ pub(crate) fn parse_priority_header(value: Option<&str>) -> Result<Option<u8>, S
 pub(crate) struct OpenAiRoutesConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
+    /// Authorizes the inference routes' callers.
+    pub(crate) auth: AuthService,
 }
 
 /// A model that can serve inference: it has a live pool, or it was stopped for
@@ -201,7 +206,11 @@ fn model_object(model: &ModelInfo) -> serde_json::Value {
 pub(crate) fn build_openai_routes(
     config: OpenAiRoutesConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let OpenAiRoutesConfig { models, inference } = config;
+    let OpenAiRoutesConfig {
+        models,
+        inference,
+        auth,
+    } = config;
 
     // GET /v1/models
     let models_for_list = models.clone();
@@ -246,17 +255,23 @@ pub(crate) fn build_openai_routes(
     let chat_completions = chat::build_chat_completions_route(chat::ChatCompletionsConfig {
         models: models.clone(),
         inference: inference.clone(),
+        auth: auth.clone(),
     });
     let embeddings = embeddings::build_embeddings_route(embeddings::EmbeddingsConfig {
         models: models.clone(),
         inference: inference.clone(),
+        auth: auth.clone(),
     });
     let rerank = rerank::build_rerank_route(rerank::RerankConfig {
         models: models.clone(),
         inference: inference.clone(),
+        auth: auth.clone(),
     });
-    let responses =
-        responses::build_responses_route(responses::ResponsesConfig { models, inference });
+    let responses = responses::build_responses_route(responses::ResponsesConfig {
+        models,
+        inference,
+        auth,
+    });
 
     list_models
         .or(get_model)

@@ -87,6 +87,7 @@ Options:
 | `KAPSL_LLM_ISOLATE_PROCESS` | Set to `1` to run LLM backends in a subprocess for isolation |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Disable automatic image/video-to-tensor preprocessing |
 | `KAPSL_ALLOW_CLIENT_FORCE_CPU` | Set to `1` to honour a client's `metadata.force_cpu`. Off by default: such requests skip GPU queueing, so the runtime ignores the flag unless the operator opts in. |
+| `KAPSL_LATENCY_SLOTS_PER_CALLER` | Latency-critical requests one client with its own API key or role token may have in flight across all models (default `16`); past it, its requests are served as throughput. `0` means no limit. See [Authentication](authentication.md#choosing-the-latency-critical-queue). |
 | `KAPSL_FAIL_FAST` | Set to `1` (or pass `--fail-fast`) to stop the runtime when any model given at startup fails to load. See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `KAPSL_BACKEND_CACHE_DIR` | Override the runtime-versioned lazy backend cache root |
 | `KAPSL_BUNDLE_CACHE_DIR` | Override the verified offline-bundle extraction cache |

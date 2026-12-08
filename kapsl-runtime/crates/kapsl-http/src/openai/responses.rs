@@ -6,13 +6,13 @@
 //! multimodal inputs until those semantics can be honoured end to end.
 
 use super::types::*;
-use crate::auth::api_principal;
+use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
 use crate::reply::{reply_into_response, status_code_for_engine_error};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use futures::StreamExt;
-use kapsl_auth::{now_unix_seconds, ApiPrincipal};
+use kapsl_auth::{now_unix_seconds, ApiCaller, AuthService};
 use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest};
 use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::serving::{InferenceService, RequestLoad};
@@ -25,24 +25,30 @@ use warp::Filter;
 pub(crate) struct ResponsesConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
+    /// Authorizes the route's callers.
+    pub(crate) auth: AuthService,
 }
 
 pub(crate) fn build_responses_route(
     config: ResponsesConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let ResponsesConfig { models, inference } = config;
+    let ResponsesConfig {
+        models,
+        inference,
+        auth,
+    } = config;
 
     warp::path!("v1" / "responses")
         .and(warp::post())
+        .and(reader_caller(auth))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("x-kapsl-session"))
         .and(priority_header())
-        .and(api_principal())
         .and_then(
-            move |body: warp::hyper::body::Bytes,
+            move |caller: ApiCaller,
+                  body: warp::hyper::body::Bytes,
                   session_header: Option<String>,
-                  priority_header: Option<String>,
-                  principal: ApiPrincipal| {
+                  priority_header: Option<String>| {
                 let models = models.clone();
                 let inference = inference.clone();
                 async move {
@@ -51,7 +57,7 @@ pub(crate) fn build_responses_route(
                             body,
                             session_header,
                             priority_header,
-                            principal,
+                            caller,
                             &models,
                             &inference,
                         )
@@ -267,7 +273,7 @@ async fn handle_response(
     body: warp::hyper::body::Bytes,
     session_header: Option<String>,
     priority_header: Option<String>,
-    principal: ApiPrincipal,
+    caller: ApiCaller,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
 ) -> warp::reply::Response {
@@ -338,9 +344,10 @@ async fn handle_response(
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty())
         .or_else(|| response_request.session_key());
-    request.session_id = principal.scope_session_id(client_session_id.as_deref());
+    request.session_id = caller.scope_session_id(client_session_id.as_deref());
 
     let scheduler_priority = inference.priority_for_request(
+        &caller,
         &request,
         RequestLoad::generation(response_request.stream, response_request.max_output_tokens),
     );
@@ -608,7 +615,7 @@ fn response_object(
 struct StreamResponseArgs {
     inference: Arc<InferenceService>,
     request: InferenceRequest,
-    scheduler_priority: kapsl_scheduler::Priority,
+    scheduler_priority: kapsl_engine_core::runtime::serving::AdmittedPriority,
     model_id: u32,
     context: ResponseContext,
     prompt_tokens: u64,

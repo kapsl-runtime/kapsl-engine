@@ -92,6 +92,25 @@ pub fn scope_token_allows(scope: &str, required: ApiScope) -> bool {
     }
 }
 
+/// The API-key scope that lets the key's requests ask for the latency-critical
+/// scheduler queue themselves (`metadata.priority: 0`, `X-Kapsl-Priority:
+/// latency`). It grants no API access of its own: a key needs `read` (or
+/// more) as well to run inference.
+pub const LATENCY_PRIORITY_SCOPE: &str = "priority:latency";
+
+/// Whether a key's scopes grant [`LATENCY_PRIORITY_SCOPE`]: that scope, or
+/// one of the all-scopes wildcards `*` and `*:*`. Not `api:*`, which covers
+/// the API scopes only, and not an empty list: an unscoped key keeps exactly
+/// what its role allows, and no role but admin may raise priority.
+pub fn scopes_grant_latency_priority(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| {
+        matches!(
+            scope.trim().to_ascii_lowercase().as_str(),
+            LATENCY_PRIORITY_SCOPE | "*" | "*:*"
+        )
+    })
+}
+
 pub fn key_scopes_allow(scopes: &[String], required: ApiScope) -> bool {
     // Backward compatibility: empty scopes behave like unrestricted role-based keys.
     scopes.is_empty()
