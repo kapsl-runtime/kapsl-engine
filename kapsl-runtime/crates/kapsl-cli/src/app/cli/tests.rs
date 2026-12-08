@@ -294,3 +294,51 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
     assert!(body.get("serving_backend").is_none());
 }
+
+#[test]
+fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
+    use kapsl_backend_host::{BackendEnsureRequest, BackendPlanRequest};
+    use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "backend-plan",
+        "model.aimod",
+        "--serving-backend",
+        "sglang",
+    ])
+    .unwrap();
+    let Some(KapslCommand::BackendPlan(args)) = cli.command else {
+        panic!("expected backend-plan command");
+    };
+    let request = BackendPlanRequest::from(args);
+    assert_eq!(request.serving_backend, Some(ServingBackendPolicy::Sglang));
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "backend",
+        "ensure",
+        "a.aimod",
+        "b.aimod",
+        "--serving-backend",
+        "vllm",
+    ])
+    .unwrap();
+    let Some(KapslCommand::Backend(args)) = cli.command else {
+        panic!("expected backend command");
+    };
+    let crate::app::cli::BackendSubcommand::Ensure(args) = args.command else {
+        panic!("expected backend ensure");
+    };
+    let request = BackendEnsureRequest::from(args);
+    assert_eq!(request.serving_backend, Some(ServingBackendPolicy::Vllm));
+
+    let cli = Cli::try_parse_from(["kapsl", "backend", "ensure", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Backend(args)) = cli.command else {
+        panic!("expected backend command");
+    };
+    let crate::app::cli::BackendSubcommand::Ensure(args) = args.command else {
+        panic!("expected backend ensure");
+    };
+    assert_eq!(BackendEnsureRequest::from(args).serving_backend, None);
+}

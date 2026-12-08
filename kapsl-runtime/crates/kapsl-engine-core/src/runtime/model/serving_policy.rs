@@ -97,6 +97,14 @@ pub enum ServingBackendSource {
 }
 
 impl ServingBackendSource {
+    /// The name `kapsl backend-plan` reports as `policy_source`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::LoadRequest => "load_request",
+        }
+    }
+
     /// How a message names `policy` coming from here.
     fn describe(self, policy: ServingBackendPolicy) -> String {
         match self {

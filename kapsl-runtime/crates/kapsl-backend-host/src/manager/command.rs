@@ -20,6 +20,9 @@ pub struct BackendEnsureRequest {
     pub offline: bool,
     /// Install the pack for this target without probing hardware.
     pub target: Option<String>,
+    /// Engine the models will be loaded with, in place of each package's
+    /// `metadata.serving.backend`.
+    pub serving_backend: Option<kapsl_engine_core::runtime::model::ServingBackendPolicy>,
 }
 
 /// What `kapsl backend prune` asks for: remove interrupted staging data
@@ -87,8 +90,11 @@ pub fn ensure_backends(
         })?;
         let manifest = kapsl_engine_core::runtime::model::inspect_serving_manifest(&absolute)?;
         kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
-        let decision =
-            kapsl_engine_core::runtime::model::resolve_serving_backend(&manifest, None, has_cuda)?;
+        let decision = kapsl_engine_core::runtime::model::resolve_serving_backend(
+            &manifest,
+            args.serving_backend,
+            has_cuda,
+        )?;
         kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
         let memory =
             crate::preliminary_memory_admission(&absolute, &manifest, decision, &device_info)?;
