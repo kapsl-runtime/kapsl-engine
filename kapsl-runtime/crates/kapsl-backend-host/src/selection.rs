@@ -246,7 +246,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         Some(value) => (value, "override"),
         None => (planned_device_info.has_cuda, "detected"),
     };
-    let decision = resolve_serving_backend(&manifest, has_cuda)?;
+    let decision = resolve_serving_backend(&manifest, None, has_cuda)?;
     planned_device_info.has_cuda = has_cuda;
     let mut memory =
         preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;
@@ -482,7 +482,7 @@ mod tests {
         fs::write(&model_path, b"small fixture").unwrap();
         let mut manifest = manifest("safetensors", "causal-lm", "generate");
         set_policy(&mut manifest, "vllm");
-        let decision = resolve_serving_backend(&manifest, true).unwrap();
+        let decision = resolve_serving_backend(&manifest, None, true).unwrap();
         let device_info = DeviceInfo {
             cpu_cores: 1,
             total_memory: 1024 * 1024 * 1024,

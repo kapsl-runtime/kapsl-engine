@@ -88,7 +88,7 @@ pub fn ensure_backends(
         let manifest = kapsl_engine_core::runtime::model::inspect_serving_manifest(&absolute)?;
         kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
         let decision =
-            kapsl_engine_core::runtime::model::resolve_serving_backend(&manifest, has_cuda)?;
+            kapsl_engine_core::runtime::model::resolve_serving_backend(&manifest, None, has_cuda)?;
         kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
         let memory =
             crate::preliminary_memory_admission(&absolute, &manifest, decision, &device_info)?;

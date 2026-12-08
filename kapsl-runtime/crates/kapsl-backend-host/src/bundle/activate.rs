@@ -226,8 +226,10 @@ fn validate_extracted_bundle(
         let embedded_manifest = inspect_serving_manifest(&path)?;
         validate_model_contract(&embedded_manifest)?;
         validate_serving_backend_declaration(&embedded_manifest)?;
+        // A bundle records the package's own decision: no load request here.
         let decision = resolve_serving_backend(
             &embedded_manifest,
+            None,
             target.accelerator != BackendAccelerator::Cpu,
         )?;
         if decision.selected == ResolvedServingBackend::Vllm {

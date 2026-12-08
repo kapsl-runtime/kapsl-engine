@@ -14,7 +14,7 @@ use crate::runtime::model::BackendPacks;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
     validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
-    ServingBackendDecision,
+    ServingBackendDecision, ServingBackendPolicy,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -42,14 +42,20 @@ pub struct ModelLoadDefaults {
     pub options: ModelLoadOptions,
 }
 
-/// What a caller asks for one model load: its topology.
+/// What a caller asks for one model load: its topology and, optionally, the
+/// engine that serves it.
 ///
 /// Most loads use [`ModelLoadDefaults::options`], while API-triggered loads can
-/// inject explicit request-scoped options without rebuilding the planner.
+/// inject explicit request-scoped options without rebuilding the planner. A
+/// model keeps the options it was loaded with: idle reloads and scale-up
+/// replicas plan with them again.
 #[derive(Clone, Debug)]
 pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
+    /// The serving backend this load asks for, replacing the package's
+    /// `metadata.serving.backend`. `None` lets the package decide.
+    pub(crate) serving_backend: Option<ServingBackendPolicy>,
 }
 
 impl ModelLoadOptions {
@@ -57,7 +63,14 @@ impl ModelLoadOptions {
         Self {
             topology: topology.into(),
             tp_degree,
+            serving_backend: None,
         }
+    }
+
+    /// Ask for `backend` instead of the package's own serving backend.
+    pub fn with_serving_backend(mut self, backend: Option<ServingBackendPolicy>) -> Self {
+        self.serving_backend = backend;
+        self
     }
 }
 
@@ -227,13 +240,17 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    let preflight_serving_backend = resolve_serving_backend(&policy_manifest, device_info.has_cuda)
-        .map_err(|error| {
-            format!(
-                "Serving backend policy rejected model {} replica {}: {}",
-                base_model_id, replica_id, error
-            )
-        })?;
+    let preflight_serving_backend = resolve_serving_backend(
+        &policy_manifest,
+        options.serving_backend,
+        device_info.has_cuda,
+    )
+    .map_err(|error| {
+        format!(
+            "Serving backend policy rejected model {} replica {}: {}",
+            base_model_id, replica_id, error
+        )
+    })?;
     validate_runtime_serving_backend(&policy_manifest, preflight_serving_backend).map_err(
         |error| {
             format!(
@@ -266,13 +283,17 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    let serving_backend =
-        resolve_serving_backend(&loader.manifest, device_info.has_cuda).map_err(|error| {
-            format!(
-                "Serving backend policy rejected model {} replica {} after package load: {}",
-                base_model_id, replica_id, error
-            )
-        })?;
+    let serving_backend = resolve_serving_backend(
+        &loader.manifest,
+        options.serving_backend,
+        device_info.has_cuda,
+    )
+    .map_err(|error| {
+        format!(
+            "Serving backend policy rejected model {} replica {} after package load: {}",
+            base_model_id, replica_id, error
+        )
+    })?;
     validate_runtime_serving_backend(&loader.manifest, serving_backend).map_err(|error| {
         format!(
             "Serving backend policy rejected model {} replica {} after package load: {}",

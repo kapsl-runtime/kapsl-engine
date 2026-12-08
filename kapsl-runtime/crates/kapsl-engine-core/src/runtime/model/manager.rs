@@ -291,7 +291,7 @@ impl ModelManager {
             .collect()
     }
 
-    /// Remember the topology a start request asked for.
+    /// Remember the options a start request asked for.
     pub fn remember_load_options(&self, model_id: u32, options: ModelLoadOptions) {
         self.entries
             .write()
@@ -300,7 +300,7 @@ impl ModelManager {
             .load_options = Some(options);
     }
 
-    /// Topology of the model's last API-requested load, if it had one.
+    /// Options of the model's last API-requested load, if it had one.
     pub(crate) fn load_options(&self, model_id: u32) -> Option<ModelLoadOptions> {
         self.entries
             .read()
