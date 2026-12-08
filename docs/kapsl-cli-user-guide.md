@@ -267,12 +267,17 @@ model's context. The runtime then refuses the request, and `/reset` starts
 over.
 
 To answer one prompt and exit, give it after the model name or pipe it in.
-Piped input is added after the prompt:
+To add piped input after a prompt, pass `--stdin`:
 
 ```bash
 kapsl chat qwen3-4b "Why is the sky blue?"
-git diff | kapsl chat qwen3-4b "Write a commit message for this change:"
+git log -1 --format=%B | kapsl chat qwen3-4b
+git diff | kapsl chat qwen3-4b "Write a commit message for this change:" --stdin
 ```
+
+With a prompt and no `--stdin`, standard input is not read, so the command
+does not wait on a pipe that stays open (a CI runner, `ssh` without `-n`) and
+does not take the rest of a file a shell loop is reading.
 
 The reply goes to standard output and everything else to standard error.
 
@@ -284,6 +289,7 @@ chat endpoint.
 | --- | --- | --- |
 | `[MODEL]` | | Name, `name:version` or ID |
 | `[PROMPT]...` | | Answer this prompt and exit |
+| `--stdin` | off | Add piped standard input after the prompt; without a prompt, piped input is the message |
 | `--system <TEXT>` | | System prompt |
 | `--max-tokens <N>` | the model's | Most tokens in one reply |
 | `--temperature <T>` | the model's | Sampling temperature |
