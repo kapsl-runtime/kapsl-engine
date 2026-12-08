@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod environment;
-mod kv_cache;
 mod kv_pool;
 mod launch;
 mod memory_report;

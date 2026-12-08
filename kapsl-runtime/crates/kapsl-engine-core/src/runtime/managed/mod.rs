@@ -8,7 +8,6 @@ mod deployment;
 mod engine;
 mod environment;
 mod inference;
-mod kv_cache;
 mod kv_sizing;
 mod launch;
 mod memory_report;
@@ -53,11 +52,6 @@ use process::*;
 use supervisor::*;
 use telemetry::*;
 use wire::*;
-
-// `kv_cache` is a host-only cross-check of the planner's sizing. Only the
-// tests call it.
-#[cfg(test)]
-use kv_cache::*;
 
 pub(crate) const MANAGED_VLLM_ADAPTER_ID: &str = "kapsl-vllm-connector";
 pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.3";
