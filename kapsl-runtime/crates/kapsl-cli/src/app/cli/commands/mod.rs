@@ -14,6 +14,7 @@ mod package_login;
 mod package_output;
 mod package_transfer;
 mod packages;
+mod runtime_client;
 #[cfg(test)]
 mod test_support;
 
