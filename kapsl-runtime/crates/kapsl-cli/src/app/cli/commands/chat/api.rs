@@ -7,6 +7,7 @@ use crate::app::cli::commands::runtime_client::{
     runtime_stream_agent, with_authorization, RuntimeConnectionArgs,
 };
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use serde::{Deserialize, Serialize};
 use std::io::BufReader;
 use std::time::Duration;
@@ -98,7 +99,8 @@ impl std::fmt::Display for ApiError {
             ),
             Self::Unauthorized => write!(
                 f,
-                "the runtime requires an API token: pass one with --auth-token."
+                "the runtime requires an API token: pass one with --auth-token or set \
+                 KAPSL_API_TOKEN_READER."
             ),
             Self::Forbidden {
                 detail: Some(detail),
@@ -137,7 +139,7 @@ impl ChatClient {
     ) -> Result<Self, DynError> {
         Ok(Self {
             base_url: connection.base_url()?,
-            authorization: connection.authorization(),
+            authorization: connection.authorization(ApiRole::Reader),
             agent: runtime_stream_agent(response_timeout),
             response_timeout,
         })

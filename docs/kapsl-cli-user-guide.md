@@ -293,7 +293,7 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — HTTP bind address of the running runtime (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_ADMIN`)
 - `--topology <TOPOLOGY>` — mesh topology for added models (default: `data-parallel`)
 - `--tp-degree <N>` — tensor parallelism degree (default: `1`)
 - `--timeout-ms <MS>` — request timeout; without `--no-wait` it covers memory admission and the full load (default: `600000`)
@@ -340,7 +340,7 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_READER`, else `_WRITER` or `_ADMIN`)
 - `--json` — print the complete API response as formatted JSON
 - `--timeout-ms <MS>` — request timeout (default: `30000`)
 
@@ -396,7 +396,7 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — bearer token for authenticated runtimes; a reader token is enough
+- `--auth-token <TOKEN>` — bearer token for authenticated runtimes; a reader token is enough (default: `$KAPSL_API_TOKEN_READER`, else `_WRITER` or `_ADMIN`)
 - `--timeout-ms <MS>` — how long to wait for a reply to start, including a model being reloaded or waiting for memory (default: `600000`)
 
 ## 6) Remove a Model from a Running Runtime (`kapsl remove-model`)
@@ -426,7 +426,7 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_ADMIN`)
 - `--timeout-ms <MS>` — request timeout (default: `30000`)
 
 ## 7) Build Packages (`kapsl build`)
@@ -623,7 +623,28 @@ Common environment variables:
 - `KAPSL_API_TOKEN_WRITER`
 - `KAPSL_API_TOKEN_ADMIN`
 
-Example:
+The commands that call a running runtime (`list`, `chat`, `add-model`,
+`remove-model`, `extension install`) read the same variables when
+`--auth-token` is not given. Each sends the least-privileged token that is
+enough for it: `list` and `chat` the reader token (else writer, else admin),
+`extension install` the writer token (else admin), `add-model` and
+`remove-model` the admin token. So in the shell that started `kapsl run` they
+need no flag:
+
+```bash
+export KAPSL_API_TOKEN_READER="reader-token"
+export KAPSL_API_TOKEN_ADMIN="admin-token"
+kapsl run ./model.aimod &
+
+kapsl list              # sends the reader token
+kapsl chat              # sends the reader token
+kapsl remove-model 2    # sends the admin token
+```
+
+Setting any of these variables in a shell also turns API authentication on for
+a runtime started from that shell.
+
+Calling the API directly:
 
 ```bash
 export KAPSL_API_TOKEN_ADMIN="your-token"
