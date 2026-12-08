@@ -18,9 +18,9 @@ use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CudaVersions {
-    pub driver_version: Option<String>,
-    pub driver_cuda_version: Option<String>,
-    pub runtime_version: Option<String>,
+    pub(crate) driver_version: Option<String>,
+    pub(crate) driver_cuda_version: Option<String>,
+    pub(crate) runtime_version: Option<String>,
 }
 
 impl CudaVersions {
