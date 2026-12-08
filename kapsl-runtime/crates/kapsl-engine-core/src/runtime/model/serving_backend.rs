@@ -11,7 +11,6 @@
 //! here. The planner, the replica loader and the autoscaler do not change.
 
 use crate::runtime::config::{select_mesh_devices, EffectiveTopologyChoice};
-use crate::runtime::managed::{create_managed_sglang_engine, ManagedVllmEngine};
 use crate::runtime::memory::MemoryDomain;
 use crate::runtime::model::backend::{
     load_runtime_backend, monitor_runtime_backend, PreparedBackend,
@@ -22,7 +21,7 @@ use crate::runtime::model::replica::{
 };
 use crate::runtime::model::select_managed_server_device_ids;
 use crate::runtime::model::ResolvedServingBackend;
-use crate::runtime::resources::RuntimeResources;
+use crate::runtime::resources::{ManagedReplicaRequest, RuntimeResources};
 use crate::DynError;
 use kapsl_core::EngineKind;
 use kapsl_hal::device::DeviceInfo;
@@ -179,7 +178,7 @@ impl ServingBackendStrategy for VllmBackend {
 
     fn has_in_place_kv_headroom(&self, resources: &RuntimeResources, model_id: u32) -> bool {
         resources
-            .managed_vllm()
+            .managed_server(ResolvedServingBackend::Vllm)
             .is_some_and(|deployment| deployment.model_has_live_resize_headroom(model_id))
     }
 
@@ -195,23 +194,24 @@ impl ServingBackendStrategy for VllmBackend {
         if plan.use_pipeline_backend {
             return Err("managed vLLM does not support pipeline topology".into());
         }
-        let deployment = resources.managed_vllm().ok_or_else(|| {
-            "managed vLLM was selected after startup without a configured backend deployment; restart Kapsl with this model in `kapsl run --model ...`"
-                .to_string()
-        })?;
+        let deployment = resources
+            .managed_server(ResolvedServingBackend::Vllm)
+            .ok_or_else(|| {
+                "managed vLLM was selected after startup without a configured backend deployment; restart Kapsl with this model in `kapsl run --model ...`"
+                    .to_string()
+            })?;
         let device_ids =
             select_managed_server_devices(&plan, role, device_info, plan.worker_tp_degree)?;
-        let backend = ManagedVllmEngine::create(
-            deployment,
-            &plan.loader.manifest,
-            &plan.model_file_path,
-            plan.base_model_id,
-            plan.replica_id,
-            device_ids.clone(),
-            plan.worker_tp_degree,
-            plan.batch_size.max(1),
-            shared_metrics.clone(),
-        )?;
+        let backend = deployment.create_engine(ManagedReplicaRequest {
+            manifest: &plan.loader.manifest,
+            model_path: &plan.model_file_path,
+            model_id: plan.base_model_id,
+            replica_id: plan.replica_id,
+            device_ids: &device_ids,
+            tensor_parallel_size: plan.worker_tp_degree,
+            target_concurrency: plan.batch_size.max(1),
+            metrics: shared_metrics,
+        })?;
         let observer = Arc::new(ManagedVllmSchedulerMetrics {
             metrics: shared_metrics.clone(),
             model: plan.loader.manifest.project_name.clone(),
@@ -303,15 +303,16 @@ impl ServingBackendStrategy for SglangBackend {
                     .to_string()
             })?;
         let device_ids = select_managed_server_devices(&plan, role, device_info, 1)?;
-        let backend = create_managed_sglang_engine(
-            deployment,
-            &plan.loader.manifest,
-            &plan.model_file_path,
-            plan.base_model_id,
-            plan.replica_id,
-            device_ids[0],
-            plan.batch_size.max(1),
-        )?;
+        let backend = deployment.create_engine(ManagedReplicaRequest {
+            manifest: &plan.loader.manifest,
+            model_path: &plan.model_file_path,
+            model_id: plan.base_model_id,
+            replica_id: plan.replica_id,
+            device_ids: &device_ids,
+            tensor_parallel_size: 1,
+            target_concurrency: plan.batch_size.max(1),
+            metrics: shared_metrics,
+        })?;
         let replica = load_managed_server_replica(
             PreparedManagedServer {
                 backend: backend.into(),
