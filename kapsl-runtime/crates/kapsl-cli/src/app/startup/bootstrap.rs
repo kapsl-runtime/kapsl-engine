@@ -355,13 +355,17 @@ impl PreparedServerRuntime {
         let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
             model_runtime: model_runtime.clone(),
         });
-        // Managed deployments with elastic KV pools report refused growth.
-        // The sender kept here lives as long as the supervisor runs, so the
-        // task keeps listening also when no deployment takes a clone.
+        // Managed deployments with elastic KV pools, and the elastic pools of
+        // in-process backends, report refused growth. The sender kept here
+        // lives as long as the supervisor runs, so the task keeps listening
+        // also when no deployment takes a clone.
         let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
         for deployment in resources.managed_servers() {
             deployment.install_kv_growth_demand(kv_growth_sender.clone());
         }
+        resources
+            .elastic_kv()
+            .install_growth_demand(kv_growth_sender.clone());
         let memory_reclaim_task = spawn_memory_reclaim_task(MemoryReclaimTaskConfig {
             model_runtime: model_runtime.clone(),
             kv_growth,

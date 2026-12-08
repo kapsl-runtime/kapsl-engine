@@ -5,7 +5,8 @@
 //! for three triggers:
 //!
 //! - a model load refused for memory (the start API, idle reload);
-//! - a managed vLLM KV pool that could not grow for lack of room;
+//! - a KV pool (a managed server's, or an in-process backend's elastic
+//!   pool) that could not grow for lack of room;
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
 //!   Kapsl squeezing it (`--reclaim-on-pressure`).
 //!
@@ -32,6 +33,8 @@ use std::time::{Duration, Instant};
 const KV_TRIM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the opt-in pressure check runs.
 const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How often elastic KV pools are asked for the tails they left unused.
+const ELASTIC_KV_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Quiet time after a pressure release, so its effect shows before the next.
 const PRESSURE_RECLAIM_COOLDOWN: Duration = Duration::from_secs(30);
 /// Quiet time per model after a release for its refused KV growth.
@@ -117,6 +120,7 @@ pub fn reclaim_models(
         for deployment in &managed_servers {
             trims.extend(deployment.kv_trim_candidates(model_id));
         }
+        trims.extend(resources.elastic_kv().trim_candidates(model_id, now));
         let replicas = models
             .registry()
             .list_replicas(model_id)
@@ -285,8 +289,18 @@ async fn run_step(
             target_block_count,
             ..
         } => {
-            // The trim goes to the deployment whose replica registered the
-            // participant.
+            // An in-process backend's elastic pool unmaps the tail itself.
+            if let Some(pool) = resources.elastic_kv().find(participant_id) {
+                let target_block_count = *target_block_count;
+                return tokio::task::spawn_blocking(move || {
+                    pool.trim_to_blocks(target_block_count)
+                })
+                .await
+                .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
+                .map(Some);
+            }
+            // Otherwise the trim goes to the deployment whose replica
+            // registered the participant.
             let deployment = resources
                 .managed_servers()
                 .into_iter()
@@ -571,8 +585,9 @@ pub struct MemoryReclaimTaskConfig {
     pub kv_growth: tokio::sync::mpsc::Receiver<KvGrowthDemand>,
 }
 
-/// Serve refused KV growth, and with `--reclaim-on-pressure` check pressure
-/// every few seconds. Ends when neither has anything left to do.
+/// Serve refused KV growth, return the idle tails of elastic KV pools, and
+/// with `--reclaim-on-pressure` check pressure every few seconds. Ends when
+/// neither growth nor pressure has anything left to do.
 pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task::JoinHandle<()> {
     let MemoryReclaimTaskConfig {
         model_runtime,
@@ -588,6 +603,8 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
         }
         let mut pressure_tick = tokio::time::interval(PRESSURE_CHECK_INTERVAL);
         pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut elastic_kv_tick = tokio::time::interval(ELASTIC_KV_IDLE_CHECK_INTERVAL);
+        elastic_kv_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut growth_open = true;
         let mut last_growth_reclaim = HashMap::<u32, Instant>::new();
         let mut last_pressure_reclaim: Option<Instant> = None;
@@ -619,6 +636,9 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
                     if !model_runtime.reclaim_for_pressure().await.is_empty() {
                         last_pressure_reclaim = Some(Instant::now());
                     }
+                }
+                _ = elastic_kv_tick.tick() => {
+                    model_runtime.release_idle_elastic_kv().await;
                 }
             }
         }
@@ -760,6 +780,78 @@ mod tests {
             missing_bytes(&[(cuda.clone(), GIB)], &snapshot, &as_is),
             [(cuda, 3 * GIB)]
         );
+    }
+
+    /// A trim step for an in-process backend's elastic pool goes to that
+    /// pool, found by the name it gave the planner.
+    #[tokio::test]
+    async fn a_kv_trim_step_reaches_an_elastic_pool() {
+        use crate::runtime::memory::ReleaseLevel;
+        use crate::runtime::model::NoBackendPacks;
+        use kapsl_core::ModelRegistry;
+        use kapsl_hal::device::DeviceInfo;
+
+        const MIB: usize = 1 << 20;
+        let resources = RuntimeResources::new(
+            &DeviceInfo {
+                cpu_cores: 1,
+                // In KiB: 16 GiB.
+                total_memory: 16 * 1024 * 1024,
+                os_type: "test".to_string(),
+                os_release: "test".to_string(),
+                has_cuda: false,
+                has_metal: false,
+                has_rocm: false,
+                has_directml: false,
+                devices: Vec::new(),
+            },
+            NoBackendPacks::shared(),
+        )
+        .unwrap();
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let pool = resources.elastic_kv().create_for_test(7, 3, 256, 4);
+        // Five blocks do not fit the 4 MiB floor, so the pool maps a step.
+        // Freed again, the whole step is an unused tail.
+        let blocks = pool.allocate(5).unwrap();
+        pool.free(&blocks);
+        let now = Instant::now();
+        let (replica_id, candidate) = resources
+            .elastic_kv()
+            .trim_candidates(7, now)
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (
+                replica_id,
+                candidate.current_block_count,
+                candidate.target_block_count
+            ),
+            (3, 68, 4)
+        );
+
+        let trim = |participant_id: &str| ReclaimStep {
+            model_id: 7,
+            priority_weight: 1,
+            level: ReleaseLevel::Kv,
+            action: ReclaimAction::TrimKv {
+                replica_id,
+                participant_id: participant_id.to_string(),
+                target_block_count: candidate.target_block_count,
+            },
+            bytes: candidate.bytes.clone(),
+        };
+        assert_eq!(
+            run_step(&trim(&candidate.participant_id), &models, &resources).await,
+            Ok(Some(4))
+        );
+        assert_eq!(pool.mapped_bytes(), 4 * MIB);
+        assert!(resources.elastic_kv().trim_candidates(7, now).is_empty());
+
+        // A name that no pool and no managed deployment knows is refused.
+        let unknown = run_step(&trim("elastic-kv:gone"), &models, &resources).await;
+        assert!(unknown.unwrap_err().contains("elastic-kv:gone"));
+        // SAFETY: the test backing maps nothing.
+        unsafe { pool.release_after_fence() }.unwrap();
     }
 
     #[test]

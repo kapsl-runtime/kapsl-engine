@@ -11,6 +11,8 @@
 //! regions. Local allocation leases reuse admitted arena capacity;
 //! `gpu_shared_pool` adapts isolated exported leases to the external KV protocol.
 //! Authority grants cover physical backing until fenced retirement succeeds.
+//! `elastic_kv` is the block pool an in-process backend's KV grows and
+//! shrinks in, on its own VMM region.
 
 mod accounting;
 mod arena_hold;
@@ -21,6 +23,7 @@ mod device;
 mod device_budget;
 mod device_limits;
 mod domain;
+mod elastic_kv;
 mod error;
 #[cfg(feature = "gpu-device-pool")]
 pub mod gpu_pool;
@@ -45,6 +48,10 @@ pub use authority::*;
 pub use device::*;
 pub use device_limits::*;
 pub use domain::*;
+pub use elastic_kv::{
+    ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
+    ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
+};
 pub use error::*;
 pub(crate) use gpu_region_metrics::GpuRegionMetrics;
 pub(crate) use gpu_regions::GpuRegionSnapshot;
