@@ -113,6 +113,15 @@ kapsl list --http-url http://192.168.1.10:9095 --auth-token "$KAPSL_API_TOKEN_RE
 kapsl list --json
 ```
 
+Chat with a loaded model to try it out, or answer one prompt and exit:
+
+```bash
+kapsl chat qwen3-4b
+kapsl chat qwen3-4b "Why is the sky blue?"
+```
+
+`/help` lists the session commands, and Ctrl+C stops a reply.
+
 Remove a loaded model by the ID shown in `kapsl list`:
 
 ```bash
@@ -256,7 +265,28 @@ Common env vars:
 - `KAPSL_API_TOKEN_WRITER`
 - `KAPSL_API_TOKEN_ADMIN`
 
-Example:
+The commands that call a running runtime (`list`, `chat`, `add-model`,
+`remove-model`, `extension install`) read the same variables when
+`--auth-token` is not given. Each sends the least-privileged token that is
+enough for it: `list` and `chat` the reader token (else writer, else admin),
+`extension install` the writer token (else admin), `add-model` and
+`remove-model` the admin token. So in the shell that started `kapsl run` they
+need no flag:
+
+```bash
+export KAPSL_API_TOKEN_READER="reader-token"
+export KAPSL_API_TOKEN_ADMIN="admin-token"
+kapsl run ./model.aimod &
+
+kapsl list              # sends the reader token
+kapsl chat              # sends the reader token
+kapsl remove-model 2    # sends the admin token
+```
+
+Setting any of these variables in a shell also turns API authentication on for
+a runtime started from that shell.
+
+Calling the API directly:
 
 ```bash
 export KAPSL_API_TOKEN_ADMIN="your-token"

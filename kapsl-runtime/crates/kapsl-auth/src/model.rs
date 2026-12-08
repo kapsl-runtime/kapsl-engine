@@ -109,6 +109,20 @@ impl ApiRoleTokenConfig {
         self.reader_token.is_some() || self.writer_token.is_some() || self.admin_token.is_some()
     }
 
+    /// The token a client presents for an endpoint that needs `required`:
+    /// the least-privileged configured token whose role allows it. The
+    /// client commands use the runtime's own role tokens this way, so on the
+    /// machine that runs the runtime they need no `--auth-token`.
+    pub fn token_for(&self, required: ApiRole) -> Option<&str> {
+        [
+            (ApiRole::Reader, self.reader_token.as_deref()),
+            (ApiRole::Writer, self.writer_token.as_deref()),
+            (ApiRole::Admin, self.admin_token.as_deref()),
+        ]
+        .into_iter()
+        .find_map(|(role, token)| token.filter(|_| role.allows(required)))
+    }
+
     pub(super) fn role_for_token(&self, presented_token: &str) -> Option<ApiRole> {
         [
             (ApiRole::Admin, self.admin_token.as_deref()),

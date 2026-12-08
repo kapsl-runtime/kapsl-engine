@@ -38,6 +38,13 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
         &["kapsl list"],
     ),
     (
+        "# Chat with a loaded model, or answer one prompt and exit",
+        &[
+            "kapsl chat qwen3-4b",
+            "kapsl chat qwen3-4b \"Why is the sky blue?\"",
+        ],
+    ),
+    (
         "# Remove a loaded model (the package file is kept)",
         &["kapsl remove-model 2"],
     ),

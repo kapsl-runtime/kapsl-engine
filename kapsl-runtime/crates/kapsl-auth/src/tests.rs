@@ -243,6 +243,35 @@ fn test_api_role_update_requires_admin_token_when_enabled() {
 }
 
 #[test]
+fn test_a_client_presents_the_least_privileged_role_token_that_is_enough() {
+    let all = ApiRoleTokenConfig {
+        reader_token: Some("reader-token".to_string()),
+        writer_token: Some("writer-token".to_string()),
+        admin_token: Some("admin-token".to_string()),
+    };
+    assert_eq!(all.token_for(ApiRole::Reader), Some("reader-token"));
+    assert_eq!(all.token_for(ApiRole::Writer), Some("writer-token"));
+    assert_eq!(all.token_for(ApiRole::Admin), Some("admin-token"));
+
+    let admin_only = ApiRoleTokenConfig {
+        admin_token: Some("admin-token".to_string()),
+        ..ApiRoleTokenConfig::default()
+    };
+    assert_eq!(admin_only.token_for(ApiRole::Reader), Some("admin-token"));
+
+    let reader_only = ApiRoleTokenConfig {
+        reader_token: Some("reader-token".to_string()),
+        ..ApiRoleTokenConfig::default()
+    };
+    assert_eq!(reader_only.token_for(ApiRole::Writer), None);
+    assert_eq!(reader_only.token_for(ApiRole::Admin), None);
+    assert_eq!(
+        ApiRoleTokenConfig::default().token_for(ApiRole::Reader),
+        None
+    );
+}
+
+#[test]
 fn test_refused_role_token_update_leaves_the_stored_tokens_unchanged() {
     let mut config = ApiRoleTokenConfig {
         reader_token: Some("reader-token".to_string()),
