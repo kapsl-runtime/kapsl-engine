@@ -228,9 +228,9 @@ Idle stops are logged at `info` with an `[idle-unload]` prefix, reloads with
 
 ### Releasing memory when it is short
 
-When a model cannot load because its memory is in use, or a managed vLLM or
-SGLang KV pool cannot grow, Kapsl releases memory held by other models instead
-of failing at once. This applies to `POST /api/models/start`,
+When a model cannot load because its memory is in use, or an elastic KV pool
+(managed vLLM or SGLang, or llama.cpp with `live_resize`) cannot grow, Kapsl
+releases memory held by other models instead of failing at once. This applies to `POST /api/models/start`,
 `kapsl add-model`, reloads on request, and KV growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
@@ -363,6 +363,49 @@ Every backend is resampled every two seconds. Changes in backend-owned host,
 CUDA, Metal/CoreML, DirectML, ROCm, or custom provider memory resize the
 owning lease. If use has already crossed a hard limit, Kapsl keeps the
 observed value, closes admission, and applies the normal pressure policy.
+
+#### Elastic llama.cpp KV
+
+A GGUF model on the signed `llama-cpp/cuda12` pack takes its KV blocks from
+the device pool above, which keeps its size while models use it. With
+`live_resize` the model gets a KV pool of its own that holds only what its
+sequences use:
+
+```yaml
+metadata:
+  serving:
+    llama_cpp:
+      live_resize:
+        shrink_idle_seconds: 60     # default 60, at most 3600
+```
+
+`live_resize: true` uses the default. In this mode:
+
+- Kapsl reserves address space for the model's largest KV (every slot at its
+  full context) and maps GPU memory behind it as sequences grow: what the
+  reservation needs, and at least 64 MiB or a quarter of the pool when the
+  device has room for that. Each step is admitted against the device's memory
+  budget first.
+- The pool starts at one block per layer, rounded up to the CUDA VMM
+  granule, and never shrinks below that.
+- Blocks are handed out lowest first. Memory above the highest block in use
+  is returned after it stayed unused for `shrink_idle_seconds`, and at once
+  when another model needs it (the `kv` level of
+  [Releasing memory when it is short](#releasing-memory-when-it-is-short)).
+  Memory below a block in use stays mapped, so one long-lived sequence near
+  the top keeps what lies under it.
+- When the device has no room for a step, the reservation is refused as it is
+  when the fixed pool is full, and Kapsl asks other models for the memory, so
+  a later request can succeed.
+- The block table stays in the device pool, so that pool is still created at
+  its usual size, growth room included, although it no longer holds the
+  model's KV.
+
+`live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
+the runtime-owned KV pool, on Linux (see `KAPSL_LAZY_LLAMA_CPP_PACKS` in
+[Backend Packs](backend-packs.md)). The llama.cpp compiled into the binary,
+CPU models, and pooled tasks (embed, rerank, classify) ignore it with a
+warning. It has not yet been verified on a GPU.
 
 ### Serving backend policy
 

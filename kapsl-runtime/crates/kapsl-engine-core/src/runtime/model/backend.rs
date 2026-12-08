@@ -1,10 +1,10 @@
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::PoolClientLease;
-use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
+use crate::runtime::memory::{ElasticKvPolicy, MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
 use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::{onnx_cuda_pool_opt_in, ort_pool_registration_wanted};
-use crate::runtime::model::OnnxBackendRoute;
+use crate::runtime::model::{OnnxBackendRoute, ResolvedServingBackend};
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
 use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
@@ -205,6 +205,16 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
             replica_id,
         )? {
             return Ok(backend.into());
+        }
+        // No pack serves this model, so the llama.cpp built into this binary
+        // does, and elastic KV exists only on the pack's runtime-owned pool.
+        if ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str())?
+            .is_some()
+        {
+            log::warn!(
+                "metadata.serving.llama_cpp.live_resize is set for model `{}`, but it applies only to the llama.cpp CUDA backend pack; ignored",
+                manifest.project_name
+            );
         }
     }
 

@@ -180,6 +180,21 @@ impl ModelRuntime {
         reclaim_for_pressure(&self.models, &self.resources).await
     }
 
+    /// Return the tails elastic KV pools left unused. Unmapping waits for
+    /// the device, so it runs off the async workers.
+    pub(crate) async fn release_idle_elastic_kv(&self) {
+        if self.resources.elastic_kv().is_empty() {
+            return;
+        }
+        let resources = Arc::clone(&self.resources);
+        let released = tokio::task::spawn_blocking(move || {
+            resources.elastic_kv().release_idle_tails(Instant::now());
+        });
+        if let Err(error) = released.await {
+            log::warn!("[elastic-kv] idle shrink did not finish: {error}");
+        }
+    }
+
     pub fn stop_model_and_replicas(&self, base_model_id: u32) -> Result<Vec<ModelInfo>, String> {
         stop_model_and_replicas(base_model_id, &self.models, &self.resources)
     }

@@ -11,6 +11,7 @@ use crate::llama_cpp::{
 use crate::LlamaCppBackendPackProfile;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest, MemoryReport};
+use kapsl_engine_core::runtime::memory::ElasticKvPolicy;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::ffi::c_void;
 use std::path::Path;
@@ -36,6 +37,8 @@ unsafe impl Send for PackInstance {}
 unsafe impl Sync for PackInstance {}
 
 impl PackInstance {
+    /// `live_resize` puts the model's KV in its own elastic pool. It applies
+    /// only where the pack takes its KV from the runtime.
     pub(super) fn initialize(
         pack: Arc<ActiveLlamaPack>,
         profile: LlamaCppBackendPackProfile,
@@ -43,11 +46,18 @@ impl PackInstance {
         device_id: usize,
         model_id: u32,
         replica_id: u32,
+        live_resize: Option<ElasticKvPolicy>,
     ) -> Result<Arc<Self>, String> {
         #[cfg(not(feature = "gpu-device-pool"))]
         let _ = resources;
         let requires_shared_pool = profile == LlamaCppBackendPackProfile::Cuda12
             && pack.kv_mode == LlamaCppPackKvMode::SharedPool;
+        if live_resize.is_some() && !requires_shared_pool {
+            log::warn!(
+                "metadata.serving.llama_cpp.live_resize is set for model {model_id}, but the llama.cpp/{} pack does not take its KV from the runtime's pool; ignored",
+                profile.profile()
+            );
+        }
         #[cfg(feature = "gpu-device-pool")]
         let mut shared_pool_host = if requires_shared_pool {
             // This runs before load admission admits the model (admission
@@ -55,9 +65,11 @@ impl PackInstance {
             // arena here. The arena is leased when the pack creates its KV
             // pool during load_model, once the workload is admitted.
             let regions = resources.memory().gpu_device_pool(device_id)?;
-            Some(Box::new(LlamaCppSharedPoolHost::new(
-                &regions, device_id, model_id, replica_id,
-            )?))
+            let host = LlamaCppSharedPoolHost::new(&regions, device_id, model_id, replica_id)?;
+            Some(Box::new(match live_resize {
+                Some(policy) => host.with_elastic_kv(Arc::clone(resources.elastic_kv()), policy),
+                None => host,
+            }))
         } else {
             None
         };

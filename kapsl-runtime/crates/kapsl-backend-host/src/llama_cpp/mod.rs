@@ -25,8 +25,8 @@ use kapsl_backend_abi::*;
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::config::env_switch;
-use kapsl_engine_core::runtime::memory::{MemoryDomain, MemorySnapshot};
-use kapsl_engine_core::runtime::model::NativeBackendPackIdentity;
+use kapsl_engine_core::runtime::memory::{ElasticKvPolicy, MemoryDomain, MemorySnapshot};
+use kapsl_engine_core::runtime::model::{NativeBackendPackIdentity, ResolvedServingBackend};
 use kapsl_engine_core::runtime::resources::{RuntimeResources, BUILD_CARRIES_LLAMA_CPP};
 use kapsl_hal::device::DeviceInfo;
 use std::path::Path;
@@ -581,6 +581,8 @@ pub(crate) fn create_llama_cpp_pack_engine(
     if !kind.is_gguf() || !lazy_llama_cpp_packs_enabled() {
         return Ok(None);
     }
+    let live_resize =
+        ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str())?;
     let profile = llama_cpp_pack_profile_for_manifest(manifest, device_info)
         .ok_or_else(|| "resolve llama.cpp pack profile".to_string())?;
     let pack = active_pack(profile).ok_or_else(|| {
@@ -590,6 +592,12 @@ pub(crate) fn create_llama_cpp_pack_engine(
         )
     })?;
     if kind.is_gguf_pooled() {
+        if live_resize.is_some() {
+            log::warn!(
+                "metadata.serving.llama_cpp.live_resize is set for model `{}`, but it applies to text generation only; ignored",
+                manifest.project_name
+            );
+        }
         // Pooled tasks use the pack's backend-neutral table, activated from
         // the same signed library by `ensure_llama_cpp_backend_pack`.
         let (backend, profile, pack_version) = pack.identity.clone();
@@ -609,8 +617,15 @@ pub(crate) fn create_llama_cpp_pack_engine(
         )
         .map(Some);
     }
-    let instance =
-        PackInstance::initialize(pack, profile, resources, device_id, model_id, replica_id)?;
+    let instance = PackInstance::initialize(
+        pack,
+        profile,
+        resources,
+        device_id,
+        model_id,
+        replica_id,
+        live_resize,
+    )?;
     Ok(Some(Box::new(PackedLlamaEngine { instance })))
 }
 

@@ -3,7 +3,7 @@
 use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
-use crate::runtime::memory::{MemoryAuthority, MemoryOwner, PriorityArbiter};
+use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
 use crate::runtime::model::{BackendPacks, ResolvedServingBackend};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::CpuPool;
@@ -63,6 +63,8 @@ pub struct RuntimeResources {
     /// Managed server deployments in the order they were installed, at most
     /// one per backend.
     managed_servers: RwLock<Vec<Arc<dyn ManagedDeployment>>>,
+    /// KV pools of in-process backends that map GPU memory on demand.
+    elastic_kv: Arc<ElasticKvPools>,
     /// Runs `force_cpu` requests for every replica, so their combined CPU
     /// work is bounded by one thread count instead of one pool per replica.
     cpu_pool: CpuPool,
@@ -96,6 +98,7 @@ impl RuntimeResources {
             let memory = MemoryAuthority::new(device_info)?;
             Ok(Arc::new(Self {
                 kv: KvCoordinatorInner::new(memory.clone()),
+                elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
                 memory,
                 priority: PriorityArbiter::new(),
                 pressure: ResourcePressure::from_env(),
@@ -124,6 +127,7 @@ impl RuntimeResources {
         });
         Ok(Arc::new(Self {
             kv: KvCoordinatorInner::new(memory.clone()),
+            elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
             memory,
             priority: PriorityArbiter::new(),
             pressure: ResourcePressure::from_env(),
@@ -152,6 +156,11 @@ impl RuntimeResources {
 
     pub(crate) fn priority(&self) -> &Arc<PriorityArbiter> {
         &self.priority
+    }
+
+    /// The elastic KV pools of in-process backends.
+    pub fn elastic_kv(&self) -> &Arc<ElasticKvPools> {
+        &self.elastic_kv
     }
 
     pub(crate) fn cpu_pool(&self) -> &CpuPool {
