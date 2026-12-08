@@ -105,7 +105,7 @@ pub struct ApiRoleTokenConfig {
 }
 
 impl ApiRoleTokenConfig {
-    pub fn has_configured_tokens(&self) -> bool {
+    pub(crate) fn has_configured_tokens(&self) -> bool {
         self.reader_token.is_some() || self.writer_token.is_some() || self.admin_token.is_some()
     }
 
@@ -125,7 +125,10 @@ impl ApiRoleTokenConfig {
 
     /// Replaces the three tokens with the payload's, or changes nothing when
     /// the payload is refused.
-    pub fn update_from_payload(&mut self, payload: ApiRoleTokenConfig) -> Result<(), AuthError> {
+    pub(crate) fn update_from_payload(
+        &mut self,
+        payload: ApiRoleTokenConfig,
+    ) -> Result<(), AuthError> {
         let updated = ApiRoleTokenConfig {
             reader_token: normalize_optional_text(payload.reader_token),
             writer_token: normalize_optional_text(payload.writer_token),
@@ -182,7 +185,7 @@ pub enum ApiUserStatus {
 }
 
 impl ApiUserStatus {
-    pub fn is_active(self) -> bool {
+    pub(crate) fn is_active(self) -> bool {
         matches!(self, Self::Active)
     }
 }
@@ -227,12 +230,12 @@ pub struct ApiAuthGrant {
 }
 
 #[derive(Debug, Clone)]
-pub struct ApiAuthGrantMatch {
+pub(crate) struct ApiAuthGrantMatch {
     pub grant: ApiAuthGrant,
-    pub matched_key_index: Option<usize>,
+    pub(crate) matched_key_index: Option<usize>,
 }
 
-pub fn role_description(role: ApiRole) -> &'static str {
+pub(crate) fn role_description(role: ApiRole) -> &'static str {
     match role {
         ApiRole::Admin => "Full control of runtime and access management",
         ApiRole::Writer => "Can modify runtime state and extensions",

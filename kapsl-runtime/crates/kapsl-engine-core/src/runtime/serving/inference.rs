@@ -3,9 +3,9 @@
 use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
 use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
-use crate::runtime::serving::admission::{
-    AdmittedPriority, LatencyBudget, DEFAULT_LATENCY_SLOTS_PER_CALLER,
-};
+#[cfg(any(test, feature = "test-util"))]
+use crate::runtime::serving::admission::DEFAULT_LATENCY_SLOTS_PER_CALLER;
+use crate::runtime::serving::admission::{AdmittedPriority, LatencyBudget};
 use crate::runtime::serving::priority::{
     native_priority, openai_wire_priority, request_priority, RequestLoad,
 };
@@ -696,7 +696,7 @@ pub mod test_support {
 
     pub const MODEL_ID: u32 = 7;
 
-    pub type SeenSessions = Arc<Mutex<Vec<Option<String>>>>;
+    pub(crate) type SeenSessions = Arc<Mutex<Vec<Option<String>>>>;
 
     struct SessionRecordingEngine {
         sessions: SeenSessions,

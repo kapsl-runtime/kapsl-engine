@@ -22,7 +22,7 @@ pub fn validate_native_tcp_exposure(
     ))
 }
 
-pub fn normalize_required_text(value: &str, field: &str) -> Result<String, String> {
+pub(crate) fn normalize_required_text(value: &str, field: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         Err(format!("{} is required", field))
@@ -42,12 +42,12 @@ pub fn normalize_optional_text(value: Option<String>) -> Option<String> {
     })
 }
 
-pub fn normalize_username(username: &str) -> Result<String, String> {
+pub(crate) fn normalize_username(username: &str) -> Result<String, String> {
     let normalized = normalize_required_text(username, "username")?;
     Ok(normalized.to_ascii_lowercase())
 }
 
-pub fn normalize_scopes(scopes: Option<Vec<String>>) -> Vec<String> {
+pub(crate) fn normalize_scopes(scopes: Option<Vec<String>>) -> Vec<String> {
     let mut seen = HashSet::new();
     scopes
         .unwrap_or_default()
@@ -68,7 +68,7 @@ pub fn normalize_scopes(scopes: Option<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
-pub fn scope_token_allows(scope: &str, required: ApiScope) -> bool {
+pub(crate) fn scope_token_allows(scope: &str, required: ApiScope) -> bool {
     let normalized = scope.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return false;
@@ -96,13 +96,13 @@ pub fn scope_token_allows(scope: &str, required: ApiScope) -> bool {
 /// scheduler queue themselves (`metadata.priority: 0`, `X-Kapsl-Priority:
 /// latency`). It grants no API access of its own: a key needs `read` (or
 /// more) as well to run inference.
-pub const LATENCY_PRIORITY_SCOPE: &str = "priority:latency";
+pub(crate) const LATENCY_PRIORITY_SCOPE: &str = "priority:latency";
 
 /// Whether a key's scopes grant [`LATENCY_PRIORITY_SCOPE`]: that scope, or
 /// one of the all-scopes wildcards `*` and `*:*`. Not `api:*`, which covers
 /// the API scopes only, and not an empty list: an unscoped key keeps exactly
 /// what its role allows, and no role but admin may raise priority.
-pub fn scopes_grant_latency_priority(scopes: &[String]) -> bool {
+pub(crate) fn scopes_grant_latency_priority(scopes: &[String]) -> bool {
     scopes.iter().any(|scope| {
         matches!(
             scope.trim().to_ascii_lowercase().as_str(),
@@ -111,7 +111,7 @@ pub fn scopes_grant_latency_priority(scopes: &[String]) -> bool {
     })
 }
 
-pub fn key_scopes_allow(scopes: &[String], required: ApiScope) -> bool {
+pub(crate) fn key_scopes_allow(scopes: &[String], required: ApiScope) -> bool {
     // Backward compatibility: empty scopes behave like unrestricted role-based keys.
     scopes.is_empty()
         || scopes

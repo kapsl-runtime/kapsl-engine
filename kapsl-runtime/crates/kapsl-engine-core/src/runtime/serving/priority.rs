@@ -18,15 +18,15 @@ use kapsl_scheduler::Priority;
 
 /// A deadline shorter than this many milliseconds asks for the
 /// latency-critical queue.
-pub const LATENCY_DEADLINE_MS: u64 = 250;
+pub(crate) const LATENCY_DEADLINE_MS: u64 = 250;
 
 /// A call with more independent items than this (embedding inputs, rerank
 /// documents, batch rows) is bulk work for the throughput queue.
-pub const BULK_ITEMS: usize = 4;
+pub(crate) const BULK_ITEMS: usize = 4;
 
 /// A non-streamed generation asking for more tokens than this is bulk work
 /// for the throughput queue.
-pub const LONG_GENERATION_TOKENS: u32 = 1024;
+pub(crate) const LONG_GENERATION_TOKENS: u32 = 1024;
 
 /// What a protocol adapter knows about the size of a call, for the queue
 /// choice. Only the adapter knows whether its caller reads a stream and how
@@ -35,11 +35,11 @@ pub const LONG_GENERATION_TOKENS: u32 = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestLoad {
     /// The caller reads the output as a stream while it is produced.
-    pub streaming: bool,
+    pub(crate) streaming: bool,
     /// Independent items in the whole call; at least 1.
-    pub items: usize,
+    pub(crate) items: usize,
     /// Tokens the caller asked to generate, when it said.
-    pub max_new_tokens: Option<u32>,
+    pub(crate) max_new_tokens: Option<u32>,
 }
 
 impl RequestLoad {
@@ -98,7 +98,7 @@ fn is_numbered_input(name: &str) -> bool {
 
 /// The queue for a request with this metadata and load, from a caller that
 /// may (`may_raise`) or may not ask for latency-critical itself.
-pub fn request_priority(
+pub(crate) fn request_priority(
     metadata: Option<&RequestMetadata>,
     load: RequestLoad,
     may_raise: bool,
@@ -112,7 +112,7 @@ pub fn request_priority(
 }
 
 /// The queue for an OpenAI wire request with this metadata and load.
-pub fn openai_wire_priority(
+pub(crate) fn openai_wire_priority(
     metadata: Option<&OpenAiWireMetadata>,
     load: RequestLoad,
     may_raise: bool,

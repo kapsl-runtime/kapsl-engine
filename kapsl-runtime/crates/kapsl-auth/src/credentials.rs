@@ -10,7 +10,7 @@ pub fn format_authorization_header(token: Option<&str>) -> Option<String> {
     parse_authorization_token(token).map(|token| format!("Bearer {token}"))
 }
 
-pub fn parse_authorization_token(header_value: Option<&str>) -> Option<&str> {
+pub(crate) fn parse_authorization_token(header_value: Option<&str>) -> Option<&str> {
     let trimmed = header_value?.trim();
     if trimmed.is_empty() {
         return None;
@@ -46,7 +46,7 @@ pub fn generate_random_id(prefix: &str) -> String {
     format!("{}_{}", prefix, encode_lower_hex(&bytes))
 }
 
-pub fn generate_api_key() -> String {
+pub(crate) fn generate_api_key() -> String {
     let mut bytes = [0u8; 24];
     OsRng.fill_bytes(&mut bytes);
     let secret = BASE64_URL_SAFE_NO_PAD.encode(bytes);
@@ -58,7 +58,7 @@ pub fn sha256_hex(input: &str) -> String {
     encode_lower_hex(&digest)
 }
 
-pub fn constant_time_eq(left: &str, right: &str) -> bool {
+pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
     if left.len() != right.len() {
         return false;
     }
