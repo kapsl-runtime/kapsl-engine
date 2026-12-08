@@ -113,6 +113,15 @@ kapsl list --http-url http://192.168.1.10:9095 --auth-token "$KAPSL_API_TOKEN_RE
 kapsl list --json
 ```
 
+Chat with a loaded model to try it out, or answer one prompt and exit:
+
+```bash
+kapsl chat qwen3-4b
+kapsl chat qwen3-4b "Why is the sky blue?"
+```
+
+`/help` lists the session commands, and Ctrl+C stops a reply.
+
 Remove a loaded model by the ID shown in `kapsl list`:
 
 ```bash

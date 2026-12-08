@@ -61,6 +61,8 @@ pub(crate) enum KapslCommand {
     AddModel(AddModelCommandArgs),
     /// List models loaded in a running Kapsl Engine
     List(ListCommandArgs),
+    /// Chat with a model in a running Kapsl Engine, or answer one prompt
+    Chat(ChatCommandArgs),
     /// Stop, unload, and unregister a model from a running Kapsl Engine
     RemoveModel(RemoveModelCommandArgs),
 }

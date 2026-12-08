@@ -1,6 +1,6 @@
 //! What every command that calls a running runtime's HTTP API shares: the
 //! flags that locate it, the base URL they name, the `Authorization` header,
-//! and the agent for plain request/response calls.
+//! and the agents for request/response calls and for streamed replies.
 
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
@@ -62,6 +62,19 @@ pub(super) fn runtime_http_agent(timeout_ms: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .timeout_per_call(Some(timeout))
+        .build()
+        .into()
+}
+
+/// An agent for a streamed reply. `response_timeout` bounds the wait for the
+/// response headers; the body then streams for as long as it takes, so the
+/// caller must give the person a way to stop it. Error statuses come back as
+/// responses, so their bodies, which carry the runtime's message, can be read.
+pub(super) fn runtime_stream_agent(response_timeout: std::time::Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_recv_response(Some(response_timeout))
         .build()
         .into()
 }
