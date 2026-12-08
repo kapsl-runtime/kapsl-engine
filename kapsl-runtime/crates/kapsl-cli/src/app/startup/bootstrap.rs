@@ -22,7 +22,7 @@ use kapsl_engine_core::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
 use kapsl_engine_core::runtime::managed::{
     certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
     validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment,
+    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
 };
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::install_cuda_ordinal_map;
@@ -460,7 +460,11 @@ async fn prepare_managed_backends(
         .iter()
         .any(|(_, plan)| plan.uses_managed_vllm());
     let preliminary_admission = model_runtime
-        .preflight_managed_vllm_admission(startup_plans, config.startup_fail_fast)
+        .preflight_managed_vllm_admission(
+            startup_plans,
+            config.startup_fail_fast,
+            &ManagedVllmPreflight,
+        )
         .await?;
 
     let lazy_enabled = lazy_backends_enabled();

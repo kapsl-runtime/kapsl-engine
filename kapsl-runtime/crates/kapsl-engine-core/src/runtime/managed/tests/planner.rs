@@ -4,14 +4,16 @@
 use crate::runtime::kv::ProvisionalKvCandidate;
 use crate::runtime::managed::tests::{synthetic_planner_invocation, SYNTHETIC_PLANNER_OUTPUT};
 use crate::runtime::managed::{
-    align_managed_vllm_elastic_plan, is_managed_vllm_device_memory_unavailable,
-    managed_vllm_fixed_grant_candidate, managed_vllm_geometry_digest,
-    managed_vllm_planner_load_error_for_tests, managed_vllm_planner_log_tail,
-    parse_managed_vllm_planner_output, planner_policy_for_invocation, ManagedVllmKvCachePolicy,
-    ManagedVllmLiveResizeSettings, ManagedVllmPlannerFailure, ManagedVllmPlannerGeometry,
-    ManagedVllmPlannerPolicy, ManagedVllmPlannerSizing, MANAGED_VLLM_ELASTIC_PROFILE_ID,
+    align_managed_vllm_elastic_plan, managed_vllm_fixed_grant_candidate,
+    managed_vllm_geometry_digest, managed_vllm_planner_load_error_for_tests,
+    managed_vllm_planner_log_tail, parse_managed_vllm_planner_output,
+    planner_policy_for_invocation, ManagedVllmKvCachePolicy, ManagedVllmLiveResizeSettings,
+    ManagedVllmPlannerFailure, ManagedVllmPlannerGeometry, ManagedVllmPlannerPolicy,
+    ManagedVllmPlannerSizing, MANAGED_VLLM_ELASTIC_PROFILE_ID,
     MANAGED_VLLM_PLANNER_ERROR_MESSAGE_CHARS, MANAGED_VLLM_PLANNER_SCHEMA_VERSION,
 };
+use crate::runtime::memory::DeviceMemoryUnavailable;
+use crate::runtime::model::IdleReloadError;
 use crate::DynError;
 use std::path::Path;
 use std::time::Duration;
@@ -307,12 +309,45 @@ fn a_planner_out_of_memory_report_is_device_memory_unavailable() {
             "runtime_geometry_unavailable",
             "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB.",
         );
-    assert!(is_managed_vllm_device_memory_unavailable(
-        load_error.as_ref()
-    ));
+    assert!(DeviceMemoryUnavailable::is_in_chain(load_error.as_ref()));
     assert!(load_error.to_string().starts_with(
             "Failed to load model 7 on device 0: Backend error: managed vLLM geometry planner exited with exit status: 2: certified runtime geometry provider failed: CUDA out of memory."
         ));
+}
+
+#[test]
+fn a_planner_out_of_memory_makes_an_idle_reload_the_memory_in_use_error() {
+    let out_of_memory = managed_vllm_planner_load_error_for_tests(
+        "runtime_geometry_unavailable",
+        "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB.",
+    );
+    let error = IdleReloadError::from_load_error(7, out_of_memory.as_ref());
+    assert!(
+        matches!(error, IdleReloadError::MemoryUnavailable { .. }),
+        "{error}"
+    );
+    assert!(error.retry_after_seconds().is_some());
+    let message = error.to_string();
+    assert!(
+        message.contains("cannot be reloaded right now"),
+        "{message}"
+    );
+    // The planner's own explanation is kept.
+    assert!(
+        message.contains("CUDA out of memory. Tried to allocate 260.00 MiB."),
+        "{message}"
+    );
+
+    let rejected = managed_vllm_planner_load_error_for_tests(
+        "planning_failed",
+        "--max-model-len must be positive",
+    );
+    let error = IdleReloadError::from_load_error(7, rejected.as_ref());
+    assert!(matches!(error, IdleReloadError::Failed { .. }), "{error}");
+    assert_eq!(error.retry_after_seconds(), None);
+    assert!(error
+        .to_string()
+        .contains("--max-model-len must be positive"));
 }
 
 #[test]
@@ -328,7 +363,7 @@ fn other_planner_failures_are_not_device_memory_unavailable() {
     assert!(rejected
         .to_string()
         .contains("(planner error planning_failed; log: "));
-    assert!(!is_managed_vllm_device_memory_unavailable(
+    assert!(!DeviceMemoryUnavailable::is_in_chain(
         managed_vllm_planner_load_error_for_tests(
             "planning_failed",
             "--max-model-len must be positive"
@@ -367,7 +402,7 @@ fn other_planner_failures_are_not_device_memory_unavailable() {
     }
 
     let plain: DynError = "Failed to load model 7 on device 0: Backend error: managed vLLM geometry planner exited with exit status: 2; log: /tmp/kv-planner.log".into();
-    assert!(!is_managed_vllm_device_memory_unavailable(plain.as_ref()));
+    assert!(!DeviceMemoryUnavailable::is_in_chain(plain.as_ref()));
 }
 
 #[test]
