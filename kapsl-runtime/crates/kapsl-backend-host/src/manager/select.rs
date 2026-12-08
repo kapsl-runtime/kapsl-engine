@@ -5,7 +5,6 @@ use crate::manager::{
     signed_contract_contains, BackendAccelerator, BackendExecutionMode, BackendIndex,
     BackendManager, BackendManagerError, BackendPackManifest, BackendPackRequirements,
     BackendPackSelection, BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
-    OnnxBackendPackProfile,
 };
 use kapsl_engine_core::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use serde::Serialize;
@@ -133,44 +132,6 @@ impl BackendManager {
             profile: pack.profile.clone(),
             selection_reason: format!(
                 "explicit {name} profile `{}` matched the signed backend index",
-                pack.profile
-            ),
-            installed,
-            download_required: !installed,
-            download_bytes: if installed { 0 } else { pack.download_bytes },
-            execution_mode: pack.execution_mode.as_str().to_string(),
-            manifest: pack,
-        })
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn plan_onnx(
-        &self,
-        profile: OnnxBackendPackProfile,
-        target: &BackendTarget,
-    ) -> ManagerResult<BackendPackPlan> {
-        if target.accelerator != profile.accelerator() {
-            return Err(BackendManagerError::new(format!(
-                "ONNX profile `{}` requires a {} target, not {}",
-                profile.profile(),
-                profile.accelerator().as_str(),
-                target.accelerator.as_str()
-            )));
-        }
-        let index = self.load_index()?;
-        let pack = self.select_pack(&index, "onnx", Some(profile.profile()), target)?;
-        if pack.execution_mode != BackendExecutionMode::Native {
-            return Err(BackendManagerError::new(format!(
-                "the ONNX backend pack {}/{} must use native execution mode",
-                pack.backend, pack.profile
-            )));
-        }
-        let installed = self.installed_pack_is_valid(&pack).unwrap_or(false);
-        Ok(BackendPackPlan {
-            selected_backend: pack.backend.clone(),
-            profile: pack.profile.clone(),
-            selection_reason: format!(
-                "explicit ONNX profile `{}` matched the signed backend index",
                 pack.profile
             ),
             installed,

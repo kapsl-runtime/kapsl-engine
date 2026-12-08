@@ -6,7 +6,7 @@ use crate::manager::{
     BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
     BackendTarget, InstalledPackRecord, LlamaCppBackendPackProfile, OnnxBackendPackProfile,
     PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
+    MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -407,42 +407,6 @@ fn signed_pack_installs_atomically_and_is_reused() {
     let listed = manager.list().unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].valid);
-}
-
-#[test]
-fn onnx_plan_requires_an_exact_native_profile() {
-    let (_root, manager, pack, signing) = fixture();
-    let pack = standard_native_pack(pack, "onnx", ONNX_CPU_PACK_PROFILE, "cpu");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-08-25T00:00:00Z".to_string(),
-        packs: vec![pack],
-    };
-    let bytes = serde_json::to_vec_pretty(&index).unwrap();
-    let index_path = manager.config.index_path.as_ref().unwrap();
-    fs::write(index_path, &bytes).unwrap();
-    fs::write(
-        format!("{}.sig", index_path.display()),
-        sign_index(&signing, &bytes),
-    )
-    .unwrap();
-
-    let plan = manager
-        .plan_onnx(OnnxBackendPackProfile::Cpu, &cpu_target())
-        .unwrap();
-    assert_eq!(plan.selected_backend, "onnx");
-    assert_eq!(plan.profile, ONNX_CPU_PACK_PROFILE);
-    assert_eq!(plan.execution_mode, "native");
-    assert_eq!(
-        plan.manifest.adapter_abi.as_deref(),
-        Some(STANDARD_NATIVE_ADAPTER_ABI)
-    );
-    assert!(manager
-        .plan_onnx(OnnxBackendPackProfile::Cuda12, &cpu_target())
-        .unwrap_err()
-        .to_string()
-        .contains("requires a cuda target"));
 }
 
 #[test]
