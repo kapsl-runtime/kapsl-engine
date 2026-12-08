@@ -58,11 +58,11 @@ impl ApiAuthState {
         index
     }
 
-    pub fn save_store(&self) -> Result<(), AuthError> {
+    pub(crate) fn save_store(&self) -> Result<(), AuthError> {
         self.store.save(&self.store_path).map_err(AuthError::Failed)
     }
 
-    pub fn seed_default_users(&mut self) {
+    pub(crate) fn seed_default_users(&mut self) {
         let now = now_unix_seconds();
         self.store.users = vec![
             ApiAuthUser {
@@ -107,7 +107,7 @@ impl ApiAuthState {
         self.active_key_count_matching(|_, user| user.role == ApiRole::Admin)
     }
 
-    pub fn active_key_count_for_user(&self, user_id: &str) -> usize {
+    pub(crate) fn active_key_count_for_user(&self, user_id: &str) -> usize {
         self.active_key_count_matching(|key, _| key.user_id == user_id)
     }
 
@@ -127,18 +127,18 @@ impl ApiAuthState {
         })
     }
 
-    pub fn is_key_active_for_user(key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> bool {
+    pub(crate) fn is_key_active_for_user(key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> bool {
         if !user.status.is_active() || key.revoked_at.is_some() {
             return false;
         }
         key.expires_at.is_none_or(|expiry| expiry > now)
     }
 
-    pub fn user_by_id(&self, user_id: &str) -> Option<&ApiAuthUser> {
+    pub(crate) fn user_by_id(&self, user_id: &str) -> Option<&ApiAuthUser> {
         self.store.users.iter().find(|user| user.id == user_id)
     }
 
-    pub fn grant_from_authorization_header_read(
+    pub(crate) fn grant_from_authorization_header_read(
         &self,
         authorization: Option<&str>,
     ) -> Option<ApiAuthGrantMatch> {
@@ -160,7 +160,7 @@ impl ApiAuthState {
             })
     }
 
-    pub fn grant_for_api_key_token_read(
+    pub(crate) fn grant_for_api_key_token_read(
         &self,
         presented_token: &str,
     ) -> Option<(ApiRole, Vec<String>, usize)> {
@@ -182,7 +182,7 @@ impl ApiAuthState {
         Some((role, scopes, key_index))
     }
 
-    pub fn touch_key_last_used_by_index(&mut self, key_index: usize, now: u64) {
+    pub(crate) fn touch_key_last_used_by_index(&mut self, key_index: usize, now: u64) {
         if let Some(key) = self.store.api_keys.get_mut(key_index) {
             if key.last_used_at != Some(now) {
                 key.last_used_at = Some(now);
@@ -202,7 +202,7 @@ impl ApiAuthState {
         Ok(self.role_tokens.status())
     }
 
-    pub fn status_response(&self) -> ApiAuthStatusResponse {
+    pub(crate) fn status_response(&self) -> ApiAuthStatusResponse {
         ApiAuthStatusResponse {
             auth_enabled: self.auth_enabled(),
             role_token_auth_enabled: self.role_tokens.has_configured_tokens(),
@@ -248,7 +248,7 @@ impl ApiAuthState {
             .collect()
     }
 
-    pub fn user_view(&self, user: &ApiAuthUser) -> ApiAuthUserView {
+    pub(crate) fn user_view(&self, user: &ApiAuthUser) -> ApiAuthUserView {
         let key_count = self
             .store
             .api_keys
@@ -285,7 +285,12 @@ impl ApiAuthState {
         keys
     }
 
-    pub fn key_view(&self, key: &ApiAuthKey, user: &ApiAuthUser, now: u64) -> ApiAuthKeyView {
+    pub(crate) fn key_view(
+        &self,
+        key: &ApiAuthKey,
+        user: &ApiAuthUser,
+        now: u64,
+    ) -> ApiAuthKeyView {
         ApiAuthKeyView {
             id: key.id.clone(),
             user_id: key.user_id.clone(),

@@ -10,12 +10,12 @@ use crate::{
     generic_native_backend_packs_enabled, guarded_host_memory_bytes, native_pack_identity,
     BackendAccelerator, BackendExecutionMode, BackendManager, BackendPackCapabilities,
     BackendPackManifest, BackendPackRequirements, BackendTarget, OnnxBackendPackProfile,
-    GENERIC_NATIVE_PACKS_ENV, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
+    GENERIC_NATIVE_PACKS_ENV, LAZY_BACKENDS_ENV, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
     ONNX_TENSORRT10_PACK_PROFILE, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::config::select_mesh_devices;
+use kapsl_engine_core::runtime::config::{env_switch, select_mesh_devices};
 use kapsl_engine_core::runtime::memory::{MemoryDomain, MemorySnapshot};
 use kapsl_engine_core::runtime::model::{
     manifest_backend_pack_pin, NativeBackendPackIdentity, OnnxBackendRoute,
@@ -27,7 +27,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const LAZY_BACKENDS_ENV: &str = "KAPSL_LAZY_BACKENDS";
 const LAZY_ONNX_PACKS_ENV: &str = "KAPSL_LAZY_ONNX_PACKS";
 const PROVIDER_PATH_ENV: &str = "KAPSL_PROVIDER_PATH";
 const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
@@ -303,18 +302,6 @@ pub(crate) fn embedded_onnx_rollback_reason(manifest: &Manifest) -> Result<Strin
     } else {
         format!("signed ONNX packs are not published for {platform}, so the embedded ONNX Runtime is used")
     })
-}
-
-fn env_switch(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(default)
 }
 
 pub(crate) fn onnx_lazy_packs_supported_for_platform(platform: &str) -> bool {

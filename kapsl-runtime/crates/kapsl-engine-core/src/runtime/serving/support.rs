@@ -5,17 +5,6 @@ use crate::runtime::env::PROVIDER_POLICY_ENV;
 use crate::DynError;
 use std::net::IpAddr;
 
-pub fn env_flag(name: &str) -> bool {
-    optional_env_var(name)
-        .map(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 pub fn provider_policy() -> String {
     optional_env_var(PROVIDER_POLICY_ENV)
         .unwrap_or_else(|| "fastest".to_string())

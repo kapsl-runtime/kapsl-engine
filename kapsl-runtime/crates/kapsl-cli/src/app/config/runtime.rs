@@ -17,15 +17,14 @@ use kapsl_backend_host::{
     configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
 };
 use kapsl_engine_core::runtime::config::{
-    optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
+    env_flag, optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
 };
 use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
 use kapsl_engine_core::runtime::kv::KvControlConfig;
 use kapsl_engine_core::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
 use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
 use kapsl_engine_core::runtime::serving::{
-    env_flag, parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode,
-    DEFAULT_LATENCY_SLOTS_PER_CALLER,
+    parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode, DEFAULT_LATENCY_SLOTS_PER_CALLER,
 };
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;

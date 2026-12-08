@@ -39,8 +39,8 @@ impl AdmittedPriority {
     }
 
     /// An admission that holds no slot, for tests of code that takes one.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn unbudgeted(priority: Priority) -> Self {
+    #[cfg(test)]
+    pub(crate) fn unbudgeted(priority: Priority) -> Self {
         Self {
             priority,
             _slot: None,
