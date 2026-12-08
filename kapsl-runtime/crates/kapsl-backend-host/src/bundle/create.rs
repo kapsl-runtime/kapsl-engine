@@ -89,8 +89,11 @@ pub(super) fn create_bundle(
         let manifest = inspect_serving_manifest(&absolute)?;
         validate_model_contract(&manifest)?;
         validate_serving_backend_declaration(&manifest)?;
-        let decision =
-            resolve_serving_backend(&manifest, target.accelerator != BackendAccelerator::Cpu)?;
+        let decision = resolve_serving_backend(
+            &manifest,
+            None,
+            target.accelerator != BackendAccelerator::Cpu,
+        )?;
         if decision.selected == ResolvedServingBackend::Vllm {
             let pack =
                 manager.select_pack(&index, "vllm", Some(MANAGED_VLLM_PACK_PROFILE), &target)?;

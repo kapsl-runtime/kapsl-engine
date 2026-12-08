@@ -79,7 +79,8 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "model_id": 1,
   "topology": "data-parallel",
   "tp_degree": 1,
-  "idle_unload_seconds": 600
+  "idle_unload_seconds": 600,
+  "serving_backend": "vllm"
 }
 ```
 
@@ -90,6 +91,10 @@ the model is active, `409` with `"reason": "memory_admission"` (and the
 `requested` bytes per domain) or `"reason": "device_unavailable"` when it is
 refused, `500` when the load fails. `idle_unload_seconds` sets this model's
 idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
+`serving_backend` (`auto`, `llama_cpp`, `vllm` or `sglang`) chooses the engine
+for this load instead of the package's `metadata.serving.backend`. An unknown
+value is `400`; one the model cannot use fails the load
+([Serving backend policy](model-packaging.md#serving-backend-policy)).
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has

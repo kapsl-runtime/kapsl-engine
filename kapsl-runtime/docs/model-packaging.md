@@ -51,8 +51,10 @@ available as `POST /api/engine/push` and `/api/engine/pull`.
 
 `metadata.serving.backend` is a deployment-time policy: `auto`, `llama_cpp`,
 `vllm`, or `sglang`. Without it Kapsl uses its built-in backend factory and
-never moves a package to vLLM just because the host has CUDA. ONNX packages
-may also pin a signed-pack backend ID at `metadata.serving.backend_pack`
+never moves a package to vLLM just because the host has CUDA. There is no
+`onnx` value: ONNX Runtime is the only engine for ONNX packages, so the
+policy never changes how they are served. ONNX packages
+may instead pin a signed-pack backend ID at `metadata.serving.backend_pack`
 (omitted or `auto` means capability-based selection; an unsupported pin is an
 error and never falls back):
 
@@ -81,6 +83,7 @@ kapsl build ./model.safetensors \
 | Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
 | omitted | any | Built-in backend factory |
+| omitted or `auto` | ONNX | ONNX Runtime: the signed `onnx/*` pack on Linux x86_64, the built-in ONNX Runtime elsewhere. The package's preferred and fallback providers and `KAPSL_PROVIDER_POLICY` choose CPU, CUDA or TensorRT |
 | `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
 | `vllm` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM; other contracts are rejected |
 | `sglang` | CUDA, explicit SafeTensors / causal-lm / generate | Managed SGLang from the signed `sglang/cu130` pack (or `KAPSL_SGLANG_PYTHON`); other contracts are rejected. Never chosen by `auto` |
@@ -89,14 +92,24 @@ kapsl build ./model.safetensors \
 | `auto` | SafeTensors without a matching external target | Built-in native backend when compiled; otherwise rejected before ONNX Runtime |
 | `auto` | anything else | Built-in backend factory |
 
+A load can choose instead of the package, for example for a pulled package
+that names no backend: `kapsl run`, `kapsl add-model`, `kapsl backend-plan`
+and `kapsl backend ensure` take `--serving-backend`, and
+`POST /api/models/start` takes `serving_backend`. The request replaces the
+package's policy (a requested `auto` included) and is checked against the
+same table; `metadata.serving.backend_pack` still applies. An idle reload or
+a scaled-out replica keeps the request.
+
 Inspect the decision for this host, or for another host with `--cuda`:
 
 ```bash
 kapsl backend-plan ./model.aimod
 kapsl backend-plan ./model.aimod --cuda true
+kapsl backend-plan ./model.aimod --serving-backend vllm --cuda true
 ```
 
-The JSON output includes `policy`, `selected_backend`, `profile`, `installed`,
+The JSON output includes `policy`, `policy_source` (`package` or
+`load_request`), `selected_backend`, `profile`, `installed`,
 `download_required`, `download_bytes`, `memory_admission`, `execution_mode`,
 `external_process`, `onnx_route`, `reason`, and `serving_reason`.
 `external_process` is true for vLLM and SGLang because Kapsl supervises a

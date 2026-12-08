@@ -29,6 +29,7 @@ mod idle_reload;
 mod infer;
 mod openai;
 mod over_long;
+mod start;
 mod system;
 
 fn test_device_info() -> Arc<DeviceInfo> {

@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use clap::{ArgGroup, ValueEnum};
 
 use kapsl_backend_host::BundleRequest;
-use kapsl_engine_core::runtime::model::ServingBackendPolicy;
 use kapsl_packaging::OAuthProvider;
+
+use super::ServingBackendArg;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]
@@ -59,29 +60,6 @@ pub(crate) struct BuildCommandArgs {
     /// Arbitrary JSON object merged into the package manifest metadata
     #[arg(long, value_name = "JSON")]
     pub(crate) metadata_json: Option<String>,
-}
-
-/// The values `--serving-backend` accepts. The backend's own
-/// `ServingBackendPolicy` carries no command-line types; this is its
-/// command-line form, with the same names and aliases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ServingBackendArg {
-    Auto,
-    #[value(name = "llama_cpp", alias = "llama-cpp", alias = "llama.cpp")]
-    LlamaCpp,
-    Vllm,
-    Sglang,
-}
-
-impl From<ServingBackendArg> for ServingBackendPolicy {
-    fn from(value: ServingBackendArg) -> Self {
-        match value {
-            ServingBackendArg::Auto => Self::Auto,
-            ServingBackendArg::LlamaCpp => Self::LlamaCpp,
-            ServingBackendArg::Vllm => Self::Vllm,
-            ServingBackendArg::Sglang => Self::Sglang,
-        }
-    }
 }
 
 #[derive(clap::Args, Debug)]

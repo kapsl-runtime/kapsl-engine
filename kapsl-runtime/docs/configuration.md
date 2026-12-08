@@ -22,6 +22,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput`, or `latency`. Sets the four scheduler flags below unless you set them yourself; `balanced` and `throughput` also select `hybrid` transport, `latency` selects `socket`. |
 | `--batch-size`, `--scheduler-queue-size`, `--scheduler-max-micro-batch`, `--scheduler-queue-delay-ms` | `4`, `256`, `4`, `2` | Batching and per-priority queue limits (the `standard` profile uses these values). |
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
+| `--serving-backend <B>` | package's | Engine for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `--reclaim-idle-floor-seconds`, `--reclaim-on-pressure` | `300`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
@@ -367,7 +368,11 @@ observed value, closes admission, and applies the normal pressure policy.
 
 The package field `metadata.serving.backend` selects a deployment target (see
 [Model Packaging](model-packaging.md#serving-backend-policy) for the values and
-`kapsl backend-plan`). A built-in SafeTensors decision needs a binary built
+`kapsl backend-plan`). `--serving-backend` on `kapsl run` (or `serving_backend`
+in `POST /api/models/start`) chooses for that load instead and is checked
+against the same rules. Managed vLLM and SGLang deployments are prepared at
+startup, so a model loaded later can use them only if a startup model did.
+A built-in SafeTensors decision needs a binary built
 with the `native` feature; otherwise the load is rejected before ONNX Runtime
 is constructed.
 

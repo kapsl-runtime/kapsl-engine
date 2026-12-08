@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 
+use super::ServingBackendArg;
 use kapsl_backend_host::{
     BackendEnsureRequest, BackendPlanRequest, BackendPruneRequest, ProviderInstallRequest,
     ProviderPackage,
@@ -22,6 +23,12 @@ pub(crate) struct BackendPlanCommandArgs {
     /// Do not fetch a backend index; use only a previously verified cached copy.
     #[arg(long)]
     pub(crate) offline: bool,
+
+    /// Plan for this engine instead of the package's
+    /// metadata.serving.backend, as `kapsl run --serving-backend` would load
+    /// it: auto, llama_cpp, vllm, or sglang.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
 impl From<BackendPlanCommandArgs> for BackendPlanRequest {
@@ -30,6 +37,7 @@ impl From<BackendPlanCommandArgs> for BackendPlanRequest {
             model: args.model,
             cuda: args.cuda,
             offline: args.offline,
+            serving_backend: args.serving_backend.map(Into::into),
         }
     }
 }
@@ -65,6 +73,12 @@ pub(crate) struct BackendEnsureCommandArgs {
     /// for image builds on hosts that lack the accelerator.
     #[arg(long, value_name = "TARGET")]
     pub(crate) target: Option<String>,
+
+    /// Prepare the backends for this engine instead of each package's
+    /// metadata.serving.backend, as `kapsl run --serving-backend` would load
+    /// them: auto, llama_cpp, vllm, or sglang.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -87,6 +101,7 @@ impl From<BackendEnsureCommandArgs> for BackendEnsureRequest {
             model: args.model,
             offline: args.offline,
             target: args.target,
+            serving_backend: args.serving_backend.map(Into::into),
         }
     }
 }

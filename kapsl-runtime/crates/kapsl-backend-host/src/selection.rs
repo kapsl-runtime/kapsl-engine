@@ -31,6 +31,9 @@ pub struct BackendPlanRequest {
     pub cuda: Option<bool>,
     /// Do not fetch a backend index; use only a previously verified cached copy.
     pub offline: bool,
+    /// Engine the load would ask for, in place of the package's
+    /// `metadata.serving.backend`.
+    pub serving_backend: Option<ServingBackendPolicy>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -246,7 +249,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         Some(value) => (value, "override"),
         None => (planned_device_info.has_cuda, "detected"),
     };
-    let decision = resolve_serving_backend(&manifest, has_cuda)?;
+    let decision = resolve_serving_backend(&manifest, args.serving_backend, has_cuda)?;
     planned_device_info.has_cuda = has_cuda;
     let mut memory =
         preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;
@@ -414,6 +417,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
     let output = serde_json::json!({
         "model": manifest.project_name,
         "policy": policy,
+        "policy_source": decision.source.as_str(),
         "selected_backend": selected_backend,
         "profile": profile,
         "installed": installed,
@@ -482,7 +486,7 @@ mod tests {
         fs::write(&model_path, b"small fixture").unwrap();
         let mut manifest = manifest("safetensors", "causal-lm", "generate");
         set_policy(&mut manifest, "vllm");
-        let decision = resolve_serving_backend(&manifest, true).unwrap();
+        let decision = resolve_serving_backend(&manifest, None, true).unwrap();
         let device_info = DeviceInfo {
             cpu_cores: 1,
             total_memory: 1024 * 1024 * 1024,

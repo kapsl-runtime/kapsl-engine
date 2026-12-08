@@ -572,6 +572,7 @@ mod tests {
     use crate::runtime::model::load_plan::BackendLoadTuning;
     use crate::runtime::model::{
         NativeBackendPackIdentity, NoBackendPacks, ResolvedServingBackend, ServingBackendDecision,
+        ServingBackendSource,
     };
     use kapsl_core::PackageLoader;
     use std::path::PathBuf;
@@ -587,6 +588,7 @@ mod tests {
             model_file_path: model_path,
             serving_backend: ServingBackendDecision {
                 requested: None,
+                source: ServingBackendSource::Package,
                 selected: ResolvedServingBackend::Builtin,
                 reason: "test",
             },
