@@ -1,195 +1,150 @@
 # HTTP API Reference
 
-The runtime exposes a REST API on `http://127.0.0.1:9095` by default. All endpoints use JSON unless noted. Authentication details are in [Authentication](./authentication.md).
+The REST API, the dashboard, and Prometheus metrics share one listener,
+`http://127.0.0.1:9095` by default (`--http-bind`, `--metrics-port`). Bodies
+are JSON; errors are `{"error": "..."}`. Every `/api` route except
+`POST /api/auth/login` needs a credential with the role listed below, sent as
+`Authorization: Bearer <token>` (see [Authentication](authentication.md)).
+While authentication is disabled, only loopback clients are admitted.
 
-## Base URL
+The OpenAI-compatible routes (`/v1/models`, `/v1/chat/completions`,
+`/v1/responses`, `/v1/embeddings`, `/v1/rerank`; reader role) are documented in
+[OpenAI-Compatible API](../../docs/openai-compatible-api.md).
 
-```
-http://<host>:<port>/api
-```
+## Routes
 
-Default: `http://127.0.0.1:9095/api`
+| Method and path | Role | Purpose |
+|-----------------|------|---------|
+| `GET /api/health` | reader | Model health summary |
+| `GET /api/hardware` | reader | Detected devices |
+| `GET /api/system/stats` | reader | Process, GPU, and memory-authority snapshot |
+| `GET /metrics` | admin | Prometheus metrics |
+| `GET /api/models` | reader | List models |
+| `GET /api/models/:id` | reader | One model |
+| `POST /api/models/start` | admin | Load a model |
+| `POST /api/models/:id/stop` | admin | Stop a model; it stays registered |
+| `POST /api/models/:id/remove` | admin | Stop and unregister a model |
+| `POST /api/models/:id/stage` | admin | Hot-swap phase 1: stage new weights from `{"model_path": ...}` in host RAM |
+| `POST /api/models/:id/swap` | admin | Hot-swap phase 2: activate the staged weights |
+| `GET /api/models/:id/swap-status` | admin | `supports_swap` and `staged` |
+| `GET /api/models/:id/scaling` | reader | Auto-scaling policy |
+| `POST /api/models/:id/scaling` | admin | Replace the auto-scaling policy |
+| `POST /api/models/:id/infer` | reader | Inference |
+| `POST /api/models/:id/infer/stream` | reader | Streaming inference (SSE) |
+| `POST /api/rag/query` | reader | Vector search over indexed documents |
+| `GET /api/engine/remote-artifacts?remote_url=` | reader | List registry packages |
+| `POST /api/engine/package` | admin | Build an `.aimod` |
+| `POST /api/engine/push` | admin | Upload an `.aimod` |
+| `POST /api/engine/pull` | admin | Download an `.aimod` |
+| `GET /api/engine/browse?path=` | admin | List model files on the server (used by the dashboard) |
+| `GET /api/extensions` | writer | Installed extensions |
+| `GET /api/extensions/marketplace?q=` | writer | Search the marketplace |
+| `POST /api/extensions/install` | writer | Install from the marketplace or a local directory |
+| `POST /api/extensions/:id/uninstall` | writer | Uninstall |
+| `GET /api/extensions/:id/config?workspace_id=` | writer | Read workspace configuration |
+| `POST /api/extensions/:id/config` | writer | Set workspace configuration |
+| `POST /api/extensions/:id/launch` | writer | Start a connector for a workspace |
+| `POST /api/extensions/:id/sync` | writer | Sync connector documents into the RAG index |
+| `POST /api/auth/login` | none | Check a credential and return its access |
+| `GET /api/auth/access/status` | admin | Authentication summary |
+| `GET /api/auth/access/roles` | admin | Users and active keys per role |
+| `GET /api/auth/access/users` | admin | List users |
+| `POST /api/auth/access/users` | admin | Create a user |
+| `PATCH /api/auth/access/users/:id` | admin | Change a user's display name, role, or status |
+| `GET /api/auth/access/keys?user_id=` | admin | List API keys |
+| `POST /api/auth/access/users/:id/keys` | admin | Create an API key |
+| `POST /api/auth/access/keys/:id/revoke` | admin | Revoke an API key |
+| `GET /api/auth/roles` | admin | Which role tokens are configured |
+| `POST /api/auth/roles` | admin | Replace the role tokens in memory |
 
----
+Extension bodies are shown in [Extensions & RAG](extensions.md), and user, key,
+and role-token bodies in [Authentication](authentication.md).
 
 ## Health
 
-### GET /api/health
-
-Check that the runtime is up.
-
-**Auth**: none required
-
-```bash
-curl http://127.0.0.1:9095/api/health
-```
-
 ```json
-{"status": "ok"}
+{"status": "healthy", "total_models": 2, "healthy_models": 2, "unhealthy_models": 0, "failed_models": 0}
 ```
 
----
+`status` is `degraded` when any model has an unhealthy replica pool or a
+failed load. Stopped and idle-unloaded models count as healthy.
 
 ## Models
 
-### GET /api/models
-
-List all loaded models.
-
-**Auth**: reader
-
-```bash
-curl http://127.0.0.1:9095/api/models \
-  -H "Authorization: Bearer <token>"
-```
-
-### GET /api/models/:id
-
-Get details for one model.
-
-**Auth**: reader
-
-### POST /api/models/start
-
-Load a model from disk.
-
-**Auth**: admin
+`POST /api/models/start`:
 
 ```json
 {
   "model_path": "/path/to/model.aimod",
   "model_id": 1,
   "topology": "data-parallel",
-  "tp_degree": 1
+  "tp_degree": 1,
+  "idle_unload_seconds": 600
 }
 ```
 
-### POST /api/models/:id/stop
+Only `model_path` is required. Without `model_id` the next free ID is used;
+giving the ID of an inactive model loads it again under that ID. The request
+returns `202` once the load is queued. With `?wait=true` it waits: `200` when
+the model is active, `409` with `"reason": "memory_admission"` (and the
+`requested` bytes per domain) or `"reason": "device_unavailable"` when it is
+refused, `500` when the load fails. `idle_unload_seconds` sets this model's
+idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
 
-Stop a model (keeps it registered).
-
-**Auth**: admin
-
-### POST /api/models/:id/remove
-
-Unload and remove a model from the registry.
-
-**Auth**: admin
-
-### GET /api/models/:id/scaling
-
-Read the auto-scaling policy for a model.
-
-**Auth**: reader
-
-### POST /api/models/:id/scaling
-
-Update the auto-scaling policy.
-
-**Auth**: admin
-
-```json
-{
-  "min_replicas": 1,
-  "max_replicas": 4,
-  "target_queue_depth": 5,
-  "scale_down_threshold": 2,
-  "cooldown_seconds": 300
-}
-```
-
----
+`GET /api/models` lists each model with its status. A model that failed at
+startup is `inactive` with `load_error`; an idle-stopped one has
+`idle_unloaded: true` and `reloads_on_request`. The scaling policy body and its
+defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).
 
 ## Inference
 
-### POST /api/models/:id/infer
-
-Run inference on a loaded model.
-
-**Auth**: reader
-
-#### Tensor payload
+### Tensor payload
 
 ```json
 {
-  "input": {
-    "shape": [1, 1, 28, 28],
-    "dtype": "float32",
-    "data": [0, 0, 0, 63]
-  }
-}
-```
-
-Large tensors can be sent as base64 to avoid JSON number overhead:
-
-```json
-{
-  "input": {
-    "shape": [1, 1, 28, 28],
-    "dtype": "float32",
-    "data_base64": "AAAAPw=="
-  }
-}
-```
-
-Additional named inputs (for multi-input models):
-
-```json
-{
-  "input": { "shape": [1, 10], "dtype": "int64", "data": [...] },
+  "input": {"shape": [1, 2], "dtype": "float32", "data": [0, 0, 128, 63, 0, 0, 0, 64]},
   "additional_inputs": [
-    {
-      "name": "style",
-      "tensor": { "shape": [1, 1, 256], "dtype": "float32", "data": [...] }
-    }
-  ]
-}
-```
-
-Full optional fields:
-
-```json
-{
-  "input": { ... },
-  "additional_inputs": [],
+    {"name": "mask", "tensor": {"shape": [1, 2], "dtype": "int64", "data_base64": "AQAAAAAAAAABAAAAAAAAAA=="}}
+  ],
   "session_id": "session-abc",
-  "metadata": {
-    "request_id": "req-1",
-    "timeout_ms": 5000,
-    "priority": 1,
-    "force_cpu": false,
-    "auth_token": "token-if-not-in-header"
-  }
+  "metadata": {"request_id": "req-1", "timeout_ms": 5000, "priority": 1}
 }
 ```
 
-`metadata.priority` picks the scheduler queue: any value but `0` puts the
-request in the throughput queue (served after latency-critical work and
-rejected under Emergency memory pressure). `0` asks for the latency-critical
-queue and counts only for a caller whose credential may raise its priority (an
-admin role token, an API key with admin access or the `priority:latency` scope, or a loopback client while
-API authentication is disabled; see
-[Authentication](authentication.md#choosing-the-latency-critical-queue)). For
-other callers, and without it, in order: a `timeout_ms` under 250 is
-latency-critical; a batch of more than 4 rows or numbered inputs (`text.1`,
-...) is throughput, on either route; the streaming route is latency-critical;
-a `max_new_tokens` above 1024 is throughput; anything else is
-latency-critical. One caller with its own API key or role token has at most 16
-latency-critical requests in flight (`KAPSL_LATENCY_SLOTS_PER_CALLER`); the
-rest are served as throughput.
+`data` is the tensor's raw little-endian bytes as an array of numbers (the
+example is `[1.0, 2.0]`); `data_base64` carries the same bytes as base64 and is
+cheaper for large tensors. Send one of the two. Its length must equal the
+element count times the dtype size. dtype values: `float32`, `float64`,
+`float16`, `int32`, `int64`, `uint8`, `string` (also `fp32`, `fp16`, `i64`,
+`u8`, `utf8` and similar).
 
-`metadata.force_cpu` is ignored unless the runtime was started with
-`KAPSL_ALLOW_CLIENT_FORCE_CPU=1`.
+`metadata` also accepts `force_cpu`, `model_version`, `auth_token`, and the
+generation overrides `max_new_tokens` (alias `max_tokens`), `min_new_tokens`
+(alias `min_tokens`), `temperature`, `top_p`, `top_k`, `repetition_penalty`,
+`seed`, and `stop_token_ids`. Top-level `max_tokens`, `min_tokens`, and
+`temperature` are copied into `metadata` unless it already sets them.
+`force_cpu` is ignored unless the runtime runs with
+`KAPSL_ALLOW_CLIENT_FORCE_CPU=1`. `session_id` is scoped to the caller's
+credential. A `rag` object adds retrieved context; see
+[Extensions & RAG](extensions.md#query-augmented-inference).
 
-#### Media payload (images / video)
+`metadata.priority` picks the scheduler queue. Any value but `0` selects the
+throughput queue (served after latency-critical work and rejected under
+Emergency memory pressure). `0` asks for the latency-critical queue and counts
+only for a caller that may raise its priority
+([Authentication](authentication.md#choosing-the-latency-critical-queue)).
+Otherwise, in order: a `timeout_ms` under 250 is latency-critical; a batch of
+more than 4 rows or numbered inputs (`text.1`, ...) is throughput; the
+streaming route is latency-critical; `max_new_tokens` above 1024 is throughput;
+anything else is latency-critical. A caller with its own API key or role token
+has at most 16 latency-critical requests in flight
+(`KAPSL_LATENCY_SLOTS_PER_CALLER`); the rest are served as throughput.
+
+### Media payload
 
 ```json
 {
-  "media": {
-    "kind": "image",
-    "mime_type": "image/png",
-    "base64": "<base64-encoded-image>"
-  },
+  "media": {"kind": "image", "mime_type": "image/png", "base64": "<base64-encoded image>"},
   "tensor_options": {
     "target_width": 224,
     "target_height": 224,
@@ -201,53 +156,43 @@ rest are served as throughput.
 }
 ```
 
-| `normalize` value | Range | Description |
-|------------------|-------|-------------|
-| `zero_to_one` | [0, 1] | Divide pixels by 255 |
-| `minus_one_to_one` | [−1, 1] | Standard normalisation |
-| `imagenet` | mean/std | ImageNet channel normalisation |
-| `none` | raw | No normalisation |
+Kapsl decodes the image or video into the input tensor. `layout` is `nchw`
+(default) or `nhwc`; `channels` is `rgb` (default), `bgr`, or `grayscale`;
+`normalize` is `auto` (default: `none` for `uint8`, otherwise `zero_to_one`),
+`none`, `zero_to_one`, or `minus_one_to_one`. Video (`"kind": "video"`, needs
+`ffmpeg`) also takes `frame_count` (default 1), `frame_stride`,
+`start_time_ms`, and `end_time_ms`. `additional_media_inputs` adds named media
+inputs, and `additional_inputs` named tensors. `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS`
+turns media payloads off.
 
-Video fields: `frame_count`, `frame_stride`, `start_time_ms`, `end_time_ms` (requires `ffmpeg`).
+- `media` takes the data as `base64` or `data_base64`; `tensor_options` can also
+  be named `preprocess` or `options`.
+- Without `kind`, a `video/` or `image/` `mime_type` decides; otherwise a
+  `data:video/` prefix means video, and anything else is an image.
+- `dtype` is `uint8`, `float32` (default) or `float64`; `uint8` cannot be
+  normalized.
+- The tensor shape is `[frames, C, H, W]` (`nchw`) or `[frames, H, W, C]` (`nhwc`),
+  with `frames` = 1 for an image.
+- `/infer` checks the decoded tensors against the model's inputs and answers 400
+  on a mismatch; the streaming route does not.
 
-#### dtype values
+### Streaming
 
-`float32`, `float64`, `float16`, `int32`, `int64`, `uint8`, `string`
+`POST /api/models/:id/infer/stream` takes the same body and answers with
+Server-Sent Events: one `data: {"text": "<token>", "shape": [...], "dtype": "..."}`
+event per generated token, then `data: [DONE]`.
 
----
-
-## RAG
-
-### POST /api/rag/query
-
-Query indexed documents with vector search.
-
-**Auth**: reader
+## RAG query
 
 ```json
-{
-  "workspace_id": "my-workspace",
-  "query": "What is the capital of France?",
-  "top_k": 4,
-  "min_score": 0.1
-}
+{"workspace_id": "my-workspace", "query": "What is the refund policy?", "top_k": 4, "min_score": 0.1}
 ```
 
----
+Optional filters: `source_id`, `source_ids`, `tenant_id`, `allowed_users`,
+`allowed_groups`. The response is
+`{"status": "ok", "workspace_id": ..., "matches": [...], "count": N}`.
 
-## System
-
-### GET /api/hardware
-
-List detected hardware accelerators (GPUs, etc.).
-
-**Auth**: reader
-
-### GET /api/system/stats
-
-Host-level runtime process stats, sampled by the monitor loop.
-
-**Auth**: reader
+## System stats
 
 ```json
 {
@@ -257,9 +202,12 @@ Host-level runtime process stats, sampled by the monitor loop.
   "gpu_utilization": 0.42,
   "gpu_memory_bytes": 8589934592,
   "gpu_memory_total_bytes": 25769803776,
-  "foreign_gpu_memory_bytes": 2147483648,
+  "foreign_gpu_memory_bytes": null,
   "pressure_state": "normal",
   "collected_at_ms": 1720353600000,
+  "cuda": {"driver_version": "580.95", "driver_cuda_version": "13.0", "runtime_version": "12.6"},
+  "gpu_sampling": "fresh",
+  "gpu_sampling_age_secs": null,
   "memory_authority": {
     "model_bytes": 9663676416,
     "domain_used_bytes": 10737418240,
@@ -268,219 +216,128 @@ Host-level runtime process stats, sampled by the monitor loop.
     "foreign_pressure_active": false,
     "models": [
       {
-        "model_id": 0,
-        "owner_kind": "model",
-        "name": "qwen-7b",
-        "replica_count": 2,
-        "planned_bytes": 9663676416,
-        "reserved_bytes": 9663676416,
-        "committed_bytes": 9663676416,
-        "observed_bytes": 9663676416,
-        "used_bytes": 9663676416,
-        "percentage": 100.0
+        "model_id": 0, "owner_kind": "model", "name": "qwen-7b", "replica_count": 2,
+        "planned_bytes": 9663676416, "reserved_bytes": 9663676416,
+        "committed_bytes": 9663676416, "observed_bytes": 9663676416,
+        "used_bytes": 9663676416, "percentage": 100.0
       }
     ],
     "domains": [
       {
-        "domain": "cuda:0",
-        "budget_bytes": 25769803776,
-        "planned_bytes": 9663676416,
-        "reserved_bytes": 9663676416,
-        "committed_bytes": 9663676416,
-        "observed_bytes": 10737418240,
-        "used_bytes": 10737418240,
-        "available_bytes": 15032385536
+        "domain": "cuda:0", "budget_bytes": 25769803776, "planned_bytes": 9663676416,
+        "reserved_bytes": 9663676416, "committed_bytes": 9663676416,
+        "observed_bytes": 10737418240, "used_bytes": 10737418240,
+        "available_bytes": 15032385536, "authority_available_bytes": 15032385536
       }
     ]
-  }
+  },
+  "memory_reclaim": {"equal_weight_idle_floor_seconds": 300, "on_pressure": false, "models": []}
 }
 ```
 
-`gpu_memory_bytes` / `gpu_memory_total_bytes` are `null` when no GPU probe is
-available. `foreign_gpu_memory_bytes` is the VRAM held by co-tenant processes
-sharing the GPU; it is `null` unless the co-tenancy guard is enabled.
-`pressure_state` is one of `normal`, `conserve`, or `emergency`.
+- `gpu_memory_bytes` and `gpu_memory_total_bytes` are `null` without a GPU
+  probe. `foreign_gpu_memory_bytes` is VRAM held by other processes on the GPU,
+  `null` unless `KAPSL_COTENANCY_GUARD=1`.
+- `pressure_state` is `normal`, `conserve`, or `emergency`. `gpu_sampling` is
+  `fresh`, `stale` (a safety margin is applied), or `failed` (no new CUDA
+  growth is admitted); `gpu_sampling_age_secs` is set when it is not `fresh`.
+- In `memory_authority`, a workload's `used_bytes` sums the largest of
+  reserved, committed, or observed bytes of each row it owns. `owner_kind` is
+  `model`, or `external_kv_participant` for a backend admitted through the KV
+  control socket. Replicas roll up under their base `model_id`; `percentage`
+  is the share of `model_bytes`. A domain's `available_bytes` is what a new
+  allocation would get; on a CUDA device with an idle pool it can be lower than
+  `authority_available_bytes`.
+- `memory_reclaim` is described in
+  [Seeing what can be released](configuration.md#seeing-what-can-be-released).
 
-`memory_authority` is the backend-neutral host/device accounting snapshot. Each
-workload's `used_bytes` sums the largest of reserved, committed, or observed
-bytes for every owned row, avoiding double-counting accounting states.
-`owner_kind` is `model` for in-process models and `external_kv_participant` for
-an opaque backend admitted through the KV control listener. Model replicas are
-rolled up under their base `model_id`; `percentage` is the workload's share of
-`model_bytes`.
+## GET /metrics
 
-### GET /metrics
+Prometheus text format; admin role when authentication is enabled. Main
+series:
 
-Prometheus metrics endpoint.
+| Metric | Labels | Description |
+|--------|--------|-------------|
+| `kapsl_inference_total` | `model`, `status` | Inference requests |
+| `kapsl_inference_latency_seconds` | `model` | Inference latency histogram |
+| `kapsl_ttft_seconds` | `model` | Time to first token |
+| `kapsl_queue_wait_seconds` | `model` | Scheduler queue wait |
+| `kapsl_active_inferences` | `model` | Requests running now |
+| `kapsl_batch_size` | `model` | Requests per engine dispatch |
+| `kapsl_pool_active_replicas`, `kapsl_pool_healthy_replicas` | `model` | Replicas per model |
+| `kapsl_pool_queue_depth_high`, `kapsl_pool_queue_depth_low` | `model` | Latency-critical and throughput queue depth |
+| `kapsl_prompt_tokens_total`, `kapsl_generated_tokens_total` | `model` | Tokens processed and generated |
+| `kapsl_kv_cache_bytes_used`, `kapsl_kv_cache_bytes_capacity` | `model` | Built-in KV cache use |
+| `kapsl_memory_authority_bytes` | `domain`, `model`, `replica`, `class`, `state` | Planned, reserved, committed, and observed bytes |
 
-**Auth**: admin
+The CUDA device pool is sampled at scrape time:
+`kapsl_gpu_device_pool_allocated_bytes`, `_live_allocations`, `_free_bytes`,
+`_free_ranges`, `_largest_free_range_bytes`, and `_fragmentation_ratio` per
+`device`, and per owner (`onnx`, `gguf_kv:<model-id>`, `native_kv:<model-id>`)
+`kapsl_gpu_device_pool_owner_usage_bytes`, `_owner_quota_guaranteed_bytes`,
+`_owner_quota_max_bytes`, `_owner_admitted`, and `_owner_allocatable_bytes`.
+Rows of unloaded owners disappear on the next scrape.
+`kapsl_device_memory_pooled_bytes` is the fixed pool capacity, not its use.
 
----
+Managed vLLM adds `kapsl_managed_vllm_*` series: requested, granted, minimum,
+backing, leased, and quarantined KV bytes; total, allocated, active, and idle
+blocks; effective concurrency; provisional reservation state and age; planning
+reductions and rejections; restart generation; and bridge stage latency,
+requests, relayed bytes and chunks, active streams, connections,
+cancellations, and upstream errors by wire or translated mode. An idle mapped
+block is reusable by its participant but is not free on the device, so NVML
+usage stays separate.
 
 ## Package management
 
-### POST /api/engine/package
-
-Build an `.aimod` package from a model file.
-
-**Auth**: admin
+`POST /api/engine/package` takes the same choices as `kapsl build`:
 
 ```json
 {
   "model_path": "/absolute/path/to/model.onnx",
-  "output_path": "/absolute/path/to/model.aimod"
+  "output_path": "/absolute/path/to/model.aimod",
+  "format": "onnx",
+  "model_type": "embedding",
+  "task": "embed"
 }
 ```
 
-### POST /api/engine/push
+Optional fields: `output_path`, `project_name`, `format`, `model_type`,
+`task`, `serving_backend`, `version`, `metadata`, and the deprecated
+`framework`.
 
-Push an `.aimod` package to a remote registry.
-
-**Auth**: admin
-
-```json
-{
-  "package_path": "/path/to/model.aimod",
-  "remote_url": "https://registry.kapsl.ai"
-}
-```
-
-### POST /api/engine/pull
-
-Pull an `.aimod` package from a remote registry.
-
-**Auth**: admin
+`POST /api/engine/push`:
 
 ```json
-{
-  "package_id": "my-model:v1.0",
-  "output_path": "/path/to/model.aimod",
-  "remote_url": "https://registry.kapsl.ai"
-}
+{"kapsl_path": "/path/to/model.aimod", "target": "acme/gpt2:prod", "remote_url": "https://api.kapsl.net/v1"}
 ```
 
----
-
-## Extensions
-
-### GET /api/extensions
-
-List installed extensions.
-
-**Auth**: writer
-
-### GET /api/extensions/marketplace
-
-Search the extension marketplace.
-
-**Auth**: writer
-**Query**: `?q=search-term`
-
-### POST /api/extensions/install
-
-Install an extension from the marketplace or a local path.
-
-**Auth**: writer
+`POST /api/engine/pull`:
 
 ```json
-{"extension_id": "connector.s3"}
+{"target": "acme/gpt2:prod", "destination_dir": "/path/to/models", "remote_url": "https://api.kapsl.net/v1"}
 ```
 
-### POST /api/extensions/:id/uninstall
+`target` is `[<repo>/]<model>[:<label>]`. `remote_url` defaults to
+`KAPSL_REMOTE_URL` or `https://api.kapsl.net/v1`; `remote_token` overrides the
+stored credential.
 
-Uninstall an extension.
+## Login
 
-**Auth**: writer
-
-### POST /api/extensions/:id/config
-
-Update extension configuration.
-
-**Auth**: writer
-
-### POST /api/extensions/:id/launch
-
-Start an extension sidecar process.
-
-**Auth**: writer
-
-### POST /api/extensions/:id/sync
-
-Trigger a RAG sync for a connector extension.
-
-**Auth**: writer
-
----
-
-## Authentication management
-
-### POST /api/auth/login
-
-Validate a token and return session info. Used by the web dashboard on login.
-
-**Auth**: none (presents token in body or `Authorization` header)
-
-```json
-{"token": "my-api-key"}
-```
-
-Response:
+`POST /api/auth/login` takes the credential in the `Authorization` header or as
+`{"token": "..."}` and needs reader access. Response:
 
 ```json
 {
   "authenticated": true,
+  "auth_enabled": true,
+  "role_token_auth_enabled": false,
   "role": "admin",
+  "scopes": [],
   "mode": "api-key",
   "access": {"read": true, "write": true, "admin": true}
 }
 ```
 
-### GET /api/auth/access/status
-
-Summary of the current auth configuration.
-
-**Auth**: admin
-
-### GET /api/auth/access/users
-
-List all users.
-
-**Auth**: admin
-
-### POST /api/auth/access/users
-
-Create a new user.
-
-**Auth**: admin
-
-```json
-{"username": "alice", "role": "reader"}
-```
-
-### POST /api/auth/access/users/:id/keys
-
-Create an API key for a user.
-
-**Auth**: admin
-
-```json
-{"name": "service-key", "role": "reader"}
-```
-
-### POST /api/auth/access/keys/:id/revoke
-
-Revoke an API key.
-
-**Auth**: admin
-
-### GET /api/auth/roles
-
-Read role-token configuration.
-
-**Auth**: admin
-
-### POST /api/auth/roles
-
-Update role-token configuration.
-
-**Auth**: admin
+`mode` is `api-key`, `role-token`, or `local-loopback` (authentication disabled,
+loopback client).
