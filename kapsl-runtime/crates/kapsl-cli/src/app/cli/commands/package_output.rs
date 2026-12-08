@@ -1,24 +1,8 @@
+use crate::app::cli::format::format_file_size;
 use kapsl_terminal::Ansi;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-
-fn format_human_bytes(bytes: u64) -> String {
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit_index = 0usize;
-    while value >= 1024.0 && unit_index + 1 < units.len() {
-        value /= 1024.0;
-        unit_index += 1;
-    }
-    if unit_index == 0 {
-        format!("{}{}", bytes, units[unit_index])
-    } else if (value - value.round()).abs() < 0.05 {
-        format!("{:.0}{}", value, units[unit_index])
-    } else {
-        format!("{:.1}{}", value, units[unit_index])
-    }
-}
 
 pub(super) fn print_build_summary(package_path: &str, metadata_path: Option<&str>) {
     let ansi = Ansi::new();
@@ -31,7 +15,7 @@ pub(super) fn print_build_summary(package_path: &str, metadata_path: Option<&str
             "  {}  {} {}",
             ansi.green("✓"),
             display_name,
-            ansi.dim(&format!("({})", format_human_bytes(metadata.len())))
+            ansi.dim(&format!("({})", format_file_size(metadata.len())))
         ),
         Err(_) => eprintln!("  {}  {}", ansi.green("✓"), display_name),
     }
@@ -66,12 +50,12 @@ pub(super) fn print_transfer_summary(
         "  {}  {} {}  {}  {}",
         ansi.green("✓"),
         action,
-        format_human_bytes(bytes),
+        format_file_size(bytes),
         ansi.dim("via http"),
         ansi.dim(&format!(
             "in {} ({}/s)",
             format_elapsed(elapsed),
-            format_human_bytes(bytes_per_second)
+            format_file_size(bytes_per_second)
         )),
     );
     eprintln!("     {}", ansi.teal(path_or_target));

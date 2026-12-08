@@ -5,13 +5,13 @@
 //! bare table so scripts can read it; `--json` prints the API response.
 
 use super::model_client::{
-    fetch_memory_view, format_memory, is_host_memory_domain, runtime_base_url, runtime_http_agent,
-    MemoryView,
+    fetch_memory_view, is_host_memory_domain, runtime_base_url, runtime_http_agent, MemoryView,
 };
+use crate::app::cli::format::format_memory;
 use crate::app::cli::ListCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_terminal::{stdout_is_terminal, Align, Ansi, Cell, Style, Table};
+use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 struct ListedModel {
@@ -86,27 +86,11 @@ fn value_cell(value: &str, style: Style) -> Cell {
     }
 }
 
-/// How the list is printed: `decorated` adds the title, the status markers,
-/// the failure reasons and the summary line; `ansi` decides colour.
-struct ListLook {
-    decorated: bool,
-    ansi: Ansi,
-}
-
-impl ListLook {
-    fn for_stdout() -> Self {
-        Self {
-            decorated: stdout_is_terminal(),
-            ansi: Ansi::for_stdout(),
-        }
-    }
-}
-
 fn render_model_list(
     models: &[ListedModel],
     memory: &MemoryView,
     source: &str,
-    look: &ListLook,
+    look: &Output,
 ) -> String {
     let a = &look.ansi;
     let mut models: Vec<&ListedModel> = models.iter().collect();
@@ -283,7 +267,7 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
             fetch_memory_view(&agent, &base_url, args.auth_token.as_deref()).unwrap_or_default();
         print!(
             "{}",
-            render_model_list(&models, &memory, &base_url, &ListLook::for_stdout())
+            render_model_list(&models, &memory, &base_url, &Output::for_stdout())
         );
     }
     Ok(())
@@ -291,11 +275,12 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_listed_models, render_model_list, ListLook, ListedModel};
+    use super::{parse_listed_models, render_model_list, ListedModel};
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
+    use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand, ListCommandArgs};
     use clap::Parser;
-    use kapsl_terminal::Ansi;
+    use kapsl_terminal::Output;
 
     fn listed_model(id: u32, name: &str) -> ListedModel {
         ListedModel {
@@ -314,32 +299,13 @@ mod tests {
     }
 
     /// What a pipe or a file gets: no title, no colour, no summary.
-    fn plain() -> ListLook {
-        ListLook {
-            decorated: false,
-            ansi: Ansi::with_color(false),
-        }
+    fn plain() -> Output {
+        Output::plain()
     }
 
     /// What a terminal gets, with colour switched off so the text can be compared.
-    fn terminal() -> ListLook {
-        ListLook {
-            decorated: true,
-            ansi: Ansi::with_color(false),
-        }
-    }
-
-    fn strip_ansi(text: &str) -> String {
-        let mut out = String::new();
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            if c == '\u{1b}' {
-                chars.by_ref().find(|c| *c == 'm');
-            } else {
-                out.push(c);
-            }
-        }
-        out
+    fn terminal() -> Output {
+        Output::decorated(false)
     }
 
     const SOURCE: &str = "http://127.0.0.1:9095";
@@ -543,15 +509,7 @@ mod tests {
     fn colour_keeps_the_columns_where_they_were() {
         let view = parse_memory_view(STATS).expect("parse stats");
         let models = [listed_model(1, "chat"), listed_model(2, "summarizer")];
-        let coloured = render_model_list(
-            &models,
-            &view,
-            SOURCE,
-            &ListLook {
-                decorated: true,
-                ansi: Ansi::with_color(true),
-            },
-        );
+        let coloured = render_model_list(&models, &view, SOURCE, &Output::decorated(true));
         assert!(coloured.contains("\x1b[32m● active\x1b[0m"));
         assert_eq!(
             strip_ansi(&coloured),

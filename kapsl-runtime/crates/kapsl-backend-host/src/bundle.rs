@@ -114,7 +114,20 @@ pub struct BundleRequest {
     pub backend_artifacts_dir: Option<PathBuf>,
 }
 
-pub fn execute_bundle_command(args: BundleRequest) -> Result<(), DynError> {
+/// What `write_bundle` wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleSummary {
+    pub output: PathBuf,
+    pub models: usize,
+    /// Distinct backend packs; models that share one store it once.
+    pub backend_packs: usize,
+    /// For example `linux-x86_64-cuda`.
+    pub target: String,
+}
+
+/// Writes a self-contained `.kapsl-bundle`: the models plus every backend
+/// pack they need on the target host, each pack stored once.
+pub fn write_bundle(args: BundleRequest) -> Result<BundleSummary, DynError> {
     let detected = probe_devices();
     let manager = BackendManager::from_env(false)?;
     create_bundle(&args, &detected, &manager)
@@ -124,7 +137,7 @@ fn create_bundle(
     args: &BundleRequest,
     detected: &DeviceInfo,
     manager: &BackendManager,
-) -> Result<(), DynError> {
+) -> Result<BundleSummary, DynError> {
     if args.output.exists() {
         return Err(format!(
             "Refusing to overwrite existing bundle {}; choose a new --output path",
@@ -379,15 +392,15 @@ fn create_bundle(
         .persist_noclobber(&args.output)
         .map_err(|error| error.error)?;
 
-    println!(
-        "Created {} for {} model(s) with {} deduplicated backend pack(s) targeting {}-{}.",
-        args.output.display(),
-        bundle_manifest.models.len(),
-        bundle_manifest.backends.len(),
-        bundle_manifest.target.platform,
-        bundle_manifest.target.accelerator
-    );
-    Ok(())
+    Ok(BundleSummary {
+        output: args.output.clone(),
+        models: bundle_manifest.models.len(),
+        backend_packs: bundle_manifest.backends.len(),
+        target: format!(
+            "{}-{}",
+            bundle_manifest.target.platform, bundle_manifest.target.accelerator
+        ),
+    })
 }
 
 fn canonical_local_artifacts_root(path: &Path) -> Result<PathBuf, DynError> {

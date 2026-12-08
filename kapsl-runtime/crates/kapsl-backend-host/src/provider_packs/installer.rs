@@ -3,6 +3,7 @@ use super::pack::{
     provider_archive_name, provider_release_url, ProviderPack, ProviderPackManifest,
 };
 use super::transfer::{sha256_file, ProviderPackTransfer};
+use super::ProviderInstallEvent;
 use kapsl_engine_core::DynError;
 use std::collections::HashSet;
 use std::fs;
@@ -34,12 +35,15 @@ impl<'a> ProviderInstaller<'a> {
         }
     }
 
-    pub(super) fn install(&self, pack: ProviderPack) -> Result<(), DynError> {
+    pub(super) fn install(
+        &self,
+        pack: ProviderPack,
+        report: &mut dyn FnMut(ProviderInstallEvent),
+    ) -> Result<(), DynError> {
         if !self.force && installed_manifest_is_complete(pack, self.version, self.install_dir) {
-            println!(
-                "{} provider pack is already installed.",
-                pack.display_name()
-            );
+            report(ProviderInstallEvent::AlreadyInstalled {
+                pack: pack.display_name(),
+            });
             return Ok(());
         }
 
@@ -54,11 +58,10 @@ impl<'a> ProviderInstaller<'a> {
         let extract_dir = temporary.path().join("extracted");
         fs::create_dir_all(&extract_dir)?;
 
-        println!(
-            "Downloading {} provider pack for Kapsl {}...",
-            pack.display_name(),
-            self.version
-        );
+        report(ProviderInstallEvent::Downloading {
+            pack: pack.display_name(),
+            version: self.version.to_string(),
+        });
         self.transfer
             .download_archive(&archive_url, &archive_path)?;
         let expected_checksum = self.transfer.download_checksum(&checksum_url)?;
@@ -81,11 +84,10 @@ impl<'a> ProviderInstaller<'a> {
             self.install_dir,
         )?;
 
-        println!(
-            "Installed {} into {}.",
-            pack.display_name(),
-            self.install_dir.display()
-        );
+        report(ProviderInstallEvent::Installed {
+            pack: pack.display_name(),
+            install_dir: self.install_dir.to_path_buf(),
+        });
         Ok(())
     }
 }
@@ -218,9 +220,24 @@ mod tests {
             &FakeProviderPackTransfer,
         );
 
+        let mut events = Vec::new();
         installer
-            .install(ProviderPack::Cuda12)
+            .install(ProviderPack::Cuda12, &mut |event| events.push(event))
             .expect("install provider pack through injected transfer");
+
+        assert_eq!(
+            events,
+            [
+                ProviderInstallEvent::Downloading {
+                    pack: "CUDA 12",
+                    version: "0.1.18".to_string()
+                },
+                ProviderInstallEvent::Installed {
+                    pack: "CUDA 12",
+                    install_dir: temporary.path().to_path_buf()
+                },
+            ]
+        );
 
         assert_eq!(
             fs::read(temporary.path().join("provider.dll")).unwrap(),

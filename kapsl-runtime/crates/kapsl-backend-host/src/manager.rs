@@ -21,6 +21,7 @@ mod select;
 mod target;
 mod validate;
 
+pub use cache::BackendCacheEntry;
 pub(crate) use cache::*;
 pub use command::*;
 pub(crate) use extract::*;

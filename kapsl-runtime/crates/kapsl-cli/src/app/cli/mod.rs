@@ -3,6 +3,7 @@
 use clap::{Parser, Subcommand};
 
 mod commands;
+mod format;
 mod help;
 mod invocation;
 mod run;

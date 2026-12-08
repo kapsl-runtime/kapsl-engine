@@ -1,16 +1,14 @@
 use crate::app::cli::{
-    execute_add_model_command, execute_build_command, execute_extension_command,
-    execute_list_command, execute_login_command, execute_pull_command, execute_push_command,
+    execute_add_model_command, execute_backend_command, execute_build_command,
+    execute_bundle_command, execute_extension_command, execute_list_command, execute_login_command,
+    execute_provider_command, execute_pull_command, execute_push_command,
     execute_remove_model_command, parse_runtime_args_and_matches, runtime_argv_from_invocation,
     Cli, KapslCommand,
 };
 use crate::app::config::resolve_runtime_config;
 use crate::app::startup::RuntimeBootstrap;
 use clap::Parser;
-use kapsl_backend_host::{
-    execute_backend_command, execute_backend_plan_command, execute_bundle_command,
-    execute_provider_command,
-};
+use kapsl_backend_host::execute_backend_plan_command;
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
 use std::sync::Arc;
@@ -35,14 +33,14 @@ async fn main() -> Result<(), DynError> {
     }
     match command {
         Some(KapslCommand::Build(args)) => return execute_build_command(args),
-        Some(KapslCommand::Bundle(args)) => return execute_bundle_command(args.into()),
+        Some(KapslCommand::Bundle(args)) => return execute_bundle_command(args),
         Some(KapslCommand::BackendPlan(args)) => return execute_backend_plan_command(args.into()),
-        Some(KapslCommand::Backend(args)) => return execute_backend_command(args.into()),
+        Some(KapslCommand::Backend(args)) => return execute_backend_command(args),
         Some(KapslCommand::Push(args)) => return execute_push_command(args),
         Some(KapslCommand::Pull(args)) => return execute_pull_command(args),
         Some(KapslCommand::Login(args)) => return execute_login_command(args),
         Some(KapslCommand::Extension(args)) => return execute_extension_command(args),
-        Some(KapslCommand::Provider(args)) => return execute_provider_command(args.into()),
+        Some(KapslCommand::Provider(args)) => return execute_provider_command(args),
         Some(KapslCommand::AddModel(args)) => return execute_add_model_command(args),
         Some(KapslCommand::List(args)) => return execute_list_command(args),
         Some(KapslCommand::RemoveModel(args)) => return execute_remove_model_command(args),
