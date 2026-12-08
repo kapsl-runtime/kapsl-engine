@@ -1,13 +1,14 @@
 //! The managed vLLM child process: spawning it, its readiness state,
 //! health probes and stopping it.
 
+use crate::runtime::kv::ManagedKvReadinessFence;
 use crate::runtime::managed::bridge::{
     ManagedVllmBridgeTelemetry, ManagedVllmHttpBridge, ManagedVllmRequestTimeouts,
 };
 use crate::runtime::managed::{
     bridge_error_to_engine, ManagedVllmConnectorCapabilities, ManagedVllmDeployment,
-    ManagedVllmExactPlanTemplate, ManagedVllmKvReadinessFence, ManagedVllmPlannerInvocation,
-    ManagedVllmReplicaState, ManagedVllmSettings, ManagedVllmTelemetry, HEALTH_TIMEOUT,
+    ManagedVllmExactPlanTemplate, ManagedVllmPlannerInvocation, ManagedVllmReplicaState,
+    ManagedVllmSettings, ManagedVllmTelemetry, HEALTH_TIMEOUT,
 };
 use kapsl_engine_api::EngineError;
 use parking_lot::Mutex;
@@ -56,7 +57,7 @@ pub(super) struct ManagedVllmProcess {
     pub(super) restarts: AtomicU32,
     pub(super) readiness: AtomicU8,
     pub(super) readiness_epoch: AtomicU64,
-    pub(super) kv_readiness_fence: Arc<ManagedVllmKvReadinessFence>,
+    pub(super) kv_readiness_fence: Arc<ManagedKvReadinessFence>,
     pub(super) published_kv_readiness_epoch: AtomicU64,
     pub(super) generation: AtomicU64,
     pub(super) initial_kv_blocks: AtomicU64,
@@ -179,7 +180,7 @@ impl ManagedVllmProcess {
             restarts: AtomicU32::new(0),
             readiness: AtomicU8::new(ManagedVllmReplicaState::Planned as u8),
             readiness_epoch: AtomicU64::new(0),
-            kv_readiness_fence: Arc::new(ManagedVllmKvReadinessFence::new()),
+            kv_readiness_fence: Arc::new(ManagedKvReadinessFence::new()),
             published_kv_readiness_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             initial_kv_blocks: AtomicU64::new(0),

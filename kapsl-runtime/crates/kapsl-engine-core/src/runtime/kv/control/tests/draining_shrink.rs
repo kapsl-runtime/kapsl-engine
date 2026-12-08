@@ -7,9 +7,9 @@ use crate::runtime::kv::control::tests::{
     resize_poll, TestElasticBacking,
 };
 use crate::runtime::kv::control::{
-    ExternalKvCoordinator, ManagedVllmKvResizeSnapshot, PoolBlockUsage, SharedPoolSet,
+    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedVllmKvResizeSnapshot, PoolBlockUsage,
+    SharedPoolSet,
 };
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
 use crate::runtime::memory::MemoryAuthority;
 use kapsl_kv_abi::{
     KvContractError, KvParticipantRegistration, KvPoolResizeOperation, KvPoolResizeStage,
@@ -303,7 +303,7 @@ fn draining_shrink_is_cancelled_at_its_deadline_instead_of_fencing() {
         elastic_coordinator_with_busy_tail();
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
-    let fence = Arc::new(ManagedVllmKvReadinessFence::new());
+    let fence = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
         .unwrap();

@@ -33,6 +33,7 @@ pub use deployment::*;
 pub(crate) use engine::*;
 pub use environment::*;
 pub use inference::*;
+pub use memory_report::ManagedVllmPreflight;
 pub(crate) use memory_report::*;
 #[cfg(any(test, feature = "test-util"))]
 pub use planner_run::managed_vllm_planner_load_error_for_tests;

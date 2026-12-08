@@ -3,13 +3,14 @@
 //! A managed deployment runs the replicas of one serving backend (vLLM,
 //! SGLang) as supervised child servers. The model runtime, the KV control
 //! plane and the process entry point reach every deployment through
-//! [`ManagedDeployment`]; none of them names a backend's own types.
+//! [`ManagedDeployment`]; none of them names a backend's own types. Before a
+//! deployment exists, the startup admission asks through [`ManagedPreflight`].
 
 use crate::runtime::kv::ExternalKvCoordinator;
 use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
 use crate::runtime::model::ResolvedServingBackend;
 use kapsl_core::loader::Manifest;
-use kapsl_engine_api::Engine;
+use kapsl_engine_api::{Engine, MemoryReport};
 use kapsl_monitor::metrics::KapslMetrics;
 use std::path::Path;
 use std::sync::Arc;
@@ -86,4 +87,22 @@ pub trait ManagedDeployment: Send + Sync {
 
     /// Stop every replica before the core runtime exits.
     fn shutdown_all(&self) -> Result<usize, String>;
+}
+
+/// What the runtime asks a managed backend at startup, before its deployment
+/// exists: nothing is downloaded or started yet.
+pub trait ManagedPreflight: Send + Sync {
+    /// Refuse a package whose launch policy the backend does not support.
+    fn validate_launch_policy(&self, manifest: &Manifest) -> Result<(), String>;
+
+    /// The weights and workspace one replica would hold on `device_ids`, the
+    /// CUDA devices of its ranks.
+    fn memory_report(
+        &self,
+        manifest: &Manifest,
+        model_path: &Path,
+        device_ids: &[usize],
+        model_id: u32,
+        replica_id: u32,
+    ) -> Result<MemoryReport, String>;
 }
