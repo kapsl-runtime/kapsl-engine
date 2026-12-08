@@ -1,12 +1,14 @@
 //! Terminal presentation for the `kapsl` command line and for the features
-//! that talk to the person running it: ANSI styling, the loading spinner and
-//! terminal detection.
+//! that talk to the person running it: ANSI styling, aligned tables, the
+//! loading spinner and terminal detection.
 
 mod ansi;
 mod progress;
+mod table;
 
-pub use ansi::{cli_stdin_is_tty, Ansi};
+pub use ansi::{cli_stdin_is_tty, stdout_is_terminal, Ansi, Style};
 pub use progress::{run_with_loading, run_with_loading_async};
+pub use table::{Align, Cell, Table};
 
 /// Whether logs are written as JSON (`KAPSL_LOG_FORMAT=json`). What is meant
 /// for a person, such as the spinner and the startup banner, is then reported
