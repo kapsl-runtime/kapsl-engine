@@ -148,7 +148,8 @@ kapsl run model.aimod --serving-backend vllm
 ```
 
 The choice must suit the model: `llama_cpp` needs a GGUF package, `vllm` and
-`sglang` a SafeTensors causal-lm package and a CUDA build. `add-model` can
+`sglang` a SafeTensors causal-lm package and a CUDA build. ONNX packages
+always run on ONNX Runtime, so there is no `onnx` value. `add-model` can
 ask for vLLM or SGLang only when the runtime started with a model served by
 it.
 
