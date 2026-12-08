@@ -122,6 +122,13 @@ kapsl chat qwen3-4b "Why is the sky blue?"
 
 `/help` lists the session commands, and Ctrl+C stops a reply.
 
+Try an embedding, rerank or classification model the same way:
+
+```bash
+kapsl try bge-small "a cat" "a kitten" "a car"
+kapsl try bge-reranker --query "what is a panda?" "hi" "The giant panda is a bear."
+```
+
 Remove a loaded model by the ID shown in `kapsl list`:
 
 ```bash
@@ -280,6 +287,7 @@ kapsl run ./model.aimod &
 
 kapsl list              # sends the reader token
 kapsl chat              # sends the reader token
+kapsl try               # sends the reader token
 kapsl remove-model 2    # sends the admin token
 ```
 

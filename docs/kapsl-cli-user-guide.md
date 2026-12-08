@@ -46,6 +46,7 @@ Commands:
 - `add-model`: add model(s) to an already-running runtime
 - `list`: list models loaded in an already-running runtime
 - `chat`: chat with a model in a running runtime, or answer one prompt
+- `try`: send inputs to an embedding, rerank or classification model in a running runtime
 - `remove-model`: unload and unregister a model from a running runtime
 - `build`: build a `.aimod` package
 - `bundle`: create a verified model-plus-backend artifact for offline use
@@ -399,7 +400,53 @@ Options:
 - `--auth-token <TOKEN>` — bearer token for authenticated runtimes; a reader token is enough (default: `$KAPSL_API_TOKEN_READER`, else `_WRITER` or `_ADMIN`)
 - `--timeout-ms <MS>` — how long to wait for a reply to start, including a model being reloaded or waiting for memory (default: `600000`)
 
-## 6) Remove a Model from a Running Runtime (`kapsl remove-model`)
+## 6) Try Other Models (`kapsl try`)
+
+Send texts to an embedding, rerank or classification model in a running
+runtime and read the answer in the terminal:
+
+```bash
+kapsl try bge-small "a cat" "a kitten" "a car"
+kapsl try bge-reranker --query "what is a panda?" "hi" "The giant panda is a bear."
+kapsl try emotion-classifier "I love this" --top 3
+```
+
+The runtime lists each model's task, and the task decides the request:
+
+- `embed` — `POST /v1/embeddings`; shows each text's dimension, norm and
+  first values, and the cosine similarity of each pair for 2 to 12 texts
+- `rerank` — `POST /v1/rerank` with `--query`; shows the documents by score
+- `classify` — `POST /api/models/{id}/infer` with the text as a UTF-8
+  tensor; shows the best classes by score, by class index
+
+For any model, `--input-json FILE` sends the file as the body of
+`POST /api/models/{id}/infer` and shows the output tensor's dtype, shape,
+first values and largest value. Chat models are pointed at `kapsl chat`.
+Models that take image or audio input, and models whose inputs are
+model-specific tensors (`forward`, `detect`, `transcribe`), need
+`--input-json` for now.
+
+Name the model as with `kapsl chat`. Inputs follow the model name; without
+any, each line piped to standard input is one input. At a terminal with no
+inputs, it starts a session: type one input per line. For a rerank model,
+type the query, then one document per line, and an empty line ranks them.
+`/help` lists the commands and `/bye` (or Ctrl+D) leaves.
+
+Results go to standard output and everything else to standard error.
+`--json` prints the runtime's response as it came.
+
+Options:
+
+- `[MODEL]` — model name, `name:version`, or ID (optional with one model loaded)
+- `[INPUT]...` — texts to embed or classify, or documents to rerank
+- `--query <TEXT>` — query to rank the documents against (rerank models)
+- `--top <N>` — number of classes to show (classification models, default: `5`)
+- `--input-json <FILE>` — send this request body to `POST /api/models/{id}/infer`
+- `--json` — print the runtime's JSON response instead of a summary
+- `--http-port`, `--http-host`, `--http-url`, `--auth-token` — as for `kapsl chat`
+- `--timeout-ms <MS>` — how long to wait for each answer, including a model being reloaded or waiting for memory (default: `600000`)
+
+## 7) Remove a Model from a Running Runtime (`kapsl remove-model`)
 
 Use `kapsl list` to find the model ID, then remove it:
 
@@ -429,7 +476,7 @@ Options:
 - `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_ADMIN`)
 - `--timeout-ms <MS>` — request timeout (default: `30000`)
 
-## 7) Build Packages (`kapsl build`)
+## 8) Build Packages (`kapsl build`)
 
 You can build in two modes.
 
@@ -474,7 +521,7 @@ cd ./models/gpt-llm
 kapsl build
 ```
 
-## 8) Push Packages (`kapsl push`)
+## 9) Push Packages (`kapsl push`)
 
 Push target format:
 - `[<repo>/]<model>[:<label>]`, for example `alice/mnist:prod`
@@ -533,7 +580,7 @@ In SSH sessions, plain `kapsl login` automatically prefers device-code flow (Git
 
 If no token is configured and the remote returns `401`, `kapsl push`/`kapsl pull` will automatically start browser login and retry once.
 
-## 9) Pull Packages (`kapsl pull`)
+## 10) Pull Packages (`kapsl pull`)
 
 Pull a model from the official Kapsl library. A target without a repo means the `kapsl`
 library, and one without a label means `latest`, so these are the same:
@@ -638,6 +685,7 @@ kapsl run ./model.aimod &
 
 kapsl list              # sends the reader token
 kapsl chat              # sends the reader token
+kapsl try               # sends the reader token
 kapsl remove-model 2    # sends the admin token
 ```
 
@@ -751,6 +799,9 @@ kapsl list [--http-url <url>] [--auth-token <token>] [--json]
 
 # chat with a model in running runtime, or answer one prompt
 kapsl chat [<model>] [<prompt>] [--http-url <url>] [--auth-token <token>]
+
+# send inputs to an embedding, rerank or classification model
+kapsl try [<model>] [<input>...] [--query <text>] [--input-json <file>] [--json]
 
 # unload and unregister model from running runtime
 kapsl remove-model <model-id> [--http-url <url>] [--auth-token <admin-token>]

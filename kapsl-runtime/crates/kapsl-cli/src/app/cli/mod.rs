@@ -63,6 +63,8 @@ pub(crate) enum KapslCommand {
     List(ListCommandArgs),
     /// Chat with a model in a running Kapsl Engine, or answer one prompt
     Chat(ChatCommandArgs),
+    /// Send inputs to an embedding, rerank or classification model in a running Kapsl Engine
+    Try(TryCommandArgs),
     /// Stop, unload, and unregister a model from a running Kapsl Engine
     RemoveModel(RemoveModelCommandArgs),
 }

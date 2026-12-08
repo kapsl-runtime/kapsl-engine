@@ -405,3 +405,56 @@ pub(crate) fn build_model_reader_routes(
 
     list_models.or(get_model).map(reply_into_response).boxed()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{build_model_reader_routes, ModelReaderRoutesConfig};
+    use kapsl_core::{ModelInfo, ModelRegistry};
+    use kapsl_engine_core::runtime::model::ModelManager;
+    use kapsl_engine_core::runtime::resources::ModelTelemetry;
+    use std::sync::Arc;
+
+    /// `kapsl try` picks its request from these fields, so a model that lost
+    /// them would silently land in the wrong mode.
+    #[tokio::test]
+    async fn the_model_list_carries_each_models_task_and_input_kind() {
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(
+            ModelInfo::new(
+                3,
+                "wav2vec2".to_string(),
+                "1".to_string(),
+                "onnx".to_string(),
+                "cpu".to_string(),
+                "all".to_string(),
+                "/models/wav2vec2/model.onnx".to_string(),
+            )
+            .with_model_axes(
+                Some("onnx".to_string()),
+                Some("opaque".to_string()),
+                Some("transcribe".to_string()),
+                Some("audio".to_string()),
+            ),
+        );
+        let routes = build_model_reader_routes(ModelReaderRoutesConfig {
+            models: ModelManager::new(registry),
+            shared_metrics: kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(
+                prometheus::Registry::new(),
+            )),
+            telemetry: Arc::new(ModelTelemetry::default()),
+        });
+        let response = warp::test::request()
+            .method("GET")
+            .path("/api/models")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 200);
+        let listed: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        let model = &listed[0];
+        assert_eq!(model["id"], 3);
+        assert_eq!(model["base_model_id"], 3);
+        assert_eq!(model["model_type"], "opaque");
+        assert_eq!(model["task"], "transcribe");
+        assert_eq!(model["preprocess"], "audio");
+    }
+}

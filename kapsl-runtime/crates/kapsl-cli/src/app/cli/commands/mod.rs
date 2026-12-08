@@ -19,6 +19,7 @@ mod packages;
 mod runtime_client;
 #[cfg(test)]
 mod test_support;
+mod try_model;
 
 pub(crate) use backend_client::{
     execute_backend_command, execute_bundle_command, execute_provider_command,
@@ -34,3 +35,4 @@ pub(crate) use package_build::execute_build_command;
 pub(crate) use package_login::execute_login_command;
 pub(crate) use package_transfer::{execute_pull_command, execute_push_command};
 pub(crate) use packages::*;
+pub(crate) use try_model::{execute_try_command, TryCommandArgs};
