@@ -13,7 +13,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use kapsl_engine_core::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use kapsl_hal::device::DeviceInfo;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

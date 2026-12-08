@@ -6,7 +6,7 @@ use crate::manager::{
     BackendManagerError, BackendTarget, LlamaCppBackendPackProfile, OnnxBackendPackProfile,
     PackConstraints,
 };
-use kapsl_engine_core::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use std::collections::HashSet;
 use std::path::PathBuf;
 

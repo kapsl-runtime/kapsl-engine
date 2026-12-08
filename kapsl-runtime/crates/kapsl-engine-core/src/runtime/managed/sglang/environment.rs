@@ -5,12 +5,14 @@ use crate::runtime::managed::server::{ManagedServerDeployment, PreparedManagedSe
 use crate::runtime::managed::sglang::{
     certified_sglang_shared_pool_profile, sglang_engine_for, MANAGED_SGLANG_ADAPTER_ID,
     MANAGED_SGLANG_ADAPTER_VERSION, MANAGED_SGLANG_BACKEND_VERSION, MANAGED_SGLANG_BUNDLE_ENV,
-    MANAGED_SGLANG_PACK_PROFILE, MANAGED_SGLANG_PYTHON_ENV, MANAGED_SGLANG_SHARED_POOL_ABI,
+    MANAGED_SGLANG_PYTHON_ENV, MANAGED_SGLANG_SHARED_POOL_ABI,
     MANAGED_SGLANG_SHARED_POOL_PROFILE_ID,
 };
 use crate::runtime::managed::{MANAGED_VLLM_KV_ABI_MAJOR, MANAGED_VLLM_KV_ABI_MINOR};
 use crate::runtime::model::ResolvedServingBackend;
-use crate::runtime::release::{backend_cache_root, runtime_release_version};
+use crate::runtime::release::{
+    backend_cache_root, runtime_release_version, MANAGED_SGLANG_PACK_PROFILE,
+};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
