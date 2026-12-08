@@ -373,12 +373,17 @@ Every turn sends the whole conversation, so a long session can outgrow the
 model's context. The runtime then refuses the request, and `/reset` starts over.
 
 To answer one prompt and exit, give it after the model name or pipe it in.
-Piped input is added after the prompt:
+To add piped input after a prompt, pass `--stdin`:
 
 ```bash
 kapsl chat qwen3-4b "Why is the sky blue?"
-git diff | kapsl chat qwen3-4b "Write a commit message for this change:"
+git log -1 --format=%B | kapsl chat qwen3-4b
+git diff | kapsl chat qwen3-4b "Write a commit message for this change:" --stdin
 ```
+
+With a prompt and no `--stdin`, standard input is not read, so the command
+does not wait on a pipe that stays open (a CI runner, `ssh` without `-n`) and
+does not take the rest of a file a shell loop is reading.
 
 The reply goes to standard output and everything else to standard error, so
 the reply can be redirected or piped on.
@@ -391,6 +396,7 @@ Options:
 
 - `[MODEL]` — model name, `name:version`, or ID (optional with one model loaded)
 - `[PROMPT]...` — answer this prompt and exit instead of starting a session
+- `--stdin` — add piped standard input after the prompt (without a prompt, piped input is the message)
 - `--system <TEXT>` — system prompt for the conversation
 - `--max-tokens <N>` — most tokens in one reply (default: the model's)
 - `--temperature <T>` — sampling temperature (default: the model's)
@@ -798,7 +804,7 @@ kapsl add-model --model <path-to-kapsl> [--http-port <port>] [--auth-token <toke
 kapsl list [--http-url <url>] [--auth-token <token>] [--json]
 
 # chat with a model in running runtime, or answer one prompt
-kapsl chat [<model>] [<prompt>] [--http-url <url>] [--auth-token <token>]
+kapsl chat [<model>] [<prompt>] [--stdin] [--http-url <url>] [--auth-token <token>]
 
 # send inputs to an embedding, rerank or classification model
 kapsl try [<model>] [<input>...] [--query <text>] [--input-json <file>] [--json]
