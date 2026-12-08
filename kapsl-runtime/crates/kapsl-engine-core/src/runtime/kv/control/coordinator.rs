@@ -2,10 +2,9 @@
 //! participants and the small lookups the other modules share.
 
 use crate::runtime::kv::control::{
-    ExternalLeaseRecord, ParticipantRecord, ParticipantSnapshot, ProvisionalKvGrantRecord,
-    SharedPoolProvisioner,
+    ExternalLeaseRecord, ManagedKvReadinessFence, ParticipantRecord, ParticipantSnapshot,
+    ProvisionalKvGrantRecord, SharedPoolProvisioner,
 };
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
 use crate::runtime::memory::MemoryAuthority;
 use kapsl_kv_abi::{KvAdapterProfile, KvContractError, KvSequenceKey};
 #[cfg(unix)]
@@ -23,7 +22,7 @@ pub(super) struct CoordinatorState {
     pub(super) participants: HashMap<String, ParticipantRecord>,
     pub(super) leases: HashMap<String, ExternalLeaseRecord>,
     pub(super) sequences: HashMap<(String, KvSequenceKey), String>,
-    pub(super) managed_readiness_fences: HashMap<String, Weak<ManagedVllmKvReadinessFence>>,
+    pub(super) managed_readiness_fences: HashMap<String, Weak<ManagedKvReadinessFence>>,
     pub(super) provisional_grants: HashMap<String, ProvisionalKvGrantRecord>,
     /// Participants whose shared pools are being provisioned by a `register`
     /// call that has released the state lock for the physical work. They

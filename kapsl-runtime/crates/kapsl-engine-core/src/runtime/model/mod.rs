@@ -1,9 +1,6 @@
 //! Model planning, loading, lifecycle, registry, and scaling orchestration.
 
 use crate::runtime::config::select_mesh_devices;
-use crate::runtime::managed::{
-    managed_vllm_memory_report, managed_vllm_uses_cuda_graphs, validate_managed_vllm_launch_policy,
-};
 use crate::runtime::memory::{
     KvGrowthDemand, MemoryAdmission, MemoryAdmissionFailure, MemoryDomain, MemoryOwner,
     MemorySnapshot,
@@ -11,7 +8,7 @@ use crate::runtime::memory::{
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadPlacement, ModelLoadPlan, ModelLoadPlanner};
-use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
+use crate::runtime::resources::{CpuThreadBudget, ManagedPreflight, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
 use kapsl_communication::transport::TransportServer;
@@ -334,10 +331,14 @@ impl ModelRuntime {
     /// Startup keeps the models that load, so unless `all_must_fit` a set that
     /// does not fit together is not refused here as long as one of the models
     /// fits alone. The per-model admissions then decide which ones load.
+    ///
+    /// No deployment exists yet, so the launch policy and the estimate come
+    /// from `backend`.
     pub async fn preflight_managed_vllm_admission(
         &self,
         plans: &[(PathBuf, ModelLoadPlan)],
         all_must_fit: bool,
+        backend: &dyn ManagedPreflight,
     ) -> Result<Option<MemoryAdmission>, DynError> {
         use kapsl_engine_api::MemoryReport;
 
@@ -345,7 +346,7 @@ impl ModelRuntime {
         let mut domains = Vec::new();
         let mut per_model = Vec::new();
         for (_, plan) in plans.iter().filter(|(_, plan)| plan.uses_managed_vllm()) {
-            validate_managed_vllm_launch_policy(&plan.loader.manifest)?;
+            backend.validate_launch_policy(&plan.loader.manifest)?;
             if plan.use_pipeline_backend {
                 return Err("managed vLLM does not support pipeline topology".into());
             }
@@ -364,12 +365,12 @@ impl ModelRuntime {
                 plan.worker_tp_degree,
                 plan.replica_id,
             )?;
-            let model_report = managed_vllm_memory_report(
+            let model_report = backend.memory_report(
+                &plan.loader.manifest,
                 &plan.model_file_path,
                 &device_ids,
                 plan.base_model_id,
                 plan.replica_id,
-                managed_vllm_uses_cuda_graphs(&plan.loader.manifest)?,
             )?;
             let model_domains: Vec<_> = device_ids
                 .iter()

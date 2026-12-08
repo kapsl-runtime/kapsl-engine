@@ -2,9 +2,12 @@
 //! process overhead and the CUDA graph charge.
 
 use crate::runtime::managed::{
-    CUDA_GRAPH_BYTES_PER_LAYER, CUDA_GRAPH_MIN_BYTES, CUDA_GRAPH_UNKNOWN_DEPTH_BYTES,
-    MANAGED_VLLM_PROCESS_OVERHEAD_ENV, PROCESS_OVERHEAD_BYTES,
+    managed_vllm_uses_cuda_graphs, validate_managed_vllm_launch_policy, CUDA_GRAPH_BYTES_PER_LAYER,
+    CUDA_GRAPH_MIN_BYTES, CUDA_GRAPH_UNKNOWN_DEPTH_BYTES, MANAGED_VLLM_PROCESS_OVERHEAD_ENV,
+    PROCESS_OVERHEAD_BYTES,
 };
+use crate::runtime::resources::ManagedPreflight;
+use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{
     MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain, MemoryReport,
 };
@@ -220,4 +223,25 @@ pub(super) fn logged_cuda_graph_bytes(log: &str) -> Option<usize> {
                 .then(|| (gib * (1024.0 * 1024.0 * 1024.0)).round() as usize)
         })
         .max()
+}
+
+/// Managed vLLM's answers to the startup admission.
+pub struct ManagedVllmPreflight;
+
+impl ManagedPreflight for ManagedVllmPreflight {
+    fn validate_launch_policy(&self, manifest: &Manifest) -> Result<(), String> {
+        validate_managed_vllm_launch_policy(manifest)
+    }
+
+    fn memory_report(
+        &self,
+        manifest: &Manifest,
+        model_path: &Path,
+        device_ids: &[usize],
+        model_id: u32,
+        replica_id: u32,
+    ) -> Result<MemoryReport, String> {
+        let cuda_graphs = managed_vllm_uses_cuda_graphs(manifest)?;
+        managed_vllm_memory_report(model_path, device_ids, model_id, replica_id, cuda_graphs)
+    }
 }
