@@ -26,17 +26,11 @@ impl Spinner {
         let colors_on = ansi.is_enabled();
 
         let handle = std::thread::spawn(move || {
+            let ansi = Ansi::with_color(colors_on);
             let mut index = 0usize;
             while spinner_running.load(Ordering::Relaxed) {
                 let frame = SPINNER_FRAMES[index % SPINNER_FRAMES.len()];
-                if colors_on {
-                    eprint!(
-                        "\r  \x1b[38;5;43m{}\x1b[0m  \x1b[2m{}\x1b[0m   ",
-                        frame, spinner_label
-                    );
-                } else {
-                    eprint!("\r  {}  {}   ", frame, spinner_label);
-                }
+                eprint!("\r  {}  {}   ", ansi.teal(frame), ansi.dim(&spinner_label));
                 let _ = std::io::stderr().flush();
                 std::thread::sleep(Duration::from_millis(80));
                 index = index.wrapping_add(1);

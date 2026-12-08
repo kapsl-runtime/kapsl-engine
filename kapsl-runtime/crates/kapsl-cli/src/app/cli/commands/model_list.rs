@@ -1,0 +1,570 @@
+//! `kapsl list`: the models loaded in a running runtime.
+//!
+//! On a terminal the table gets a title, coloured status markers, the reason
+//! behind any failed load and a summary line. Piped or redirected, it stays a
+//! bare table so scripts can read it; `--json` prints the API response.
+
+use super::model_client::{
+    fetch_memory_view, format_memory, is_host_memory_domain, runtime_base_url, runtime_http_agent,
+    MemoryView,
+};
+use crate::app::cli::ListCommandArgs;
+use crate::app::error::dyn_error_from_message;
+use crate::DynError;
+use kapsl_terminal::{stdout_is_terminal, Align, Ansi, Cell, Style, Table};
+
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+struct ListedModel {
+    id: u32,
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    framework: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    healthy: Option<bool>,
+    /// The idle unloader stopped this model.
+    #[serde(default)]
+    idle_unloaded: bool,
+    /// The next request for an idle-unloaded model loads it again.
+    #[serde(default)]
+    reloads_on_request: bool,
+    /// Why the last load failed; the runtime clears it once the model loads.
+    #[serde(default)]
+    load_error: Option<String>,
+}
+
+impl ListedModel {
+    /// Status shown in the table: an idle-unloaded model and one whose load
+    /// failed are told apart from one that was stopped explicitly.
+    fn display_status(&self) -> &str {
+        match (self.idle_unloaded, self.reloads_on_request) {
+            (true, true) => "idle (reloads)",
+            (true, false) => "idle",
+            (false, _) if self.failed_to_load() => "failed",
+            (false, _) => &self.status,
+        }
+    }
+
+    fn failed_to_load(&self) -> bool {
+        self.status == "inactive" && self.load_error.is_some()
+    }
+}
+
+/// Marker and colour for a status, as `display_status` words it.
+fn status_look(status: &str) -> (&'static str, Style) {
+    match status {
+        "active" => ("●", Style::Green),
+        "starting" | "loading" | "stopping" => ("◐", Style::Yellow),
+        "idle" | "idle (reloads)" => ("○", Style::Teal),
+        "failed" => ("✗", Style::Red),
+        _ => ("○", Style::Dim),
+    }
+}
+
+fn parse_listed_models(body: &str) -> Result<Vec<ListedModel>, DynError> {
+    serde_json::from_str(body).map_err(|error| {
+        dyn_error_from_message(format!(
+            "The running engine returned an invalid model list: {}",
+            error
+        ))
+    })
+}
+
+/// A cell for an optional value: `-`, dimmed, when there is nothing to show.
+fn value_cell(value: &str, style: Style) -> Cell {
+    if value.trim().is_empty() {
+        Cell::new("-", Style::Dim)
+    } else {
+        Cell::new(value, style)
+    }
+}
+
+/// How the list is printed: `decorated` adds the title, the status markers,
+/// the failure reasons and the summary line; `ansi` decides colour.
+struct ListLook {
+    decorated: bool,
+    ansi: Ansi,
+}
+
+impl ListLook {
+    fn for_stdout() -> Self {
+        Self {
+            decorated: stdout_is_terminal(),
+            ansi: Ansi::for_stdout(),
+        }
+    }
+}
+
+fn render_model_list(
+    models: &[ListedModel],
+    memory: &MemoryView,
+    source: &str,
+    look: &ListLook,
+) -> String {
+    let a = &look.ansi;
+    let mut models: Vec<&ListedModel> = models.iter().collect();
+    models.sort_by_key(|model| model.id);
+
+    let mut output = String::new();
+    if look.decorated {
+        output.push_str(&format!(
+            "\n  {}  {}\n\n",
+            a.teal("▌ Models"),
+            a.dim(source)
+        ));
+    }
+    let indent = if look.decorated { "  " } else { "" };
+
+    if models.is_empty() {
+        output.push_str(indent);
+        output.push_str(&a.dim("No models are loaded."));
+        output.push('\n');
+    } else {
+        let mut table = Table::new([
+            ("ID", Align::Left),
+            ("NAME", Align::Left),
+            ("VERSION", Align::Left),
+            ("FORMAT", Align::Left),
+            ("DEVICE", Align::Left),
+            ("MEMORY", Align::Right),
+            ("STATUS", Align::Left),
+            ("HEALTH", Align::Left),
+        ])
+        .indent(indent)
+        .header_style(Style::Dim);
+        for model in &models {
+            let status = model.display_status();
+            let (marker, status_style) = status_look(status);
+            let status_text = if look.decorated {
+                format!("{} {}", marker, status)
+            } else {
+                status.to_string()
+            };
+            let memory_text = memory
+                .model_bytes
+                .get(&model.id)
+                .filter(|bytes| **bytes > 0)
+                .map(|bytes| format_memory(*bytes))
+                .unwrap_or_default();
+            let health = match model.healthy {
+                Some(true) => Cell::new("healthy", Style::Green),
+                Some(false) => Cell::new("unhealthy", Style::Red),
+                None => value_cell("", Style::Plain),
+            };
+            table.push_row([
+                Cell::plain(model.id.to_string()),
+                value_cell(&model.name, Style::Bold),
+                value_cell(&model.version, Style::Plain),
+                value_cell(
+                    model.format.as_deref().unwrap_or(&model.framework),
+                    Style::Plain,
+                ),
+                value_cell(&model.device, Style::Plain),
+                value_cell(&memory_text, Style::Plain),
+                value_cell(&status_text, status_style),
+                health,
+            ]);
+        }
+        output.push_str(&table.render(a));
+    }
+
+    if !look.decorated {
+        return output;
+    }
+    let failures: Vec<String> = models
+        .iter()
+        .filter(|model| model.failed_to_load())
+        .map(|model| {
+            format!(
+                "  {}  {} {}  {}\n",
+                a.red("✗"),
+                a.bold(&model.name),
+                a.dim(&format!("(id={})", model.id)),
+                a.dim(model.load_error.as_deref().unwrap_or_default())
+            )
+        })
+        .collect();
+    if !failures.is_empty() {
+        output.push('\n');
+        output.push_str(&failures.concat());
+    }
+    let summary = summary_line(&models, memory);
+    if !summary.is_empty() {
+        output.push_str(&format!("\n  {}\n", a.dim(&summary)));
+    }
+    output.push('\n');
+    output
+}
+
+/// `2 models · 1 active · 1.95 GB held · 1.09 GB free on cuda:0`. Memory
+/// figures are left out when the runtime did not report them.
+fn summary_line(models: &[&ListedModel], memory: &MemoryView) -> String {
+    let mut parts = Vec::new();
+    if !models.is_empty() {
+        let count = models.len();
+        parts.push(format!(
+            "{} model{}",
+            count,
+            if count == 1 { "" } else { "s" }
+        ));
+        let active = models.iter().filter(|m| m.status == "active").count();
+        parts.push(format!("{} active", active));
+        let held: usize = models
+            .iter()
+            .filter_map(|model| memory.model_bytes.get(&model.id))
+            .sum();
+        if held > 0 {
+            parts.push(format!("{} held", format_memory(held)));
+        }
+    }
+    let mut accelerators: Vec<(&String, &usize)> = memory
+        .available
+        .iter()
+        .filter(|(domain, _)| !is_host_memory_domain(domain))
+        .collect();
+    accelerators.sort();
+    for (domain, free) in accelerators {
+        parts.push(format!("{} free on {}", format_memory(*free), domain));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
+    let base_url = runtime_base_url(args.http_url.as_deref(), &args.http_host, args.http_port)?;
+    let models_url = format!("{}/api/models", base_url);
+    let agent = runtime_http_agent(args.timeout_ms);
+    let mut request = agent.get(&models_url).header("Accept", "application/json");
+    if let Some(token) = &args.auth_token {
+        request = request.header("Authorization", &format!("Bearer {}", token));
+    }
+
+    let mut response = request.call().map_err(|error| {
+        let detail = match error {
+            ureq::Error::StatusCode(status) => {
+                format!("the running engine returned HTTP {}", status)
+            }
+            other => other.to_string(),
+        };
+        dyn_error_from_message(format!(
+            "Failed to list models from {}: {}",
+            models_url, detail
+        ))
+    })?;
+    let body = response.body_mut().read_to_string().map_err(|error| {
+        dyn_error_from_message(format!(
+            "Failed to read the model list from {}: {}",
+            models_url, error
+        ))
+    })?;
+
+    let models = parse_listed_models(&body)?;
+    if args.json {
+        let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+            dyn_error_from_message(format!(
+                "The running engine returned invalid JSON: {}",
+                error
+            ))
+        })?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| {
+                dyn_error_from_message(format!("Failed to format the model list: {}", error))
+            })?
+        );
+    } else {
+        let memory =
+            fetch_memory_view(&agent, &base_url, args.auth_token.as_deref()).unwrap_or_default();
+        print!(
+            "{}",
+            render_model_list(&models, &memory, &base_url, &ListLook::for_stdout())
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_listed_models, render_model_list, ListLook, ListedModel};
+    use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
+    use crate::app::cli::{Cli, KapslCommand, ListCommandArgs};
+    use clap::Parser;
+    use kapsl_terminal::Ansi;
+
+    fn listed_model(id: u32, name: &str) -> ListedModel {
+        ListedModel {
+            id,
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            format: Some("gguf".to_string()),
+            framework: "llm".to_string(),
+            device: "CUDA".to_string(),
+            status: "active".to_string(),
+            healthy: Some(true),
+            idle_unloaded: false,
+            reloads_on_request: false,
+            load_error: None,
+        }
+    }
+
+    /// What a pipe or a file gets: no title, no colour, no summary.
+    fn plain() -> ListLook {
+        ListLook {
+            decorated: false,
+            ansi: Ansi::with_color(false),
+        }
+    }
+
+    /// What a terminal gets, with colour switched off so the text can be compared.
+    fn terminal() -> ListLook {
+        ListLook {
+            decorated: true,
+            ansi: Ansi::with_color(false),
+        }
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                chars.by_ref().find(|c| *c == 'm');
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    const SOURCE: &str = "http://127.0.0.1:9095";
+
+    const STATS: &str = r#"{"memory_authority":{"models":[
+        {"model_id":1,"name":"chat","reserved_bytes":980000000,"committed_bytes":970000000,"observed_bytes":0,"used_bytes":975000000},
+        {"model_id":2,"name":"summarizer","reserved_bytes":0,"committed_bytes":960000000,"observed_bytes":966000000,"used_bytes":0}],
+        "domains":[{"domain":"host","available_bytes":50000000000},{"domain":"cuda:0","available_bytes":1090000000}]}}"#;
+
+    #[test]
+    fn list_command_parses_runtime_connection_options() {
+        let cli = Cli::try_parse_from([
+            "kapsl",
+            "list",
+            "--http-url",
+            "http://engine.example:9195/",
+            "--auth-token",
+            "secret",
+            "--timeout-ms",
+            "2500",
+            "--json",
+        ])
+        .expect("parse list command");
+
+        assert!(matches!(
+            cli.command,
+            Some(KapslCommand::List(ListCommandArgs {
+                http_url: Some(url),
+                auth_token: Some(token),
+                timeout_ms: 2500,
+                json: true,
+                ..
+            })) if url == "http://engine.example:9195/" && token == "secret"
+        ));
+    }
+
+    #[test]
+    fn list_command_uses_local_engine_defaults() {
+        let cli = Cli::try_parse_from(["kapsl", "list"]).expect("parse list command");
+
+        assert!(matches!(
+            cli.command,
+            Some(KapslCommand::List(ListCommandArgs {
+                http_host,
+                http_port: 9095,
+                http_url: None,
+                auth_token: None,
+                timeout_ms: 30000,
+                json: false,
+            })) if http_host == "127.0.0.1"
+        ));
+    }
+
+    #[test]
+    fn parses_model_list_and_ignores_additional_metrics() {
+        let models = parse_listed_models(
+            r#"[{"id":7,"name":"qwen","version":"2","format":"gguf","framework":"llm","device":"CUDA","status":"active","healthy":true,"active_inferences":3}]"#,
+        )
+        .expect("parse model list");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, 7);
+        assert_eq!(models[0].name, "qwen");
+        assert_eq!(models[0].healthy, Some(true));
+        assert_eq!(models[0].load_error, None);
+    }
+
+    #[test]
+    fn model_table_is_sorted_and_uses_framework_as_legacy_format() {
+        let mut second = listed_model(9, "vision");
+        second.format = None;
+        second.framework = "onnx".to_string();
+        second.healthy = Some(false);
+        let first = listed_model(2, "qwen");
+
+        let output = render_model_list(&[second, first], &MemoryView::default(), SOURCE, &plain());
+        let lines: Vec<&str> = output.lines().collect();
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("ID") && lines[0].contains("HEALTH"));
+        assert!(lines[1].starts_with('2') && lines[1].contains("gguf"));
+        assert!(lines[2].starts_with('9') && lines[2].contains("onnx"));
+        assert!(lines[2].ends_with("unhealthy"));
+    }
+
+    #[test]
+    fn model_table_tells_idle_unloaded_models_from_stopped_ones() {
+        let models = parse_listed_models(
+            r#"[{"id":1,"name":"stopped","status":"inactive"},
+                {"id":2,"name":"parked","status":"inactive","idle_unloaded":true},
+                {"id":3,"name":"sleeping","status":"inactive","idle_unloaded":true,"reloads_on_request":true}]"#,
+        )
+        .expect("parse model list");
+
+        let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
+        let status = |line: usize| status_cell(&output, line);
+        assert_eq!(status(1), "inactive");
+        assert_eq!(status(2), "idle");
+        assert_eq!(status(3), "idle (reloads)");
+    }
+
+    #[test]
+    fn model_table_tells_a_failed_load_from_a_stopped_model() {
+        let models = parse_listed_models(
+            r#"[{"id":1,"name":"stopped","status":"inactive"},
+                {"id":2,"name":"too-big","status":"inactive","load_error":"memory admission failed"},
+                {"id":3,"name":"retrying","status":"loading","load_error":"memory admission failed"}]"#,
+        )
+        .expect("parse model list");
+
+        let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
+        assert_eq!(status_cell(&output, 1), "inactive");
+        assert_eq!(status_cell(&output, 2), "failed");
+        // A model loading again is shown as loading, not as its last failure.
+        assert_eq!(status_cell(&output, 3), "loading");
+    }
+
+    /// The STATUS cell of one line of a plain table.
+    fn status_cell(output: &str, line: usize) -> String {
+        output
+            .lines()
+            .nth(line)
+            .unwrap()
+            .split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .nth(6)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn empty_model_table_has_a_clear_message() {
+        assert_eq!(
+            render_model_list(&[], &MemoryView::default(), SOURCE, &plain()),
+            "No models are loaded.\n"
+        );
+    }
+
+    #[test]
+    fn model_table_shows_memory_per_model() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let output = render_model_list(
+            &[listed_model(1, "chat"), listed_model(3, "no-lease")],
+            &view,
+            SOURCE,
+            &plain(),
+        );
+        let lines: Vec<&str> = output.lines().collect();
+        assert!(lines[0].contains("MEMORY"));
+        assert!(lines[1].contains("0.98 GB"));
+        assert!(lines[2].contains(" - "));
+    }
+
+    #[test]
+    fn a_pipe_gets_the_bare_table() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let output = render_model_list(&[listed_model(1, "chat")], &view, SOURCE, &plain());
+        assert_eq!(
+            output,
+            "ID  NAME  VERSION  FORMAT  DEVICE   MEMORY  STATUS  HEALTH\n\
+             1   chat  1.0.0    gguf    CUDA    0.98 GB  active  healthy\n"
+        );
+    }
+
+    #[test]
+    fn a_terminal_gets_a_title_markers_failures_and_a_summary() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let mut summarizer = listed_model(2, "summarizer");
+        summarizer.format = Some("onnx".to_string());
+        summarizer.status = "loading".to_string();
+        summarizer.healthy = None;
+        let mut too_big = listed_model(5, "assistant-7b");
+        too_big.status = "inactive".to_string();
+        too_big.healthy = None;
+        too_big.load_error = Some("needs 5.30 GB, 1.09 GB free".to_string());
+
+        let output = render_model_list(
+            &[too_big, summarizer, listed_model(1, "chat")],
+            &view,
+            SOURCE,
+            &terminal(),
+        );
+        assert_eq!(
+            output,
+            "\n  ▌ Models  http://127.0.0.1:9095\n\
+             \n\
+             \x20 ID  NAME          VERSION  FORMAT  DEVICE   MEMORY  STATUS     HEALTH\n\
+             \x20 1   chat          1.0.0    gguf    CUDA    0.98 GB  ● active   healthy\n\
+             \x20 2   summarizer    1.0.0    onnx    CUDA    0.97 GB  ◐ loading  -\n\
+             \x20 5   assistant-7b  1.0.0    gguf    CUDA          -  ✗ failed   -\n\
+             \n\
+             \x20 ✗  assistant-7b (id=5)  needs 5.30 GB, 1.09 GB free\n\
+             \n\
+             \x20 3 models · 1 active · 1.95 GB held · 1.09 GB free on cuda:0\n\
+             \n"
+        );
+    }
+
+    #[test]
+    fn colour_keeps_the_columns_where_they_were() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let models = [listed_model(1, "chat"), listed_model(2, "summarizer")];
+        let coloured = render_model_list(
+            &models,
+            &view,
+            SOURCE,
+            &ListLook {
+                decorated: true,
+                ansi: Ansi::with_color(true),
+            },
+        );
+        assert!(coloured.contains("\x1b[32m● active\x1b[0m"));
+        assert_eq!(
+            strip_ansi(&coloured),
+            render_model_list(&models, &view, SOURCE, &terminal())
+        );
+    }
+
+    #[test]
+    fn an_empty_terminal_list_still_shows_the_free_memory() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        assert_eq!(
+            render_model_list(&[], &view, SOURCE, &terminal()),
+            "\n  ▌ Models  http://127.0.0.1:9095\n\n  No models are loaded.\n\n  1.09 GB free on cuda:0\n\n"
+        );
+    }
+}
