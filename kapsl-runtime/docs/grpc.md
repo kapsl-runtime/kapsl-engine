@@ -1,92 +1,67 @@
 # gRPC API
 
-Build with the optional `grpc-server` feature and choose a listener port:
+The gRPC listener needs a build with the optional `grpc-server` feature (the
+installer builds do not enable it) and is off unless `--grpc-port` is given:
 
 ```sh
 cargo build --locked -p kapsl --features grpc-server
 RUST_LOG=info target/debug/kapsl run --grpc-port 9096 --model model.aimod
 ```
 
-`--grpc-bind` defaults to `127.0.0.1`. `--grpc-max-message-bytes` defaults to
-16777216 (16 MiB), for both requests and individual response messages.
-The listener is disabled unless `--grpc-port` is supplied. These flags are
-available only in builds with the feature; existing installer profiles do not
-enable it automatically.
+| Flag | Default |
+|------|---------|
+| `--grpc-port` | none (listener disabled) |
+| `--grpc-bind` | `127.0.0.1` |
+| `--grpc-max-message-bytes` | `16777216` (16 MiB), for requests and each response message |
 
-For external serving, terminate TLS at an HTTP/2-capable reverse proxy. The
-backend listener is plaintext HTTP/2; non-loopback binds require
-`KAPSL_ALLOW_INSECURE_GRPC=1`. The proxy should supply ordinary gRPC forwarding,
-not gRPC-Web translation. Browser applications can continue using HTTP SSE.
+The listener speaks plaintext HTTP/2. A non-loopback bind requires
+`KAPSL_ALLOW_INSECURE_GRPC=1`; for external serving, terminate TLS at an
+HTTP/2-capable reverse proxy that forwards plain gRPC (not gRPC-Web). Browser
+clients can use the HTTP API's Server-Sent Events instead.
 
-## Ownership
+## Services
 
-`kapsl-sdk/crates/kapsl-grpc` contains the protobuf schemas, generated clients,
-tensor conversion, and reusable server. `kapsl-communication` optionally
-re-exports it. Engine's `transport/grpc.rs` supplies:
+- KServe V2: health, metadata, and unary `ModelInfer`.
+- `kapsl.v1.KapslInference`: `ListModels`, and `InferStream`, which takes one
+  inference request and returns typed response packets until EOF or a gRPC
+  error.
 
-- Live model and replica-pool discovery.
-- The shared `InferenceService`, which applies scheduler and memory-pressure
-  policy and invokes the existing governed backend boundary.
-- The shared API authorization evaluator. It issues the caller's principal for
-  each RPC, and the adapter scopes session IDs to that principal, as HTTP and
-  MCP do.
-- Startup configuration and supervised shutdown.
+Tensor datatypes are FP16, FP32, FP64, INT32, INT64, UINT8, and scalar UTF-8
+BYTES. Only single-output models are supported. Unknown versions, unsupported
+types or options, and malformed tensors are rejected. Triton's bidirectional
+streaming and management extensions are not implemented.
 
-The listener uses the existing process logger. `RUST_LOG=kapsl::access=info`
-enables gRPC handler completion records containing method, gRPC status, and
-elapsed time through stream termination. Credentials, input/output data, model
-names, and request/session IDs are omitted. Backend failure details are not
-returned to clients. Requests rejected by the gRPC decoder before reaching a
-handler are handled by the transport itself.
+The protobuf schemas, generated clients, and reusable server are in the SDK
+crate `kapsl-grpc` (0.4.0 from crates.io); see the SDK's `docs/grpc.md` and
+proto files for client generation and parameters. The engine side,
+`crates/kapsl-cli/src/transport/grpc.rs`, supplies model and replica-pool
+discovery, the shared inference service (scheduler and memory-pressure policy),
+authorization, and supervised shutdown.
 
-HTTP, login, and gRPC consult the same live credential state. Use
-`authorization: Bearer TOKEN` metadata with the existing role tokens or API
-keys. All currently exposed RPCs require Reader / API Read access. With no
-active credentials, only actual loopback peers are accepted. Revocations,
-expiry, role changes, and scopes apply to subsequent RPCs on existing
-connections; active streams retain their admission until completion or
-cancellation. Native socket/TCP/SHM authentication keeps its existing policy.
+## Authorization and logging
 
-## Compatibility and clients
+Send `authorization: Bearer <token>` metadata with a role token or API key.
+Every RPC needs reader access and the `api:read` scope; with authentication
+disabled, only loopback peers are accepted. Revocation, expiry, role, and scope
+changes apply to the next RPC on an existing connection, while an active stream
+keeps its admission until it ends. Session IDs are scoped to the caller's
+principal, as over HTTP and MCP. See [Authentication](authentication.md).
 
-The standard service provides KServe V2 health, metadata, and unary
-`ModelInfer`. The `kapsl.v1.KapslInference` service adds `ListModels` and
-`InferStream`, which accepts one inference request and returns typed response
-packets until EOF or a gRPC error.
+`RUST_LOG=kapsl::access=info` logs one record per completed handler with the
+method, gRPC status, and elapsed time (through stream end). Credentials, tensor
+data, model names, and request and session IDs are never logged, and backend
+error details are not returned to clients. See [Logging](logging.md).
 
-Supported tensor datatypes are FP16, FP32, FP64, INT32, INT64, UINT8, and scalar
-UTF-8 BYTES. This initial adapter supports single-output models. Unknown
-versions, unsupported types/options, and malformed tensor encodings are
-rejected explicitly.
+## Python SDK
 
-Triton's bidirectional streaming and management extensions are not part of this
-implementation. Neither WebSocket nor Kapsl governance-control RPCs are added.
-See the SDK's `docs/grpc.md`, proto files, and Python streaming example for
-client generation and parameter details.
+Python `kapsl-sdk` 0.2.0 and later include `KapslGrpcClient` and
+`AsyncKapslGrpcClient` behind the `grpc` extra: discovery, unary inference,
+typed server streaming, deadlines, and cancellation, without generating protos
+yourself. Point them at the gRPC port.
 
-The engine uses [`kapsl-grpc 0.4.0`](https://crates.io/crates/kapsl-grpc/0.4.0)
-from crates.io. Its backend-neutral API dependency is shared with the engine's
-other published SDK crates.
-
-## Python SDK and native transport upgrade
-
-Python `kapsl-sdk` 0.2.0 and later bundle `KapslGrpcClient` and
-`AsyncKapslGrpcClient` behind the `grpc` extra. They provide discovery, unary
-inference, typed server
-streaming, deadlines, and cancellation without consumer-side proto generation.
-Use the configured gRPC port when constructing either client.
-
-The engine's native transports come from `kapsl-communication` 0.6.1, which
-replaced `kapsl-transport`, `kapsl-ipc`, and `kapsl-shm`. They speak the wire
-formats of Python `kapsl-sdk` 0.2.0 and 0.3.0: request envelope version 1 and
-SHM version 3. Native tensor requests require the versioned `KIRQ` envelope; old
-encodings are rejected before metadata decoding. SHM/hybrid require region and
-protocol version 3, with allocation leases and response mailboxes. Upgrade and
-restart Python clients and the engine together to recreate SHM regions. Native
-TCP accepts API tokens and keys with reader access, and its dedicated
-`KAPSL_TCP_AUTH_TOKEN` when one is set; see
-[Authentication](authentication.md#native-transports).
-
-See the SDK's `docs/python-sdk-0.2.md` for the supported version matrix and
-stream ownership examples. No legacy request decoder or SHM notification queue
-is retained in this transport release.
+The same SDK versions speak the engine's native transports (`kapsl-communication`
+0.6.1): request envelope version 1 (`KIRQ`) and shared-memory protocol version
+3. Older encodings are rejected before any metadata is decoded. Native TCP
+authentication is described in
+[Authentication](authentication.md#native-transports); the SDK's
+`docs/python-sdk-0.2.md` has the version matrix and streaming examples.
