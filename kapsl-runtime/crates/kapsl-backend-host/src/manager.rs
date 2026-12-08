@@ -5,6 +5,7 @@
 //! runtime-specific backend index handled here.
 
 use ed25519_dalek::VerifyingKey;
+use kapsl_engine_core::runtime::config::env_flag;
 use kapsl_engine_core::runtime::release::{backend_cache_root, runtime_release_version};
 use std::fmt;
 use std::path::PathBuf;
@@ -172,15 +173,6 @@ pub(crate) fn current_platform() -> String {
         std::env::consts::OS,
         normalize_architecture(std::env::consts::ARCH)
     )
-}
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 #[cfg(test)]

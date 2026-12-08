@@ -37,6 +37,10 @@ pub use packs::*;
 pub use provider_packs::*;
 pub use selection::*;
 
+/// The switch above the per-backend lazy-pack switches: off stops every lazy
+/// pack route.
+pub(crate) const LAZY_BACKENDS_ENV: &str = "KAPSL_LAZY_BACKENDS";
+
 /// `DeviceInfo::total_memory` is reported in KiB, while pack manifests and
 /// memory-governance snapshots use bytes.
 pub(crate) fn guarded_host_memory_bytes(total_memory_kib: u64, guard_percent: u64) -> u64 {
