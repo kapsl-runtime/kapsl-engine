@@ -32,9 +32,14 @@ pub(crate) struct ChatCommandArgs {
     pub(crate) model: Option<String>,
 
     /// Answer this prompt and exit instead of starting a session. Piped
-    /// standard input is appended to it.
+    /// standard input is added to it only with --stdin.
     #[arg(value_name = "PROMPT")]
     pub(crate) prompt: Vec<String>,
+
+    /// Add piped standard input after PROMPT. Without a prompt, piped input
+    /// is the message and this is not needed.
+    #[arg(long)]
+    pub(crate) stdin: bool,
 
     /// System prompt for the conversation
     #[arg(long, value_name = "TEXT")]
@@ -64,7 +69,7 @@ pub(crate) fn execute_chat_command(args: ChatCommandArgs) -> Result<(), DynError
         Duration::from_millis(args.timeout_ms.max(1)),
     )?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
-    let one_shot = one_shot_message(&args.prompt, stdin_is_terminal, || {
+    let one_shot = one_shot_message(&args.prompt, args.stdin, stdin_is_terminal, || {
         let mut piped = String::new();
         std::io::stdin().read_to_string(&mut piped)?;
         Ok(piped)
@@ -93,16 +98,29 @@ pub(crate) fn execute_chat_command(args: ChatCommandArgs) -> Result<(), DynError
 /// The message to answer once, or `None` for an interactive session: the
 /// prompt words, then piped standard input after a blank line. A terminal on
 /// standard input with no prompt means a session.
+///
+/// Piped input is read when there is no prompt, or with a prompt only when
+/// `append_stdin` (--stdin) asks for it: a pipe that stays open (a CI runner,
+/// a parent process) would otherwise hang a command whose prompt is on the
+/// command line, and a shell loop reading a file would lose the rest of the
+/// file to its first command.
 fn one_shot_message(
     prompt: &[String],
+    append_stdin: bool,
     stdin_is_terminal: bool,
     read_piped: impl FnOnce() -> std::io::Result<String>,
 ) -> Result<Option<String>, DynError> {
+    if append_stdin && stdin_is_terminal {
+        return Err(crate::app::error::dyn_error_from_message(
+            "--stdin adds piped input to the prompt, but standard input is a terminal.",
+        ));
+    }
     let prompt = prompt.join(" ");
-    let piped = if stdin_is_terminal {
-        String::new()
-    } else {
+    let read_stdin = !stdin_is_terminal && (append_stdin || prompt.trim().is_empty());
+    let piped = if read_stdin {
         read_piped()?
+    } else {
+        String::new()
     };
     let message = [prompt.trim(), piped.trim()]
         .into_iter()
@@ -131,37 +149,78 @@ mod tests {
         text.split_whitespace().map(str::to_string).collect()
     }
 
+    /// Where standard input is in a test, and what reading it would give.
+    #[derive(Clone, Copy)]
+    enum Stdin {
+        Terminal,
+        /// A pipe that sends this text and closes.
+        Pipe(&'static str),
+        /// A pipe that stays open and silent: reading it would block, so a
+        /// read fails the test.
+        OpenPipe,
+    }
+
+    /// [`one_shot_message`] for `prompt` (split into words), with or without
+    /// --stdin, and the message as text.
+    fn message(prompt: &str, append_stdin: bool, stdin: Stdin) -> Result<Option<String>, String> {
+        one_shot_message(
+            &words(prompt),
+            append_stdin,
+            matches!(stdin, Stdin::Terminal),
+            || match stdin {
+                Stdin::Pipe(text) => Ok(text.to_string()),
+                Stdin::Terminal | Stdin::OpenPipe => {
+                    panic!("standard input must not be read here")
+                }
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
     #[test]
     fn a_terminal_without_a_prompt_starts_a_session() {
-        let message = one_shot_message(&[], true, || unreachable!("stdin is a terminal"));
-        assert_eq!(message.unwrap(), None);
+        assert_eq!(message("", false, Stdin::Terminal), Ok(None));
     }
 
     #[test]
     fn a_prompt_or_piped_input_is_answered_once() {
+        let once = |text: &str| Ok(Some(text.to_string()));
         assert_eq!(
-            one_shot_message(&words("why is the sky blue"), true, || unreachable!())
-                .unwrap()
-                .as_deref(),
-            Some("why is the sky blue")
+            message("why is the sky blue", false, Stdin::Terminal),
+            once("why is the sky blue")
         );
         assert_eq!(
-            one_shot_message(&[], false, || Ok("log line\n".to_string()))
-                .unwrap()
-                .as_deref(),
-            Some("log line")
+            message("", false, Stdin::Pipe("log line\n")),
+            once("log line")
         );
         assert_eq!(
-            one_shot_message(&words("summarize:"), false, || Ok("a\nb\n".to_string()))
-                .unwrap()
-                .as_deref(),
-            Some("summarize:\n\na\nb")
+            message("summarize:", true, Stdin::Pipe("a\nb\n")),
+            once("summarize:\n\na\nb")
         );
     }
 
     #[test]
+    fn with_a_prompt_piped_input_is_read_only_on_request() {
+        assert_eq!(
+            message("hi", false, Stdin::OpenPipe),
+            Ok(Some("hi".to_string()))
+        );
+        // Without a prompt, the pipe is the message; --stdin changes nothing.
+        assert_eq!(
+            message("", true, Stdin::Pipe("log line\n")),
+            Ok(Some("log line".to_string()))
+        );
+    }
+
+    #[test]
+    fn stdin_from_a_terminal_is_refused() {
+        let refused = message("summarize:", true, Stdin::Terminal).unwrap_err();
+        assert!(refused.contains("--stdin"), "{refused}");
+    }
+
+    #[test]
     fn empty_piped_input_without_a_prompt_is_an_error() {
-        assert!(one_shot_message(&[], false, || Ok("  \n".to_string())).is_err());
+        assert!(message("", false, Stdin::Pipe("  \n")).is_err());
     }
 
     #[test]
@@ -186,6 +245,15 @@ mod tests {
         assert_eq!(args.prompt, words("why is the sky blue"));
         assert_eq!(args.connection.http_port, 9100);
         assert_eq!(args.timeout_ms, 600000);
+        assert!(!args.stdin);
+
+        let appended = Cli::try_parse_from(["kapsl", "chat", "qwen", "summarize:", "--stdin"])
+            .expect("--stdin parses");
+        let Some(KapslCommand::Chat(args)) = appended.command else {
+            panic!("expected the chat command");
+        };
+        assert!(args.stdin);
+        assert_eq!(args.prompt, words("summarize:"));
 
         let bare = Cli::try_parse_from(["kapsl", "chat"]).expect("a bare chat parses");
         let Some(KapslCommand::Chat(args)) = bare.command else {
