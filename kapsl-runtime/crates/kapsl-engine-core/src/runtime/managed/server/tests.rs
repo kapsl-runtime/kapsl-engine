@@ -5,7 +5,8 @@ use crate::runtime::managed::server::{
     managed_server_request_payload, translate_managed_server_stream, ManagedKvStatus,
     ManagedServerDriver, ManagedServerProcess, ManagedServerSpec,
 };
-use crate::runtime::managed::{ManagedVllmReplicaState, MANAGED_VLLM_CHAT_MARKER};
+use crate::runtime::managed::ManagedVllmReplicaState;
+use crate::runtime::serving::MANAGED_VLLM_CHAT_MARKER;
 use futures::StreamExt;
 use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest, TensorDtype};
 use std::process::Command;
