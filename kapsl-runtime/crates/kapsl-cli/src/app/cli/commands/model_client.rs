@@ -2,6 +2,7 @@
 //! memory-view helpers they share with `kapsl list`. Each command calls the
 //! HTTP API of a running runtime.
 
+use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
@@ -134,15 +135,6 @@ pub(super) fn fetch_memory_view(
     }
     let body = response.body_mut().read_to_string().ok()?;
     parse_memory_view(&body)
-}
-
-/// Decimal units: 980_000_000 -> "0.98 GB", below 0.1 GB -> "42 MB".
-pub(super) fn format_memory(bytes: usize) -> String {
-    if bytes >= 100_000_000 {
-        format!("{:.2} GB", bytes as f64 / 1e9)
-    } else {
-        format!("{} MB", (bytes as f64 / 1e6).round() as u64)
-    }
 }
 
 pub(super) fn is_host_memory_domain(domain: &str) -> bool {
@@ -483,6 +475,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
 
@@ -549,23 +542,6 @@ mod tests {
         );
     }
 
-    fn strip_ansi(text: &str) -> String {
-        let mut out = String::new();
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            if c == '\u{1b}' {
-                for c in chars.by_ref() {
-                    if c == 'm' {
-                        break;
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
-
     const STATS: &str = r#"{"memory_authority":{"models":[
         {"model_id":1,"name":"chat","reserved_bytes":980000000,"committed_bytes":970000000,"observed_bytes":0,"used_bytes":975000000},
         {"model_id":2,"name":"summarizer","reserved_bytes":0,"committed_bytes":960000000,"observed_bytes":966000000,"used_bytes":0}],
@@ -578,13 +554,6 @@ mod tests {
         assert_eq!(view.model_bytes[&2], 966_000_000);
         assert_eq!(view.available["cuda:0"], 1_090_000_000);
         assert!(parse_memory_view(r#"{"pressure_state":"normal"}"#).is_none());
-    }
-
-    #[test]
-    fn memory_is_formatted_in_decimal_units() {
-        assert_eq!(format_memory(980_000_000), "0.98 GB");
-        assert_eq!(format_memory(2_450_000_000), "2.45 GB");
-        assert_eq!(format_memory(42_000_000), "42 MB");
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod package_login;
 mod package_output;
 mod package_transfer;
 mod packages;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use backends::*;
 pub(crate) use extension_client::*;
