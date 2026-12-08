@@ -1,115 +1,60 @@
 # Model Packaging
 
-Models are distributed as `.aimod` archives — self-contained packages that bundle model weights, a manifest, and optional metadata. The runtime loads `.aimod` files directly; it does not accept raw weight files.
+Models are served from `.aimod` archives: model weights, a manifest, and
+optional metadata in one file. `kapsl run` loads `.aimod` packages and
+`.kapsl-bundle` offline bundles, not raw weight files.
 
 ## Build a package
 
-### Via CLI
-
 ```bash
-kapsl package \
-  --model /path/to/model.onnx \
-  --output /path/to/model.aimod
+# A bare model file, or a model directory (with an optional metadata.json)
+kapsl build ./model.onnx --output ./model.aimod
+kapsl build ./models/gpt-llm
 ```
 
-### Via HTTP API (admin)
-
-```bash
-curl -X POST http://127.0.0.1:9095/api/engine/package \
-  -H "Authorization: Bearer <admin-token>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model_path": "/absolute/path/to/model.onnx",
-    "output_path": "/absolute/path/to/model.aimod"
-  }'
-```
-
-## Package registry
-
-### Push to registry
-
-```bash
-# CLI
-kapsl push \
-  --package /path/to/model.aimod \
-  --remote https://registry.kapsl.ai
-
-# HTTP API
-curl -X POST http://127.0.0.1:9095/api/engine/push \
-  -H "Authorization: Bearer <admin-token>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "package_path": "/path/to/model.aimod",
-    "remote_url": "https://registry.kapsl.ai"
-  }'
-```
-
-### Pull from registry
-
-```bash
-# CLI
-kapsl pull \
-  --package my-model:v1.2 \
-  --remote https://registry.kapsl.ai \
-  --output /path/to/model.aimod
-
-# HTTP API
-curl -X POST http://127.0.0.1:9095/api/engine/pull \
-  -H "Authorization: Bearer <admin-token>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "package_id": "my-model:v1.2",
-    "output_path": "/path/to/model.aimod",
-    "remote_url": "https://registry.kapsl.ai"
-  }'
-```
-
-## Load a model at runtime
-
-A running server can load additional models without restart:
-
-```bash
-curl -X POST http://127.0.0.1:9095/api/models/start \
-  -H "Authorization: Bearer <admin-token>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model_path": "/path/to/model.aimod",
-    "model_id": 1
-  }'
-```
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `model_path` | Yes | Absolute path to the `.aimod` file |
-| `model_id` | No | Integer ID to assign; auto-assigned if omitted |
-| `topology` | No | `"data-parallel"` (default) |
-| `tp_degree` | No | Tensor-parallelism degree (default `1`) |
-
-## Supported model formats inside a package
+The output defaults to `<project_name>.aimod` in the build context. Useful
+options: `--model <PATH>` (the file to package when the context holds several;
+it must be inside the context), `--project-name`,
+`--version`, `--format` (`onnx`, `gguf`, `safetensors`), `--model-type`
+(`causal-lm`, `embedding`, `seq-classifier`, `seq2seq`, `opaque`), `--task`
+(`generate`, `embed`, `classify`, `rerank`, `forward`), `--serving-backend`
+(below), and `--metadata-json` (merged into the manifest metadata).
+`--framework` is the deprecated combined tag. A running server builds packages
+with `POST /api/engine/package` ([HTTP API](http-api.md#package-management)).
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
-| ONNX | `.onnx` | Recommended — widest backend support |
-| GGUF | `.gguf` | LLMs (llama.cpp compatible) |
-| SafeTensors | `.safetensors` | Native-enabled runtime or managed vLLM on Linux with the certified bundle |
+| ONNX | `.onnx` | Widest backend support |
+| GGUF | `.gguf` | LLMs and pooled tasks through llama.cpp |
+| SafeTensors | `.safetensors` | Managed vLLM or SGLang on Linux CUDA, or a binary built with the `native` feature |
 
-PyTorch (`.pt`, `.pth`), TensorFlow (`.pb`), and unknown primary model
-extensions are rejected during build and load. Kapsl never treats these bytes
-as ONNX. Export the model to ONNX, GGUF, or a supported SafeTensors deployment
-first.
+PyTorch (`.pt`, `.pth`), TensorFlow (`.pb`), and unknown model extensions are
+rejected at build and load; Kapsl never treats them as ONNX. Export to a
+supported format first.
+
+## Registry
+
+```bash
+kapsl login                                   # browser; --device-code for SSH
+kapsl push acme/gpt2:prod ./model.aimod
+kapsl pull acme/gpt2:prod --destination-dir ./models
+kapsl pull qwen3-4b                           # same as kapsl/qwen3-4b:latest
+```
+
+A target is `[<repo>/]<model>[:<label>]`; the repo defaults to the official
+`kapsl` library and the label to `latest`. `--remote-url` overrides
+`KAPSL_REMOTE_URL` (default `https://api.kapsl.net/v1`) and `--remote-token`
+overrides `KAPSL_REMOTE_TOKEN` and the saved login. The same operations are
+available as `POST /api/engine/push` and `/api/engine/pull`.
 
 ## Serving backend policy
 
-Packages may declare a deployment-time policy at
-`metadata.serving.backend`. The supported values are `auto`, `llama_cpp`, and
-`vllm`. Omitting the field preserves the backend-factory behavior used before
-this policy existed; an old package is never redirected to vLLM merely because
-it is loaded on a CUDA host.
-
-ONNX packages may independently pin an opaque signed-pack backend ID at
-`metadata.serving.backend_pack`. Omitting it, or setting it to `auto`, uses
-capability-based selection. An unsupported explicit pin is an error and never
-substitutes another backend. For example:
+`metadata.serving.backend` is a deployment-time policy: `auto`, `llama_cpp`,
+`vllm`, or `sglang`. Without it Kapsl uses its built-in backend factory and
+never moves a package to vLLM just because the host has CUDA. ONNX packages
+may also pin a signed-pack backend ID at `metadata.serving.backend_pack`
+(omitted or `auto` means capability-based selection; an unsupported pin is an
+error and never falls back):
 
 ```yaml
 metadata:
@@ -117,121 +62,89 @@ metadata:
     backend_pack: vendor.backend-1
 ```
 
-The build command writes the field without replacing other metadata:
+`kapsl build --serving-backend` writes the policy without touching other
+metadata:
 
 ```bash
-# A GGUF package that must use llama.cpp.
+# A GGUF package that must use llama.cpp
 kapsl build ./model.gguf \
   --format gguf --model-type causal-lm --task generate \
   --serving-backend llama_cpp
 
-# A deployment-portable policy. On a CUDA host with the certified bundle, this
-# SafeTensors contract resolves to managed vLLM; without CUDA it requires a
-# native-enabled Kapsl binary.
+# Portable policy: managed vLLM on a CUDA host with the certified pack,
+# otherwise a native-enabled binary
 kapsl build ./model.safetensors \
   --format safetensors --model-type causal-lm --task generate \
   --serving-backend auto
 ```
 
-Selection is deterministic:
-
-| Policy | Package/hardware | Selected target |
+| Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
-| omitted | any | Existing built-in backend factory |
+| omitted | any | Built-in backend factory |
 | `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
-| `vllm` | CUDA + explicit SafeTensors/causal-lm/generate axes | Managed vLLM; other contracts are rejected |
-| `sglang` | CUDA + explicit SafeTensors/causal-lm/generate axes | Managed SGLang from the signed `sglang/cu130` pack (or the `KAPSL_SGLANG_PYTHON` override); other contracts are rejected. Never chosen by `auto` |
+| `vllm` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM; other contracts are rejected |
+| `sglang` | CUDA, explicit SafeTensors / causal-lm / generate | Managed SGLang from the signed `sglang/cu130` pack (or `KAPSL_SGLANG_PYTHON`); other contracts are rejected. Never chosen by `auto` |
 | `auto` | GGUF | llama.cpp |
-| `auto` | CUDA + explicit SafeTensors/causal-lm/generate axes | Managed vLLM |
+| `auto` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM |
 | `auto` | SafeTensors without a matching external target | Built-in native backend when compiled; otherwise rejected before ONNX Runtime |
-| `auto` | anything else | Existing built-in backend factory |
+| `auto` | anything else | Built-in backend factory |
 
-Inspect the decision on the current host, or override CUDA detection when
-planning for another deployment host:
+Inspect the decision for this host, or for another host with `--cuda`:
 
 ```bash
 kapsl backend-plan ./model.aimod
 kapsl backend-plan ./model.aimod --cuda true
 ```
 
-The command emits machine-readable JSON including `selected_backend`,
-`installed`, `download_required`, `download_bytes`, `memory_admission`,
-`execution_mode`, `onnx_route`, the serving-policy reason, and the signed-pack
-selection reason. `external_process` is true for vLLM because Kapsl supervises
-a separate Python process; it does not mean the user starts or addresses a
-second server. Run the package normally:
+The JSON output includes `policy`, `selected_backend`, `profile`, `installed`,
+`download_required`, `download_bytes`, `memory_admission`, `execution_mode`,
+`external_process`, `onnx_route`, `reason`, and `serving_reason`.
+`external_process` is true for vLLM and SGLang because Kapsl supervises a
+separate Python process; you never start or address it yourself. Run the
+package with `kapsl run ./model.aimod`; Kapsl keeps its own HTTP and native
+endpoints in front. Pinned versions and package settings are in
+[Configuration](configuration.md#managed-vllm), offline bundles in
+[Lazy Backend Packs](backend-packs.md#offline-bundles).
+
+## Load a model at runtime
 
 ```bash
-kapsl run ./model.aimod
+curl -X POST "http://127.0.0.1:9095/api/models/start?wait=true" \
+  -H "Authorization: Bearer <admin-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"model_path": "/path/to/model.aimod", "model_id": 1}'
 ```
 
-Kapsl generates the `KapslConnectorV1` configuration and shared-pool allowlist,
-waits for vLLM readiness, and keeps the Kapsl HTTP/native endpoints in front.
-The exact bundle and fail-closed checks are described in
-[Configuration](./configuration.md#serving-backend-policy).
-
-For offline deployment, bundle one or more packages with their deduplicated
-signed backend artifacts:
-
-```bash
-kapsl bundle model-a.aimod model-b.aimod \
-  --target linux-x86_64-cuda \
-  --output production.kapsl-bundle
-kapsl run production.kapsl-bundle
-```
-
-See [Lazy Backend Packs](./backend-packs.md) for verification and cache details.
-
-## Model lifecycle
-
-```
-load (via --model flag or /api/models/start)
-  └── serving (model is active)
-        ├── POST /api/models/:id/stop   → stopped (idle, not unloaded)
-        └── POST /api/models/:id/remove → removed from registry
-```
-
-```bash
-# Stop a loaded model (keeps it in registry)
-curl -X POST http://127.0.0.1:9095/api/models/0/stop \
-  -H "Authorization: Bearer <admin-token>"
-
-# Remove it entirely
-curl -X POST http://127.0.0.1:9095/api/models/0/remove \
-  -H "Authorization: Bearer <admin-token>"
-```
+`kapsl add-model -m /path/to/model.aimod` does the same from the command line.
+Fields and responses are in [HTTP API](http-api.md#models). A loaded model
+can be stopped (`POST /api/models/:id/stop`, it stays registered and can be
+started again) or removed (`POST /api/models/:id/remove`, or
+`kapsl remove-model <id>`).
 
 ## Auto-scaling policy
-
-Each model can have a scaling policy controlling how many replicas run in parallel:
 
 ```bash
 curl -X POST http://127.0.0.1:9095/api/models/0/scaling \
   -H "Authorization: Bearer <admin-token>" \
   -H "Content-Type: application/json" \
-  -d '{
-    "min_replicas": 1,
-    "max_replicas": 4,
-    "target_queue_depth": 5,
-    "scale_down_threshold": 2,
-    "cooldown_seconds": 300
-  }'
+  -d '{"min_replicas": 1, "max_replicas": 4, "target_queue_depth": 5, "scale_down_threshold": 2, "cooldown_seconds": 300}'
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `min_replicas` | `1` | Minimum replicas always running |
+| `min_replicas` | `1` | Replicas always running |
 | `max_replicas` | `4` | Upper replica limit |
-| `target_queue_depth` | `5` | Scale up when queue exceeds this |
-| `scale_down_threshold` | `2` | Scale down when queue falls below this |
-| `cooldown_seconds` | `300` | Minimum time between scale-down events |
+| `target_queue_depth` | `5` | Scale up when the average queue depth exceeds this |
+| `scale_down_threshold` | `2` | Scale down when the queue stays below this for the cooldown |
+| `cooldown_seconds` | `300` | Minimum time before scaling down |
 
-## Model caching
+CPU models are also limited by the CPU thread budget
+([CPU threads](configuration.md#cpu-threads)), and managed SGLang models run
+one replica.
 
-The runtime uses a content-addressed cache for unpacked model weights. Environment variables:
+## Model cache
 
-| Variable | Description |
-|----------|-------------|
-| `KAPSL_MODEL_CACHE_DIR` | Cache root (default: `.kapsl-model-cache/` next to the `.aimod` file) |
-| `KAPSL_MODEL_CACHE_MAX_MIB` | Maximum cache size in MiB; LRU eviction enforced |
-| `KAPSL_MODEL_CACHE_RESERVED_FREE_MIB` | Minimum free disk space to maintain |
+Unpacked weights go to a content-addressed cache, `.kapsl-model-cache/` next
+to the `.aimod` by default. `KAPSL_MODEL_CACHE_DIR`, the size limits, and the
+free-space reserve are in
+[Configuration](configuration.md#storage-registry-and-extensions).
