@@ -1,6 +1,12 @@
 //! What every command that calls a running runtime's HTTP API shares: the
 //! flags that locate it, the base URL they name, the `Authorization` header,
-//! and the agents for request/response calls and for streamed replies.
+//! the agents for request/response calls and for streamed replies, and (in
+//! `error`) the runtime's errors in terms of what the person can do about
+//! them.
+
+mod error;
+
+pub(crate) use error::{api_error, check_status, ApiError};
 
 use crate::app::config::role_tokens_from_env;
 use crate::app::error::dyn_error_from_message;

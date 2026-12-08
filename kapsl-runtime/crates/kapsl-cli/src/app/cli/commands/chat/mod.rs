@@ -13,11 +13,12 @@ mod reply;
 mod session;
 mod sse;
 
-use super::runtime_client::RuntimeConnectionArgs;
+use super::model_choice::choose_model;
+use super::runtime_client::{api_error, RuntimeConnectionArgs};
 use crate::DynError;
 use api::{ChatClient, Sampling};
 use conversation::Conversation;
-use session::{choose_model, Session};
+use session::Session;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
@@ -69,7 +70,14 @@ pub(crate) fn execute_chat_command(args: ChatCommandArgs) -> Result<(), DynError
         Ok(piped)
     })?;
 
-    let model = choose_model(&client, args.model.as_deref(), stdin_is_terminal)?;
+    let available = client.list_models().map_err(api_error)?;
+    let model = choose_model(
+        &available,
+        client.base_url(),
+        args.model.as_deref(),
+        stdin_is_terminal,
+        "chat",
+    )?;
     let conversation = Conversation::new(model, args.system);
     let sampling = Sampling {
         max_tokens: args.max_tokens,
