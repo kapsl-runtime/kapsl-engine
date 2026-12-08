@@ -23,6 +23,7 @@ Top-level runtime paths:
 - `kapsl-runtime/Cargo.toml`: workspace manifest.
 - `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI, startup, and the gRPC, MCP and native transport adapters.
 - `kapsl-runtime/crates/kapsl-engine-core`: the runtime (model lifecycle, memory, serving).
+- `kapsl-runtime/crates/kapsl-managed-servers`: vLLM and SGLang run as supervised child servers.
 - `kapsl-runtime/crates/kapsl-backend-host`: signed backend packs, the native pack host and offline bundles.
 - `kapsl-runtime/crates/kapsl-http`: HTTP server (REST and OpenAI-compatible API, dashboard).
 - `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.

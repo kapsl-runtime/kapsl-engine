@@ -11,14 +11,14 @@ use std::collections::BTreeMap;
 /// Registration and live leases of the one opaque participant that a managed
 /// backend registered under its supervised base ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ManagedOpaqueKvSnapshot {
+pub struct ManagedOpaqueKvSnapshot {
     /// Changes whenever the participant registers again.
-    pub(crate) participant_epoch: u64,
+    pub participant_epoch: u64,
     /// Bytes the registered capacity model can lease at most, charged once per
     /// physical domain. `None` when a pool declares no ceiling.
-    pub(crate) capacity_bytes: Option<u64>,
-    pub(crate) leased_bytes: u64,
-    pub(crate) active_leases: u64,
+    pub capacity_bytes: Option<u64>,
+    pub leased_bytes: u64,
+    pub active_leases: u64,
 }
 
 impl ExternalKvCoordinator {
@@ -27,7 +27,7 @@ impl ExternalKvCoordinator {
     /// `None` is ordinary while the child starts. More than one live
     /// participant, or one that registered a shared pool, fails closed: a
     /// backend launched as opaque must not become routable as anything else.
-    pub(crate) fn managed_opaque_kv_snapshot(
+    pub fn managed_opaque_kv_snapshot(
         &self,
         participant_base: &str,
     ) -> Result<Option<ManagedOpaqueKvSnapshot>, String> {

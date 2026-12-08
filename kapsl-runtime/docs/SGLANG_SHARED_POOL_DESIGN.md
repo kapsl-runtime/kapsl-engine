@@ -259,7 +259,7 @@ Done in phase 4 (#350), not yet run on a GPU:
   literal backend `vllm`. A shared-pool registration also needs its profile on
   the deployment allowlist. Managed SGLang adds its certified shared-pool
   profile there (`certified_sglang_shared_pool_profile` in
-  `runtime/managed/sglang.rs`), as managed vLLM does for its own.
+  `kapsl-managed-servers/src/sglang.rs`), as managed vLLM does for its own.
 - **Load plan without the KV pool.** With `live_resize`, the static footprint
   SGLang reports at load is its weights and a workspace estimate. The KV pool
   is charged through the provisioning grant instead. The grant covers the
@@ -267,10 +267,10 @@ Done in phase 4 (#350), not yet run on a GPU:
   for the maximum reserved and that minimum mapped.
 - **Supervision.** SGLang's grow and shrink policy runs through the managed
   server driver's KV hook (`supervises_kv` and `supervise_kv` on
-  `ManagedServerDriver` in `runtime/managed/server.rs`). The shared server
+  `ManagedServerDriver` in `kapsl-managed-servers/src/server.rs`). The shared server
   supervision calls it after every routable health probe and whenever a
   reservation is turned away. Its sizing rules are the ones vLLM uses
-  (`runtime/managed/kv_sizing.rs`).
+  (`kapsl-managed-servers/src/kv_sizing.rs`).
 - **Reclaim** (added 2026-12-07). The hook returns a growth the coordinator
   turned away while a reservation waits, and the managed server deployment
   reports it to the reclaim task, as managed vLLM does. An idle SGLang pool

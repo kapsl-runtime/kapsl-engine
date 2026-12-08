@@ -1,0 +1,51 @@
+[package]
+name = "kapsl-managed-servers"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "The managed server backends of kapsl-engine: vLLM and SGLang run as supervised child servers, with their launch planning, KV pool supervision and HTTP bridge"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+
+# Makes the planner-failure constructor that this crate's own tests use
+# available to the route tests of kapsl-http. For tests only.
+test-util = ["kapsl-engine-core/test-util"]
+
+# The CUDA memory authority of kapsl-engine-core. Production code reads the
+# core's `BUILD_USES_CUDA`; the feature selects the tests that need the
+# authority's device pool.
+gpu-device-pool = ["kapsl-engine-core/gpu-device-pool"]
+
+[dependencies]
+kapsl-engine-core = { path = "../kapsl-engine-core" }
+kapsl-core = "=0.4.0"
+kapsl-engine-api = "0.3.0"
+kapsl-monitor = "0.3.1"
+kapsl-kv-abi = "0.6.3"
+hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
+parking_lot = "0.12"
+tokio = { version = "1.0", features = ["full"] }
+log = "0.4"
+tracing = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures = "0.3"
+serde_yaml = "0.9"
+async-trait = "0.1"
+ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
+sha2 = "0.10"
+libc = "0.2"
+
+[dev-dependencies]
+# The tests use constructors and probes the core keeps for tests.
+kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
+# The bridge tests run a local HTTP server.
+hyper = { version = "0.14", features = ["server"] }
+# The tests describe devices, read their own metrics registry and write
+# model directories.
+kapsl-hal = "=0.3.4"
+prometheus = "0.14"
+tempfile = "3.10"
