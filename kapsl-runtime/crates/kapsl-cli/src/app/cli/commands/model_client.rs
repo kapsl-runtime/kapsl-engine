@@ -433,7 +433,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
 
     if any_error {
         // The result lines already explain what happened; exit non-zero
-        // without the Debug-formatted error main() would print.
+        // without the error line main() would add after them.
         std::process::exit(1);
     }
     Ok(())

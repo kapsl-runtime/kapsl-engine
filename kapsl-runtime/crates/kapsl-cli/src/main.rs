@@ -6,11 +6,13 @@ use crate::app::cli::{
     runtime_argv_from_invocation, Cli, KapslCommand,
 };
 use crate::app::config::resolve_runtime_config;
+use crate::app::error::error_report;
 use crate::app::startup::RuntimeBootstrap;
 use clap::Parser;
 use kapsl_backend_host::execute_backend_plan_command;
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,8 +23,20 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
+/// Runs the command and reports its error as a message, not in the `Debug`
+/// form the standard library prints for an `Err` returned from `main`.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {}", error_report(error.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<(), DynError> {
+async fn run() -> Result<(), DynError> {
     let raw_argv: Vec<String> = std::env::args().collect();
     let Cli {
         command,

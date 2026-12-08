@@ -816,7 +816,7 @@ Outputs a table:
 **Error**:
 
 ```
-Error: Address already in use (os error 48)
+error: Address already in use (os error 48)
 ```
 
 **Solution**:
