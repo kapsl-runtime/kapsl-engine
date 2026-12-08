@@ -86,9 +86,6 @@ impl KvControlConfig {
             Duration::from_millis(self.lease_ttl_ms),
         )?;
 
-        if let Some(deployment) = resources.managed_vllm() {
-            deployment.install_coordinator(coordinator.clone())?;
-        }
         for deployment in resources.managed_servers() {
             deployment.install_coordinator(coordinator.clone())?;
         }

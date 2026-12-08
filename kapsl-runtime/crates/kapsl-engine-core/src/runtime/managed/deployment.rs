@@ -4,6 +4,7 @@
 use crate::runtime::kv::{
     ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
 };
+use crate::runtime::managed::ManagedVllmEngine;
 use crate::runtime::managed::{
     absolute_path, certified_vllm_elastic_profile, certified_vllm_profile,
     discover_certified_vllm_python, managed_vllm_runtime_root, refresh_kv_gauges_of,
@@ -12,6 +13,9 @@ use crate::runtime::managed::{
     MANAGED_VLLM_PROFILE_ID,
 };
 use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+use crate::runtime::model::ResolvedServingBackend;
+use crate::runtime::resources::{ManagedDeployment, ManagedReplicaRequest};
+use kapsl_engine_api::Engine;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -163,22 +167,6 @@ impl ManagedVllmDeployment {
         })
     }
 
-    #[cfg(unix)]
-    pub(crate) fn install_coordinator(
-        &self,
-        coordinator: Arc<ExternalKvCoordinator>,
-    ) -> Result<(), String> {
-        let mut installed = self.coordinator.write();
-        if let Some(current) = installed.as_ref() {
-            if Arc::ptr_eq(current, &coordinator) {
-                return Ok(());
-            }
-            return Err("managed vLLM control coordinator is already installed".to_string());
-        }
-        *installed = Some(coordinator);
-        Ok(())
-    }
-
     pub(super) fn coordinator(&self) -> Result<Arc<ExternalKvCoordinator>, String> {
         #[cfg(unix)]
         {
@@ -258,42 +246,97 @@ impl ManagedVllmDeployment {
         model_runtimes.push(Arc::downgrade(runtime));
     }
 
-    /// Bring the KV gauges of every live replica up to what the coordinator
-    /// holds now.
-    ///
-    /// A replica's gauges are otherwise refreshed only when something asks it
-    /// for its metrics, which for a managed replica is the autoscaler's pass
-    /// every ten seconds. A pool that grows and shrinks again between two
-    /// passes never shows as grown, and one that has grown can still read as
-    /// shrunk for most of that interval. Scraping refreshes them, so what a
-    /// scrape reports is what the coordinator reports.
-    pub(crate) fn refresh_kv_gauges(&self) {
-        let Ok(coordinator) = self.coordinator() else {
-            return;
-        };
-        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
-            .runtimes
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(std::sync::Weak::upgrade)
-            .collect();
-        let rows = runtimes.iter().filter_map(|runtime| {
-            let telemetry = runtime.process.telemetry.as_deref()?;
-            Some((
-                runtime.participant_id.as_str(),
-                *runtime.participant_retired.lock(),
-                telemetry,
-            ))
-        });
-        refresh_kv_gauges_of(rows, |participant_id| {
-            coordinator
-                .managed_vllm_kv_snapshot(participant_id)
-                .unwrap_or_default()
-        });
+    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedVllmRuntime>> {
+        let runtimes = self.runtimes.lock();
+        runtimes
+            .iter()
+            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
+            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(std::sync::Weak::upgrade))
+            .collect()
     }
 
-    pub(crate) fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
+    /// A replica's pool could not grow by `blocks` because the GPU had no
+    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
+    /// full channel drops the report, and the supervisor repeats it on its
+    /// next attempt while the demand lasts.
+    pub(super) fn report_kv_growth_refused(
+        &self,
+        participant_id: &str,
+        devices: &[ManagedVllmKvDeviceSnapshot],
+        blocks: u64,
+    ) {
+        let Some(sender) = self.kv_growth_demand.lock().clone() else {
+            return;
+        };
+        let Some(runtime) = self
+            .live_runtimes(None)
+            .into_iter()
+            .find(|runtime| runtime.participant_id == participant_id)
+        else {
+            return;
+        };
+        let bytes = kv_block_bytes(devices, blocks);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = sender.try_send(KvGrowthDemand {
+            model_id: runtime.model_id,
+            bytes,
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagedDeployment for ManagedVllmDeployment {
+    fn backend(&self) -> ResolvedServingBackend {
+        ResolvedServingBackend::Vllm
+    }
+
+    fn name(&self) -> &'static str {
+        "vLLM"
+    }
+
+    #[cfg(unix)]
+    fn install_coordinator(&self, coordinator: Arc<ExternalKvCoordinator>) -> Result<(), String> {
+        let mut installed = self.coordinator.write();
+        if let Some(current) = installed.as_ref() {
+            if Arc::ptr_eq(current, &coordinator) {
+                return Ok(());
+            }
+            return Err("managed vLLM control coordinator is already installed".to_string());
+        }
+        *installed = Some(coordinator);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn install_coordinator(&self, _coordinator: Arc<ExternalKvCoordinator>) -> Result<(), String> {
+        Err("managed vLLM control coordinator requires Unix".to_string())
+    }
+
+    /// Send refused KV growth to the reclaim task from now on.
+    fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
+        *self.kv_growth_demand.lock() = Some(sender);
+    }
+
+    fn create_engine(
+        self: Arc<Self>,
+        replica: ManagedReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        ManagedVllmEngine::create(
+            self,
+            replica.manifest,
+            replica.model_path,
+            replica.model_id,
+            replica.replica_id,
+            replica.device_ids.to_vec(),
+            replica.tensor_parallel_size,
+            replica.target_concurrency,
+            replica.metrics.clone(),
+        )
+    }
+
+    fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
         let runtimes = self
             .runtimes
             .lock()
@@ -326,20 +369,46 @@ impl ManagedVllmDeployment {
             })
     }
 
-    fn live_runtimes(&self, model_id: Option<u32>) -> Vec<Arc<ManagedVllmRuntime>> {
-        let runtimes = self.runtimes.lock();
-        runtimes
-            .iter()
-            .filter(|(candidate, _)| model_id.is_none_or(|model_id| **candidate == model_id))
-            .flat_map(|(_, runtimes)| runtimes.iter().filter_map(std::sync::Weak::upgrade))
-            .collect()
+    /// Bring the KV gauges of every live replica up to what the coordinator
+    /// holds now.
+    ///
+    /// A replica's gauges are otherwise refreshed only when something asks it
+    /// for its metrics, which for a managed replica is the autoscaler's pass
+    /// every ten seconds. A pool that grows and shrinks again between two
+    /// passes never shows as grown, and one that has grown can still read as
+    /// shrunk for most of that interval. Scraping refreshes them, so what a
+    /// scrape reports is what the coordinator reports.
+    fn refresh_kv_gauges(&self) {
+        let Ok(coordinator) = self.coordinator() else {
+            return;
+        };
+        let runtimes: Vec<Arc<ManagedVllmRuntime>> = self
+            .runtimes
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let rows = runtimes.iter().filter_map(|runtime| {
+            let telemetry = runtime.process.telemetry.as_deref()?;
+            Some((
+                runtime.participant_id.as_str(),
+                *runtime.participant_retired.lock(),
+                telemetry,
+            ))
+        });
+        refresh_kv_gauges_of(rows, |participant_id| {
+            coordinator
+                .managed_vllm_kv_snapshot(participant_id)
+                .unwrap_or_default()
+        });
     }
 
     /// The ledger owner that each live replica's KV pool is charged to, as
     /// `(model ID, replica ID, owner)`. KV of a managed server is charged to
     /// its participant, not to the model, so reclaim needs this to see what
     /// unloading a model frees.
-    pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+    fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
         let Ok(coordinator) = self.coordinator() else {
             return Vec::new();
         };
@@ -358,7 +427,7 @@ impl ManagedVllmDeployment {
     /// replica ID, each with the floor it may be trimmed to. A pool
     /// qualifies while its participant holds no sequence: only then is the
     /// tail known to be free.
-    pub(crate) fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+    fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
         let Ok(coordinator) = self.coordinator() else {
             return Vec::new();
         };
@@ -381,13 +450,20 @@ impl ManagedVllmDeployment {
             .collect()
     }
 
+    /// Whether a live replica of this deployment registered `participant_id`.
+    fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.live_runtimes(None)
+            .iter()
+            .any(|runtime| runtime.participant_id == participant_id)
+    }
+
     /// Shrink one replica's KV pool to `target_block_count` and wait until the
     /// pages are unmapped and their charge is released. Returns the block
     /// count reached, which is below the target when the target lies inside
     /// a mapped segment: a segment is released whole. Fails when a sequence
     /// started in the meantime: a trim is never asked to drain a busy tail,
     /// even from a connector that could.
-    pub(crate) async fn trim_kv(
+    async fn trim_kv(
         &self,
         participant_id: &str,
         target_block_count: u64,
@@ -402,53 +478,11 @@ impl ManagedVllmDeployment {
         .await
     }
 
-    /// Whether a live replica of this deployment registered `participant_id`.
-    pub(crate) fn has_kv_participant(&self, participant_id: &str) -> bool {
-        self.live_runtimes(None)
-            .iter()
-            .any(|runtime| runtime.participant_id == participant_id)
-    }
-
-    /// Send refused KV growth to the reclaim task from now on.
-    pub fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
-        *self.kv_growth_demand.lock() = Some(sender);
-    }
-
-    /// A replica's pool could not grow by `blocks` because the GPU had no
-    /// room. Tell the reclaim task how many bytes that is. Never blocks: a
-    /// full channel drops the report, and the supervisor repeats it on its
-    /// next attempt while the demand lasts.
-    pub(super) fn report_kv_growth_refused(
-        &self,
-        participant_id: &str,
-        devices: &[ManagedVllmKvDeviceSnapshot],
-        blocks: u64,
-    ) {
-        let Some(sender) = self.kv_growth_demand.lock().clone() else {
-            return;
-        };
-        let Some(runtime) = self
-            .live_runtimes(None)
-            .into_iter()
-            .find(|runtime| runtime.participant_id == participant_id)
-        else {
-            return;
-        };
-        let bytes = kv_block_bytes(devices, blocks);
-        if bytes.is_empty() {
-            return;
-        }
-        let _ = sender.try_send(KvGrowthDemand {
-            model_id: runtime.model_id,
-            bytes,
-        });
-    }
-
     /// Stop all managed replicas for a logical model at the lifecycle
     /// boundary, without waiting for scheduler worker handles to be dropped.
     /// The process-group fence inside `shutdown` makes it safe to retire the
     /// participant and release its CUDA IPC backing immediately afterwards.
-    pub(crate) fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
+    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
         let runtimes = self
             .runtimes
             .lock()
@@ -482,7 +516,7 @@ impl ManagedVllmDeployment {
     /// Fence every managed process group before the core runtime exits.
     /// Ordinary model removal uses `shutdown_model`; this aggregate boundary
     /// is for process-wide signals where no managed child may outlive Kapsl.
-    pub fn shutdown_all(&self) -> Result<usize, String> {
+    fn shutdown_all(&self) -> Result<usize, String> {
         let model_ids = self.runtimes.lock().keys().copied().collect::<Vec<_>>();
         let mut stopped = 0usize;
         let mut failures = Vec::new();

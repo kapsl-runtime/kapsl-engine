@@ -356,14 +356,11 @@ impl PreparedServerRuntime {
             model_runtime: model_runtime.clone(),
         });
         // Managed deployments with elastic KV pools report refused growth.
-        // Without one the sender drops here and the task serves pressure
-        // alone, if enabled.
+        // The sender kept here lives as long as the supervisor runs, so the
+        // task keeps listening also when no deployment takes a clone.
         let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
         for deployment in resources.managed_servers() {
             deployment.install_kv_growth_demand(kv_growth_sender.clone());
-        }
-        if let Some(deployment) = resources.managed_vllm() {
-            deployment.install_kv_growth_demand(kv_growth_sender);
         }
         let memory_reclaim_task = spawn_memory_reclaim_task(MemoryReclaimTaskConfig {
             model_runtime: model_runtime.clone(),
@@ -524,8 +521,9 @@ async fn prepare_managed_backends(
         None
     };
     config.kv_control.validate(&config.transport)?;
+    // vLLM first: the deployments are used in this order.
     if let Some(deployment) = managed_vllm {
-        resources.install_managed_vllm(deployment)?;
+        resources.install_managed_server(deployment)?;
     }
     if let Some(deployment) = managed_sglang {
         resources.install_managed_server(deployment)?;
