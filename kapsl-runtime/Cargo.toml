@@ -5,6 +5,7 @@ members = [
     "crates/kapsl-cli",
     "crates/kapsl-engine-core",
     "crates/kapsl-http",
+    "crates/kapsl-managed-servers",
     "crates/kapsl-mcp",
     "crates/kapsl-packaging",
     "crates/kapsl-terminal",

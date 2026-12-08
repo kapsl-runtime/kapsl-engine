@@ -108,9 +108,9 @@ pub(crate) const DEFAULT_KV_GROWTH_GUARD: Duration = Duration::from_secs(30);
 /// A managed replica's KV pool could not grow because the GPU had no room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvGrowthDemand {
-    pub(crate) model_id: u32,
+    pub model_id: u32,
     /// Bytes the refused growth needed, per domain.
-    pub(crate) bytes: Vec<(MemoryDomain, usize)>,
+    pub bytes: Vec<(MemoryDomain, usize)>,
 }
 
 /// A KV pool that can be trimmed now: the participant holds no sequence, so

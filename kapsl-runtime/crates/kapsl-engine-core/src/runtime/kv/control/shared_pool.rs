@@ -300,38 +300,38 @@ impl Drop for SharedPoolSet {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ManagedVllmKvDeviceSnapshot {
-    pub(crate) device_id: u32,
-    pub(crate) total_blocks: u64,
-    pub(crate) allocated_blocks: u64,
-    pub(crate) active_blocks: u64,
-    pub(crate) idle_blocks: u64,
-    pub(crate) quarantined_blocks: u64,
-    pub(crate) backing_bytes: u64,
-    pub(crate) logical_leased_bytes: u64,
-    pub(crate) quarantine_bytes: u64,
-    pub(crate) active_sequences: u64,
-    pub(crate) participant_active: bool,
+pub struct ManagedVllmKvDeviceSnapshot {
+    pub device_id: u32,
+    pub total_blocks: u64,
+    pub allocated_blocks: u64,
+    pub active_blocks: u64,
+    pub idle_blocks: u64,
+    pub quarantined_blocks: u64,
+    pub backing_bytes: u64,
+    pub logical_leased_bytes: u64,
+    pub quarantine_bytes: u64,
+    pub active_sequences: u64,
+    pub participant_active: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ManagedVllmKvResizeSnapshot {
-    pub(crate) minimum_block_count: u64,
-    pub(crate) current_block_count: u64,
-    pub(crate) maximum_block_count: u64,
-    pub(crate) resize_alignment_blocks: u64,
-    pub(crate) pending_generation: Option<u64>,
-    pub(crate) pending_target_block_count: Option<u64>,
-    pub(crate) failure: Option<String>,
+pub struct ManagedVllmKvResizeSnapshot {
+    pub minimum_block_count: u64,
+    pub current_block_count: u64,
+    pub maximum_block_count: u64,
+    pub resize_alignment_blocks: u64,
+    pub pending_generation: Option<u64>,
+    pub pending_target_block_count: Option<u64>,
+    pub failure: Option<String>,
     /// Blocks a recent reservation needed that the mapped pool could not
     /// supply. Zero when every recent reservation fitted.
-    pub(crate) unmet_demand_blocks: u64,
+    pub unmet_demand_blocks: u64,
     /// The pending resize is a shrink whose tail is still draining, and Kapsl
     /// may cancel it (see `cancel_managed_vllm_shrink`).
-    pub(crate) pending_shrink_cancellable: bool,
+    pub pending_shrink_cancellable: bool,
     /// Time since Kapsl last started growing the pool. `None` when it has
     /// not grown since the participant registered.
-    pub(crate) since_last_growth: Option<Duration>,
+    pub since_last_growth: Option<Duration>,
 }
 
 impl SharedPoolSet {

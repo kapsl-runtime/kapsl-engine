@@ -18,7 +18,7 @@ impl ExternalKvCoordinator {
     /// quarantined capacity for one supervised managed-vLLM namespace.
     /// Metrics are sampled after cloning the pool reference, so collection
     /// never holds coordinator state while waiting on allocator state.
-    pub(crate) fn managed_vllm_kv_snapshot(
+    pub fn managed_vllm_kv_snapshot(
         &self,
         participant_base: &str,
     ) -> Result<Vec<ManagedVllmKvDeviceSnapshot>, String> {
@@ -54,7 +54,7 @@ impl ExternalKvCoordinator {
         Ok(pools.managed_device_snapshots(active_sequences, active))
     }
 
-    pub(crate) fn managed_vllm_resize_snapshot(
+    pub fn managed_vllm_resize_snapshot(
         &self,
         participant_base: &str,
     ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String> {
@@ -137,7 +137,7 @@ impl ExternalKvCoordinator {
     ///
     /// A notification that arrives while nobody waits is dropped. That is
     /// fine: a connector repeats a waiting reservation many times a second.
-    pub(crate) async fn wait_for_unmet_kv_demand(&self) {
+    pub async fn wait_for_unmet_kv_demand(&self) {
         self.unmet_kv_demand.notified().await;
     }
 
@@ -192,7 +192,7 @@ impl ExternalKvCoordinator {
     /// and it is cancelled, not fenced, if the tail has not drained by
     /// [`RESIZE_DRAIN_TIMEOUT`]. Without it a shrink waits for a moment in
     /// which the participant holds no lease.
-    pub(crate) fn request_managed_vllm_resize(
+    pub fn request_managed_vllm_resize(
         &self,
         participant_base: &str,
         target_block_count: u64,
@@ -364,7 +364,7 @@ impl ExternalKvCoordinator {
     /// there is no such shrink. Only a draining shrink can be cancelled: its
     /// scheduler gives the tail back once it sees the cancellation, and no
     /// worker has unmapped anything yet.
-    pub(crate) fn cancel_managed_vllm_shrink(
+    pub fn cancel_managed_vllm_shrink(
         &self,
         participant_base: &str,
         reason: &str,
@@ -422,7 +422,7 @@ impl ExternalKvCoordinator {
         Ok(Some(generation))
     }
 
-    pub(crate) fn managed_vllm_live_resize_alignment_blocks(
+    pub fn managed_vllm_live_resize_alignment_blocks(
         &self,
         memory_domains: &BTreeSet<KvMemoryDomain>,
         bytes_per_block: u64,

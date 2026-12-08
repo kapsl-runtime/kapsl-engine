@@ -56,7 +56,7 @@ Date: 2026-12-04. Code references are to develop at a22be7b.
   retries the full load after each one, up to 32 times. Recency is ignored,
   and nothing checks that the victim's bytes cover the shortfall.
 - **Live KV resize** (`supervise_managed_vllm_live_resize` in
-  `runtime/managed/supervisor.rs`). Managed vLLM only, in auto mode. Grows at 80%
+  `kapsl-managed-servers/src/supervisor.rs`). Managed vLLM only, in auto mode. Grows at 80%
   block use or on unmet demand. Shrinks at 25% or less after 60 s, one step
   (sequence blocks × target concurrency) at a time, never below the floor
   (`minimum_block_count`, the smallest certified plan). A shrink is admitted
@@ -445,7 +445,7 @@ Changed for issues #326 and #327 (unit-tested, not GPU-verified):
   1.9 GB changed hands every few seconds.
 - Live resize grows by one full-length sequence, or a quarter of the pool
   when that is more, instead of sequence blocks × target concurrency, and
-  shrinks to what is leased plus room (`runtime/managed/kv_sizing.rs`). A
+  shrinks to what is leased plus room (`kapsl-managed-servers/src/kv_sizing.rs`). A
   growth refused for memory is tried again for only the blocks the waiting
   reservation needs, and only that much is asked of reclaim. Growth at the
   utilization threshold, with no reservation waiting, asks reclaim for

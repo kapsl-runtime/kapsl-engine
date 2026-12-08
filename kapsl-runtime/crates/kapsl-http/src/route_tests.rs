@@ -21,7 +21,6 @@ use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,
     InferenceRequest, TensorDtype,
 };
-use kapsl_engine_core::runtime::managed::managed_vllm_planner_load_error_for_tests;
 use kapsl_engine_core::runtime::memory::{
     DevicePoolError, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
 };
@@ -35,6 +34,7 @@ use kapsl_engine_core::runtime::resources::{
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
+use kapsl_managed_servers::managed_vllm_planner_load_error_for_tests;
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::FsDocStore;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
