@@ -1,14 +1,11 @@
 //! Client side of `kapsl extension`. The command calls the HTTP API of a
 //! running engine, which does the marketplace download and the install.
 
-use super::runtime_client::with_authorization;
+use super::runtime_client::{ApiError, RuntimeClient};
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
-use kapsl_engine_core::http_client::{
-    format_remote_http_error, native_tls_http_agent_with_timeout,
-};
 use kapsl_http::extension_service::{
     is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
 };
@@ -33,10 +30,8 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
         )));
     }
 
-    let base_url = args.connection.base_url()?;
-    let install_url = format!("{base_url}/api/extensions/install");
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
-    let agent = native_tls_http_agent_with_timeout(timeout);
+    let client = args.connection.client(ApiRole::Writer, timeout)?;
     let payload = ExtensionInstallRequest {
         path: None,
         extension_id: Some(extension_id.to_string()),
@@ -50,35 +45,11 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
     let payload = serde_json::to_string(&payload)
         .map_err(|error| dyn_error_from_message(format!("Failed to serialize request: {error}")))?;
 
-    let request = agent
-        .post(&install_url)
-        .header("Content-Type", "application/json");
-
-    let authorization = args.connection.authorization(ApiRole::Writer);
-
-    let mut response = with_authorization(request, authorization.as_deref())
-        .send(payload)
-        .map_err(|error| {
-            dyn_error_from_message(format!(
-                "Kapsl Engine could not install `{extension_id}` via {install_url}: {}",
-                format_remote_http_error(error)
-            ))
-        })?;
-    let body = response.body_mut().read_to_string().map_err(|error| {
+    let installed = installed_extension(&client, &payload).map_err(|error| {
         dyn_error_from_message(format!(
-            "Failed to read installation response from {install_url}: {error}"
+            "Failed to install extension `{extension_id}`: {error}"
         ))
     })?;
-    let installed: ExtensionInstallResponse = serde_json::from_str(&body).map_err(|error| {
-        dyn_error_from_message(format!(
-            "Kapsl Engine returned an invalid installation response from {install_url}: {error}"
-        ))
-    })?;
-    if !installed.is_success() {
-        return Err(dyn_error_from_message(format!(
-            "Kapsl Engine returned an unexpected installation status from {install_url}"
-        )));
-    }
 
     let display_name = installed.display_name();
     let version = installed.version().trim();
@@ -99,9 +70,35 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
     Ok(())
 }
 
+/// The extension the runtime reports as installed for the request
+/// `payload`, or why it did not install it.
+fn installed_extension(
+    client: &RuntimeClient,
+    payload: &str,
+) -> Result<ExtensionInstallResponse, ApiError> {
+    let body = client
+        .post_json("/api/extensions/install", payload)?
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| ApiError::InvalidResponse(error.to_string()))?;
+    parse_installation(&body)
+}
+
+fn parse_installation(body: &str) -> Result<ExtensionInstallResponse, ApiError> {
+    let installed: ExtensionInstallResponse = serde_json::from_str(body)
+        .map_err(|error| ApiError::InvalidResponse(format!("installation result: {error}")))?;
+    if !installed.is_success() {
+        return Err(ApiError::InvalidResponse(
+            "the installation status is not \"ok\"".to_string(),
+        ));
+    }
+    Ok(installed)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
+    use super::parse_installation;
+    use crate::app::cli::commands::runtime_client::{ApiError, RuntimeConnectionArgs};
     use crate::app::cli::{
         Cli, ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand, KapslCommand,
     };
@@ -132,5 +129,15 @@ mod tests {
                 })
             })) if extension_id == "connector.s3"
         ));
+    }
+
+    #[test]
+    fn an_unreadable_or_unsuccessful_result_is_an_unexpected_response() {
+        for body in ["", "{}", "not json"] {
+            assert!(
+                matches!(parse_installation(body), Err(ApiError::InvalidResponse(_))),
+                "{body:?}"
+            );
+        }
     }
 }

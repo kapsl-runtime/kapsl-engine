@@ -1,12 +1,13 @@
 //! What every command that calls a running runtime's HTTP API shares: the
 //! flags that locate it, the base URL they name, the `Authorization` header,
-//! the agents for request/response calls and for streamed replies, and (in
-//! `error`) the runtime's errors in terms of what the person can do about
-//! them.
+//! (in `client`) the [`RuntimeClient`] that makes the calls, and (in `error`)
+//! the runtime's errors in terms of what the person can do about them.
 
+mod client;
 mod error;
 
-pub(crate) use error::{api_error, check_status, ApiError};
+pub(crate) use client::RuntimeClient;
+pub(crate) use error::{api_error, retry_after_seconds, Access, ApiError};
 
 use crate::app::config::role_tokens_from_env;
 use crate::app::error::dyn_error_from_message;
@@ -40,7 +41,7 @@ pub(crate) struct RuntimeConnectionArgs {
 impl RuntimeConnectionArgs {
     /// The runtime's base URL without a trailing slash: `--http-url` when it
     /// is given, `http://HOST:PORT` otherwise.
-    pub(crate) fn base_url(&self) -> Result<String, DynError> {
+    fn base_url(&self) -> Result<String, DynError> {
         if let Some(url) = &self.http_url {
             let url = url.trim().trim_end_matches('/');
             if url.is_empty() {
@@ -60,7 +61,7 @@ impl RuntimeConnectionArgs {
     /// role token that is enough for it (`KAPSL_API_TOKEN_READER`, `_WRITER`,
     /// `_ADMIN`, least privileged first). `None` without a token or with a
     /// blank one, and no second `Bearer` when the token starts with it.
-    pub(crate) fn authorization(&self, required: ApiRole) -> Option<String> {
+    fn authorization(&self, required: ApiRole) -> Option<String> {
         self.authorization_with(required, &role_tokens_from_env())
     }
 
@@ -76,41 +77,6 @@ impl RuntimeConnectionArgs {
             Some(token) => format_authorization_header(Some(token)),
             None => format_authorization_header(role_tokens.token_for(required)),
         }
-    }
-}
-
-/// An agent for one request/response call: `timeout_ms` bounds the whole
-/// call, the response body included.
-pub(super) fn runtime_http_agent(timeout_ms: u64) -> ureq::Agent {
-    let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_per_call(Some(timeout))
-        .build()
-        .into()
-}
-
-/// An agent for a streamed reply. `response_timeout` bounds the wait for the
-/// response headers; the body then streams for as long as it takes, so the
-/// caller must give the person a way to stop it. Error statuses come back as
-/// responses, so their bodies, which carry the runtime's message, can be read.
-pub(super) fn runtime_stream_agent(response_timeout: std::time::Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(std::time::Duration::from_secs(10)))
-        .timeout_recv_response(Some(response_timeout))
-        .build()
-        .into()
-}
-
-/// `request` with the `Authorization` header when there is one.
-pub(super) fn with_authorization<B>(
-    request: ureq::RequestBuilder<B>,
-    authorization: Option<&str>,
-) -> ureq::RequestBuilder<B> {
-    match authorization {
-        Some(value) => request.header("Authorization", value),
-        None => request,
     }
 }
 

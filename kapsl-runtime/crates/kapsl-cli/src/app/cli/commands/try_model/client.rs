@@ -3,8 +3,7 @@
 
 use crate::app::cli::commands::model_list::{fetch_models, ListedModel};
 use crate::app::cli::commands::runtime_client::{
-    check_status, runtime_http_agent, runtime_stream_agent, with_authorization, ApiError,
-    RuntimeConnectionArgs,
+    api_error, ApiError, RuntimeClient, RuntimeConnectionArgs,
 };
 use crate::DynError;
 use kapsl_auth::ApiRole;
@@ -12,38 +11,29 @@ use kapsl_engine_api::{BinaryTensorPacket, TensorDtype};
 use std::time::Duration;
 
 pub(super) struct TryClient {
-    base_url: String,
-    authorization: Option<String>,
-    /// Error statuses come back as responses, so the runtime's message in
-    /// their bodies can be shown.
-    agent: ureq::Agent,
-    response_timeout: Duration,
+    client: RuntimeClient,
 }
 
 impl TryClient {
     /// `response_timeout` bounds the wait for each answer, which covers a
-    /// model being reloaded or waiting for memory.
+    /// model being reloaded or waiting for memory. Trying a model needs a
+    /// reader token.
     pub(super) fn new(
         connection: &RuntimeConnectionArgs,
         response_timeout: Duration,
     ) -> Result<Self, DynError> {
         Ok(Self {
-            base_url: connection.base_url()?,
-            authorization: connection.authorization(ApiRole::Reader),
-            agent: runtime_stream_agent(response_timeout),
-            response_timeout,
+            client: connection.stream_client(ApiRole::Reader, response_timeout)?,
         })
     }
 
     pub(super) fn base_url(&self) -> &str {
-        &self.base_url
+        self.client.base_url()
     }
 
     /// The runtime's models, as `kapsl list` reads them.
     pub(super) fn list_models(&self) -> Result<Vec<ListedModel>, DynError> {
-        let timeout_ms = u64::try_from(self.response_timeout.as_millis()).unwrap_or(u64::MAX);
-        let agent = runtime_http_agent(timeout_ms);
-        let (_, models) = fetch_models(&agent, &self.base_url, self.authorization.as_deref())?;
+        let (_, models) = fetch_models(&self.client).map_err(api_error)?;
         Ok(models)
     }
 
@@ -78,17 +68,8 @@ impl TryClient {
     }
 
     fn send(&self, path: &str, body: &str) -> Result<String, ApiError> {
-        let request = self
-            .agent
-            .post(format!("{}{}", self.base_url, path))
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json");
-        let response = with_authorization(request, self.authorization.as_deref())
-            .send(body)
-            .map_err(|error| {
-                ApiError::from_request(error, &self.base_url, self.response_timeout)
-            })?;
-        check_status(response)?
+        self.client
+            .post_json(path, body)?
             .body_mut()
             .read_to_string()
             .map_err(|error| ApiError::InvalidResponse(error.to_string()))

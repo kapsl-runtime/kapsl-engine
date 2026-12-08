@@ -86,6 +86,15 @@ impl ApiRole {
             (Admin, _) | (Writer, Reader) | (Writer, Writer) | (Reader, Reader)
         )
     }
+
+    /// The environment variable that holds this role's token.
+    pub fn token_env(self) -> &'static str {
+        match self {
+            ApiRole::Reader => API_READER_TOKEN_ENV,
+            ApiRole::Writer => API_WRITER_TOKEN_ENV,
+            ApiRole::Admin => API_ADMIN_TOKEN_ENV,
+        }
+    }
 }
 
 /// Environment variables that hold the three role tokens of the HTTP API. The
