@@ -11,12 +11,14 @@ use kapsl_packaging::OAuthProvider;
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]
 pub(crate) struct BuildCommandArgs {
-    /// Build context: a model directory (containing kapsl.yaml) or a bare model file (.onnx, .gguf).
+    /// Build context: a model directory (optionally with a metadata.json) or a bare model file
+    /// (.onnx, .gguf).
     /// When omitted, the current directory is used as the context.
     #[arg(value_name = "CONTEXT")]
     pub(crate) context: Option<PathBuf>,
 
-    /// Explicit path to the source model file — use when the file lives outside the context directory
+    /// Model file to package when the context holds more than one. It must be inside the context
+    /// directory; a relative path is looked up in the context first.
     #[arg(long, value_name = "PATH")]
     pub(crate) model: Option<PathBuf>,
 

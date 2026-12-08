@@ -230,8 +230,9 @@ pub(crate) struct Args {
     #[arg(long, value_name = "N")]
     pub(crate) onnx_intra_op_threads: Option<usize>,
 
-    /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB)
-    #[arg(long, value_name = "MIB", default_value = "256")]
+    /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB).
+    /// Default: 256.
+    #[arg(long, value_name = "MIB")]
     pub(crate) shm_size_mb: Option<usize>,
 
     /// Per-model ONNX tuning overrides. Repeat the flag for each model.
