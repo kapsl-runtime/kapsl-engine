@@ -1,10 +1,11 @@
 //! Client side of `kapsl extension`. The command calls the HTTP API of a
 //! running engine, which does the marketplace download and the install.
 
+use super::runtime_client::with_authorization;
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_auth::format_authorization_header;
+use kapsl_auth::ApiRole;
 use kapsl_engine_core::http_client::{
     format_remote_http_error, native_tls_http_agent_with_timeout,
 };
@@ -32,13 +33,7 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
         )));
     }
 
-    let base_url = args
-        .http_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| format!("http://{}:{}", args.http_host, args.http_port));
+    let base_url = args.connection.base_url()?;
     let install_url = format!("{base_url}/api/extensions/install");
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
     let agent = native_tls_http_agent_with_timeout(timeout);
@@ -55,19 +50,20 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
     let payload = serde_json::to_string(&payload)
         .map_err(|error| dyn_error_from_message(format!("Failed to serialize request: {error}")))?;
 
-    let mut request = agent
+    let request = agent
         .post(&install_url)
         .header("Content-Type", "application/json");
-    if let Some(header) = format_authorization_header(args.auth_token.as_deref()) {
-        request = request.header("Authorization", &header);
-    }
 
-    let mut response = request.send(payload).map_err(|error| {
-        dyn_error_from_message(format!(
-            "Kapsl Engine could not install `{extension_id}` via {install_url}: {}",
-            format_remote_http_error(error)
-        ))
-    })?;
+    let authorization = args.connection.authorization(ApiRole::Writer);
+
+    let mut response = with_authorization(request, authorization.as_deref())
+        .send(payload)
+        .map_err(|error| {
+            dyn_error_from_message(format!(
+                "Kapsl Engine could not install `{extension_id}` via {install_url}: {}",
+                format_remote_http_error(error)
+            ))
+        })?;
     let body = response.body_mut().read_to_string().map_err(|error| {
         dyn_error_from_message(format!(
             "Failed to read installation response from {install_url}: {error}"
@@ -105,6 +101,7 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
 
 #[cfg(test)]
 mod tests {
+    use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::{
         Cli, ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand, KapslCommand,
     };
@@ -127,7 +124,10 @@ mod tests {
             Some(KapslCommand::Extension(ExtensionCommandArgs {
                 command: ExtensionSubcommand::Install(ExtensionInstallCommandArgs {
                     extension_id,
-                    http_port: 9195,
+                    connection: RuntimeConnectionArgs {
+                        http_port: 9195,
+                        ..
+                    },
                     ..
                 })
             })) if extension_id == "connector.s3"

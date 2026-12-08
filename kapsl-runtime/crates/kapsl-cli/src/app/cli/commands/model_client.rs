@@ -2,47 +2,21 @@
 //! memory-view helpers they share with `kapsl list`. Each command calls the
 //! HTTP API of a running runtime.
 
+use super::runtime_client::{runtime_http_agent, with_authorization};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use kapsl_engine_core::http_client::format_remote_http_error;
 use kapsl_terminal::Ansi;
 use std::collections::HashMap;
 
-pub(super) fn runtime_base_url(
-    http_url: Option<&str>,
-    http_host: &str,
-    http_port: u16,
-) -> Result<String, DynError> {
-    if let Some(url) = http_url {
-        let url = url.trim().trim_end_matches('/');
-        if url.is_empty() {
-            return Err(dyn_error_from_message("--http-url cannot be empty."));
-        }
-        return Ok(url.to_string());
-    }
-
-    let host = http_host.trim();
-    if host.is_empty() {
-        return Err(dyn_error_from_message("--http-host cannot be empty."));
-    }
-    Ok(format!("http://{}:{}", host, http_port))
-}
-
-pub(super) fn runtime_http_agent(timeout_ms: u64) -> ureq::Agent {
-    let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_per_call(Some(timeout))
-        .build()
-        .into()
-}
-
 fn remove_model_error_detail(model_id: u32, error: ureq::Error) -> String {
     match error {
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
-            "the running engine rejected the request; pass an admin token with --auth-token"
+            "the running engine rejected the request; pass an admin token with --auth-token \
+             or set KAPSL_API_TOKEN_ADMIN"
                 .to_string()
         }
         ureq::Error::StatusCode(404) => format!("model {} was not found", model_id),
@@ -121,15 +95,12 @@ pub(super) fn parse_memory_view(body: &str) -> Option<MemoryView> {
 pub(super) fn fetch_memory_view(
     agent: &ureq::Agent,
     base_url: &str,
-    auth_token: Option<&str>,
+    authorization: Option<&str>,
 ) -> Option<MemoryView> {
-    let mut request = agent
+    let request = agent
         .get(&format!("{}/api/system/stats", base_url))
         .header("Accept", "application/json");
-    if let Some(token) = auth_token {
-        request = request.header("Authorization", &format!("Bearer {}", token));
-    }
-    let mut response = request.call().ok()?;
+    let mut response = with_authorization(request, authorization).call().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -142,21 +113,22 @@ pub(super) fn is_host_memory_domain(domain: &str) -> bool {
 }
 
 pub(crate) fn execute_remove_model_command(args: RemoveModelCommandArgs) -> Result<(), DynError> {
-    let base_url = runtime_base_url(args.http_url.as_deref(), &args.http_host, args.http_port)?;
+    let base_url = args.connection.base_url()?;
     let remove_url = format!("{}/api/models/{}/remove", base_url, args.model_id);
     let agent = runtime_http_agent(args.timeout_ms);
-    let mut request = agent.post(&remove_url).header("Accept", "application/json");
-    if let Some(token) = &args.auth_token {
-        request = request.header("Authorization", &format!("Bearer {}", token));
-    }
+    let request = agent.post(&remove_url).header("Accept", "application/json");
 
-    request.send_empty().map_err(|error| {
-        let detail = remove_model_error_detail(args.model_id, error);
-        dyn_error_from_message(format!(
-            "Failed to remove model {} from {}: {}",
-            args.model_id, base_url, detail
-        ))
-    })?;
+    let authorization = args.connection.authorization(ApiRole::Admin);
+
+    with_authorization(request, authorization.as_deref())
+        .send_empty()
+        .map_err(|error| {
+            let detail = remove_model_error_detail(args.model_id, error);
+            dyn_error_from_message(format!(
+                "Failed to remove model {} from {}: {}",
+                args.model_id, base_url, detail
+            ))
+        })?;
 
     let a = Ansi::new();
     eprintln!("  {}  Model {} removed", a.green("✓"), args.model_id);
@@ -270,19 +242,16 @@ fn add_model_result(status: u16, body: &str, memory: Option<&MemoryView>) -> Add
 fn poll_until_settled(
     agent: &ureq::Agent,
     base_url: &str,
-    auth_token: Option<&str>,
+    authorization: Option<&str>,
     model_id: u32,
     timeout: std::time::Duration,
 ) -> AddModelResult {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let mut request = agent
+        let request = agent
             .get(&format!("{}/api/models/{}", base_url, model_id))
             .header("Accept", "application/json");
-        if let Some(token) = auth_token {
-            request = request.header("Authorization", &format!("Bearer {}", token));
-        }
-        if let Ok(mut response) = request.call() {
+        if let Ok(mut response) = with_authorization(request, authorization).call() {
             let code = response.status().as_u16();
             let body = response.body_mut().read_to_string().unwrap_or_default();
             let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -295,7 +264,7 @@ fn poll_until_settled(
             match value.get("status").and_then(|s| s.as_str()) {
                 Some("starting") | Some("loading") | None => {}
                 Some("active") => {
-                    let bytes = fetch_memory_view(agent, base_url, auth_token)
+                    let bytes = fetch_memory_view(agent, base_url, authorization)
                         .and_then(|view| view.model_bytes.get(&model_id).copied());
                     return AddModelResult::Granted { model_id, bytes };
                 }
@@ -385,7 +354,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
         ));
     }
 
-    let base_url = runtime_base_url(args.http_url.as_deref(), &args.http_host, args.http_port)?;
+    let base_url = args.connection.base_url()?;
     // Status codes are results here (409 = denied), so read every body.
     let timeout = std::time::Duration::from_millis(args.timeout_ms.max(1));
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -399,7 +368,8 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
     } else {
         format!("{}/api/models/start?wait=true", base_url)
     };
-    let token = args.auth_token.as_deref();
+    let authorization = args.connection.authorization(ApiRole::Admin);
+    let authorization = authorization.as_deref();
 
     let a = Ansi::new();
     let mut any_error = false;
@@ -432,21 +402,18 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
         let payload_str = serde_json::to_string(&payload)
             .map_err(|e| dyn_error_from_message(format!("Failed to serialize request: {}", e)))?;
 
-        let mut request = agent
+        let request = agent
             .post(&start_url)
             .header("Content-Type", "application/json");
-        if let Some(token) = token {
-            request = request.header("Authorization", &format!("Bearer {}", token));
-        }
 
-        let result = match request.send(payload_str) {
+        let result = match with_authorization(request, authorization).send(payload_str) {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 let body = response.body_mut().read_to_string().unwrap_or_default();
-                let memory = fetch_memory_view(&agent, &base_url, token);
+                let memory = fetch_memory_view(&agent, &base_url, authorization);
                 match add_model_result(status, &body, memory.as_ref()) {
                     AddModelResult::Queued { model_id } if !args.no_wait => {
-                        poll_until_settled(&agent, &base_url, token, model_id, timeout)
+                        poll_until_settled(&agent, &base_url, authorization, model_id, timeout)
                     }
                     other => other,
                 }
@@ -475,6 +442,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
@@ -500,10 +468,12 @@ mod tests {
             cli.command,
             Some(KapslCommand::RemoveModel(RemoveModelCommandArgs {
                 model_id: 42,
-                http_host,
-                http_port: 9195,
-                http_url: None,
-                auth_token: Some(token),
+                connection: RuntimeConnectionArgs {
+                    http_host,
+                    http_port: 9195,
+                    http_url: None,
+                    auth_token: Some(token),
+                },
                 timeout_ms: 2500,
             })) if http_host == "engine.local" && token == "admin-secret"
         ));
@@ -527,19 +497,6 @@ mod tests {
             "model 42 was not found"
         );
         assert!(remove_model_error_detail(42, ureq::Error::StatusCode(403)).contains("admin token"));
-    }
-
-    #[test]
-    fn runtime_base_url_prefers_and_normalizes_full_url() {
-        assert_eq!(
-            runtime_base_url(Some("  http://engine.example:9195///  "), "ignored", 1)
-                .expect("valid URL"),
-            "http://engine.example:9195"
-        );
-        assert_eq!(
-            runtime_base_url(None, "engine.local", 9195).expect("valid host"),
-            "http://engine.local:9195"
-        );
     }
 
     const STATS: &str = r#"{"memory_authority":{"models":[

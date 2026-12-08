@@ -4,6 +4,7 @@
 
 mod backend_client;
 mod backends;
+mod chat;
 mod extension_client;
 mod extensions;
 mod model_client;
@@ -14,6 +15,7 @@ mod package_login;
 mod package_output;
 mod package_transfer;
 mod packages;
+mod runtime_client;
 #[cfg(test)]
 mod test_support;
 
@@ -21,6 +23,7 @@ pub(crate) use backend_client::{
     execute_backend_command, execute_bundle_command, execute_provider_command,
 };
 pub(crate) use backends::*;
+pub(crate) use chat::{execute_chat_command, ChatCommandArgs};
 pub(crate) use extension_client::*;
 pub(crate) use extensions::*;
 pub(crate) use model_client::*;

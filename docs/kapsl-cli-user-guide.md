@@ -45,6 +45,7 @@ Commands:
 - `run`: run the runtime server
 - `add-model`: add model(s) to an already-running runtime
 - `list`: list models loaded in an already-running runtime
+- `chat`: chat with a model in a running runtime, or answer one prompt
 - `remove-model`: unload and unregister a model from a running runtime
 - `build`: build a `.aimod` package
 - `bundle`: create a verified model-plus-backend artifact for offline use
@@ -292,7 +293,7 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — HTTP bind address of the running runtime (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_ADMIN`)
 - `--topology <TOPOLOGY>` — mesh topology for added models (default: `data-parallel`)
 - `--tp-degree <N>` — tensor parallelism degree (default: `1`)
 - `--timeout-ms <MS>` — request timeout; without `--no-wait` it covers memory admission and the full load (default: `600000`)
@@ -339,11 +340,66 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_READER`, else `_WRITER` or `_ADMIN`)
 - `--json` — print the complete API response as formatted JSON
 - `--timeout-ms <MS>` — request timeout (default: `30000`)
 
-## 5) Remove a Model from a Running Runtime (`kapsl remove-model`)
+## 5) Chat with a Model (`kapsl chat`)
+
+Talk to a model loaded in a running runtime, for example to try it out:
+
+```bash
+kapsl chat qwen3-4b
+```
+
+Name the model as `kapsl list` shows it, or by `name:version` or ID. With only
+one model loaded the name can be left out; with several, the command lists
+them and asks which one.
+
+Type a message and press Enter; the reply streams as it is generated, followed
+by a line with its token count, speed and time to the first token. Start and
+end a message with `"""` to write several lines. Ctrl+C stops a reply and keeps
+the part already shown; at the prompt it leaves. Session commands:
+
+- `/models` — list the loaded models
+- `/model <name>` — talk to another model (starts a new conversation)
+- `/system <text>` — set the system prompt; `/system` shows it, `/system clear` removes it
+- `/reset` — forget the conversation (also `/clear`)
+- `/help` — list the commands
+- `/bye` — leave (also `/exit`, `/quit`, Ctrl+D)
+
+Every turn sends the whole conversation, so a long session can outgrow the
+model's context. The runtime then refuses the request, and `/reset` starts over.
+
+To answer one prompt and exit, give it after the model name or pipe it in.
+Piped input is added after the prompt:
+
+```bash
+kapsl chat qwen3-4b "Why is the sky blue?"
+git diff | kapsl chat qwen3-4b "Write a commit message for this change:"
+```
+
+The reply goes to standard output and everything else to standard error, so
+the reply can be redirected or piped on.
+
+The command uses the runtime's OpenAI-compatible API: `GET /v1/models` and a
+streamed `POST /v1/chat/completions`. It works with LLM packages (GGUF, vLLM
+and SGLang); other models have no chat endpoint.
+
+Options:
+
+- `[MODEL]` — model name, `name:version`, or ID (optional with one model loaded)
+- `[PROMPT]...` — answer this prompt and exit instead of starting a session
+- `--system <TEXT>` — system prompt for the conversation
+- `--max-tokens <N>` — most tokens in one reply (default: the model's)
+- `--temperature <T>` — sampling temperature (default: the model's)
+- `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
+- `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
+- `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
+- `--auth-token <TOKEN>` — bearer token for authenticated runtimes; a reader token is enough (default: `$KAPSL_API_TOKEN_READER`, else `_WRITER` or `_ADMIN`)
+- `--timeout-ms <MS>` — how long to wait for a reply to start, including a model being reloaded or waiting for memory (default: `600000`)
+
+## 6) Remove a Model from a Running Runtime (`kapsl remove-model`)
 
 Use `kapsl list` to find the model ID, then remove it:
 
@@ -370,10 +426,10 @@ Options:
 - `--http-port <PORT>` — HTTP API port of the running runtime (default: `9095`)
 - `--http-host <HOST>` — runtime host (default: `127.0.0.1`)
 - `--http-url <URL>` — full base URL, overrides `--http-host` and `--http-port`
-- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes
+- `--auth-token <TOKEN>` — admin bearer token for authenticated runtimes (default: `$KAPSL_API_TOKEN_ADMIN`)
 - `--timeout-ms <MS>` — request timeout (default: `30000`)
 
-## 6) Build Packages (`kapsl build`)
+## 7) Build Packages (`kapsl build`)
 
 You can build in two modes.
 
@@ -418,7 +474,7 @@ cd ./models/gpt-llm
 kapsl build
 ```
 
-## 7) Push Packages (`kapsl push`)
+## 8) Push Packages (`kapsl push`)
 
 Push target format:
 - `[<repo>/]<model>[:<label>]`, for example `alice/mnist:prod`
@@ -477,7 +533,7 @@ In SSH sessions, plain `kapsl login` automatically prefers device-code flow (Git
 
 If no token is configured and the remote returns `401`, `kapsl push`/`kapsl pull` will automatically start browser login and retry once.
 
-## 8) Pull Packages (`kapsl pull`)
+## 9) Pull Packages (`kapsl pull`)
 
 Pull a model from the official Kapsl library. A target without a repo means the `kapsl`
 library, and one without a label means `latest`, so these are the same:
@@ -567,7 +623,28 @@ Common environment variables:
 - `KAPSL_API_TOKEN_WRITER`
 - `KAPSL_API_TOKEN_ADMIN`
 
-Example:
+The commands that call a running runtime (`list`, `chat`, `add-model`,
+`remove-model`, `extension install`) read the same variables when
+`--auth-token` is not given. Each sends the least-privileged token that is
+enough for it: `list` and `chat` the reader token (else writer, else admin),
+`extension install` the writer token (else admin), `add-model` and
+`remove-model` the admin token. So in the shell that started `kapsl run` they
+need no flag:
+
+```bash
+export KAPSL_API_TOKEN_READER="reader-token"
+export KAPSL_API_TOKEN_ADMIN="admin-token"
+kapsl run ./model.aimod &
+
+kapsl list              # sends the reader token
+kapsl chat              # sends the reader token
+kapsl remove-model 2    # sends the admin token
+```
+
+Setting any of these variables in a shell also turns API authentication on for
+a runtime started from that shell.
+
+Calling the API directly:
 
 ```bash
 export KAPSL_API_TOKEN_ADMIN="your-token"
@@ -671,6 +748,9 @@ kapsl add-model --model <path-to-kapsl> [--http-port <port>] [--auth-token <toke
 
 # list models in running runtime
 kapsl list [--http-url <url>] [--auth-token <token>] [--json]
+
+# chat with a model in running runtime, or answer one prompt
+kapsl chat [<model>] [<prompt>] [--http-url <url>] [--auth-token <token>]
 
 # unload and unregister model from running runtime
 kapsl remove-model <model-id> [--http-url <url>] [--auth-token <admin-token>]

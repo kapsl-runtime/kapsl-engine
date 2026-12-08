@@ -437,8 +437,9 @@ fn propagate_kv_compression_bits(bits: Option<u8>) {
     }
 }
 
-/// The role tokens the operator set in the environment.
-fn role_tokens_from_env() -> ApiRoleTokenConfig {
+/// The role tokens the operator set in the environment. The runtime accepts
+/// them; the client commands present them when `--auth-token` is not given.
+pub(crate) fn role_tokens_from_env() -> ApiRoleTokenConfig {
     ApiRoleTokenConfig {
         reader_token: optional_env_var(API_READER_TOKEN_ENV),
         writer_token: optional_env_var(API_WRITER_TOKEN_ENV),

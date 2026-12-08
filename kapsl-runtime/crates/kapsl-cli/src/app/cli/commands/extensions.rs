@@ -1,5 +1,6 @@
 //! Extension-management command options.
 
+use super::runtime_client::RuntimeConnectionArgs;
 use clap::Subcommand;
 
 #[derive(clap::Args, Debug)]
@@ -21,21 +22,8 @@ pub(crate) struct ExtensionInstallCommandArgs {
     #[arg(value_name = "EXTENSION_ID")]
     pub(crate) extension_id: String,
 
-    /// HTTP port of the running runtime's API server
-    #[arg(long, default_value_t = 9095, value_name = "PORT")]
-    pub(crate) http_port: u16,
-
-    /// Hostname or IP of the running runtime's API server
-    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
-    pub(crate) http_host: String,
-
-    /// Full base URL of the running runtime (overrides --http-host / --http-port)
-    #[arg(long, value_name = "URL")]
-    pub(crate) http_url: Option<String>,
-
-    /// Bearer token if the runtime has API authentication enabled
-    #[arg(long, value_name = "TOKEN")]
-    pub(crate) auth_token: Option<String>,
+    #[command(flatten)]
+    pub(crate) connection: RuntimeConnectionArgs,
 
     /// Override the Kapsl Hub marketplace endpoint
     #[arg(long, value_name = "URL")]

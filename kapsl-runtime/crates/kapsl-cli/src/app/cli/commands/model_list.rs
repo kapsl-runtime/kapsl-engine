@@ -4,13 +4,13 @@
 //! behind any failed load and a summary line. Piped or redirected, it stays a
 //! bare table so scripts can read it; `--json` prints the API response.
 
-use super::model_client::{
-    fetch_memory_view, is_host_memory_domain, runtime_base_url, runtime_http_agent, MemoryView,
-};
+use super::model_client::{fetch_memory_view, is_host_memory_domain, MemoryView};
+use super::runtime_client::{runtime_http_agent, with_authorization};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::ListCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
@@ -221,26 +221,26 @@ fn summary_line(models: &[&ListedModel], memory: &MemoryView) -> String {
 }
 
 pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
-    let base_url = runtime_base_url(args.http_url.as_deref(), &args.http_host, args.http_port)?;
+    let base_url = args.connection.base_url()?;
+    let authorization = args.connection.authorization(ApiRole::Reader);
     let models_url = format!("{}/api/models", base_url);
     let agent = runtime_http_agent(args.timeout_ms);
-    let mut request = agent.get(&models_url).header("Accept", "application/json");
-    if let Some(token) = &args.auth_token {
-        request = request.header("Authorization", &format!("Bearer {}", token));
-    }
+    let request = agent.get(&models_url).header("Accept", "application/json");
 
-    let mut response = request.call().map_err(|error| {
-        let detail = match error {
-            ureq::Error::StatusCode(status) => {
-                format!("the running engine returned HTTP {}", status)
-            }
-            other => other.to_string(),
-        };
-        dyn_error_from_message(format!(
-            "Failed to list models from {}: {}",
-            models_url, detail
-        ))
-    })?;
+    let mut response = with_authorization(request, authorization.as_deref())
+        .call()
+        .map_err(|error| {
+            let detail = match error {
+                ureq::Error::StatusCode(status) => {
+                    format!("the running engine returned HTTP {}", status)
+                }
+                other => other.to_string(),
+            };
+            dyn_error_from_message(format!(
+                "Failed to list models from {}: {}",
+                models_url, detail
+            ))
+        })?;
     let body = response.body_mut().read_to_string().map_err(|error| {
         dyn_error_from_message(format!(
             "Failed to read the model list from {}: {}",
@@ -264,7 +264,7 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
         );
     } else {
         let memory =
-            fetch_memory_view(&agent, &base_url, args.auth_token.as_deref()).unwrap_or_default();
+            fetch_memory_view(&agent, &base_url, authorization.as_deref()).unwrap_or_default();
         print!(
             "{}",
             render_model_list(&models, &memory, &base_url, &Output::for_stdout())
@@ -277,6 +277,7 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 mod tests {
     use super::{parse_listed_models, render_model_list, ListedModel};
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
+    use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand, ListCommandArgs};
     use clap::Parser;
@@ -333,8 +334,11 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(KapslCommand::List(ListCommandArgs {
-                http_url: Some(url),
-                auth_token: Some(token),
+                connection: RuntimeConnectionArgs {
+                    http_url: Some(url),
+                    auth_token: Some(token),
+                    ..
+                },
                 timeout_ms: 2500,
                 json: true,
                 ..
@@ -349,10 +353,12 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(KapslCommand::List(ListCommandArgs {
-                http_host,
-                http_port: 9095,
-                http_url: None,
-                auth_token: None,
+                connection: RuntimeConnectionArgs {
+                    http_host,
+                    http_port: 9095,
+                    http_url: None,
+                    auth_token: None,
+                },
                 timeout_ms: 30000,
                 json: false,
             })) if http_host == "127.0.0.1"
