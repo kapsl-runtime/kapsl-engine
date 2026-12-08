@@ -248,16 +248,10 @@ pub(crate) fn resolve_runtime_config(
         tcp_bind: args.bind.clone(),
         tcp_port: args.port,
         tcp_auth_token: optional_env_var(TCP_AUTH_TOKEN_ENV),
-        shm_size_bytes: args
-            .shm_size_mb
-            .or_else(|| {
-                std::env::var("KAPSL_SHM_SIZE_MB")
-                    .ok()
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(256)
-            * 1024
-            * 1024,
+        shm_size_bytes: resolve_shm_size_bytes(
+            args.shm_size_mb,
+            std::env::var("KAPSL_SHM_SIZE_MB").ok().as_deref(),
+        ),
     };
     let kv_control = KvControlConfig {
         socket_path: args.kv_control_socket.clone(),
@@ -328,6 +322,20 @@ pub(crate) fn resolve_runtime_config(
         worker_model_id: args.worker_model_id,
         startup_summary,
     })
+}
+
+/// Shared-memory pool size in MiB when neither `--shm-size-mb` nor
+/// `KAPSL_SHM_SIZE_MB` sets one.
+const DEFAULT_SHM_SIZE_MB: usize = 256;
+
+/// Resolve the shared-memory pool size in bytes. The CLI flag wins over the
+/// environment; an unset or unparsable environment value falls back to
+/// [`DEFAULT_SHM_SIZE_MB`].
+fn resolve_shm_size_bytes(flag_mb: Option<usize>, env_value: Option<&str>) -> usize {
+    flag_mb
+        .or_else(|| env_value.and_then(|value| value.trim().parse::<usize>().ok()))
+        .unwrap_or(DEFAULT_SHM_SIZE_MB)
+        .saturating_mul(1024 * 1024)
 }
 
 /// Resolve how many latency-critical requests one caller with its own API
@@ -560,6 +568,15 @@ mod tests {
         let error = resolve_latency_slots_per_caller(Some("-1")).unwrap_err();
         assert!(error.contains(LATENCY_SLOTS_PER_CALLER_ENV), "{error}");
         assert!(resolve_latency_slots_per_caller(Some("many")).is_err());
+    }
+
+    #[test]
+    fn shm_size_flag_wins_then_environment_then_default() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(resolve_shm_size_bytes(None, None), 256 * MIB);
+        assert_eq!(resolve_shm_size_bytes(None, Some(" 512 ")), 512 * MIB);
+        assert_eq!(resolve_shm_size_bytes(Some(64), Some("512")), 64 * MIB);
+        assert_eq!(resolve_shm_size_bytes(None, Some("lots")), 256 * MIB);
     }
 
     #[test]

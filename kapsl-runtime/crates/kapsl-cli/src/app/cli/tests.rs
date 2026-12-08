@@ -133,6 +133,21 @@ fn run_accepts_an_idle_unload_timeout() {
     assert!(Cli::try_parse_from(["kapsl", "run", "--idle-unload-seconds", "10m"]).is_err());
 }
 
+#[test]
+fn run_leaves_shm_size_unset_so_the_environment_can_supply_it() {
+    let cli = Cli::try_parse_from(["kapsl", "run", "model.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.shm_size_mb, None);
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "model.aimod", "--shm-size-mb", "64"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.shm_size_mb, Some(64));
+}
+
 #[cfg(feature = "mcp-server")]
 #[test]
 fn run_accepts_mcp_listener_configuration() {
