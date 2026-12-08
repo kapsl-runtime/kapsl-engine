@@ -16,10 +16,10 @@ use kapsl_terminal::{Align, Cell, Output, Style, Table};
 /// A model in `GET /api/models`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct ListedModel {
-    id: u32,
-    name: String,
+    pub(super) id: u32,
+    pub(super) name: String,
     #[serde(default)]
-    version: String,
+    pub(super) version: String,
     #[serde(default)]
     format: Option<String>,
     #[serde(default)]
@@ -39,6 +39,20 @@ pub(super) struct ListedModel {
     /// Why the last load failed; the runtime clears it once the model loads.
     #[serde(default)]
     load_error: Option<String>,
+    /// The entry this one is a replica of; equal to `id` for a primary.
+    #[serde(default)]
+    pub(super) base_model_id: Option<u32>,
+    /// Capability class from the manifest: `causal-lm`, `embedding`,
+    /// `seq-classifier`, `seq2seq` or `opaque`.
+    #[serde(default)]
+    pub(super) model_type: Option<String>,
+    /// Serving operation from the manifest: `generate`, `embed`, `classify`,
+    /// `rerank`, `detect`, `transcribe` or `forward`.
+    #[serde(default)]
+    pub(super) task: Option<String>,
+    /// Input front-end the package asks for: `vision` or `audio`.
+    #[serde(default)]
+    pub(super) preprocess: Option<String>,
 }
 
 impl ListedModel {
@@ -307,6 +321,10 @@ mod tests {
             idle_unloaded: false,
             reloads_on_request: false,
             load_error: None,
+            base_model_id: Some(id),
+            model_type: Some("causal-lm".to_string()),
+            task: Some("generate".to_string()),
+            preprocess: None,
         }
     }
 

@@ -45,6 +45,13 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "# Try an embedding, rerank or classification model",
+        &[
+            "kapsl try bge-small \"a cat\" \"a kitten\" \"a car\"",
+            "kapsl try bge-reranker --query \"what is a panda?\" \"hi\" \"The giant panda is a bear.\"",
+        ],
+    ),
+    (
         "# Remove a loaded model (the package file is kept)",
         &["kapsl remove-model 2"],
     ),
