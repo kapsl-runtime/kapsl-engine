@@ -13,16 +13,19 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// One installed backend pack, as `kapsl backend list` shows it. Serialized
+/// as is for `kapsl backend list --json`.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct BackendCacheEntry {
-    pub(crate) runtime_version: String,
-    pub(crate) backend: String,
-    pub(crate) profile: String,
-    pub(crate) pack_version: String,
-    pub(crate) execution_mode: String,
-    pub(crate) installed_bytes: u64,
-    pub(crate) path: PathBuf,
-    pub(crate) valid: bool,
+pub struct BackendCacheEntry {
+    pub runtime_version: String,
+    pub backend: String,
+    pub profile: String,
+    pub pack_version: String,
+    pub execution_mode: String,
+    pub installed_bytes: u64,
+    pub path: PathBuf,
+    /// The pack's install record and files check out.
+    pub valid: bool,
 }
 
 pub(super) struct MaintenanceReadGuard {

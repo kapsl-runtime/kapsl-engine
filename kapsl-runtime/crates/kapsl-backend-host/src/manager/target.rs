@@ -174,11 +174,20 @@ pub(super) fn ensure_llama_profile(
 }
 
 /// Constraints a signed pack declares, for comparison against a host later.
-pub(super) fn describe_pack_constraints(pack: &BackendPackManifest) -> String {
-    format!(
-        "accelerator={} minimum_cuda={} minimum_driver={}",
-        pack.accelerator_profile,
-        pack.minimum_cuda.as_deref().unwrap_or("none"),
-        pack.minimum_driver.as_deref().unwrap_or("none"),
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackConstraints {
+    /// For example `cuda` or `cpu`.
+    pub accelerator: String,
+    pub minimum_cuda: Option<String>,
+    pub minimum_driver: Option<String>,
+}
+
+impl PackConstraints {
+    pub(super) fn of(pack: &BackendPackManifest) -> Self {
+        Self {
+            accelerator: pack.accelerator_profile.clone(),
+            minimum_cuda: pack.minimum_cuda.clone(),
+            minimum_driver: pack.minimum_driver.clone(),
+        }
+    }
 }

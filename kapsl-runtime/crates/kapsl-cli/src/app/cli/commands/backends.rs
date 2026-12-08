@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use clap::{Subcommand, ValueEnum};
 
 use kapsl_backend_host::{
-    BackendCommand, BackendEnsureRequest, BackendListRequest, BackendPlanRequest,
-    BackendPruneRequest, ProviderCommand, ProviderInstallRequest, ProviderPackage,
+    BackendEnsureRequest, BackendPlanRequest, BackendPruneRequest, ProviderInstallRequest,
+    ProviderPackage,
 };
 
 #[derive(clap::Args, Debug)]
@@ -81,18 +81,20 @@ pub(crate) struct BackendPruneCommandArgs {
     pub(crate) old_versions: bool,
 }
 
-impl From<BackendCommandArgs> for BackendCommand {
-    fn from(args: BackendCommandArgs) -> Self {
-        match args.command {
-            BackendSubcommand::Ensure(args) => Self::Ensure(BackendEnsureRequest {
-                model: args.model,
-                offline: args.offline,
-                target: args.target,
-            }),
-            BackendSubcommand::List(args) => Self::List(BackendListRequest { json: args.json }),
-            BackendSubcommand::Prune(args) => Self::Prune(BackendPruneRequest {
-                old_versions: args.old_versions,
-            }),
+impl From<BackendEnsureCommandArgs> for BackendEnsureRequest {
+    fn from(args: BackendEnsureCommandArgs) -> Self {
+        Self {
+            model: args.model,
+            offline: args.offline,
+            target: args.target,
+        }
+    }
+}
+
+impl From<BackendPruneCommandArgs> for BackendPruneRequest {
+    fn from(args: BackendPruneCommandArgs) -> Self {
+        Self {
+            old_versions: args.old_versions,
         }
     }
 }
@@ -124,14 +126,12 @@ pub(crate) struct ProviderInstallCommandArgs {
     pub(crate) install_dir: Option<PathBuf>,
 }
 
-impl From<ProviderCommandArgs> for ProviderCommand {
-    fn from(args: ProviderCommandArgs) -> Self {
-        match args.command {
-            ProviderSubcommand::Install(args) => Self::Install(ProviderInstallRequest {
-                provider: args.provider.into(),
-                force: args.force,
-                install_dir: args.install_dir,
-            }),
+impl From<ProviderInstallCommandArgs> for ProviderInstallRequest {
+    fn from(args: ProviderInstallCommandArgs) -> Self {
+        Self {
+            provider: args.provider.into(),
+            force: args.force,
+            install_dir: args.install_dir,
         }
     }
 }

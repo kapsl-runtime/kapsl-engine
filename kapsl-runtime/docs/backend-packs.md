@@ -197,6 +197,10 @@ kapsl backend prune
 kapsl backend prune --old-versions
 ```
 
+On a terminal, `kapsl backend list` prints a table with readable sizes and a
+summary. Piped or redirected, it prints tab-separated rows with sizes in
+bytes, as it always has; `--json` prints every field.
+
 ### Installing a pack for a host you are not on
 
 `--target` selects the pack for a runtime family instead of probing hardware,

@@ -2,6 +2,7 @@
 //! side of the commands that manage models in a running runtime, and the
 //! `build`, `push`, `pull` and `login` commands over the packaging feature.
 
+mod backend_client;
 mod backends;
 mod extension_client;
 mod extensions;
@@ -16,6 +17,9 @@ mod packages;
 #[cfg(test)]
 mod test_support;
 
+pub(crate) use backend_client::{
+    execute_backend_command, execute_bundle_command, execute_provider_command,
+};
 pub(crate) use backends::*;
 pub(crate) use extension_client::*;
 pub(crate) use extensions::*;

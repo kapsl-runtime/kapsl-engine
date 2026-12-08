@@ -4,14 +4,9 @@ use super::transfer::NativeProviderPackTransfer;
 use kapsl_engine_core::DynError;
 use std::path::PathBuf;
 
-/// What `kapsl provider` asks for. The command line's own argument types are
-/// in `app/cli`, which converts them into this.
-#[derive(Debug)]
-pub enum ProviderCommand {
-    /// Download and install a provider pack matching this Kapsl release.
-    Install(ProviderInstallRequest),
-}
-
+/// What `kapsl provider install` asks for: download and install a provider
+/// pack matching this Kapsl release. The command line's own argument types
+/// are in `app/cli`, which converts them into this.
 #[derive(Debug)]
 pub struct ProviderInstallRequest {
     /// Accelerator runtime to install.
@@ -30,14 +25,33 @@ pub enum ProviderPackage {
     TensorRt10,
 }
 
-/// Dispatches provider subcommands while leaving room for future operations.
-pub fn execute_provider_command(command: ProviderCommand) -> Result<(), DynError> {
-    match command {
-        ProviderCommand::Install(request) => execute_provider_install_command(request),
-    }
+/// What `install_provider` is doing, reported as it happens. `pack` is a
+/// display name such as `CUDA 12`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderInstallEvent {
+    /// A complete matching pack is there; nothing is downloaded.
+    AlreadyInstalled { pack: &'static str },
+    /// The download of the pack for this Kapsl release starts.
+    Downloading { pack: &'static str, version: String },
+    /// The pack was verified and activated in `install_dir`.
+    Installed {
+        pack: &'static str,
+        install_dir: PathBuf,
+    },
 }
 
-fn execute_provider_install_command(request: ProviderInstallRequest) -> Result<(), DynError> {
+/// Downloads, verifies and activates the requested provider packs in order
+/// (TensorRT needs CUDA first).
+///
+/// `report` is called synchronously, pack by pack: `AlreadyInstalled` when a
+/// complete matching pack is found (nothing is downloaded), `Downloading`
+/// just before the pack's download starts, and `Installed` once it is
+/// verified and activated. The first pack that fails stops the install and
+/// its error is returned; a failed activation is rolled back.
+pub fn install_provider(
+    request: ProviderInstallRequest,
+    mut report: impl FnMut(ProviderInstallEvent),
+) -> Result<(), DynError> {
     if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         return Err(
             "`kapsl provider install` currently supports Windows x86_64. On Linux, install the matching provider .deb or tar.gz package from the release."
@@ -75,23 +89,7 @@ fn execute_provider_install_command(request: ProviderInstallRequest) -> Result<(
     let installer = ProviderInstaller::new(&version, &base_url, &install_dir, force, &transfer);
 
     for &pack in requested {
-        installer.install(pack)?;
-    }
-
-    println!();
-    println!("Provider installation complete.");
-    match provider {
-        ProviderPackage::Cuda12 => {
-            println!("CUDA 12 is now available to Kapsl's automatic provider selection.");
-        }
-        ProviderPackage::TensorRt10 => {
-            println!(
-                "TensorRT 10 is now available to packages that declare `preferred_provider: tensorrt`."
-            );
-            println!(
-                "Set KAPSL_PROVIDER_POLICY=manifest to require the package-declared provider."
-            );
-        }
+        installer.install(pack, &mut report)?;
     }
     Ok(())
 }

@@ -10,5 +10,5 @@ mod pack;
 mod transfer;
 
 pub use command::{
-    execute_provider_command, ProviderCommand, ProviderInstallRequest, ProviderPackage,
+    install_provider, ProviderInstallEvent, ProviderInstallRequest, ProviderPackage,
 };

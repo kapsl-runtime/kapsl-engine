@@ -1,11 +1,11 @@
 use crate::manager::{
-    current_platform, describe_pack_constraints, ensure_has_cuda, ensure_onnx_profile,
-    lexical_target_stays_inside, read_json_bounded, sha256_file, validate_payload_manifest,
-    version_at_least, BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode,
-    BackendIndex, BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
+    current_platform, ensure_has_cuda, ensure_onnx_profile, lexical_target_stays_inside,
+    read_json_bounded, sha256_file, validate_payload_manifest, version_at_least,
+    BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
+    BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
     BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
     BackendTarget, InstalledPackRecord, LlamaCppBackendPackProfile, OnnxBackendPackProfile,
-    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
+    PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
     MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1023,20 +1023,17 @@ fn explicit_cpu_target_selects_cpu_pack_even_for_cuda_preferring_model() {
 }
 
 #[test]
-fn describes_declared_pack_constraints() {
+fn pack_constraints_are_the_declared_values() {
     let (_root, _manager, mut pack, _signing) = fixture();
     pack.accelerator_profile = "cuda".to_string();
     pack.minimum_cuda = Some("12.0".to_string());
-    pack.minimum_driver = Some("525.60".to_string());
-    assert_eq!(
-        describe_pack_constraints(&pack),
-        "accelerator=cuda minimum_cuda=12.0 minimum_driver=525.60"
-    );
-    pack.accelerator_profile = "cpu".to_string();
-    pack.minimum_cuda = None;
     pack.minimum_driver = None;
     assert_eq!(
-        describe_pack_constraints(&pack),
-        "accelerator=cpu minimum_cuda=none minimum_driver=none"
+        PackConstraints::of(&pack),
+        PackConstraints {
+            accelerator: "cuda".to_string(),
+            minimum_cuda: Some("12.0".to_string()),
+            minimum_driver: None,
+        }
     );
 }
