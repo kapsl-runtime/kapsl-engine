@@ -7,7 +7,7 @@
 //! stays stopped until a later request can load it.
 
 use crate::runtime::memory::{DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure};
-use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::ModelRuntime;
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -100,7 +100,7 @@ impl std::fmt::Display for IdleReloadError {
 
 type ReloadResult = Result<(), IdleReloadError>;
 type LoadFuture = BoxFuture<'static, Result<LoadedModel, IdleReloadError>>;
-type LoadFn = dyn Fn(u32, PathBuf, Option<ModelLoadPlacement>) -> LoadFuture + Send + Sync;
+type LoadFn = dyn Fn(u32, PathBuf, Option<ModelLoadOptions>) -> LoadFuture + Send + Sync;
 
 enum ReloadState {
     /// One reload is running; every request for the model waits on it.
@@ -124,12 +124,12 @@ impl IdleReloader {
         Self::new(
             models,
             Duration::from_secs(IDLE_RELOAD_RETRY_SECONDS),
-            move |model_id, path, placement| {
+            move |model_id, path, options| {
                 let model_runtime = model_runtime.clone();
                 async move {
-                    let placement = placement.unwrap_or_else(|| model_runtime.default_placement());
+                    let options = options.unwrap_or_else(|| model_runtime.default_load_options());
                     match model_runtime
-                        .load_model_with_reclaim(model_id, &path, &placement)
+                        .load_model_with_reclaim(model_id, &path, &options)
                         .await
                     {
                         Ok(Ok(loaded)) => Ok(loaded),
@@ -150,7 +150,7 @@ impl IdleReloader {
     pub fn new(
         models: Arc<ModelManager>,
         retry_after: Duration,
-        load: impl Fn(u32, PathBuf, Option<ModelLoadPlacement>) -> LoadFuture + Send + Sync + 'static,
+        load: impl Fn(u32, PathBuf, Option<ModelLoadOptions>) -> LoadFuture + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             models,
@@ -248,7 +248,7 @@ impl IdleReloader {
         let Some(path) = self.models.model_path(model_id) else {
             return Err(IdleReloadError::NotLoaded);
         };
-        let placement = self.models.load_placement(model_id);
+        let options = self.models.load_options(model_id);
         let registry = self.models.registry();
         let _ = registry.set_status(model_id, ModelStatus::Starting);
         log::info!(
@@ -256,7 +256,7 @@ impl IdleReloader {
             model_id
         );
         let started = Instant::now();
-        match (self.load)(model_id, path.clone(), placement).await {
+        match (self.load)(model_id, path.clone(), options).await {
             Ok((pool, handles)) => {
                 self.models.install_loaded(model_id, path, pool, handles);
                 let _ = registry.set_status(model_id, ModelStatus::Active);
@@ -483,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn a_reload_waits_for_the_unloader_and_repeats_the_requested_placement() {
         let models = idle_unloaded_model(true);
-        models.remember_load_placement(MODEL_ID, ModelLoadPlacement::new("tensor-parallel", 2));
+        models.remember_load_options(MODEL_ID, ModelLoadOptions::new("tensor-parallel", 2));
         let seen = Arc::new(Mutex::new(None));
         let reloader = IdleReloader::new(models.clone(), Duration::from_secs(10), {
             let seen = seen.clone();

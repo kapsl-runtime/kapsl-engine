@@ -39,20 +39,20 @@ pub struct ModelLoadDefaults {
     pub scheduler_queue_size: usize,
     pub scheduler_max_micro_batch: usize,
     pub scheduler_queue_delay_ms: u64,
-    pub placement: ModelLoadPlacement,
+    pub options: ModelLoadOptions,
 }
 
-/// Requested topology for one model load.
+/// What a caller asks for one model load: its topology.
 ///
-/// Most loads use [`ModelLoadDefaults::placement`], while API-triggered loads can
-/// inject an explicit request-scoped placement without rebuilding the planner.
+/// Most loads use [`ModelLoadDefaults::options`], while API-triggered loads can
+/// inject explicit request-scoped options without rebuilding the planner.
 #[derive(Clone, Debug)]
-pub struct ModelLoadPlacement {
+pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
 }
 
-impl ModelLoadPlacement {
+impl ModelLoadOptions {
     pub fn new(topology: impl Into<String>, tp_degree: usize) -> Self {
         Self {
             topology: topology.into(),
@@ -113,19 +113,19 @@ impl ModelLoadPlanner {
         self.device_info.as_ref()
     }
 
-    /// Topology used by loads that do not request their own.
-    pub(crate) fn default_placement(&self) -> &ModelLoadPlacement {
-        &self.defaults.placement
+    /// Options used by loads that do not request their own.
+    pub(crate) fn default_load_options(&self) -> &ModelLoadOptions {
+        &self.defaults.options
     }
 
-    /// Creates an immutable plan, applying an optional request-scoped placement.
+    /// Creates an immutable plan, applying optional request-scoped options.
     pub fn prepare(
         &self,
         base_model_id: u32,
         runtime_model_id: u32,
         replica_id: u32,
         model_path: &Path,
-        placement: Option<&ModelLoadPlacement>,
+        options: Option<&ModelLoadOptions>,
     ) -> Result<ModelLoadPlan, DynError> {
         build_model_load_plan(
             base_model_id,
@@ -134,7 +134,7 @@ impl ModelLoadPlanner {
             model_path,
             self.device_info(),
             &self.defaults,
-            placement.unwrap_or(&self.defaults.placement),
+            options.unwrap_or(&self.defaults.options),
             self.tuning_provider.as_ref(),
         )
     }
@@ -204,7 +204,7 @@ pub(super) fn build_model_load_plan(
     model_path: &Path,
     device_info: &DeviceInfo,
     defaults: &ModelLoadDefaults,
-    placement: &ModelLoadPlacement,
+    options: &ModelLoadOptions,
     tuning_provider: &dyn BackendTuningProvider,
 ) -> Result<ModelLoadPlan, Box<dyn std::error::Error + Send + Sync>> {
     let absolute_path = model_path.canonicalize().map_err(|error| {
@@ -296,14 +296,14 @@ pub(super) fn build_model_load_plan(
         );
     let priority_weight = resolve_model_priority_weight(&loader.manifest, base_model_id);
     let pipeline_stages = manifest_llm_pipeline_stages(&loader.manifest);
-    let requested_topology = placement.topology.trim().to_ascii_lowercase();
+    let requested_topology = options.topology.trim().to_ascii_lowercase();
     let topology_choice = serving_backend_strategy(serving_backend.selected)
-        .topology_override(&requested_topology, placement.tp_degree)
+        .topology_override(&requested_topology, options.tp_degree)
         .unwrap_or_else(|| {
             resolve_effective_topology_choice(
                 &loader.manifest,
-                &placement.topology,
-                placement.tp_degree,
+                &options.topology,
+                options.tp_degree,
                 pipeline_stages.as_deref(),
             )
         });

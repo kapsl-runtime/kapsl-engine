@@ -7,7 +7,7 @@
 use crate::app::cli::Args;
 use crate::app::config::onnx_session::build_onnx_session_config_profile;
 use kapsl_engine_core::runtime::model::load_plan::{
-    BackendTuningProvider, ModelLoadDefaults, ModelLoadPlacement, ModelLoadPlanner,
+    BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
 use kapsl_hal::device::DeviceInfo;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ impl ModelLoadingConfig {
                 scheduler_queue_size: args.scheduler_queue_size,
                 scheduler_max_micro_batch: args.scheduler_max_micro_batch,
                 scheduler_queue_delay_ms: args.scheduler_queue_delay_ms,
-                placement: ModelLoadPlacement::new(args.topology.clone(), args.tp_degree),
+                options: ModelLoadOptions::new(args.topology.clone(), args.tp_degree),
             },
             tuning_provider: Arc::new(build_onnx_session_config_profile(args)?),
         })

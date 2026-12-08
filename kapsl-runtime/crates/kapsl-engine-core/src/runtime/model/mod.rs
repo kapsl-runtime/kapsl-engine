@@ -7,7 +7,7 @@ use crate::runtime::memory::{
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
-use crate::runtime::model::load_plan::{ModelLoadPlacement, ModelLoadPlan, ModelLoadPlanner};
+use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
 use crate::runtime::resources::{CpuThreadBudget, ManagedPreflight, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
@@ -188,9 +188,9 @@ impl ModelRuntime {
         unload_idle_models(now, &self.models, &self.resources)
     }
 
-    /// Topology used by loads that do not request their own.
-    pub(crate) fn default_placement(&self) -> ModelLoadPlacement {
-        self.load_planner.default_placement().clone()
+    /// Options used by loads that do not request their own.
+    pub(crate) fn default_load_options(&self) -> ModelLoadOptions {
+        self.load_planner.default_load_options().clone()
     }
 
     /// Load a model in a blocking task without installing it. A typed memory
@@ -203,7 +203,7 @@ impl ModelRuntime {
         self: &Arc<Self>,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<
         Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
         tokio::task::JoinError,
@@ -212,13 +212,13 @@ impl ModelRuntime {
         let mut retried_without_reclaim = false;
         loop {
             let model_path_for_attempt = model_path.to_path_buf();
-            let placement_for_attempt = placement.clone();
+            let options_for_attempt = options.clone();
             let model_runtime_for_attempt = Arc::clone(self);
             let attempt = tokio::task::spawn_blocking(move || {
                 model_runtime_for_attempt.load_model_blocking(
                     model_id,
                     &model_path_for_attempt,
-                    &placement_for_attempt,
+                    &options_for_attempt,
                 )
             })
             .await;
@@ -257,9 +257,9 @@ impl ModelRuntime {
         &self,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
-        tokio::runtime::Handle::current().block_on(self.load_model(model_id, model_path, placement))
+        tokio::runtime::Handle::current().block_on(self.load_model(model_id, model_path, options))
     }
 
     /// Load the primary replica for a model and create its replica pool.
@@ -267,13 +267,13 @@ impl ModelRuntime {
         &self,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
         let started = Instant::now();
-        self.preflight_package_admission(model_id, model_path, placement)?;
+        self.preflight_package_admission(model_id, model_path, options)?;
         let plan = self
             .load_planner
-            .prepare(model_id, model_id, 0, model_path, Some(placement))?;
+            .prepare(model_id, model_id, 0, model_path, Some(options))?;
         let loaded = self.load_prepared_model(plan).await?;
         // Package preparation is part of what a reload costs.
         self.models

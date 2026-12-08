@@ -2,7 +2,7 @@ use crate::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
 use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
-use kapsl_engine_core::runtime::model::load_plan::ModelLoadPlacement;
+use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_engine_core::runtime::model::ModelRuntime;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -283,13 +283,13 @@ pub(crate) fn build_model_lifecycle_routes(
                     let models = models.clone();
                     let model_registry = models.registry().clone();
                     let model_path = model_path.clone();
-                    let placement = ModelLoadPlacement::new(req.topology.clone(), req.tp_degree);
+                    let options = ModelLoadOptions::new(req.topology.clone(), req.tp_degree);
                     let idle_unload_seconds = req.idle_unload_seconds;
                     let model_runtime = model_runtime.clone();
                     async move {
                         let _lifecycle_guard = lifecycle_guard;
                         let res = model_runtime
-                            .load_model_with_reclaim(model_id, &model_path, &placement)
+                            .load_model_with_reclaim(model_id, &model_path, &options)
                             .await;
 
                         match res {
@@ -311,7 +311,7 @@ pub(crate) fn build_model_lifecycle_routes(
                                 models.install_loaded(model_id, model_path, pool, handles);
                                 // An idle reload repeats this load, so keep
                                 // what the request asked for.
-                                models.remember_load_placement(model_id, placement);
+                                models.remember_load_options(model_id, options);
                                 if let Some(seconds) = idle_unload_seconds {
                                     models.set_idle_timeout_override(
                                         model_id,

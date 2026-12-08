@@ -2,7 +2,7 @@
 
 use crate::runtime::memory::{ReclaimPolicy, DEFAULT_RECLAIM_IDLE_FLOOR, DEFAULT_REUSE_HALF_LIFE};
 use crate::runtime::model::activity::{ModelActivity, ModelActivityGuard};
-use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_core::ModelRegistry;
 use kapsl_engine_api::EngineHandle;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
@@ -26,7 +26,7 @@ pub(crate) struct ModelEntry {
     activity: Option<Arc<ModelActivity>>,
     /// Topology requested through the start API; `None` uses the planner's
     /// defaults. Kept across a stop so an idle reload repeats the same load.
-    placement: Option<ModelLoadPlacement>,
+    load_options: Option<ModelLoadOptions>,
     /// Set while the idle unloader has this model stopped. Any load, explicit
     /// stop, or removal clears it.
     idle_unloaded: Option<IdleUnloaded>,
@@ -52,7 +52,7 @@ impl ModelEntry {
             swap_handles: Vec::new(),
             lifecycle: Arc::new(AsyncMutex::new(())),
             activity: None,
-            placement: None,
+            load_options: None,
             idle_unloaded: None,
             idle_unload_pending: false,
             idle_timeout_override: None,
@@ -292,20 +292,20 @@ impl ModelManager {
     }
 
     /// Remember the topology a start request asked for.
-    pub fn remember_load_placement(&self, model_id: u32, placement: ModelLoadPlacement) {
+    pub fn remember_load_options(&self, model_id: u32, options: ModelLoadOptions) {
         self.entries
             .write()
             .entry(model_id)
             .or_insert_with(ModelEntry::empty)
-            .placement = Some(placement);
+            .load_options = Some(options);
     }
 
     /// Topology of the model's last API-requested load, if it had one.
-    pub(crate) fn load_placement(&self, model_id: u32) -> Option<ModelLoadPlacement> {
+    pub(crate) fn load_options(&self, model_id: u32) -> Option<ModelLoadOptions> {
         self.entries
             .read()
             .get(&model_id)
-            .and_then(|entry| entry.placement.clone())
+            .and_then(|entry| entry.load_options.clone())
     }
 
     pub fn registry(&self) -> &Arc<ModelRegistry> {
@@ -514,7 +514,7 @@ impl ModelManager {
             // The identity is gone: drop everything a later model reusing
             // this ID must not inherit.
             entry.path = None;
-            entry.placement = None;
+            entry.load_options = None;
             entry.idle_timeout_override = None;
             entry.last_load = None;
             entry.load_error = None;
@@ -679,7 +679,7 @@ mod tests {
         };
         let half_minute = Some(Duration::from_secs(30));
         install(&manager);
-        manager.remember_load_placement(3, ModelLoadPlacement::new("tensor-parallel", 2));
+        manager.remember_load_options(3, ModelLoadOptions::new("tensor-parallel", 2));
         manager.set_idle_timeout_override(3, half_minute);
 
         // An explicit stop is not an idle unload: nothing reloads it.
@@ -696,7 +696,7 @@ mod tests {
         assert!(manager.reloads_on_request(3));
         assert!(manager.can_serve(3));
         // What the reload needs survives the stop.
-        assert_eq!(manager.load_placement(3).map(|p| p.tp_degree), Some(2));
+        assert_eq!(manager.load_options(3).map(|p| p.tp_degree), Some(2));
         assert_eq!(manager.idle_timeout(3), half_minute);
 
         // Any load clears the mark.
@@ -725,7 +725,7 @@ mod tests {
         manager.remove(3);
         assert!(!manager.is_idle_unloaded(3));
         assert!(!manager.can_serve(3));
-        assert!(manager.load_placement(3).is_none());
+        assert!(manager.load_options(3).is_none());
         assert_eq!(manager.idle_timeout(3), None);
     }
 
