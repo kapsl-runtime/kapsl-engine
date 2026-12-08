@@ -3,8 +3,9 @@
 //! response stream.
 
 use crate::runtime::managed::bridge::{ManagedVllmByteStream, ManagedVllmSseStream};
+use crate::runtime::managed::estimate_vllm_tokens;
 use crate::runtime::managed::server::ManagedServerProcess;
-use crate::runtime::managed::{estimate_vllm_tokens, MANAGED_VLLM_CHAT_MARKER};
+use crate::runtime::serving::MANAGED_VLLM_CHAT_MARKER;
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, EngineStream, InferenceRequest, OpenAiWireStream, TensorDtype,

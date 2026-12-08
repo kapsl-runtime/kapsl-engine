@@ -1,11 +1,17 @@
 //! The release this binary belongs to and where its backend packs are cached.
 //!
 //! The managed-server environments and the backend-pack manager both find an
-//! installed pack under `<cache root>/<release version>/`.
+//! installed pack under `<cache root>/<release version>/`, and a managed
+//! server's pack under the profile named here.
 
 use std::path::PathBuf;
 
 const BACKEND_CACHE_ENV: &str = "KAPSL_BACKEND_CACHE_DIR";
+
+/// Profile of the signed pack that carries the certified vLLM environment.
+pub const MANAGED_VLLM_PACK_PROFILE: &str = "cu130-flash-attn";
+/// Profile of the signed pack that carries the certified SGLang environment.
+pub const MANAGED_SGLANG_PACK_PROFILE: &str = "cu130";
 
 pub fn runtime_release_version() -> String {
     // The release workflow injects KAPSL_VERSION at compile time. Never accept

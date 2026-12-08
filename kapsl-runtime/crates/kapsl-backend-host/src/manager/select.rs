@@ -6,7 +6,7 @@ use crate::manager::{
     BackendManager, BackendManagerError, BackendPackManifest, BackendPackRequirements,
     BackendPackSelection, BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
 };
-use kapsl_engine_core::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]

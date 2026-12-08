@@ -24,7 +24,6 @@ mod supervisor;
 mod telemetry;
 mod wire;
 
-pub use self::sglang::MANAGED_SGLANG_PACK_PROFILE;
 pub use self::sglang::{
     certified_managed_sglang_source, prepare_managed_sglang, validate_managed_sglang_launch_policy,
     CertifiedManagedSglangSource,
@@ -32,7 +31,7 @@ pub use self::sglang::{
 pub use deployment::*;
 pub(crate) use engine::*;
 pub use environment::*;
-pub use inference::*;
+use inference::*;
 pub use memory_report::ManagedVllmPreflight;
 pub(crate) use memory_report::*;
 #[cfg(any(test, feature = "test-util"))]
@@ -57,8 +56,6 @@ pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = "0.7.3";
 pub(crate) const MANAGED_VLLM_BACKEND_VERSION: &str = "0.26.1rc1.dev1130+g2ec6f0d71";
 pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";
 pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";
-/// Profile of the signed pack that carries the certified vLLM environment.
-pub const MANAGED_VLLM_PACK_PROFILE: &str = "cu130-flash-attn";
 pub(crate) const MANAGED_VLLM_PYTHON_VERSION: &str = "3.12.3";
 pub(crate) const MANAGED_VLLM_TORCH_VERSION: &str = "2.13.0+cu130";
 pub(crate) const MANAGED_VLLM_TORCHVISION_VERSION: &str = "0.28.0+cu130";
@@ -69,7 +66,6 @@ const MANAGED_VLLM_PYTHON_ENV: &str = "KAPSL_VLLM_PYTHON";
 const MANAGED_VLLM_BUNDLE_ENV: &str = "KAPSL_VLLM_BUNDLE";
 const MANAGED_VLLM_MEMORY_MODE_ENV: &str = "KAPSL_VLLM_MEMORY_MODE";
 const MANAGED_VLLM_VMM_CONFORMANCE_ENV: &str = "KAPSL_VLLM_VMM_CONFORMANCE";
-const MANAGED_VLLM_CHAT_MARKER: &str = "__kapsl_managed_vllm_chat_v1";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Compiled launches also run `torch.compile` and capture CUDA graphs: about
 /// 25 seconds per 1.5B model on an RTX 3090 with a cold compile cache, more

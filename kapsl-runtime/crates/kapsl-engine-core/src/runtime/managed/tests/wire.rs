@@ -4,10 +4,13 @@
 use crate::runtime::managed::bridge::{ManagedVllmBridgeError, ManagedVllmSseStream};
 use crate::runtime::managed::tests::test_managed_process;
 use crate::runtime::managed::{
-    bridge_error_is_transport_failure, managed_vllm_chat_input, managed_vllm_request_timeouts,
+    bridge_error_is_transport_failure, managed_vllm_request_timeouts,
     managed_vllm_wire_request_timeouts, managed_vllm_wire_response_head,
-    translate_managed_vllm_stream, ManagedChatMessage, BRIDGE_HEADER_TIMEOUT,
-    BRIDGE_IDLE_BODY_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MANAGED_VLLM_CHAT_MARKER,
+    translate_managed_vllm_stream, BRIDGE_HEADER_TIMEOUT, BRIDGE_IDLE_BODY_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT,
+};
+use crate::runtime::serving::{
+    managed_vllm_chat_input, ManagedChatMessage, MANAGED_VLLM_CHAT_MARKER,
 };
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
