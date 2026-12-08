@@ -5,7 +5,7 @@ installer builds do not enable it) and is off unless `--grpc-port` is given:
 
 ```sh
 cargo build --locked -p kapsl --features grpc-server
-RUST_LOG=info target/debug/kapsl run --grpc-port 9096 --model model.aimod
+RUST_LOG=info target/debug/kapsl run --grpc-port 9097 --model model.aimod
 ```
 
 | Flag | Default |

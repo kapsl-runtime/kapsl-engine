@@ -7,13 +7,14 @@ optional metadata in one file. `kapsl run` loads `.aimod` packages and
 ## Build a package
 
 ```bash
-# A bare model file, or a directory containing kapsl.yaml
+# A bare model file, or a model directory (with an optional metadata.json)
 kapsl build ./model.onnx --output ./model.aimod
 kapsl build ./models/gpt-llm
 ```
 
 The output defaults to `<project_name>.aimod` in the build context. Useful
-options: `--model <PATH>` (a model file outside the context), `--project-name`,
+options: `--model <PATH>` (the file to package when the context holds several;
+it must be inside the context), `--project-name`,
 `--version`, `--format` (`onnx`, `gguf`, `safetensors`), `--model-type`
 (`causal-lm`, `embedding`, `seq-classifier`, `seq2seq`, `opaque`), `--task`
 (`generate`, `embed`, `classify`, `rerank`, `forward`), `--serving-backend`
