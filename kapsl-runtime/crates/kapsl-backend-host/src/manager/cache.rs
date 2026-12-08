@@ -38,7 +38,7 @@ struct MaintenanceWriteGuard {
     _file: File,
 }
 
-pub(super) fn process_path_lock(path: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn process_path_lock(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut locks = locks
