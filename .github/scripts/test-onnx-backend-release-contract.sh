@@ -39,6 +39,7 @@ native_host_dir="kapsl-runtime/crates/kapsl-backend-host/src/native"
 native_instance="$native_host_dir/instance.rs"
 native_allocator="kapsl-runtime/crates/kapsl-backend-host/src/native/allocator.rs"
 bundle="kapsl-runtime/crates/kapsl-backend-host/src/bundle.rs"
+bundle_create="kapsl-runtime/crates/kapsl-backend-host/src/bundle/create.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
 
 require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";'
@@ -122,7 +123,7 @@ require_literal "$manager_select" 'backend selection is ambiguous between equall
 require_literal "$manager_manifest" 'execution_provider: Option<String>'
 require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
-require_literal "$bundle" 'manager.verify_pack_archive(pack, &candidate)?;'
+require_literal "$bundle_create" 'manager.verify_pack_archive(pack, &candidate)?;'
 require_literal "$manager_command" 'let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;'
 require_literal "$parity_certifier" '--target linux-x86_64-cpu'
 require_literal "$parity_certifier" 'KAPSL_GENERIC_NATIVE_PACKS=1'

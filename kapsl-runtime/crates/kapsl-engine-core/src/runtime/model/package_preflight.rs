@@ -22,7 +22,7 @@ use crate::runtime::memory::{
     MemoryOwner, MemoryPlan,
 };
 use crate::runtime::model::inspect_package_header;
-use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::ModelRuntime;
 use crate::DynError;
 use kapsl_hal::device::DeviceInfo;
@@ -97,7 +97,7 @@ fn placement_is_sharded(strategy: Option<&str>, topology: &str, has_pipeline_sta
 pub(crate) fn preflight_package_admission(
     model_id: u32,
     model_path: &Path,
-    placement: &ModelLoadPlacement,
+    placement: &ModelLoadOptions,
     device_info: &DeviceInfo,
     room: impl Fn(usize) -> Option<DeviceRoom>,
     sampling: CudaSamplingState,
@@ -205,7 +205,7 @@ impl ModelRuntime {
         &self,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        placement: &ModelLoadOptions,
     ) -> Result<(), DynError> {
         let snapshot = self.resources.memory().snapshot();
         let sampling = self.resources.memory().cuda_sampling_state();
@@ -321,8 +321,8 @@ mod tests {
         }
     }
 
-    fn placement() -> ModelLoadPlacement {
-        ModelLoadPlacement::new("", 1)
+    fn placement() -> ModelLoadOptions {
+        ModelLoadOptions::new("", 1)
     }
 
     #[test]

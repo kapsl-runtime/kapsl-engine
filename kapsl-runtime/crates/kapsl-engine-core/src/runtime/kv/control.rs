@@ -26,19 +26,21 @@ mod managed_resize;
 mod managed_shared;
 mod protocol;
 mod provisional;
+mod readiness_fence;
 mod records;
 mod registration;
 mod shared_pool;
 mod shared_pool_blocks;
 mod shared_pool_resize;
-pub(crate) use coordinator::*;
+pub use coordinator::*;
 use protocol::*;
-pub(crate) use provisional::*;
+pub use provisional::*;
+pub use readiness_fence::*;
 use records::*;
 #[cfg(any(test, all(feature = "gpu-device-pool", target_os = "linux")))]
 pub(crate) use registration::parse_shared_pool_profiles;
 use registration::*;
-pub(crate) use shared_pool::*;
+pub use shared_pool::*;
 
 #[cfg(unix)]
 mod unix;

@@ -3,9 +3,8 @@
 
 use crate::runtime::kv::control::{
     managed_bases_overlap, managed_participant_id_locked, participant_matches_managed_base,
-    CoordinatorState, ExternalKvCoordinator,
+    CoordinatorState, ExternalKvCoordinator, ManagedKvReadinessFence,
 };
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
 use crate::runtime::memory::MemoryOwner;
 use std::sync::Weak;
 
@@ -14,10 +13,10 @@ impl ExternalKvCoordinator {
     /// process to its lock-free readiness fence. The coordinator retains only
     /// a weak reference so participant bookkeeping cannot extend the process
     /// lifecycle or form a coordinator/process ownership cycle.
-    pub(crate) fn register_managed_readiness_fence(
+    pub fn register_managed_readiness_fence(
         &self,
         participant_base: &str,
-        fence: Weak<ManagedVllmKvReadinessFence>,
+        fence: Weak<ManagedKvReadinessFence>,
     ) -> Result<(), String> {
         if participant_base.is_empty() {
             return Err("managed participant readiness base must not be empty".to_string());
@@ -101,7 +100,7 @@ impl ExternalKvCoordinator {
     /// participant ID, so the parent knows the stable namespace rather than
     /// the final registration key. The delimiter check prevents one model's
     /// base (for example `model-1`) from matching an unrelated `model-10`.
-    pub(crate) fn retire_participants_after_backend_exit(
+    pub fn retire_participants_after_backend_exit(
         &self,
         participant_base: &str,
     ) -> Result<usize, String> {
@@ -145,10 +144,7 @@ impl ExternalKvCoordinator {
     /// A missing participant is ordinary while the child starts. More than
     /// one live generation is a lifecycle violation and fails closed rather
     /// than allowing an ambiguous generation to become routable.
-    pub(crate) fn managed_participant_is_active(
-        &self,
-        participant_base: &str,
-    ) -> Result<bool, String> {
+    pub fn managed_participant_is_active(&self, participant_base: &str) -> Result<bool, String> {
         let state = self.state.lock();
         let mut matches = state.participants.iter().filter(|(participant_id, _)| {
             participant_matches_managed_base(participant_id, participant_base)
@@ -171,7 +167,7 @@ impl ExternalKvCoordinator {
 
     /// The ledger owner the managed participant's KV is charged to, or
     /// `None` when no participant is registered under `participant_base`.
-    pub(crate) fn managed_participant_owner(
+    pub fn managed_participant_owner(
         &self,
         participant_base: &str,
     ) -> Result<Option<MemoryOwner>, String> {

@@ -11,9 +11,10 @@ use kapsl_engine_api::{
     OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest, OpenAiWireResponse,
     OpenAiWireResponseHead, OpenAiWireStreamResponse,
 };
-use kapsl_engine_core::runtime::managed::{managed_vllm_chat_input, ManagedChatMessage};
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::{AdmittedPriority, InferenceService, RequestLoad};
+use kapsl_engine_core::runtime::serving::{
+    managed_vllm_chat_input, AdmittedPriority, InferenceService, ManagedChatMessage, RequestLoad,
+};
 use std::sync::Arc;
 use warp::hyper::body::Buf;
 use warp::Filter;

@@ -169,10 +169,8 @@ impl MemoryAuthority {
     /// Build the policy/accounting half of a CUDA authority without opening a
     /// physical device. Synthetic-device unit tests use this constructor so
     /// their deliberately unique IDs cannot be mistaken for CUDA ordinals.
-    #[cfg(all(test, feature = "gpu-device-pool"))]
-    pub(crate) fn new_accounting_only_for_test(
-        device_info: &DeviceInfo,
-    ) -> Result<Arc<Self>, String> {
+    #[cfg(all(any(test, feature = "test-util"), feature = "gpu-device-pool"))]
+    pub fn new_accounting_only_for_test(device_info: &DeviceInfo) -> Result<Arc<Self>, String> {
         let host = HostMemoryManager::new(device_info);
         let provider_limits = ProviderMemoryLimits::from_env()?;
         let (device_domains, domain_budgets) =
@@ -212,8 +210,7 @@ impl MemoryAuthority {
         })
     }
 
-    #[cfg_attr(feature = "gpu-device-pool", allow(dead_code))]
-    pub(crate) fn new(device_info: &DeviceInfo) -> Result<Arc<Self>, String> {
+    pub fn new(device_info: &DeviceInfo) -> Result<Arc<Self>, String> {
         #[cfg(feature = "gpu-device-pool")]
         {
             Self::new_with_cuda_plan(device_info, &DeviceMemoryBootstrapPlan::default())

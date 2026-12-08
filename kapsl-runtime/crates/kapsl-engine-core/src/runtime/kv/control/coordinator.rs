@@ -2,10 +2,9 @@
 //! participants and the small lookups the other modules share.
 
 use crate::runtime::kv::control::{
-    ExternalLeaseRecord, ParticipantRecord, ParticipantSnapshot, ProvisionalKvGrantRecord,
-    SharedPoolProvisioner,
+    ExternalLeaseRecord, ManagedKvReadinessFence, ParticipantRecord, ParticipantSnapshot,
+    ProvisionalKvGrantRecord, SharedPoolProvisioner,
 };
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
 use crate::runtime::memory::MemoryAuthority;
 use kapsl_kv_abi::{KvAdapterProfile, KvContractError, KvSequenceKey};
 #[cfg(unix)]
@@ -23,7 +22,7 @@ pub(super) struct CoordinatorState {
     pub(super) participants: HashMap<String, ParticipantRecord>,
     pub(super) leases: HashMap<String, ExternalLeaseRecord>,
     pub(super) sequences: HashMap<(String, KvSequenceKey), String>,
-    pub(super) managed_readiness_fences: HashMap<String, Weak<ManagedVllmKvReadinessFence>>,
+    pub(super) managed_readiness_fences: HashMap<String, Weak<ManagedKvReadinessFence>>,
     pub(super) provisional_grants: HashMap<String, ProvisionalKvGrantRecord>,
     /// Participants whose shared pools are being provisioned by a `register`
     /// call that has released the state lock for the physical work. They
@@ -58,7 +57,7 @@ impl Drop for PendingRegistration<'_> {
 /// participants are accepted only when a transport-specific provisioner is
 /// installed; the ordinary listener therefore remains fail-closed until its
 /// physical data plane is configured.
-pub(crate) struct ExternalKvCoordinator {
+pub struct ExternalKvCoordinator {
     pub(super) memory: Arc<MemoryAuthority>,
     pub(super) state: Mutex<CoordinatorState>,
     /// Signalled whenever an entry leaves `CoordinatorState::registering`.
@@ -84,7 +83,7 @@ pub(crate) struct ExternalKvCoordinator {
 impl ExternalKvCoordinator {
     // With the device pool the shared-pool constructor below is the one used.
     #[cfg_attr(feature = "gpu-device-pool", allow(dead_code))]
-    pub(crate) fn new(
+    pub fn new(
         memory: Arc<MemoryAuthority>,
         maximum_lease_ttl: Duration,
     ) -> Result<Arc<Self>, String> {

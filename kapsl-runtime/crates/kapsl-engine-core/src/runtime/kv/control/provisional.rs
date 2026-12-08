@@ -22,42 +22,42 @@ use std::time::{Duration, Instant};
 
 /// One whole-block exact KV candidate, ordered from preferred to hard minimum.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProvisionalKvCandidate {
-    pub(crate) block_count: u64,
-    pub(crate) bytes_per_block: u64,
-    pub(crate) effective_target_concurrency: u64,
+pub struct ProvisionalKvCandidate {
+    pub block_count: u64,
+    pub bytes_per_block: u64,
+    pub effective_target_concurrency: u64,
 }
 
 /// Certified scope used to precharge one managed external KV backing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProvisionalKvGrantRequest {
-    pub(crate) participant_base: String,
+pub struct ProvisionalKvGrantRequest {
+    pub participant_base: String,
     /// Backend name the participant must register with (`vllm`, `sglang`).
-    pub(crate) backend: String,
-    pub(crate) model_fingerprint: String,
-    pub(crate) geometry_digest: String,
-    pub(crate) adapter_profile: KvAdapterProfile,
-    pub(crate) capacity_pool_id: String,
-    pub(crate) group_ids: BTreeSet<String>,
-    pub(crate) memory_domains: BTreeSet<KvMemoryDomain>,
-    pub(crate) candidates: Vec<ProvisionalKvCandidate>,
+    pub backend: String,
+    pub model_fingerprint: String,
+    pub geometry_digest: String,
+    pub adapter_profile: KvAdapterProfile,
+    pub capacity_pool_id: String,
+    pub group_ids: BTreeSet<String>,
+    pub memory_domains: BTreeSet<KvMemoryDomain>,
+    pub candidates: Vec<ProvisionalKvCandidate>,
     /// Maximum virtual block count for an opt-in live CUDA VMM pool. The
     /// selected candidate remains the initial physical MemoryAuthority charge.
-    pub(crate) maximum_block_count: Option<u64>,
+    pub maximum_block_count: Option<u64>,
     /// Stripes of a striped elastic pool (KV ABI 1.6): the participant keeps
     /// one buffer per stripe and each block occupies `bytes_per_block /
     /// stripe_count` bytes in every one of them. `None` is one contiguous
     /// range. Only the runtime chooses this; the registration cannot.
-    pub(crate) stripe_count: Option<u32>,
-    pub(crate) ttl: Duration,
+    pub stripe_count: Option<u32>,
+    pub ttl: Duration,
 }
 
 /// Result of one atomic exact-KV selection and MemoryAuthority reservation.
-pub(crate) struct ProvisionalKvGrant {
-    pub(crate) proof: KvProvisioningGrant,
-    pub(crate) selected_candidate: ProvisionalKvCandidate,
-    pub(crate) selected_candidate_index: usize,
-    pub(crate) authority_snapshot: MemorySnapshot,
+pub struct ProvisionalKvGrant {
+    pub proof: KvProvisioningGrant,
+    pub selected_candidate: ProvisionalKvCandidate,
+    pub selected_candidate_index: usize,
+    pub authority_snapshot: MemorySnapshot,
 }
 
 pub(super) struct ProvisionalKvGrantRecord {
@@ -306,7 +306,7 @@ fn new_provisioning_token() -> String {
 impl ExternalKvCoordinator {
     /// Atomically select and reserve one exact external KV candidate before
     /// the managed backend process is allowed to start.
-    pub(crate) fn reserve_provisional_kv_grant(
+    pub fn reserve_provisional_kv_grant(
         &self,
         request: &ProvisionalKvGrantRequest,
     ) -> Result<ProvisionalKvGrant, String> {
@@ -398,7 +398,7 @@ impl ExternalKvCoordinator {
     }
 
     /// Release every unused provisional charge for one supervised namespace.
-    pub(crate) fn cancel_provisional_kv_grants(&self, participant_base: &str) -> usize {
+    pub fn cancel_provisional_kv_grants(&self, participant_base: &str) -> usize {
         let grants = {
             let mut state = self.state.lock();
             let tokens = state

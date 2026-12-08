@@ -14,7 +14,7 @@ use crate::runtime::model::BackendPacks;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
     validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
-    ServingBackendDecision,
+    ServingBackendDecision, ServingBackendPolicy,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -39,25 +39,38 @@ pub struct ModelLoadDefaults {
     pub scheduler_queue_size: usize,
     pub scheduler_max_micro_batch: usize,
     pub scheduler_queue_delay_ms: u64,
-    pub placement: ModelLoadPlacement,
+    pub options: ModelLoadOptions,
 }
 
-/// Requested topology for one model load.
+/// What a caller asks for one model load: its topology and, optionally, the
+/// engine that serves it.
 ///
-/// Most loads use [`ModelLoadDefaults::placement`], while API-triggered loads can
-/// inject an explicit request-scoped placement without rebuilding the planner.
+/// Most loads use [`ModelLoadDefaults::options`], while API-triggered loads can
+/// inject explicit request-scoped options without rebuilding the planner. A
+/// model keeps the options it was loaded with: idle reloads and scale-up
+/// replicas plan with them again.
 #[derive(Clone, Debug)]
-pub struct ModelLoadPlacement {
+pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
+    /// The serving backend this load asks for, replacing the package's
+    /// `metadata.serving.backend`. `None` lets the package decide.
+    pub(crate) serving_backend: Option<ServingBackendPolicy>,
 }
 
-impl ModelLoadPlacement {
+impl ModelLoadOptions {
     pub fn new(topology: impl Into<String>, tp_degree: usize) -> Self {
         Self {
             topology: topology.into(),
             tp_degree,
+            serving_backend: None,
         }
+    }
+
+    /// Ask for `backend` instead of the package's own serving backend.
+    pub fn with_serving_backend(mut self, backend: Option<ServingBackendPolicy>) -> Self {
+        self.serving_backend = backend;
+        self
     }
 }
 
@@ -113,19 +126,19 @@ impl ModelLoadPlanner {
         self.device_info.as_ref()
     }
 
-    /// Topology used by loads that do not request their own.
-    pub(crate) fn default_placement(&self) -> &ModelLoadPlacement {
-        &self.defaults.placement
+    /// Options used by loads that do not request their own.
+    pub(crate) fn default_load_options(&self) -> &ModelLoadOptions {
+        &self.defaults.options
     }
 
-    /// Creates an immutable plan, applying an optional request-scoped placement.
+    /// Creates an immutable plan, applying optional request-scoped options.
     pub fn prepare(
         &self,
         base_model_id: u32,
         runtime_model_id: u32,
         replica_id: u32,
         model_path: &Path,
-        placement: Option<&ModelLoadPlacement>,
+        options: Option<&ModelLoadOptions>,
     ) -> Result<ModelLoadPlan, DynError> {
         build_model_load_plan(
             base_model_id,
@@ -134,7 +147,7 @@ impl ModelLoadPlanner {
             model_path,
             self.device_info(),
             &self.defaults,
-            placement.unwrap_or(&self.defaults.placement),
+            options.unwrap_or(&self.defaults.options),
             self.tuning_provider.as_ref(),
         )
     }
@@ -204,7 +217,7 @@ pub(super) fn build_model_load_plan(
     model_path: &Path,
     device_info: &DeviceInfo,
     defaults: &ModelLoadDefaults,
-    placement: &ModelLoadPlacement,
+    options: &ModelLoadOptions,
     tuning_provider: &dyn BackendTuningProvider,
 ) -> Result<ModelLoadPlan, Box<dyn std::error::Error + Send + Sync>> {
     let absolute_path = model_path.canonicalize().map_err(|error| {
@@ -227,13 +240,17 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    let preflight_serving_backend = resolve_serving_backend(&policy_manifest, device_info.has_cuda)
-        .map_err(|error| {
-            format!(
-                "Serving backend policy rejected model {} replica {}: {}",
-                base_model_id, replica_id, error
-            )
-        })?;
+    let preflight_serving_backend = resolve_serving_backend(
+        &policy_manifest,
+        options.serving_backend,
+        device_info.has_cuda,
+    )
+    .map_err(|error| {
+        format!(
+            "Serving backend policy rejected model {} replica {}: {}",
+            base_model_id, replica_id, error
+        )
+    })?;
     validate_runtime_serving_backend(&policy_manifest, preflight_serving_backend).map_err(
         |error| {
             format!(
@@ -266,13 +283,17 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    let serving_backend =
-        resolve_serving_backend(&loader.manifest, device_info.has_cuda).map_err(|error| {
-            format!(
-                "Serving backend policy rejected model {} replica {} after package load: {}",
-                base_model_id, replica_id, error
-            )
-        })?;
+    let serving_backend = resolve_serving_backend(
+        &loader.manifest,
+        options.serving_backend,
+        device_info.has_cuda,
+    )
+    .map_err(|error| {
+        format!(
+            "Serving backend policy rejected model {} replica {} after package load: {}",
+            base_model_id, replica_id, error
+        )
+    })?;
     validate_runtime_serving_backend(&loader.manifest, serving_backend).map_err(|error| {
         format!(
             "Serving backend policy rejected model {} replica {} after package load: {}",
@@ -296,14 +317,14 @@ pub(super) fn build_model_load_plan(
         );
     let priority_weight = resolve_model_priority_weight(&loader.manifest, base_model_id);
     let pipeline_stages = manifest_llm_pipeline_stages(&loader.manifest);
-    let requested_topology = placement.topology.trim().to_ascii_lowercase();
+    let requested_topology = options.topology.trim().to_ascii_lowercase();
     let topology_choice = serving_backend_strategy(serving_backend.selected)
-        .topology_override(&requested_topology, placement.tp_degree)
+        .topology_override(&requested_topology, options.tp_degree)
         .unwrap_or_else(|| {
             resolve_effective_topology_choice(
                 &loader.manifest,
-                &placement.topology,
-                placement.tp_degree,
+                &options.topology,
+                options.tp_degree,
                 pipeline_stages.as_deref(),
             )
         });
@@ -786,6 +807,7 @@ pub(super) async fn start_isolated_worker(
         plan.scheduler_queue_delay_ms,
         plan.worker_topology,
         plan.worker_tp_degree,
+        plan.serving_backend.load_request(),
         plan.backend_tuning.onnx(),
         offline,
     ) {

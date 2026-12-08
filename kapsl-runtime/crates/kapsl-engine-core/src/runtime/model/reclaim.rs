@@ -101,7 +101,6 @@ pub fn reclaim_models(
     let typical_reload = models
         .typical_load_duration()
         .unwrap_or(DEFAULT_RELOAD_ESTIMATE);
-    let managed_vllm = resources.managed_vllm();
     let managed_servers = resources.managed_servers();
     let mut result = Vec::new();
     for (model_id, pool) in models.pools() {
@@ -114,10 +113,7 @@ pub fn reclaim_models(
             .activity(model_id)
             .and_then(|activity| activity.idle_for(now));
         let (high, low) = pool.get_queue_depth();
-        let mut trims = managed_vllm
-            .as_ref()
-            .map(|deployment| deployment.kv_trim_candidates(model_id))
-            .unwrap_or_default();
+        let mut trims = Vec::new();
         for deployment in &managed_servers {
             trims.extend(deployment.kv_trim_candidates(model_id));
         }
@@ -290,16 +286,7 @@ async fn run_step(
             ..
         } => {
             // The trim goes to the deployment whose replica registered the
-            // participant: managed vLLM, or a managed server such as SGLang.
-            if let Some(deployment) = resources
-                .managed_vllm()
-                .filter(|deployment| deployment.has_kv_participant(participant_id))
-            {
-                return deployment
-                    .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
-                    .await
-                    .map(Some);
-            }
+            // participant.
             let deployment = resources
                 .managed_servers()
                 .into_iter()

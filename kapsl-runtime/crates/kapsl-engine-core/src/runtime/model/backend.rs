@@ -357,13 +357,13 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
 /// A backend's own load failure behind the load context. The backend's error
 /// stays the source, so callers can still tell why the load failed.
 #[derive(Debug)]
-pub(crate) struct BackendLoadFailure {
+pub struct BackendLoadFailure {
     context: String,
     source: EngineError,
 }
 
 impl BackendLoadFailure {
-    pub(crate) fn new(context: impl Into<String>, source: EngineError) -> Self {
+    pub fn new(context: impl Into<String>, source: EngineError) -> Self {
         Self {
             context: context.into(),
             source,

@@ -354,14 +354,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
             }
         };
 
-        let mut payload = serde_json::json!({
-            "model_path": absolute_path.to_string_lossy(),
-            "topology": args.topology,
-            "tp_degree": args.tp_degree,
-        });
-        if let Some(seconds) = args.idle_unload_seconds {
-            payload["idle_unload_seconds"] = seconds.into();
-        }
+        let payload = args.start_request(&absolute_path);
         let payload_str = serde_json::to_string(&payload)
             .map_err(|e| dyn_error_from_message(format!("Failed to serialize request: {}", e)))?;
 
