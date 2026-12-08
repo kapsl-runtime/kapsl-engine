@@ -16,7 +16,7 @@ use super::{
 };
 use super::{
     BackendAccelerator, BackendManager, BackendPackManifest, BackendTarget,
-    LlamaCppBackendPackProfile,
+    LlamaCppBackendPackProfile, LAZY_BACKENDS_ENV,
 };
 use futures::channel::mpsc;
 use kapsl_backend_abi::*;
@@ -25,6 +25,7 @@ use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineMetrics, EngineModelInfo, EngineStream,
     InferenceRequest, MemoryReport,
 };
+use kapsl_engine_core::runtime::config::env_switch;
 use kapsl_engine_core::runtime::memory::{MemoryDomain, MemorySnapshot};
 use kapsl_engine_core::runtime::model::NativeBackendPackIdentity;
 use kapsl_engine_core::runtime::resources::{RuntimeResources, BUILD_CARRIES_LLAMA_CPP};
@@ -35,7 +36,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const LAZY_BACKENDS_ENV: &str = "KAPSL_LAZY_BACKENDS";
 const LAZY_LLAMA_PACKS_ENV: &str = "KAPSL_LAZY_LLAMA_CPP_PACKS";
 const ALLOW_NATIVE_KV_ENV: &str = "KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV";
 const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
@@ -82,18 +82,6 @@ pub fn configure_llama_cpp_backend_packs(offline: bool) {
     if offline {
         OFFLINE.store(true, Ordering::Release);
     }
-}
-
-fn env_switch(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(default)
 }
 
 pub(crate) fn llama_cpp_lazy_packs_supported_for_platform(platform: &str) -> bool {

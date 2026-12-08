@@ -7,7 +7,7 @@ use crate::runtime::env::{
     MODEL_PRIORITY_WEIGHTS_ENV, RAG_STORAGE_ROOT_ENV, SCHEDULER_QUEUE_OVERFLOW_POLICY_ENV,
 };
 use crate::runtime::resources::GGUF_THREADS_ENV;
-use crate::runtime::serving::{env_flag, provider_policy};
+use crate::runtime::serving::provider_policy;
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};

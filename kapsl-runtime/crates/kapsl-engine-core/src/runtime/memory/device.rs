@@ -1,6 +1,7 @@
 use super::device_budget::DeviceBudgetLedger;
 use super::gpu_pool::{GpuDevicePool, GpuRegionLease};
 use super::gpu_regions::{GpuRegionOwnerUsage, GpuRegionSource, GpuRegionUsage};
+use crate::runtime::config::env_flag;
 use crate::runtime::env::{
     GPU_DEVICE_POOL_DISABLED_ENV, GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES_ENV,
 };
@@ -10,7 +11,6 @@ use crate::runtime::memory::pool_clients::{PoolClientCleanup, PoolClientLease, P
 #[cfg(test)]
 use crate::runtime::memory::MemoryAllocationClass;
 use crate::runtime::memory::{MemoryClaim, MemoryDomain, MemoryOwner};
-use crate::runtime::serving::env_flag;
 use cudarc::driver::CudaDevice;
 use kapsl_hal::device::DeviceInfo;
 #[cfg(test)]

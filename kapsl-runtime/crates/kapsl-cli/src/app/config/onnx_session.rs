@@ -133,13 +133,11 @@ pub(crate) fn parse_env_bool_override(name: &str) -> Result<Option<bool>, String
         .transpose()
 }
 
-pub(crate) fn parse_env_usize_override(name: &str) -> Result<Option<usize>, String> {
-    optional_env_var(name)
-        .map(|value| parse_positive_setting(name, &value))
-        .transpose()
-}
-
-pub(crate) fn parse_env_u32_override(name: &str) -> Result<Option<u32>, String> {
+fn parse_env_positive_override<T>(name: &str) -> Result<Option<T>, String>
+where
+    T: std::str::FromStr + Ord + From<u8>,
+    <T as std::str::FromStr>::Err: std::fmt::Display,
+{
     optional_env_var(name)
         .map(|value| parse_positive_setting(name, &value))
         .transpose()
@@ -166,11 +164,11 @@ pub(crate) fn env_onnx_runtime_tuning() -> Result<OnnxRuntimeTuning, String> {
     Ok(OnnxRuntimeTuning {
         memory_pattern: parse_env_bool_override(ORT_MEMORY_PATTERN_ENV)?,
         disable_cpu_mem_arena: parse_env_bool_override(ORT_DISABLE_CPU_MEM_ARENA_ENV)?,
-        session_buckets: parse_env_usize_override(ORT_SESSION_BUCKETS_ENV)?,
-        bucket_dim_granularity: parse_env_usize_override(ORT_BUCKET_DIM_GRANULARITY_ENV)?,
-        bucket_max_dims: parse_env_usize_override(ORT_BUCKET_MAX_DIMS_ENV)?,
-        peak_concurrency_hint: parse_env_u32_override(MODEL_PEAK_CONCURRENCY_ENV)?,
-        intra_op_threads: parse_env_usize_override(ORT_INTRA_OP_THREADS_ENV)?,
+        session_buckets: parse_env_positive_override(ORT_SESSION_BUCKETS_ENV)?,
+        bucket_dim_granularity: parse_env_positive_override(ORT_BUCKET_DIM_GRANULARITY_ENV)?,
+        bucket_max_dims: parse_env_positive_override(ORT_BUCKET_MAX_DIMS_ENV)?,
+        peak_concurrency_hint: parse_env_positive_override(MODEL_PEAK_CONCURRENCY_ENV)?,
+        intra_op_threads: parse_env_positive_override(ORT_INTRA_OP_THREADS_ENV)?,
     })
 }
 

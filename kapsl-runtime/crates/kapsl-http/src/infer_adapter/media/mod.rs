@@ -11,6 +11,7 @@ use super::error::{InferRequestError, InferResult};
 use super::ModelRequestAdapter;
 use base64::Engine as _;
 use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest, NamedTensor};
+use kapsl_engine_core::runtime::config::env_flag;
 
 const DISABLE_INLINE_MEDIA_PREPROCESS_ENV: &str = "KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS";
 
@@ -37,7 +38,7 @@ impl ModelRequestAdapter for MediaRequestAdapter {
 fn media_infer_request_to_inference_request(
     request: HttpMediaInferenceRequest,
 ) -> InferResult<InferenceRequest> {
-    if inline_media_preprocess_disabled() {
+    if env_flag(DISABLE_INLINE_MEDIA_PREPROCESS_ENV) {
         return Err(InferRequestError::bad_request(
             "Inline media preprocessing is disabled for hot-path inference. Send preprocessed tensors (`input` and `additional_inputs`) or unset KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS.",
         ));
@@ -64,18 +65,6 @@ fn media_infer_request_to_inference_request(
     }
 
     Ok(inference)
-}
-
-fn inline_media_preprocess_disabled() -> bool {
-    std::env::var(DISABLE_INLINE_MEDIA_PREPROCESS_ENV)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 fn media_payload_to_tensor_packet(
