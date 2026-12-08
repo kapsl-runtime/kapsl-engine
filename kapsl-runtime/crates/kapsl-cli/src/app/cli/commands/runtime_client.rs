@@ -2,9 +2,10 @@
 //! flags that locate it, the base URL they name, the `Authorization` header,
 //! and the agents for request/response calls and for streamed replies.
 
+use crate::app::config::role_tokens_from_env;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_auth::format_authorization_header;
+use kapsl_auth::{format_authorization_header, ApiRole, ApiRoleTokenConfig};
 
 // The flags that locate a running runtime and authenticate to it, flattened
 // into each client command. Each command keeps its own `--timeout-ms`, since
@@ -24,7 +25,8 @@ pub(crate) struct RuntimeConnectionArgs {
     #[arg(long, value_name = "URL")]
     pub(crate) http_url: Option<String>,
 
-    /// Bearer token if the runtime has API authentication enabled
+    /// Bearer token if the runtime has API authentication enabled (default: the matching
+    /// KAPSL_API_TOKEN_* variable)
     #[arg(long, value_name = "TOKEN")]
     pub(crate) auth_token: Option<String>,
 }
@@ -47,11 +49,27 @@ impl RuntimeConnectionArgs {
         Ok(format!("http://{}:{}", host, self.http_port))
     }
 
-    /// The `Authorization` header value for `--auth-token`: `None` without a
-    /// token or with a blank one, and no second `Bearer` when the token
-    /// already starts with it.
-    pub(crate) fn authorization(&self) -> Option<String> {
-        format_authorization_header(self.auth_token.as_deref())
+    /// The `Authorization` header value for a command whose endpoints need
+    /// `required`: the token from `--auth-token`, or else the runtime's own
+    /// role token that is enough for it (`KAPSL_API_TOKEN_READER`, `_WRITER`,
+    /// `_ADMIN`, least privileged first). `None` without a token or with a
+    /// blank one, and no second `Bearer` when the token starts with it.
+    pub(crate) fn authorization(&self, required: ApiRole) -> Option<String> {
+        self.authorization_with(required, &role_tokens_from_env())
+    }
+
+    /// [`Self::authorization`] with the role tokens passed in. A given flag
+    /// wins even when blank, so `--auth-token ""` sends no token whatever the
+    /// environment holds.
+    fn authorization_with(
+        &self,
+        required: ApiRole,
+        role_tokens: &ApiRoleTokenConfig,
+    ) -> Option<String> {
+        match &self.auth_token {
+            Some(token) => format_authorization_header(Some(token)),
+            None => format_authorization_header(role_tokens.token_for(required)),
+        }
     }
 }
 
@@ -93,6 +111,7 @@ pub(super) fn with_authorization<B>(
 #[cfg(test)]
 mod tests {
     use super::RuntimeConnectionArgs;
+    use kapsl_auth::{ApiRole, ApiRoleTokenConfig};
 
     fn connection(
         http_url: Option<&str>,
@@ -131,21 +150,50 @@ mod tests {
         assert!(connection(None, " ", 9095).base_url().is_err());
     }
 
-    #[test]
-    fn the_token_becomes_one_bearer_header() {
-        let with_token = |token: Option<&str>| RuntimeConnectionArgs {
+    fn with_token(token: Option<&str>) -> RuntimeConnectionArgs {
+        RuntimeConnectionArgs {
             auth_token: token.map(str::to_string),
             ..connection(None, "127.0.0.1", 9095)
+        }
+    }
+
+    #[test]
+    fn the_token_becomes_one_bearer_header() {
+        let none = ApiRoleTokenConfig::default();
+        let header = |token| with_token(token).authorization_with(ApiRole::Reader, &none);
+        assert_eq!(header(Some(" secret ")).as_deref(), Some("Bearer secret"));
+        assert_eq!(
+            header(Some("Bearer secret")).as_deref(),
+            Some("Bearer secret")
+        );
+        assert_eq!(header(Some("  ")), None);
+        assert_eq!(header(None), None);
+    }
+
+    #[test]
+    fn without_the_flag_the_runtime_role_token_for_the_command_is_sent() {
+        let role_tokens = ApiRoleTokenConfig {
+            reader_token: Some("reader-token".to_string()),
+            writer_token: None,
+            admin_token: Some("admin-token".to_string()),
         };
+        let header = |token, required| with_token(token).authorization_with(required, &role_tokens);
         assert_eq!(
-            with_token(Some(" secret ")).authorization().as_deref(),
-            Some("Bearer secret")
+            header(None, ApiRole::Reader).as_deref(),
+            Some("Bearer reader-token")
         );
         assert_eq!(
-            with_token(Some("Bearer secret")).authorization().as_deref(),
-            Some("Bearer secret")
+            header(None, ApiRole::Writer).as_deref(),
+            Some("Bearer admin-token")
         );
-        assert_eq!(with_token(Some("  ")).authorization(), None);
-        assert_eq!(with_token(None).authorization(), None);
+        assert_eq!(
+            header(Some("from-flag"), ApiRole::Admin).as_deref(),
+            Some("Bearer from-flag")
+        );
+        assert_eq!(
+            header(Some(""), ApiRole::Reader),
+            None,
+            "an explicit empty flag sends no token"
+        );
     }
 }

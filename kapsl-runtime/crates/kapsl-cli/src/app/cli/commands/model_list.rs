@@ -10,6 +10,7 @@ use crate::app::cli::format::format_memory;
 use crate::app::cli::ListCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
@@ -221,7 +222,7 @@ fn summary_line(models: &[&ListedModel], memory: &MemoryView) -> String {
 
 pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
     let base_url = args.connection.base_url()?;
-    let authorization = args.connection.authorization();
+    let authorization = args.connection.authorization(ApiRole::Reader);
     let models_url = format!("{}/api/models", base_url);
     let agent = runtime_http_agent(args.timeout_ms);
     let request = agent.get(&models_url).header("Accept", "application/json");

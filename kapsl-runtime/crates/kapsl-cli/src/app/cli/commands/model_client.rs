@@ -7,6 +7,7 @@ use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use kapsl_engine_core::http_client::format_remote_http_error;
 use kapsl_terminal::Ansi;
 use std::collections::HashMap;
@@ -14,7 +15,8 @@ use std::collections::HashMap;
 fn remove_model_error_detail(model_id: u32, error: ureq::Error) -> String {
     match error {
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
-            "the running engine rejected the request; pass an admin token with --auth-token"
+            "the running engine rejected the request; pass an admin token with --auth-token \
+             or set KAPSL_API_TOKEN_ADMIN"
                 .to_string()
         }
         ureq::Error::StatusCode(404) => format!("model {} was not found", model_id),
@@ -116,7 +118,9 @@ pub(crate) fn execute_remove_model_command(args: RemoveModelCommandArgs) -> Resu
     let agent = runtime_http_agent(args.timeout_ms);
     let request = agent.post(&remove_url).header("Accept", "application/json");
 
-    with_authorization(request, args.connection.authorization().as_deref())
+    let authorization = args.connection.authorization(ApiRole::Admin);
+
+    with_authorization(request, authorization.as_deref())
         .send_empty()
         .map_err(|error| {
             let detail = remove_model_error_detail(args.model_id, error);
@@ -364,7 +368,7 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
     } else {
         format!("{}/api/models/start?wait=true", base_url)
     };
-    let authorization = args.connection.authorization();
+    let authorization = args.connection.authorization(ApiRole::Admin);
     let authorization = authorization.as_deref();
 
     let a = Ansi::new();

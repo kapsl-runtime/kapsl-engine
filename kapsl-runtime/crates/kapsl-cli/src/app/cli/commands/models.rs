@@ -58,7 +58,8 @@ pub(crate) struct ListCommandArgs {
 #[command(
     next_help_heading = "Remove-Model Options",
     mut_arg("auth_token", |arg| arg.help(
-        "Admin bearer token if the runtime has API authentication enabled"
+        "Admin bearer token if the runtime has API authentication enabled \
+         (default: $KAPSL_API_TOKEN_ADMIN)"
     ))
 )]
 pub(crate) struct RemoveModelCommandArgs {

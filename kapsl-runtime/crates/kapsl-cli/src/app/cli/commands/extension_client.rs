@@ -5,6 +5,7 @@ use super::runtime_client::with_authorization;
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
+use kapsl_auth::ApiRole;
 use kapsl_engine_core::http_client::{
     format_remote_http_error, native_tls_http_agent_with_timeout,
 };
@@ -53,7 +54,9 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
         .post(&install_url)
         .header("Content-Type", "application/json");
 
-    let mut response = with_authorization(request, args.connection.authorization().as_deref())
+    let authorization = args.connection.authorization(ApiRole::Writer);
+
+    let mut response = with_authorization(request, authorization.as_deref())
         .send(payload)
         .map_err(|error| {
             dyn_error_from_message(format!(
