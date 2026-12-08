@@ -3,19 +3,19 @@
 //! through `BackendManager`.
 
 use crate::bundle::{
-    bundle_cache_root, bundle_process_path_lock, inspect_bundle_manifest, read_bounded,
-    read_bundle_manifest_file, target_for_accelerator_profile, target_for_bundle_host,
-    target_for_onnx_profile, unique_nonce, validate_bundle_manifest_shape,
-    validate_bundle_relative_path, verify_bundle_tree, verify_checksum_inventory, verify_digest,
-    BUNDLE_CHECKSUMS_PATH, BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH,
-    BUNDLE_INDEX_SIGNATURE_PATH, BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
+    bundle_cache_root, inspect_bundle_manifest, read_bounded, read_bundle_manifest_file,
+    target_for_accelerator_profile, target_for_bundle_host, target_for_onnx_profile,
+    validate_bundle_manifest_shape, validate_bundle_relative_path, verify_bundle_tree,
+    verify_checksum_inventory, verify_digest, BUNDLE_CHECKSUMS_PATH,
+    BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH,
+    BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
 };
 use crate::{
     embedded_onnx_rollback_reason, generic_native_backend_packs_enabled,
     llama_cpp_lazy_packs_supported_for_platform, llama_cpp_pack_profile_for_target,
     onnx_backend_pack_requirements, onnx_lazy_packs_supported_for_platform,
-    onnx_pack_profile_for_target, safe_extract_tar_gz, sha256_file, BackendAccelerator,
-    BackendIndex, BackendManager, GENERIC_NATIVE_PACKS_ENV,
+    onnx_pack_profile_for_target, process_path_lock, safe_extract_tar_gz, sha256_file,
+    unique_nonce, BackendAccelerator, BackendIndex, BackendManager, GENERIC_NATIVE_PACKS_ENV,
 };
 use fs2::FileExt;
 use kapsl_engine_core::runtime::model::{
@@ -72,7 +72,7 @@ pub(super) fn activate_bundle_with_manager(
     let locks = cache_root.join(".locks");
     fs::create_dir_all(&locks)?;
     let lock_path = locks.join(format!("{bundle_digest}.lock"));
-    let process_lock = bundle_process_path_lock(&lock_path);
+    let process_lock = process_path_lock(&lock_path);
     let _process_guard = process_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

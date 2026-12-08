@@ -140,7 +140,7 @@ pub(super) fn quarantine_file(path: &Path) -> ManagerResult<()> {
     Ok(())
 }
 
-pub(super) fn unique_nonce() -> String {
+pub(crate) fn unique_nonce() -> String {
     format!(
         "{}-{}",
         std::process::id(),
