@@ -4,7 +4,7 @@
 use crate::bridge::map_ureq_body_error;
 use crate::{
     bridge_error_is_transport_failure, bridge_error_to_engine, managed_vllm_request_timeouts,
-    ManagedVllmEngine,
+    ManagedReply, ManagedVllmEngine,
 };
 use kapsl_engine_api::{
     BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
@@ -143,7 +143,7 @@ impl ManagedVllmEngine {
         let mut response = match self.process.bridge.post_json_sync(
             &path,
             payload.as_bytes(),
-            managed_vllm_request_timeouts(request),
+            managed_vllm_request_timeouts(request, ManagedReply::Unary),
         ) {
             Ok(response) => response,
             Err(error) => {

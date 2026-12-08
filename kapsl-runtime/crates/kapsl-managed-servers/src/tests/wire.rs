@@ -6,7 +6,7 @@ use crate::tests::test_managed_process;
 use crate::{
     bridge_error_is_transport_failure, managed_vllm_request_timeouts,
     managed_vllm_wire_request_timeouts, managed_vllm_wire_response_head,
-    translate_managed_vllm_stream, BRIDGE_HEADER_TIMEOUT, BRIDGE_IDLE_BODY_TIMEOUT,
+    translate_managed_vllm_stream, ManagedReply, BRIDGE_HEADER_TIMEOUT, BRIDGE_IDLE_BODY_TIMEOUT,
     DEFAULT_REQUEST_TIMEOUT,
 };
 use futures::{stream, StreamExt};
@@ -29,11 +29,61 @@ fn zero_request_timeout_uses_the_default_instead_of_disabling_dispatch() {
         ..Default::default()
     });
 
-    let timeouts = managed_vllm_request_timeouts(&request);
+    let timeouts = managed_vllm_request_timeouts(&request, ManagedReply::Stream);
 
     assert_eq!(timeouts.total, DEFAULT_REQUEST_TIMEOUT);
     assert_eq!(timeouts.headers, BRIDGE_HEADER_TIMEOUT);
     assert_eq!(timeouts.idle_body, BRIDGE_IDLE_BODY_TIMEOUT);
+}
+
+/// Issue #433: vLLM and SGLang send a non-streaming reply's headers only once
+/// the completion is done, so a unary request waits for headers as long as it
+/// may run at all; a stream keeps the short header deadline.
+#[test]
+fn unary_replies_wait_for_headers_for_the_whole_request() {
+    let input = || BinaryTensorPacket::new(vec![1], TensorDtype::Uint8, vec![1]).unwrap();
+    let default_budget = InferenceRequest::new(input());
+    let unary = managed_vllm_request_timeouts(&default_budget, ManagedReply::Unary);
+    assert_eq!(unary.total, DEFAULT_REQUEST_TIMEOUT);
+    assert_eq!(unary.headers, DEFAULT_REQUEST_TIMEOUT);
+    assert_eq!(unary.idle_body, BRIDGE_IDLE_BODY_TIMEOUT);
+    let stream = managed_vllm_request_timeouts(&default_budget, ManagedReply::Stream);
+    assert_eq!(stream.headers, BRIDGE_HEADER_TIMEOUT);
+
+    // A caller's own budget, longer than the header deadline, bounds the
+    // unary header wait instead of the 30 s one.
+    let two_minutes =
+        InferenceRequest::new(input()).with_metadata(kapsl_engine_api::RequestMetadata {
+            timeout_ms: Some(120_000),
+            ..Default::default()
+        });
+    let unary = managed_vllm_request_timeouts(&two_minutes, ManagedReply::Unary);
+    assert_eq!(unary.headers, Duration::from_secs(120));
+    assert!(unary.headers > BRIDGE_HEADER_TIMEOUT);
+    let stream = managed_vllm_request_timeouts(&two_minutes, ManagedReply::Stream);
+    assert_eq!(stream.headers, BRIDGE_HEADER_TIMEOUT);
+
+    let mut wire = OpenAiWireRequest::new(
+        kapsl_engine_api::OpenAiWireEndpoint::ChatCompletions,
+        OpenAiWireFormat::Json,
+        b"{}".to_vec(),
+    );
+    assert_eq!(
+        managed_vllm_wire_request_timeouts(&wire, ManagedReply::Unary).headers,
+        DEFAULT_REQUEST_TIMEOUT
+    );
+    wire.metadata = Some(kapsl_engine_api::OpenAiWireMetadata {
+        timeout_ms: Some(120_000),
+        ..Default::default()
+    });
+    assert_eq!(
+        managed_vllm_wire_request_timeouts(&wire, ManagedReply::Unary).headers,
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        managed_vllm_wire_request_timeouts(&wire, ManagedReply::Stream).headers,
+        BRIDGE_HEADER_TIMEOUT
+    );
 }
 
 #[test]
@@ -47,14 +97,16 @@ fn wire_timeout_uses_internal_metadata_and_zero_retains_default() {
         timeout_ms: Some(1250),
         ..Default::default()
     });
-    let timeouts = managed_vllm_wire_request_timeouts(&request);
-    assert_eq!(timeouts.total, Duration::from_millis(1250));
-    assert_eq!(timeouts.headers, Duration::from_millis(1250));
-    assert_eq!(timeouts.idle_body, Duration::from_millis(1250));
+    for reply in [ManagedReply::Unary, ManagedReply::Stream] {
+        let timeouts = managed_vllm_wire_request_timeouts(&request, reply);
+        assert_eq!(timeouts.total, Duration::from_millis(1250));
+        assert_eq!(timeouts.headers, Duration::from_millis(1250));
+        assert_eq!(timeouts.idle_body, Duration::from_millis(1250));
+    }
 
     request.metadata.as_mut().unwrap().timeout_ms = Some(0);
     assert_eq!(
-        managed_vllm_wire_request_timeouts(&request).total,
+        managed_vllm_wire_request_timeouts(&request, ManagedReply::Unary).total,
         DEFAULT_REQUEST_TIMEOUT
     );
 }

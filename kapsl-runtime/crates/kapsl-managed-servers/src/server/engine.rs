@@ -10,7 +10,7 @@ use crate::server::{
 };
 use crate::{
     estimate_vllm_tokens, managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
-    managed_vllm_wire_response_head, metric_usize, MAX_OPENAI_WIRE_RESPONSE_BYTES,
+    managed_vllm_wire_response_head, metric_usize, ManagedReply, MAX_OPENAI_WIRE_RESPONSE_BYTES,
 };
 use futures::{stream, StreamExt};
 use kapsl_engine_api::{
@@ -132,7 +132,7 @@ impl ManagedServerEngine {
             .post_json_sync(
                 &path,
                 payload.as_bytes(),
-                managed_vllm_request_timeouts(request),
+                managed_vllm_request_timeouts(request, ManagedReply::Unary),
             )
             .map_err(|error| self.process.request_error(error, "request dispatch"))?;
         let status = response.status();
@@ -235,7 +235,7 @@ impl Engine for ManagedServerEngine {
                 .post_json_buffered(
                     request.endpoint.path(),
                     request.body.clone(),
-                    managed_vllm_wire_request_timeouts(request),
+                    managed_vllm_wire_request_timeouts(request, ManagedReply::Unary),
                     request.cancellation.clone(),
                     MAX_OPENAI_WIRE_RESPONSE_BYTES,
                 )
@@ -276,7 +276,7 @@ impl Engine for ManagedServerEngine {
                 .post_json_raw(
                     request.endpoint.path(),
                     request.body.clone(),
-                    managed_vllm_wire_request_timeouts(request),
+                    managed_vllm_wire_request_timeouts(request, ManagedReply::Stream),
                     request.cancellation.clone(),
                 )
                 .await
@@ -326,7 +326,7 @@ impl Engine for ManagedServerEngine {
         let chat = path.contains("chat");
         let process = self.process.clone();
         let cancellation = request.cancellation.clone();
-        let timeouts = managed_vllm_request_timeouts(request);
+        let timeouts = managed_vllm_request_timeouts(request, ManagedReply::Stream);
         let errors = self.errors.clone();
         let generated_tokens = self.generated_tokens.clone();
         let start = async move {

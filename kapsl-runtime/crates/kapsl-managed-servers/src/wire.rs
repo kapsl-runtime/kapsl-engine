@@ -17,38 +17,59 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How the managed server answers a request, which decides how long to wait
+/// for its response headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedReply {
+    /// One JSON body. vLLM and SGLang send its headers only once the whole
+    /// completion is generated, so the header wait is the request's whole
+    /// budget: a shorter one fails every request that takes longer, however
+    /// healthy the server (issue #433).
+    Unary,
+    /// Server-sent events. The headers come before the first token, so a
+    /// server that sends none within `BRIDGE_HEADER_TIMEOUT` is stuck.
+    Stream,
+}
+
 pub(super) fn managed_vllm_request_timeouts(
     request: &InferenceRequest,
+    reply: ManagedReply,
 ) -> ManagedVllmRequestTimeouts {
     managed_vllm_timeouts(
         request
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.timeout_ms),
+        reply,
     )
 }
 
 pub(super) fn managed_vllm_wire_request_timeouts(
     request: &OpenAiWireRequest,
+    reply: ManagedReply,
 ) -> ManagedVllmRequestTimeouts {
     managed_vllm_timeouts(
         request
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.timeout_ms),
+        reply,
     )
 }
 
-fn managed_vllm_timeouts(timeout_ms: Option<u64>) -> ManagedVllmRequestTimeouts {
+fn managed_vllm_timeouts(
+    timeout_ms: Option<u64>,
+    reply: ManagedReply,
+) -> ManagedVllmRequestTimeouts {
     let total = timeout_ms
         .filter(|timeout_ms| *timeout_ms > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_REQUEST_TIMEOUT);
-    ManagedVllmRequestTimeouts::new(
-        BRIDGE_HEADER_TIMEOUT.min(total),
-        BRIDGE_IDLE_BODY_TIMEOUT.min(total),
-        total,
-    )
+    let headers = match reply {
+        ManagedReply::Unary => total,
+        ManagedReply::Stream => BRIDGE_HEADER_TIMEOUT.min(total),
+    };
+    ManagedVllmRequestTimeouts::new(headers, BRIDGE_IDLE_BODY_TIMEOUT.min(total), total)
 }
 
 pub(super) fn managed_vllm_wire_response_head(

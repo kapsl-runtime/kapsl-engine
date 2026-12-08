@@ -7,10 +7,11 @@ use crate::{
     managed_vllm_memory_report, managed_vllm_request_timeouts, managed_vllm_wire_request_timeouts,
     managed_vllm_wire_response_head, metric_usize, model_fingerprint,
     relay_managed_vllm_wire_stream, reserve_loopback_port, sanitize_identifier,
-    start_managed_vllm_supervisor, translate_managed_vllm_stream, ManagedVllmDeployment,
-    ManagedVllmKvCachePolicy, ManagedVllmLaunchSpec, ManagedVllmMemoryArgument,
-    ManagedVllmPlannerInvocation, ManagedVllmProcess, ManagedVllmProcessSpec, ManagedVllmSettings,
-    ManagedVllmTelemetry, MAX_OPENAI_WIRE_RESPONSE_BYTES,
+    start_managed_vllm_supervisor, translate_managed_vllm_stream, ManagedReply,
+    ManagedVllmDeployment, ManagedVllmKvCachePolicy, ManagedVllmLaunchSpec,
+    ManagedVllmMemoryArgument, ManagedVllmPlannerInvocation, ManagedVllmProcess,
+    ManagedVllmProcessSpec, ManagedVllmSettings, ManagedVllmTelemetry,
+    MAX_OPENAI_WIRE_RESPONSE_BYTES,
 };
 use futures::{stream, StreamExt};
 use kapsl_core::loader::Manifest;
@@ -165,7 +166,7 @@ impl Engine for ManagedVllmEngine {
                 .post_json_buffered(
                     request.endpoint.path(),
                     request.body.clone(),
-                    managed_vllm_wire_request_timeouts(request),
+                    managed_vllm_wire_request_timeouts(request, ManagedReply::Unary),
                     request.cancellation.clone(),
                     MAX_OPENAI_WIRE_RESPONSE_BYTES,
                 )
@@ -210,7 +211,7 @@ impl Engine for ManagedVllmEngine {
                 .post_json_raw(
                     request.endpoint.path(),
                     request.body.clone(),
-                    managed_vllm_wire_request_timeouts(request),
+                    managed_vllm_wire_request_timeouts(request, ManagedReply::Stream),
                     request.cancellation.clone(),
                 )
                 .await
@@ -274,7 +275,7 @@ impl Engine for ManagedVllmEngine {
         let chat = path.contains("chat");
         let process = self.process.clone();
         let cancellation = request.cancellation.clone();
-        let timeouts = managed_vllm_request_timeouts(request);
+        let timeouts = managed_vllm_request_timeouts(request, ManagedReply::Stream);
         let errors = self.errors.clone();
         let generated_tokens = self.generated_tokens.clone();
         let start = async move {
