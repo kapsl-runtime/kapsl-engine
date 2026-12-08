@@ -2300,6 +2300,7 @@ dependencies = [
  "kapsl-grpc",
  "kapsl-hal",
  "kapsl-http",
+ "kapsl-managed-servers",
  "kapsl-mcp",
  "kapsl-monitor",
  "kapsl-packaging",
@@ -2470,7 +2471,6 @@ dependencies = [
  "dirs",
  "flate2",
  "futures",
- "hyper 0.14.32",
  "kapsl-auth",
  "kapsl-backends",
  "kapsl-communication",
@@ -2492,12 +2492,10 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
  "sysinfo",
  "tar",
  "tempfile",
  "tokio",
- "tracing",
  "ureq",
 ]
 
@@ -2559,6 +2557,7 @@ dependencies = [
  "kapsl-engine-core",
  "kapsl-hal",
  "kapsl-llm",
+ "kapsl-managed-servers",
  "kapsl-monitor",
  "kapsl-rag",
  "kapsl-rag-sdk",
@@ -2677,6 +2676,33 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "kapsl-managed-servers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hyper 0.14.32",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-engine-core",
+ "kapsl-hal",
+ "kapsl-kv-abi",
+ "kapsl-monitor",
+ "libc",
+ "log",
+ "parking_lot",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
