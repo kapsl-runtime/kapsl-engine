@@ -4,8 +4,9 @@
 use crate::runtime::managed::bridge::map_ureq_body_error;
 use crate::runtime::managed::{
     bridge_error_is_transport_failure, bridge_error_to_engine, managed_vllm_request_timeouts,
-    ManagedVllmEngine, MANAGED_VLLM_CHAT_MARKER,
+    ManagedVllmEngine,
 };
+use crate::runtime::serving::MANAGED_VLLM_CHAT_MARKER;
 use kapsl_engine_api::{
     BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
 };
@@ -17,37 +18,6 @@ pub(super) fn estimate_vllm_tokens(text: &str) -> u64 {
     } else {
         ((text.chars().count() as f64) / 4.0).ceil() as u64
     }
-}
-
-/// One chat message as the managed server's chat envelope carries it. The
-/// transport that received the request borrows its own message type into this.
-pub struct ManagedChatMessage<'a> {
-    pub role: &'a str,
-    pub content: &'a serde_json::Value,
-}
-
-pub fn managed_vllm_chat_input(
-    messages: &[ManagedChatMessage<'_>],
-    stops: &[String],
-) -> Result<Vec<u8>, String> {
-    if messages.is_empty() {
-        return Err("messages must contain at least one item".to_string());
-    }
-    let messages = messages
-        .iter()
-        .map(|message| {
-            serde_json::json!({
-                "role": message.role,
-                "content": message.content,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_vec(&serde_json::json!({
-        "__kapsl_managed_vllm_chat_v1": true,
-        "messages": messages,
-        "stop": stops,
-    }))
-    .map_err(|error| format!("serialize managed vLLM chat request: {error}"))
 }
 
 impl ManagedVllmEngine {

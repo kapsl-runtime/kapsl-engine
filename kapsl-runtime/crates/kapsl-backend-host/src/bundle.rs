@@ -24,12 +24,14 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use fs2::FileExt;
-use kapsl_engine_core::runtime::managed::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
     validate_serving_backend_declaration, ResolvedServingBackend,
 };
-use kapsl_engine_core::runtime::release::{backend_cache_root, runtime_release_version};
+use kapsl_engine_core::runtime::release::{
+    backend_cache_root, runtime_release_version, MANAGED_SGLANG_PACK_PROFILE,
+    MANAGED_VLLM_PACK_PROFILE,
+};
 use kapsl_engine_core::runtime::resources::{no_cuda_reason, probe_devices, BUILD_USES_CUDA};
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
