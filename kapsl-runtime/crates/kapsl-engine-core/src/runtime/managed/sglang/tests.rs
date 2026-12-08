@@ -4,7 +4,7 @@ use crate::runtime::managed::server::{
 };
 use crate::runtime::managed::sglang::{
     certified_sglang_shared_pool_profile, check_sglang_environment, kv_bytes_per_token,
-    kv_pool_claim_bytes, managed_sglang_memory_report, shared_pool_bounds,
+    kv_pool_claim_bytes, managed_sglang_memory_report, sglang_engine_for, shared_pool_bounds,
     validate_managed_sglang_launch_policy, ManagedSglangEnvironment, ManagedSglangSettings,
     SglangDriver, SglangKvGeometry, SglangLiveResizePolicy, SglangSharedPool,
     DEFAULT_TOKENS_PER_REQUEST, MANAGED_SGLANG_ADAPTER_VERSION, MANAGED_SGLANG_BACKEND_VERSION,
@@ -326,6 +326,7 @@ fn shared_pool(root: &Path) -> SglangSharedPool {
     let prepared = ManagedServerDeployment::prepare(
         ResolvedServingBackend::Sglang,
         "SGLang",
+        sglang_engine_for,
         PathBuf::from("/opt/sglang/bin/python"),
         Some(root),
         None,

@@ -155,7 +155,7 @@ fn shutdown_managed_backends(resources: &RuntimeResources) -> Result<(), DynErro
     // Stop every deployment before reporting, so one failed fence does not
     // leave another backend's children running.
     let mut failures = Vec::new();
-    for deployment in resources.managed_servers() {
+    for deployment in resources.managed_servers().into_iter().rev() {
         match deployment.shutdown_all() {
             Ok(stopped) if stopped > 0 => log::info!(
                 "Stopped {stopped} managed {} runtime(s) during core shutdown",
@@ -163,15 +163,6 @@ fn shutdown_managed_backends(resources: &RuntimeResources) -> Result<(), DynErro
             ),
             Ok(_) => {}
             Err(error) => failures.push(format!("{}: {error}", deployment.name())),
-        }
-    }
-    if let Some(deployment) = resources.managed_vllm() {
-        match deployment.shutdown_all() {
-            Ok(stopped) if stopped > 0 => {
-                log::info!("Stopped {stopped} managed vLLM runtime(s) during core shutdown")
-            }
-            Ok(_) => {}
-            Err(error) => failures.push(format!("vLLM: {error}")),
         }
     }
     if failures.is_empty() {

@@ -23,6 +23,7 @@ use crate::runtime::managed::server::{managed_kv_participant_config, ManagedServ
 use crate::runtime::managed::{
     child_cuda_visibility, model_fingerprint, reserve_loopback_port, sanitize_identifier,
 };
+use crate::runtime::resources::ManagedReplicaRequest;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::{Engine, EngineError};
 use parking_lot::Mutex;
@@ -227,9 +228,30 @@ impl ManagedServerDriver for SglangDriver {
     }
 }
 
+/// The engine factory of the managed SGLang deployment: SGLang runs one
+/// scheduler rank, on the replica's first device.
+fn sglang_engine_for(
+    deployment: Arc<ManagedServerDeployment>,
+    replica: &ManagedReplicaRequest<'_>,
+) -> Result<Box<dyn Engine>, String> {
+    let device_id = *replica
+        .device_ids
+        .first()
+        .ok_or("managed SGLang requires one CUDA device")?;
+    create_managed_sglang_engine(
+        deployment,
+        replica.manifest,
+        replica.model_path,
+        replica.model_id,
+        replica.replica_id,
+        device_id,
+        replica.target_concurrency,
+    )
+}
+
 /// Build the engine for one SGLang replica on one CUDA device. Nothing is
 /// launched until the engine is loaded.
-pub(crate) fn create_managed_sglang_engine(
+fn create_managed_sglang_engine(
     deployment: Arc<ManagedServerDeployment>,
     manifest: &Manifest,
     model_path: &Path,

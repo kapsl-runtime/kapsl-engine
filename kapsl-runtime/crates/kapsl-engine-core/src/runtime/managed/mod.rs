@@ -24,8 +24,6 @@ mod supervisor;
 mod telemetry;
 mod wire;
 
-pub(crate) use self::server::ManagedServerDeployment;
-pub(crate) use self::sglang::create_managed_sglang_engine;
 pub use self::sglang::MANAGED_SGLANG_PACK_PROFILE;
 pub use self::sglang::{
     certified_managed_sglang_source, prepare_managed_sglang, validate_managed_sglang_launch_policy,
