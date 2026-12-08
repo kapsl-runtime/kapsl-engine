@@ -13,8 +13,9 @@ use crate::DynError;
 use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
+/// A model in `GET /api/models`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-struct ListedModel {
+pub(super) struct ListedModel {
     id: u32,
     name: String,
     #[serde(default)]
@@ -220,14 +221,16 @@ fn summary_line(models: &[&ListedModel], memory: &MemoryView) -> String {
     parts.join(" · ")
 }
 
-pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
-    let base_url = args.connection.base_url()?;
-    let authorization = args.connection.authorization(ApiRole::Reader);
+/// `GET /api/models`: the response body and the models in it.
+pub(super) fn fetch_models(
+    agent: &ureq::Agent,
+    base_url: &str,
+    authorization: Option<&str>,
+) -> Result<(String, Vec<ListedModel>), DynError> {
     let models_url = format!("{}/api/models", base_url);
-    let agent = runtime_http_agent(args.timeout_ms);
     let request = agent.get(&models_url).header("Accept", "application/json");
 
-    let mut response = with_authorization(request, authorization.as_deref())
+    let mut response = with_authorization(request, authorization)
         .call()
         .map_err(|error| {
             let detail = match error {
@@ -249,6 +252,14 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
     })?;
 
     let models = parse_listed_models(&body)?;
+    Ok((body, models))
+}
+
+pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
+    let base_url = args.connection.base_url()?;
+    let authorization = args.connection.authorization(ApiRole::Reader);
+    let agent = runtime_http_agent(args.timeout_ms);
+    let (body, models) = fetch_models(&agent, &base_url, authorization.as_deref())?;
     if args.json {
         let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
             dyn_error_from_message(format!(

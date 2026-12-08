@@ -7,6 +7,7 @@ mod backends;
 mod chat;
 mod extension_client;
 mod extensions;
+mod model_choice;
 mod model_client;
 mod model_list;
 mod models;
