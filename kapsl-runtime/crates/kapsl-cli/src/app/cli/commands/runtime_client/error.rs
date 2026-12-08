@@ -192,7 +192,7 @@ pub(crate) fn api_error(error: ApiError) -> DynError {
 /// the 2xx response, or the [`ApiError`] for no response within `timeout`
 /// or for a refusal. The agent must return error statuses as responses, so
 /// the runtime's message can be read.
-pub(crate) fn runtime_response(
+pub(super) fn runtime_response(
     sent: Result<Response, ureq::Error>,
     base_url: &str,
     timeout: Duration,

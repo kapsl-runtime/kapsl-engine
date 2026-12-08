@@ -2,9 +2,7 @@
 //! memory-view helpers they share with `kapsl list`. Each command calls the
 //! HTTP API of a running runtime.
 
-use super::runtime_client::{
-    retry_after_seconds, runtime_http_agent, runtime_response, with_authorization, Access, ApiError,
-};
+use super::runtime_client::{retry_after_seconds, Access, ApiError, RuntimeClient};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
@@ -79,19 +77,13 @@ pub(super) fn parse_memory_view(body: &str) -> Option<MemoryView> {
 }
 
 /// Best effort: a missing or old stats endpoint just means no memory figures.
-pub(super) fn fetch_memory_view(
-    agent: &ureq::Agent,
-    base_url: &str,
-    authorization: Option<&str>,
-) -> Option<MemoryView> {
-    let request = agent
-        .get(&format!("{}/api/system/stats", base_url))
-        .header("Accept", "application/json");
-    let mut response = with_authorization(request, authorization).call().ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let body = response.body_mut().read_to_string().ok()?;
+pub(super) fn fetch_memory_view(client: &RuntimeClient) -> Option<MemoryView> {
+    let body = client
+        .get("/api/system/stats")
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
     parse_memory_view(&body)
 }
 
@@ -100,25 +92,16 @@ pub(super) fn is_host_memory_domain(domain: &str) -> bool {
 }
 
 pub(crate) fn execute_remove_model_command(args: RemoveModelCommandArgs) -> Result<(), DynError> {
-    let base_url = args.connection.base_url()?;
-    let remove_url = format!("{}/api/models/{}/remove", base_url, args.model_id);
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
-    let agent = runtime_http_agent(timeout);
-    let request = agent.post(&remove_url).header("Accept", "application/json");
-
-    let authorization = args.connection.authorization(ApiRole::Admin);
-    let access = Access {
-        required: ApiRole::Admin,
-        token_sent: authorization.is_some(),
-    };
-
-    let sent = with_authorization(request, authorization.as_deref()).send_empty();
-    runtime_response(sent, &base_url, timeout, access).map_err(|error| {
-        dyn_error_from_message(format!(
-            "Failed to remove model {}: {}",
-            args.model_id, error
-        ))
-    })?;
+    let client = args.connection.client(ApiRole::Admin, timeout)?;
+    client
+        .post_empty(&format!("/api/models/{}/remove", args.model_id))
+        .map_err(|error| {
+            dyn_error_from_message(format!(
+                "Failed to remove model {}: {}",
+                args.model_id, error
+            ))
+        })?;
 
     let a = Ansi::new();
     eprintln!("  {}  Model {} removed", a.green("✓"), args.model_id);
@@ -233,18 +216,14 @@ fn add_model_result(
 /// Older runtimes ignore `?wait=true` and answer 202. Poll the model until it
 /// settles so the result line still tells the truth (without denial details).
 fn poll_until_settled(
-    agent: &ureq::Agent,
-    base_url: &str,
-    authorization: Option<&str>,
+    client: &RuntimeClient,
     model_id: u32,
     timeout: std::time::Duration,
 ) -> AddModelResult {
     let deadline = std::time::Instant::now() + timeout;
+    let model_path = format!("/api/models/{model_id}");
     loop {
-        let request = agent
-            .get(&format!("{}/api/models/{}", base_url, model_id))
-            .header("Accept", "application/json");
-        if let Ok(mut response) = with_authorization(request, authorization).call() {
+        if let Ok(mut response) = client.get_any_status(&model_path) {
             let code = response.status().as_u16();
             let body = response.body_mut().read_to_string().unwrap_or_default();
             let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -257,7 +236,7 @@ fn poll_until_settled(
             match value.get("status").and_then(|s| s.as_str()) {
                 Some("starting") | Some("loading") | None => {}
                 Some("active") => {
-                    let bytes = fetch_memory_view(agent, base_url, authorization)
+                    let bytes = fetch_memory_view(client)
                         .and_then(|view| view.model_bytes.get(&model_id).copied());
                     return AddModelResult::Granted { model_id, bytes };
                 }
@@ -347,21 +326,12 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
         ));
     }
 
-    let base_url = args.connection.base_url()?;
-    // Status codes are results here (409 = denied); the agent returns every
-    // response, so each body is read.
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
-    let agent = runtime_http_agent(timeout);
-    let start_url = if args.no_wait {
-        format!("{}/api/models/start", base_url)
+    let client = args.connection.client(ApiRole::Admin, timeout)?;
+    let start_path = if args.no_wait {
+        "/api/models/start"
     } else {
-        format!("{}/api/models/start?wait=true", base_url)
-    };
-    let authorization = args.connection.authorization(ApiRole::Admin);
-    let authorization = authorization.as_deref();
-    let access = Access {
-        required: ApiRole::Admin,
-        token_sent: authorization.is_some(),
+        "/api/models/start?wait=true"
     };
 
     let a = Ansi::new();
@@ -395,25 +365,24 @@ pub(crate) fn execute_add_model_command(args: AddModelCommandArgs) -> Result<(),
         let payload_str = serde_json::to_string(&payload)
             .map_err(|e| dyn_error_from_message(format!("Failed to serialize request: {}", e)))?;
 
-        let request = agent
-            .post(&start_url)
-            .header("Content-Type", "application/json");
-
-        let result = match with_authorization(request, authorization).send(payload_str) {
+        // Status codes are results here (409 = denied), so every response
+        // is read.
+        let result = match client.post_json_any_status(start_path, &payload_str) {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 let retry_after = retry_after_seconds(&response);
                 let body = response.body_mut().read_to_string().unwrap_or_default();
-                let memory = fetch_memory_view(&agent, &base_url, authorization);
+                let memory = fetch_memory_view(&client);
+                let access = client.access();
                 match add_model_result(status, &body, memory.as_ref(), retry_after, access) {
                     AddModelResult::Queued { model_id } if !args.no_wait => {
-                        poll_until_settled(&agent, &base_url, authorization, model_id, timeout)
+                        poll_until_settled(&client, model_id, timeout)
                     }
                     other => other,
                 }
             }
-            Err(e) => AddModelResult::Failed {
-                reason: ApiError::from_request(e, &base_url, timeout).to_string(),
+            Err(error) => AddModelResult::Failed {
+                reason: error.to_string(),
             },
         };
         if matches!(

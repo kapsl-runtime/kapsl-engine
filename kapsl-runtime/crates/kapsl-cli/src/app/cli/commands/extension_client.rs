@@ -1,9 +1,7 @@
 //! Client side of `kapsl extension`. The command calls the HTTP API of a
 //! running engine, which does the marketplace download and the install.
 
-use super::runtime_client::{
-    runtime_http_agent, runtime_response, with_authorization, Access, ApiError, Response,
-};
+use super::runtime_client::{ApiError, RuntimeClient};
 use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, ExtensionSubcommand};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
@@ -32,10 +30,8 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
         )));
     }
 
-    let base_url = args.connection.base_url()?;
-    let install_url = format!("{base_url}/api/extensions/install");
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
-    let agent = runtime_http_agent(timeout);
+    let client = args.connection.client(ApiRole::Writer, timeout)?;
     let payload = ExtensionInstallRequest {
         path: None,
         extension_id: Some(extension_id.to_string()),
@@ -49,19 +45,7 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
     let payload = serde_json::to_string(&payload)
         .map_err(|error| dyn_error_from_message(format!("Failed to serialize request: {error}")))?;
 
-    let request = agent
-        .post(&install_url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json");
-
-    let authorization = args.connection.authorization(ApiRole::Writer);
-    let access = Access {
-        required: ApiRole::Writer,
-        token_sent: authorization.is_some(),
-    };
-
-    let sent = with_authorization(request, authorization.as_deref()).send(payload);
-    let installed = installed_extension(sent, &base_url, timeout, access).map_err(|error| {
+    let installed = installed_extension(&client, &payload).map_err(|error| {
         dyn_error_from_message(format!(
             "Failed to install extension `{extension_id}`: {error}"
         ))
@@ -86,14 +70,14 @@ fn request_extension_install(args: ExtensionInstallCommandArgs) -> Result<(), Dy
     Ok(())
 }
 
-/// The extension the runtime reports as installed, or why it did not.
+/// The extension the runtime reports as installed for the request
+/// `payload`, or why it did not install it.
 fn installed_extension(
-    sent: Result<Response, ureq::Error>,
-    base_url: &str,
-    timeout: Duration,
-    access: Access,
+    client: &RuntimeClient,
+    payload: &str,
 ) -> Result<ExtensionInstallResponse, ApiError> {
-    let body = runtime_response(sent, base_url, timeout, access)?
+    let body = client
+        .post_json("/api/extensions/install", payload)?
         .body_mut()
         .read_to_string()
         .map_err(|error| ApiError::InvalidResponse(error.to_string()))?;

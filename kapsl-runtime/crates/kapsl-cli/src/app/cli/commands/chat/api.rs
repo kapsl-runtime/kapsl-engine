@@ -4,10 +4,7 @@
 
 use super::conversation::Message;
 use super::sse::EventReader;
-use crate::app::cli::commands::runtime_client::{
-    runtime_response, runtime_stream_agent, with_authorization, Access, ApiError, Response,
-    RuntimeConnectionArgs,
-};
+use crate::app::cli::commands::runtime_client::{ApiError, RuntimeClient, RuntimeConnectionArgs};
 use crate::DynError;
 use kapsl_auth::ApiRole;
 use serde::{Deserialize, Serialize};
@@ -52,41 +49,32 @@ struct ModelEntry {
 }
 
 pub(super) struct ChatClient {
-    base_url: String,
-    authorization: Option<String>,
-    agent: ureq::Agent,
-    response_timeout: Duration,
+    client: RuntimeClient,
 }
 
 impl ChatClient {
     /// `response_timeout` bounds the wait for the response headers, which
     /// covers a model being reloaded or waiting for memory. A reply then
-    /// streams for as long as it takes; Ctrl+C stops it.
+    /// streams for as long as it takes; Ctrl+C stops it. Chat needs a reader
+    /// token.
     pub(super) fn new(
         connection: &RuntimeConnectionArgs,
         response_timeout: Duration,
     ) -> Result<Self, DynError> {
         Ok(Self {
-            base_url: connection.base_url()?,
-            authorization: connection.authorization(ApiRole::Reader),
-            agent: runtime_stream_agent(response_timeout),
-            response_timeout,
+            client: connection.stream_client(ApiRole::Reader, response_timeout)?,
         })
     }
 
     pub(super) fn base_url(&self) -> &str {
-        &self.base_url
+        self.client.base_url()
     }
 
     /// The names of the models the runtime serves, sorted.
     pub(super) fn list_models(&self) -> Result<Vec<String>, ApiError> {
-        let request = self
-            .agent
-            .get(format!("{}/v1/models", self.base_url))
-            .header("Accept", "application/json");
-        let sent = with_authorization(request, self.authorization.as_deref()).call();
-        let mut response = self.response(sent)?;
-        let body = response
+        let body = self
+            .client
+            .get("/v1/models")?
             .body_mut()
             .read_to_string()
             .map_err(|error| ApiError::InvalidResponse(error.to_string()))?;
@@ -112,25 +100,12 @@ impl ChatClient {
         };
         // Strings, numbers and a fixed shape: serializing cannot fail.
         let payload = serde_json::to_string(&body).expect("a chat request serializes");
-        let request = self
-            .agent
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json");
-        let sent =
-            with_authorization(request, self.authorization.as_deref()).send(payload.as_str());
-        let reader = self.response(sent)?.into_body().into_reader();
+        let reader = self
+            .client
+            .post_json_for_events("/v1/chat/completions", &payload)?
+            .into_body()
+            .into_reader();
         Ok(EventReader::new(BufReader::new(reader)))
-    }
-
-    /// The 2xx response to a call, or its [`ApiError`]; chat needs a reader
-    /// token.
-    fn response(&self, sent: Result<Response, ureq::Error>) -> Result<Response, ApiError> {
-        let access = Access {
-            required: ApiRole::Reader,
-            token_sent: self.authorization.is_some(),
-        };
-        runtime_response(sent, &self.base_url, self.response_timeout, access)
     }
 }
 
