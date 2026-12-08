@@ -8,6 +8,7 @@ use crate::runtime::managed::{
     ManagedVllmConnectorCapabilities, ManagedVllmExactPlanTemplate, ManagedVllmLiveResizeSettings,
     ManagedVllmPlannerInvocation, MANAGED_VLLM_PLANNER_SCHEMA_VERSION,
 };
+use crate::runtime::memory::DeviceMemoryUnavailable;
 #[cfg(any(test, feature = "test-util"))]
 use crate::runtime::model::BackendLoadFailure;
 #[cfg(any(test, feature = "test-util"))]
@@ -201,26 +202,24 @@ impl std::fmt::Display for ManagedVllmPlannerFailure {
 
 impl std::error::Error for ManagedVllmPlannerFailure {}
 
+/// The failure stays the source of the engine error. One caused by device
+/// memory that is in use (see
+/// [`ManagedVllmPlannerFailure::device_memory_unavailable`]) is marked as
+/// [`DeviceMemoryUnavailable`], which is how the lifecycle recognizes it.
 impl From<ManagedVllmPlannerFailure> for EngineError {
     fn from(failure: ManagedVllmPlannerFailure) -> Self {
+        let message = failure.to_string();
+        let source: Box<dyn std::error::Error + Send + Sync> =
+            if failure.device_memory_unavailable() {
+                Box::new(DeviceMemoryUnavailable::new(failure))
+            } else {
+                Box::new(failure)
+            };
         EngineError::Backend {
-            message: failure.to_string(),
-            source: Some(Box::new(failure)),
+            message,
+            source: Some(source),
         }
     }
-}
-
-/// Whether a load error, or any error in its source chain, is a managed vLLM
-/// planner failure caused by device memory that is in use (see
-/// [`ManagedVllmPlannerFailure::device_memory_unavailable`]).
-pub(crate) fn is_managed_vllm_device_memory_unavailable(
-    error: &(dyn std::error::Error + 'static),
-) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
-        error
-            .downcast_ref::<ManagedVllmPlannerFailure>()
-            .is_some_and(ManagedVllmPlannerFailure::device_memory_unavailable)
-    })
 }
 
 /// The load error a managed vLLM load returns when its planner reports
