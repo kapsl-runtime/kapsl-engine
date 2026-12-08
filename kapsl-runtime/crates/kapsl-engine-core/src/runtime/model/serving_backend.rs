@@ -11,7 +11,6 @@
 //! here. The planner, the replica loader and the autoscaler do not change.
 
 use crate::runtime::config::{select_mesh_devices, EffectiveTopologyChoice};
-use crate::runtime::managed::{create_managed_sglang_engine, ManagedVllmEngine};
 use crate::runtime::memory::MemoryDomain;
 use crate::runtime::model::backend::{
     load_runtime_backend, monitor_runtime_backend, PreparedBackend,
@@ -21,8 +20,8 @@ use crate::runtime::model::replica::{
     load_in_process_replica, model_info_for_plan, LoadedReplica, ReplicaLoadRole,
 };
 use crate::runtime::model::select_managed_server_device_ids;
-use crate::runtime::model::ResolvedServingBackend;
-use crate::runtime::resources::RuntimeResources;
+use crate::runtime::model::{ResolvedServingBackend, ServingBackendPolicy};
+use crate::runtime::resources::{ManagedReplicaRequest, RuntimeResources};
 use crate::DynError;
 use kapsl_core::EngineKind;
 use kapsl_hal::device::DeviceInfo;
@@ -179,7 +178,7 @@ impl ServingBackendStrategy for VllmBackend {
 
     fn has_in_place_kv_headroom(&self, resources: &RuntimeResources, model_id: u32) -> bool {
         resources
-            .managed_vllm()
+            .managed_server(ResolvedServingBackend::Vllm)
             .is_some_and(|deployment| deployment.model_has_live_resize_headroom(model_id))
     }
 
@@ -195,23 +194,21 @@ impl ServingBackendStrategy for VllmBackend {
         if plan.use_pipeline_backend {
             return Err("managed vLLM does not support pipeline topology".into());
         }
-        let deployment = resources.managed_vllm().ok_or_else(|| {
-            "managed vLLM was selected after startup without a configured backend deployment; restart Kapsl with this model in `kapsl run --model ...`"
-                .to_string()
-        })?;
+        let deployment = resources
+            .managed_server(ResolvedServingBackend::Vllm)
+            .ok_or_else(|| no_managed_deployment(plan.serving_backend.load_request(), "vLLM"))?;
         let device_ids =
             select_managed_server_devices(&plan, role, device_info, plan.worker_tp_degree)?;
-        let backend = ManagedVllmEngine::create(
-            deployment,
-            &plan.loader.manifest,
-            &plan.model_file_path,
-            plan.base_model_id,
-            plan.replica_id,
-            device_ids.clone(),
-            plan.worker_tp_degree,
-            plan.batch_size.max(1),
-            shared_metrics.clone(),
-        )?;
+        let backend = deployment.create_engine(ManagedReplicaRequest {
+            manifest: &plan.loader.manifest,
+            model_path: &plan.model_file_path,
+            model_id: plan.base_model_id,
+            replica_id: plan.replica_id,
+            device_ids: &device_ids,
+            tensor_parallel_size: plan.worker_tp_degree,
+            target_concurrency: plan.batch_size.max(1),
+            metrics: shared_metrics,
+        })?;
         let observer = Arc::new(ManagedVllmSchedulerMetrics {
             metrics: shared_metrics.clone(),
             model: plan.loader.manifest.project_name.clone(),
@@ -298,20 +295,18 @@ impl ServingBackendStrategy for SglangBackend {
         }
         let deployment = resources
             .managed_server(ResolvedServingBackend::Sglang)
-            .ok_or_else(|| {
-                "managed SGLang was selected after startup without a configured backend deployment; restart Kapsl with this model in `kapsl run --model ...`"
-                    .to_string()
-            })?;
+            .ok_or_else(|| no_managed_deployment(plan.serving_backend.load_request(), "SGLang"))?;
         let device_ids = select_managed_server_devices(&plan, role, device_info, 1)?;
-        let backend = create_managed_sglang_engine(
-            deployment,
-            &plan.loader.manifest,
-            &plan.model_file_path,
-            plan.base_model_id,
-            plan.replica_id,
-            device_ids[0],
-            plan.batch_size.max(1),
-        )?;
+        let backend = deployment.create_engine(ManagedReplicaRequest {
+            manifest: &plan.loader.manifest,
+            model_path: &plan.model_file_path,
+            model_id: plan.base_model_id,
+            replica_id: plan.replica_id,
+            device_ids: &device_ids,
+            tensor_parallel_size: 1,
+            target_concurrency: plan.batch_size.max(1),
+            metrics: shared_metrics,
+        })?;
         let replica = load_managed_server_replica(
             PreparedManagedServer {
                 backend: backend.into(),
@@ -348,6 +343,23 @@ fn log_ignored_process_isolation(plan: &ModelLoadPlan, server: &str) {
             server
         );
     }
+}
+
+/// The refusal for a managed server that was chosen for a load after startup,
+/// on a runtime that did not start one: its deployment is set up only for the
+/// models `kapsl run` starts with. When the engine came from the load request,
+/// the restart has to ask for it the same way.
+fn no_managed_deployment(load_request: Option<ServingBackendPolicy>, server: &str) -> String {
+    let restart = match load_request {
+        Some(policy) => format!(
+            "`kapsl run --model ... --serving-backend {}`",
+            policy.as_str()
+        ),
+        None => "`kapsl run --model ...`".to_string(),
+    };
+    format!(
+        "managed {server} was selected after startup without a configured backend deployment; restart Kapsl with this model in {restart}"
+    )
 }
 
 /// CUDA devices for the ranks of one managed-server replica.
@@ -454,6 +466,21 @@ mod tests {
         }
         assert!(serving_backend_strategy_for_device("CUDAExecutionProvider").is_none());
         assert!(serving_backend_strategy_for_device("cpu").is_none());
+    }
+
+    #[test]
+    fn a_managed_engine_missing_after_startup_names_how_it_was_asked_for() {
+        let from_package = no_managed_deployment(None, "vLLM");
+        assert!(
+            from_package.ends_with("restart Kapsl with this model in `kapsl run --model ...`"),
+            "{from_package}"
+        );
+        let requested = no_managed_deployment(Some(ServingBackendPolicy::Sglang), "SGLang");
+        assert!(requested.starts_with("managed SGLang was selected after startup"));
+        assert!(
+            requested.contains("`kapsl run --model ... --serving-backend sglang`"),
+            "{requested}"
+        );
     }
 
     #[test]

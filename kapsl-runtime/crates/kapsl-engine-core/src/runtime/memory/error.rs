@@ -145,3 +145,37 @@ impl std::fmt::Display for DevicePoolError {
 }
 
 impl std::error::Error for DevicePoolError {}
+
+/// A backend's own load failure with one cause: the memory of its device was
+/// in use at that moment, for example by a training job on the same GPU.
+///
+/// A backend wraps such an error in this type before the error becomes the
+/// source of its load error. The lifecycle finds the marker in the source
+/// chain and can answer "retry later" without knowing the backend or reading
+/// its message. The marker adds nothing to the text of the chain: it displays
+/// as the error it wraps and reports that error's source as its own.
+#[derive(Debug)]
+pub struct DeviceMemoryUnavailable(Box<dyn std::error::Error + Send + Sync>);
+
+impl DeviceMemoryUnavailable {
+    pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(error.into())
+    }
+
+    /// Whether `error`, or any error in its source chain, carries the marker.
+    pub fn is_in_chain(error: &(dyn std::error::Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |error| error.source()).any(|error| error.is::<Self>())
+    }
+}
+
+impl fmt::Display for DeviceMemoryUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for DeviceMemoryUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}

@@ -1,17 +1,14 @@
 //! Model planning, loading, lifecycle, registry, and scaling orchestration.
 
 use crate::runtime::config::select_mesh_devices;
-use crate::runtime::managed::{
-    managed_vllm_memory_report, managed_vllm_uses_cuda_graphs, validate_managed_vllm_launch_policy,
-};
 use crate::runtime::memory::{
     KvGrowthDemand, MemoryAdmission, MemoryAdmissionFailure, MemoryDomain, MemoryOwner,
     MemorySnapshot,
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
-use crate::runtime::model::load_plan::{ModelLoadPlacement, ModelLoadPlan, ModelLoadPlanner};
-use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
+use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
+use crate::runtime::resources::{CpuThreadBudget, ManagedPreflight, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
 use kapsl_communication::transport::TransportServer;
@@ -46,7 +43,7 @@ mod serving_policy;
 pub(crate) use activity::*;
 pub use autoscaler::*;
 #[cfg(any(test, feature = "test-util"))]
-pub(crate) use backend::BackendLoadFailure;
+pub use backend::BackendLoadFailure;
 pub use backend_packs::*;
 pub use idle_reload::*;
 pub use idle_unload::*;
@@ -191,9 +188,9 @@ impl ModelRuntime {
         unload_idle_models(now, &self.models, &self.resources)
     }
 
-    /// Topology used by loads that do not request their own.
-    pub(crate) fn default_placement(&self) -> ModelLoadPlacement {
-        self.load_planner.default_placement().clone()
+    /// Options used by loads that do not request their own.
+    pub(crate) fn default_load_options(&self) -> ModelLoadOptions {
+        self.load_planner.default_load_options().clone()
     }
 
     /// Load a model in a blocking task without installing it. A typed memory
@@ -206,7 +203,7 @@ impl ModelRuntime {
         self: &Arc<Self>,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<
         Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
         tokio::task::JoinError,
@@ -215,13 +212,13 @@ impl ModelRuntime {
         let mut retried_without_reclaim = false;
         loop {
             let model_path_for_attempt = model_path.to_path_buf();
-            let placement_for_attempt = placement.clone();
+            let options_for_attempt = options.clone();
             let model_runtime_for_attempt = Arc::clone(self);
             let attempt = tokio::task::spawn_blocking(move || {
                 model_runtime_for_attempt.load_model_blocking(
                     model_id,
                     &model_path_for_attempt,
-                    &placement_for_attempt,
+                    &options_for_attempt,
                 )
             })
             .await;
@@ -260,9 +257,9 @@ impl ModelRuntime {
         &self,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
-        tokio::runtime::Handle::current().block_on(self.load_model(model_id, model_path, placement))
+        tokio::runtime::Handle::current().block_on(self.load_model(model_id, model_path, options))
     }
 
     /// Load the primary replica for a model and create its replica pool.
@@ -270,13 +267,13 @@ impl ModelRuntime {
         &self,
         model_id: u32,
         model_path: &Path,
-        placement: &ModelLoadPlacement,
+        options: &ModelLoadOptions,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
         let started = Instant::now();
-        self.preflight_package_admission(model_id, model_path, placement)?;
+        self.preflight_package_admission(model_id, model_path, options)?;
         let plan = self
             .load_planner
-            .prepare(model_id, model_id, 0, model_path, Some(placement))?;
+            .prepare(model_id, model_id, 0, model_path, Some(options))?;
         let loaded = self.load_prepared_model(plan).await?;
         // Package preparation is part of what a reload costs.
         self.models
@@ -334,10 +331,14 @@ impl ModelRuntime {
     /// Startup keeps the models that load, so unless `all_must_fit` a set that
     /// does not fit together is not refused here as long as one of the models
     /// fits alone. The per-model admissions then decide which ones load.
+    ///
+    /// No deployment exists yet, so the launch policy and the estimate come
+    /// from `backend`.
     pub async fn preflight_managed_vllm_admission(
         &self,
         plans: &[(PathBuf, ModelLoadPlan)],
         all_must_fit: bool,
+        backend: &dyn ManagedPreflight,
     ) -> Result<Option<MemoryAdmission>, DynError> {
         use kapsl_engine_api::MemoryReport;
 
@@ -345,7 +346,7 @@ impl ModelRuntime {
         let mut domains = Vec::new();
         let mut per_model = Vec::new();
         for (_, plan) in plans.iter().filter(|(_, plan)| plan.uses_managed_vllm()) {
-            validate_managed_vllm_launch_policy(&plan.loader.manifest)?;
+            backend.validate_launch_policy(&plan.loader.manifest)?;
             if plan.use_pipeline_backend {
                 return Err("managed vLLM does not support pipeline topology".into());
             }
@@ -364,12 +365,12 @@ impl ModelRuntime {
                 plan.worker_tp_degree,
                 plan.replica_id,
             )?;
-            let model_report = managed_vllm_memory_report(
+            let model_report = backend.memory_report(
+                &plan.loader.manifest,
                 &plan.model_file_path,
                 &device_ids,
                 plan.base_model_id,
                 plan.replica_id,
-                managed_vllm_uses_cuda_graphs(&plan.loader.manifest)?,
             )?;
             let model_domains: Vec<_> = device_ids
                 .iter()

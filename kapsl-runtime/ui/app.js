@@ -1552,13 +1552,8 @@ class KapslApp {
     const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
     const auth = Array.isArray(manifest.auth) ? manifest.auth : [];
     const desc = manifest.description || "";
-    const enabled = ext.enabled !== false; // default true
     const schema = manifest.config_schema || null;
     const schemaProps = schema?.properties ? Object.entries(schema.properties) : null;
-
-    const enabledChip = enabled
-      ? `<span class="chip chip-success">enabled</span>`
-      : `<span class="chip chip-muted">disabled</span>`;
 
     // Build the config section: structured form if schema provides properties,
     // otherwise fall back to raw JSON textarea.
@@ -1611,16 +1606,12 @@ class KapslApp {
             ${runtime ? `<span class="chip">${this.escapeHtml(runtime)}</span>` : ""}
             ${caps.map((c) => `<span class="chip">${this.escapeHtml(c)}</span>`).join("")}
             ${auth.map((a) => `<span class="chip">${this.escapeHtml(a)}</span>`).join("")}
-            ${enabledChip}
           </div>
         </div>
         ${desc ? `<div class="ext-desc">${this.escapeHtml(desc)}</div>` : ""}
         <div class="ext-actions">
           <button class="btn btn-secondary" type="button" data-action="ext-launch">Launch</button>
           <button class="btn btn-secondary" type="button" data-action="ext-sync">Sync</button>
-          <button class="btn ${enabled ? "btn-secondary" : "btn-primary"}" type="button" data-action="ext-toggle-enabled">
-            ${enabled ? "Disable" : "Enable"}
-          </button>
           <button class="btn btn-danger" type="button" data-action="ext-uninstall">Uninstall</button>
         </div>
         ${configSection}
@@ -1832,46 +1823,6 @@ class KapslApp {
     if (action === "ext-save-config") {
       this.saveExtensionConfig(extensionId);
       return;
-    }
-    if (action === "ext-toggle-enabled") {
-      const ext = this.extensions.find((e) => (e.manifest?.id || "") === extensionId);
-      const currentlyEnabled = ext ? ext.enabled !== false : true;
-      this.toggleExtensionEnabled(extensionId, !currentlyEnabled);
-    }
-  }
-
-  async toggleExtensionEnabled(extensionId, enable) {
-    const action = enable ? "enable" : "disable";
-    try {
-      const result = await this.requestJson(
-        `/api/extensions/${encodeURIComponent(extensionId)}/${action}`,
-        { method: "POST" },
-      );
-      if (!result.ok) {
-        throw new Error(
-          result.data?.error || `${action} failed (HTTP ${result.status})`,
-        );
-      }
-
-      // Optimistically update local state and re-render.
-      const ext = this.extensions.find((e) => (e.manifest?.id || "") === extensionId);
-      if (ext) {
-        ext.enabled = enable;
-        const card = document.querySelector(
-          `.ext-card[data-extension-id="${CSS.escape(extensionId)}"]`,
-        );
-        if (card) {
-          card.outerHTML = this.renderExtensionCard(ext);
-        }
-      }
-
-      this.setAccessFeedback(
-        "extensions-feedback",
-        `${extensionId} ${enable ? "enabled" : "disabled"}.`,
-        false,
-      );
-    } catch (error) {
-      this.setAccessFeedback("extensions-feedback", error.message, true);
     }
   }
 

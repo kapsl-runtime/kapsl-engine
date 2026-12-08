@@ -6,9 +6,8 @@
 //! using it) the request fails with an error that says so, and the model
 //! stays stopped until a later request can load it.
 
-use crate::runtime::managed::is_managed_vllm_device_memory_unavailable;
-use crate::runtime::memory::{DevicePoolError, MemoryAdmissionFailure};
-use crate::runtime::model::load_plan::ModelLoadPlacement;
+use crate::runtime::memory::{DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure};
+use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::ModelRuntime;
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -43,16 +42,15 @@ pub enum IdleReloadError {
 impl IdleReloadError {
     /// Memory that is in use is a denial by Kapsl's memory authority, a CUDA
     /// device pool that could not be sized or allocated
-    /// ([`DevicePoolError::CapacityRefused`]), or a managed vLLM planner that could not
-    /// allocate on its device (see
-    /// `ManagedVllmPlannerFailure::device_memory_unavailable`). Every other
-    /// load error is a plain failure.
+    /// ([`DevicePoolError::CapacityRefused`]), or a backend failure marked as
+    /// [`DeviceMemoryUnavailable`], such as a managed vLLM planner that could
+    /// not allocate on its device. Every other load error is a plain failure.
     pub fn from_load_error(model_id: u32, error: &(dyn std::error::Error + 'static)) -> Self {
         if error.downcast_ref::<MemoryAdmissionFailure>().is_some()
             || error
                 .downcast_ref::<DevicePoolError>()
                 .is_some_and(DevicePoolError::is_capacity_refusal)
-            || is_managed_vllm_device_memory_unavailable(error)
+            || DeviceMemoryUnavailable::is_in_chain(error)
         {
             Self::MemoryUnavailable {
                 message: format!(
@@ -102,7 +100,7 @@ impl std::fmt::Display for IdleReloadError {
 
 type ReloadResult = Result<(), IdleReloadError>;
 type LoadFuture = BoxFuture<'static, Result<LoadedModel, IdleReloadError>>;
-type LoadFn = dyn Fn(u32, PathBuf, Option<ModelLoadPlacement>) -> LoadFuture + Send + Sync;
+type LoadFn = dyn Fn(u32, PathBuf, Option<ModelLoadOptions>) -> LoadFuture + Send + Sync;
 
 enum ReloadState {
     /// One reload is running; every request for the model waits on it.
@@ -126,12 +124,12 @@ impl IdleReloader {
         Self::new(
             models,
             Duration::from_secs(IDLE_RELOAD_RETRY_SECONDS),
-            move |model_id, path, placement| {
+            move |model_id, path, options| {
                 let model_runtime = model_runtime.clone();
                 async move {
-                    let placement = placement.unwrap_or_else(|| model_runtime.default_placement());
+                    let options = options.unwrap_or_else(|| model_runtime.default_load_options());
                     match model_runtime
-                        .load_model_with_reclaim(model_id, &path, &placement)
+                        .load_model_with_reclaim(model_id, &path, &options)
                         .await
                     {
                         Ok(Ok(loaded)) => Ok(loaded),
@@ -152,7 +150,7 @@ impl IdleReloader {
     pub fn new(
         models: Arc<ModelManager>,
         retry_after: Duration,
-        load: impl Fn(u32, PathBuf, Option<ModelLoadPlacement>) -> LoadFuture + Send + Sync + 'static,
+        load: impl Fn(u32, PathBuf, Option<ModelLoadOptions>) -> LoadFuture + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             models,
@@ -250,7 +248,7 @@ impl IdleReloader {
         let Some(path) = self.models.model_path(model_id) else {
             return Err(IdleReloadError::NotLoaded);
         };
-        let placement = self.models.load_placement(model_id);
+        let options = self.models.load_options(model_id);
         let registry = self.models.registry();
         let _ = registry.set_status(model_id, ModelStatus::Starting);
         log::info!(
@@ -258,7 +256,7 @@ impl IdleReloader {
             model_id
         );
         let started = Instant::now();
-        match (self.load)(model_id, path.clone(), placement).await {
+        match (self.load)(model_id, path.clone(), options).await {
             Ok((pool, handles)) => {
                 self.models.install_loaded(model_id, path, pool, handles);
                 let _ = registry.set_status(model_id, ModelStatus::Active);
@@ -283,11 +281,11 @@ impl IdleReloader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::managed::managed_vllm_planner_load_error_for_tests;
     use crate::runtime::memory::{
         MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
     };
     use crate::runtime::model::manager::IdleUnloadConfig;
+    use crate::runtime::model::BackendLoadFailure;
     use crate::DynError;
     use kapsl_core::{ModelInfo, ModelRegistry};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -485,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn a_reload_waits_for_the_unloader_and_repeats_the_requested_placement() {
         let models = idle_unloaded_model(true);
-        models.remember_load_placement(MODEL_ID, ModelLoadPlacement::new("tensor-parallel", 2));
+        models.remember_load_options(MODEL_ID, ModelLoadOptions::new("tensor-parallel", 2));
         let seen = Arc::new(Mutex::new(None));
         let reloader = IdleReloader::new(models.clone(), Duration::from_secs(10), {
             let seen = seen.clone();
@@ -572,12 +570,27 @@ mod tests {
         assert!(error.to_string().contains("no runtime memory authority"));
     }
 
+    /// A backend's load failure as the load transaction wraps it, with or
+    /// without the marker on its cause.
+    fn backend_load_error(cause: &str, memory_in_use: bool) -> DynError {
+        let source: Box<dyn std::error::Error + Send + Sync> = if memory_in_use {
+            Box::new(DeviceMemoryUnavailable::new(cause))
+        } else {
+            cause.into()
+        };
+        Box::new(BackendLoadFailure::new(
+            "Failed to load model 7 on device 0",
+            EngineError::Backend {
+                message: cause.to_string(),
+                source: Some(source),
+            },
+        ))
+    }
+
     #[test]
-    fn a_managed_vllm_planner_out_of_memory_becomes_the_memory_in_use_error() {
-        let out_of_memory = managed_vllm_planner_load_error_for_tests(
-            "runtime_geometry_unavailable",
-            "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB.",
-        );
+    fn a_backend_failure_marked_device_memory_unavailable_becomes_the_memory_in_use_error() {
+        let cause = "provider failed: CUDA out of memory. Tried to allocate 260.00 MiB.";
+        let out_of_memory = backend_load_error(cause, true);
         let error = IdleReloadError::from_load_error(MODEL_ID, out_of_memory.as_ref());
         assert!(
             matches!(error, IdleReloadError::MemoryUnavailable { .. }),
@@ -589,22 +602,20 @@ mod tests {
             message.contains("cannot be reloaded right now"),
             "{message}"
         );
-        // The planner's own explanation is kept.
+        // The backend's own explanation is kept.
         assert!(
             message.contains("CUDA out of memory. Tried to allocate 260.00 MiB."),
             "{message}"
         );
 
-        let rejected = managed_vllm_planner_load_error_for_tests(
-            "planning_failed",
-            "--max-model-len must be positive",
-        );
-        let error = IdleReloadError::from_load_error(MODEL_ID, rejected.as_ref());
+        // The same failure without the marker is a plain failure, and the
+        // marker adds nothing to what the load error says.
+        let unmarked = backend_load_error(cause, false);
+        assert_eq!(unmarked.to_string(), out_of_memory.to_string());
+        let error = IdleReloadError::from_load_error(MODEL_ID, unmarked.as_ref());
         assert!(matches!(error, IdleReloadError::Failed { .. }), "{error}");
         assert_eq!(error.retry_after_seconds(), None);
-        assert!(error
-            .to_string()
-            .contains("--max-model-len must be positive"));
+        assert!(error.to_string().contains("CUDA out of memory"));
     }
 
     #[test]

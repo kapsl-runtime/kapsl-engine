@@ -1,48 +1,43 @@
 # Native request diagnosis
 
-`KAPSL_REQUEST_PROFILING=1` enables bounded timing for manual diagnosis.
-`engine.dispatch` records request planning, the memory admission callback and
-backend execution. `engine.native` separates request conversion, call-lock
-acquisition, ownership registration, cancellation registration, adapter calls,
-result conversion and return cleanup. Request-memory reports have their own
-conversion and adapter-call timings. Existing scheduler queue-wait metrics and
-client request durations cover time outside these engine calls.
+`KAPSL_REQUEST_PROFILING=1` turns on bounded per-request timing for manual
+diagnosis. Leave it off for qualification runs.
 
-`engine.native.allocator` separates scoped allocation header checks, ledger lock
-acquisition, ownership checks, and pool allocation/accounting. Free records split
-identity validation, the engine's required synchronization, pool free, and debug
-logging/accounting. `synchronize_callback` records explicit adapter requests to
-the host synchronizer separately; it does not replace the synchronization inside
-free. These spans include CPU work and device waits, not GPU-kernel time.
+Each model replica gets one collector per component:
 
-Single-request allocations/frees carry the validated ABI request ID. Model and
-batch allocations, invalid calls, and explicit synchronization callbacks use zero
-unless a single owner has been validated. Correlate these records by request ID
-and clock origin with enclosing inference spans. Allocator event sequence numbers
-are callback counts, not inference counts: do not apply the analyzer's default
-40/1000 request windows directly to this component. A request can emit multiple
-callbacks, and the collector can exhaust its sample limit before the inference
-collector. Error paths retain partial timings and the original error behavior.
+- `engine.dispatch`: request planning, the memory admission callback and
+  backend execution.
+- `engine.native`: request conversion, call-lock acquisition, ownership and
+  cancellation registration, the adapter call, result conversion and cleanup;
+  request-memory reports are timed separately.
+- `engine.native.allocator`: allocation (header checks, ledger lock, ownership
+  checks, pool allocation and accounting) and free (identity checks, the
+  required synchronization, pool free, logging and accounting).
+  `synchronize_callback` times an adapter's explicit request to the host
+  synchronizer, separate from the synchronization inside a free.
 
-Each model/replica collector reserves at most 8,192 records across its complete
-lifetime. Disabled collectors perform no request timing or sample allocation.
-Only operation names, numeric ownership/request IDs and durations are captured.
-No tensor data, prompts, session IDs or user metadata enter the profile.
+Spans include CPU work and device waits, not GPU-kernel time; queue-wait
+metrics and client durations cover the rest. Nested spans are already inside
+their parents, so do not add them up.
 
-Records remain in memory during inference. Unload the model before terminating
-the process to emit `KAPSL_REQUEST_PROFILE` JSON through normal logging; abrupt
-termination can lose samples. Native and adapter profiles share ABI request
-IDs. Dispatch records use ID zero and can be matched chronologically for serial
-workloads. Each collector publishes its own clock origin for correlation.
-Nested measurements must not be added to their enclosing durations.
+Native and adapter records share the ABI request ID, and single-request
+allocations and frees carry the validated ID. Dispatch records, model and
+batch allocations, invalid calls and synchronization callbacks use `0`; match
+those by time, which works for serial workloads. Each collector reports its
+own clock origin. Allocator sequence numbers count callbacks, not requests, and
+the allocator collector can reach its limit before the inference collector.
+Error paths keep partial timings.
 
-Use the analyzer in `kapsl-integrations/integrations/ort/conformance/` and retain
-raw logs, binary/source hashes, model hashes and host resource observations.
-Its default windows assume 40 warmups followed by 1,000-request serial trials.
-The ORT integration also has an ignored CPU-only direct-adapter diagnostic that
-excludes the engine, for comparison with actual signed-pack hosting.
+Each collector keeps at most 8,192 records over its lifetime and records only
+operation names, numeric IDs and durations: no tensors, prompts, session IDs
+or user metadata. Disabled collectors do no work. Records stay in memory until
+the model is unloaded, which writes them as `KAPSL_REQUEST_PROFILE` JSON lines
+at info level; stopping the process abruptly loses them.
 
-Profiling is diagnostic only. Existing qualification runs keep this switch
-disabled, preserve every trial, and retain the 1.5× startup threshold and other
-gates. This change does not alter allocator ownership, memory admission,
-cancellation, pack verification or platform compatibility policy.
+`integrations/ort/conformance/analyze_request_profile.py` in
+`kapsl-integrations` analyzes the logs. Its defaults
+(`--warmups 40 --requests-per-trial 1000`) assume serial inference trials, not
+allocator callbacks. Keep the raw logs, binary, source and model hashes, and
+host observations with the results. For comparison, the ORT integration's
+ignored test `profile_cpu_adapter_without_engine` times the CPU adapter
+without the engine.

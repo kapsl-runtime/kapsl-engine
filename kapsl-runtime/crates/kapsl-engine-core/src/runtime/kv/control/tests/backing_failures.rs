@@ -4,8 +4,7 @@
 use crate::runtime::kv::control::tests::{
     elastic_coordinator, kv_snapshot_bytes, test_memory, TestElasticBacking,
 };
-use crate::runtime::kv::control::ProvisionedSharedPools;
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
+use crate::runtime::kv::control::{ManagedKvReadinessFence, ProvisionedSharedPools};
 use crate::runtime::memory::{
     MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
 };
@@ -62,7 +61,7 @@ fn ambiguous_growth_rollback_retains_the_authority_charge_until_retirement() {
 #[test]
 fn live_resize_timeout_fences_participant_and_retains_ambiguous_capacity() {
     let (memory, coordinator, backing, registration, _receipt) = elastic_coordinator();
-    let fence = Arc::new(ManagedVllmKvReadinessFence::new());
+    let fence = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
         .unwrap();

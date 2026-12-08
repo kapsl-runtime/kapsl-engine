@@ -19,11 +19,6 @@ use kapsl_engine_core::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
 use kapsl_engine_core::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
-use kapsl_engine_core::runtime::managed::{
-    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
-    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment,
-};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::install_cuda_ordinal_map;
 #[cfg(feature = "gpu-device-pool")]
@@ -43,6 +38,11 @@ use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
+};
+use kapsl_managed_servers::{
+    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
 };
 use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;
@@ -356,14 +356,11 @@ impl PreparedServerRuntime {
             model_runtime: model_runtime.clone(),
         });
         // Managed deployments with elastic KV pools report refused growth.
-        // Without one the sender drops here and the task serves pressure
-        // alone, if enabled.
+        // The sender kept here lives as long as the supervisor runs, so the
+        // task keeps listening also when no deployment takes a clone.
         let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
         for deployment in resources.managed_servers() {
             deployment.install_kv_growth_demand(kv_growth_sender.clone());
-        }
-        if let Some(deployment) = resources.managed_vllm() {
-            deployment.install_kv_growth_demand(kv_growth_sender);
         }
         let memory_reclaim_task = spawn_memory_reclaim_task(MemoryReclaimTaskConfig {
             model_runtime: model_runtime.clone(),
@@ -463,7 +460,11 @@ async fn prepare_managed_backends(
         .iter()
         .any(|(_, plan)| plan.uses_managed_vllm());
     let preliminary_admission = model_runtime
-        .preflight_managed_vllm_admission(startup_plans, config.startup_fail_fast)
+        .preflight_managed_vllm_admission(
+            startup_plans,
+            config.startup_fail_fast,
+            &ManagedVllmPreflight,
+        )
         .await?;
 
     let lazy_enabled = lazy_backends_enabled();
@@ -524,8 +525,9 @@ async fn prepare_managed_backends(
         None
     };
     config.kv_control.validate(&config.transport)?;
+    // vLLM first: the deployments are used in this order.
     if let Some(deployment) = managed_vllm {
-        resources.install_managed_vllm(deployment)?;
+        resources.install_managed_server(deployment)?;
     }
     if let Some(deployment) = managed_sglang {
         resources.install_managed_server(deployment)?;

@@ -43,7 +43,7 @@ pub(crate) use accounting::*;
 pub use authority::*;
 #[cfg(feature = "gpu-device-pool")]
 pub use device::*;
-pub(crate) use device_limits::*;
+pub use device_limits::*;
 pub use domain::*;
 pub use error::*;
 pub(crate) use gpu_region_metrics::GpuRegionMetrics;

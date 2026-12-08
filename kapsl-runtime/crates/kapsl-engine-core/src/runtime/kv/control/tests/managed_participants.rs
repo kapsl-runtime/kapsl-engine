@@ -5,8 +5,7 @@ use crate::runtime::kv::control::tests::{
     activate_shared, allowed_test_profiles, reservation, shared_attachment, shared_registration,
     test_memory, TestSharedBacking, TestSharedProvisioner,
 };
-use crate::runtime::kv::control::ExternalKvCoordinator;
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
+use crate::runtime::kv::control::{ExternalKvCoordinator, ManagedKvReadinessFence};
 use kapsl_kv_abi::{KvMemoryDomain, KvReleaseCompletion, KvSharedPoolDetachRequest};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,8 +60,8 @@ fn supervised_base_retirement_matches_engine_suffix_but_not_prefix_collision() {
     )
     .unwrap();
     let baseline_refs = Arc::strong_count(&backing);
-    let target_fence = Arc::new(ManagedVllmKvReadinessFence::new());
-    let collision_fence = Arc::new(ManagedVllmKvReadinessFence::new());
+    let target_fence = Arc::new(ManagedKvReadinessFence::new());
+    let collision_fence = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("kapsl-model-1", Arc::downgrade(&target_fence))
         .unwrap();
@@ -108,7 +107,7 @@ fn validated_detach_fences_managed_readiness_but_invalid_detach_does_not() {
         allowed_test_profiles(),
     )
     .unwrap();
-    let fence = Arc::new(ManagedVllmKvReadinessFence::new());
+    let fence = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("kapsl-model-1", Arc::downgrade(&fence))
         .unwrap();
@@ -161,14 +160,14 @@ fn validated_detach_fences_managed_readiness_but_invalid_detach_does_not() {
 fn managed_readiness_registration_is_weak_and_reuses_an_expired_base() {
     let coordinator = ExternalKvCoordinator::new(test_memory(), Duration::from_secs(30))
         .expect("test coordinator");
-    let original = Arc::new(ManagedVllmKvReadinessFence::new());
+    let original = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("kapsl-model-1", Arc::downgrade(&original))
         .unwrap();
     assert_eq!(Arc::strong_count(&original), 1);
     drop(original);
 
-    let replacement = Arc::new(ManagedVllmKvReadinessFence::new());
+    let replacement = Arc::new(ManagedKvReadinessFence::new());
     coordinator
         .register_managed_readiness_fence("kapsl-model-1", Arc::downgrade(&replacement))
         .unwrap();
