@@ -3,9 +3,8 @@
 
 use crate::runtime::kv::control::{
     managed_bases_overlap, managed_participant_id_locked, participant_matches_managed_base,
-    CoordinatorState, ExternalKvCoordinator,
+    CoordinatorState, ExternalKvCoordinator, ManagedKvReadinessFence,
 };
-use crate::runtime::managed::ManagedVllmKvReadinessFence;
 use crate::runtime::memory::MemoryOwner;
 use std::sync::Weak;
 
@@ -17,7 +16,7 @@ impl ExternalKvCoordinator {
     pub(crate) fn register_managed_readiness_fence(
         &self,
         participant_base: &str,
-        fence: Weak<ManagedVllmKvReadinessFence>,
+        fence: Weak<ManagedKvReadinessFence>,
     ) -> Result<(), String> {
         if participant_base.is_empty() {
             return Err("managed participant readiness base must not be empty".to_string());

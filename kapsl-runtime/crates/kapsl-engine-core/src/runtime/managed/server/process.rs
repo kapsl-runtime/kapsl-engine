@@ -1,6 +1,7 @@
 //! One managed server process: its launch, the health and KV readiness
 //! gate, and its shutdown.
 
+use crate::runtime::kv::ManagedKvReadinessFence;
 use crate::runtime::managed::bridge::{
     ManagedVllmBridgeError, ManagedVllmHttpBridge, ManagedVllmRequestTimeouts,
 };
@@ -10,8 +11,7 @@ use crate::runtime::managed::server::{
     ManagedKvStatus, ManagedServerDeployment, ManagedServerDriver,
 };
 use crate::runtime::managed::{
-    bridge_error_is_transport_failure, ManagedVllmKvReadinessFence, ManagedVllmReplicaState,
-    HEALTH_TIMEOUT,
+    bridge_error_is_transport_failure, ManagedVllmReplicaState, HEALTH_TIMEOUT,
 };
 use kapsl_engine_api::EngineError;
 use parking_lot::Mutex;
@@ -47,7 +47,7 @@ pub(in crate::runtime::managed) struct ManagedServerProcess {
     pub(super) restarts: AtomicU32,
     pub(super) readiness: AtomicU8,
     pub(super) readiness_epoch: AtomicU64,
-    pub(super) kv_readiness_fence: Arc<ManagedVllmKvReadinessFence>,
+    pub(super) kv_readiness_fence: Arc<ManagedKvReadinessFence>,
     pub(super) published_kv_readiness_epoch: AtomicU64,
     /// Participant registration that made the current process generation
     /// routable; zero until the first publication of a generation.
@@ -77,7 +77,7 @@ impl ManagedServerProcess {
             restarts: AtomicU32::new(0),
             readiness: AtomicU8::new(ManagedVllmReplicaState::Planned as u8),
             readiness_epoch: AtomicU64::new(0),
-            kv_readiness_fence: Arc::new(ManagedVllmKvReadinessFence::new()),
+            kv_readiness_fence: Arc::new(ManagedKvReadinessFence::new()),
             published_kv_readiness_epoch: AtomicU64::new(0),
             published_kv_revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
