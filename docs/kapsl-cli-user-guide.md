@@ -89,6 +89,7 @@ The options used most often:
 | --- | --- | --- |
 | `[MODEL_OR_BUNDLE]...`, `-m, --model <PATH>` | | Packages or bundles to load |
 | `--offline` | off | No network access; backend packs must be cached or come from a bundle |
+| `--serving-backend <B>` | package's | Engine for the models given here, in place of the package's `metadata.serving.backend`: `auto`, `llama_cpp`, `vllm` or `sglang` (see [Backends and offline bundles](#backends-and-offline-bundles)) |
 | `--transport <MODE>` | `socket` | `socket`, `tcp`, `shm`, `hybrid` or `auto` (see [Transports](#transports)) |
 | `--http-bind <IP>` | `127.0.0.1` | HTTP server address; a non-loopback address needs `KAPSL_ALLOW_INSECURE_HTTP=1` and belongs behind a TLS proxy |
 | `--metrics-port <PORT>` | `9095` | HTTP server port (API, dashboard and metrics) |
@@ -136,6 +137,20 @@ is a signed pack, Kapsl downloads, verifies and caches it on first use:
 - SafeTensors LLM packages can be served by managed vLLM or SGLang, which run
   as supervised child processes (see
   [Serving backend policy](../kapsl-runtime/docs/configuration.md#serving-backend-policy)).
+
+The package's `metadata.serving.backend` names the engine when it has one.
+`--serving-backend` on `kapsl run`, `add-model`, `backend-plan` and
+`backend ensure` chooses for that load instead, for example to serve a
+pulled SafeTensors package with vLLM:
+
+```bash
+kapsl run model.aimod --serving-backend vllm
+```
+
+The choice must suit the model: `llama_cpp` needs a GGUF package, `vllm` and
+`sglang` a SafeTensors causal-lm package and a CUDA build. `add-model` can
+ask for vLLM or SGLang only when the runtime started with a model served by
+it.
 
 ```bash
 kapsl backend-plan model.aimod                       # backend, download and memory decision
@@ -196,6 +211,7 @@ polls the model until it settles.
 | `--topology <T>` | `data-parallel` | Same values as `kapsl run --topology` |
 | `--tp-degree <N>` | `1` | Tensor-parallel devices |
 | `--idle-unload-seconds <S>` | runtime's | Idle timeout for these models only; `0` keeps them loaded |
+| `--serving-backend <B>` | package's | Engine for these models: `auto`, `llama_cpp`, `vllm` or `sglang` |
 | `--timeout-ms <MS>` | `600000` | Request timeout; without `--no-wait` it covers admission and the full load |
 | `--no-wait` | off | Return once the load is queued |
 

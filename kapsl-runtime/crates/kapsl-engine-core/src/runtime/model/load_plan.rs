@@ -807,6 +807,7 @@ pub(super) async fn start_isolated_worker(
         plan.scheduler_queue_delay_ms,
         plan.worker_topology,
         plan.worker_tp_degree,
+        plan.serving_backend.load_request(),
         plan.backend_tuning.onnx(),
         offline,
     ) {

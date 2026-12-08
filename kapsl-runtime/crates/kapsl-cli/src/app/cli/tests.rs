@@ -255,3 +255,42 @@ fn provider_install_command_uses_friendly_names() {
         }))
     ));
 }
+
+#[test]
+fn run_and_add_model_take_a_serving_backend_for_the_load() {
+    let cli =
+        Cli::try_parse_from(["kapsl", "run", "a.aimod", "--serving-backend", "vllm"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.serving_backend, Some(ServingBackendArg::Vllm));
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.serving_backend, None);
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "add-model",
+        "--model",
+        "llm.aimod",
+        "--serving-backend",
+        "llama-cpp",
+    ])
+    .unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert_eq!(body["serving_backend"], "llama_cpp");
+    assert_eq!(body["model_path"], "/models/llm.aimod");
+
+    let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert!(body.get("serving_backend").is_none());
+}

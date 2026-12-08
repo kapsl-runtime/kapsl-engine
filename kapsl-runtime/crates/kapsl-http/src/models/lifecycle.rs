@@ -3,7 +3,7 @@ use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
 use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
-use kapsl_engine_core::runtime::model::ModelRuntime;
+use kapsl_engine_core::runtime::model::{ModelRuntime, ServingBackendPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -120,6 +120,10 @@ pub(crate) fn build_model_lifecycle_routes(
         /// Idle timeout for this model only; 0 keeps it loaded. Omitted
         /// means the runtime's configured timeout applies.
         idle_unload_seconds: Option<u64>,
+        /// Engine to serve this model with, in place of the package's
+        /// `metadata.serving.backend`: `auto`, `llama_cpp`, `vllm` or
+        /// `sglang`. Omitted means the package decides.
+        serving_backend: Option<ServingBackendPolicy>,
     }
 
     /// `?wait=true` holds the response until the load is admitted and active,
@@ -283,7 +287,8 @@ pub(crate) fn build_model_lifecycle_routes(
                     let models = models.clone();
                     let model_registry = models.registry().clone();
                     let model_path = model_path.clone();
-                    let options = ModelLoadOptions::new(req.topology.clone(), req.tp_degree);
+                    let options = ModelLoadOptions::new(req.topology.clone(), req.tp_degree)
+                        .with_serving_backend(req.serving_backend);
                     let idle_unload_seconds = req.idle_unload_seconds;
                     let model_runtime = model_runtime.clone();
                     async move {

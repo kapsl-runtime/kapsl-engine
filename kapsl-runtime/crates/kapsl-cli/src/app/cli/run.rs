@@ -138,6 +138,14 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     pub(crate) tp_degree: usize,
 
+    /// Engine to serve the models given here with, in place of the
+    /// package's metadata.serving.backend: auto, llama_cpp, vllm, or sglang.
+    /// It must suit the model (vllm and sglang need a safetensors causal-lm
+    /// package and a CUDA build). Models added later with `kapsl add-model`
+    /// or POST /api/models/start take their own.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<super::ServingBackendArg>,
+
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the
     /// same GPU can use it. Off by default; 0 also turns it off. A stopped

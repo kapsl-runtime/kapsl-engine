@@ -1,7 +1,9 @@
 //! Commands that manage models through a running runtime's HTTP API.
 
 use super::runtime_client::RuntimeConnectionArgs;
-use std::path::PathBuf;
+use super::ServingBackendArg;
+use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Add-Model Options")]
@@ -36,6 +38,30 @@ pub(crate) struct AddModelCommandArgs {
     /// runtime has a default timeout. Omit to use the runtime's setting.
     #[arg(long, value_name = "SECONDS")]
     pub(crate) idle_unload_seconds: Option<u64>,
+
+    /// Engine to serve the new model(s) with, in place of the package's
+    /// metadata.serving.backend: auto, llama_cpp, vllm, or sglang. vllm and
+    /// sglang also need the runtime to have started with such a model.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<ServingBackendArg>,
+}
+
+impl AddModelCommandArgs {
+    /// The body of POST /api/models/start for one model.
+    pub(crate) fn start_request(&self, model_path: &Path) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "model_path": model_path.to_string_lossy(),
+            "topology": self.topology,
+            "tp_degree": self.tp_degree,
+        });
+        if let Some(seconds) = self.idle_unload_seconds {
+            payload["idle_unload_seconds"] = seconds.into();
+        }
+        if let Some(backend) = self.serving_backend {
+            payload["serving_backend"] = ServingBackendPolicy::from(backend).as_str().into();
+        }
+        payload
+    }
 }
 
 #[derive(clap::Args, Debug)]

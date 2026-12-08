@@ -6,6 +6,7 @@ use crate::runtime::env::{
 #[cfg(unix)]
 use crate::runtime::env::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
 use crate::runtime::memory::parse_cuda_memory_limit;
+use crate::runtime::model::ServingBackendPolicy;
 use futures::stream;
 use kapsl_backends::OnnxRuntimeTuning;
 #[cfg(unix)]
@@ -66,6 +67,9 @@ pub(crate) struct WorkerSpec {
     scheduler_queue_delay_ms: u64,
     topology: String,
     tp_degree: usize,
+    /// The load request's serving backend, if any, so the worker plans the
+    /// model as its parent did.
+    serving_backend: Option<ServingBackendPolicy>,
     onnx_tuning: Option<OnnxRuntimeTuning>,
     offline: bool,
 }
@@ -260,6 +264,9 @@ pub(crate) fn build_worker_command(
         .arg("--tp-degree")
         .arg(spec.tp_degree.to_string())
         .env(LLM_ISOLATE_PROCESS_ENV, "0");
+    if let Some(backend) = spec.serving_backend {
+        command.arg("--serving-backend").arg(backend.as_str());
+    }
     if spec.offline {
         command.arg("--offline");
     }
@@ -315,6 +322,7 @@ pub(crate) fn spawn_worker_process(
     scheduler_queue_delay_ms: u64,
     topology: &str,
     tp_degree: usize,
+    serving_backend: Option<ServingBackendPolicy>,
     onnx_tuning: Option<&OnnxRuntimeTuning>,
     offline: bool,
 ) -> Result<WorkerProcess, Box<dyn std::error::Error + Send + Sync>> {
@@ -327,6 +335,7 @@ pub(crate) fn spawn_worker_process(
         scheduler_queue_delay_ms,
         topology: topology.to_string(),
         tp_degree,
+        serving_backend,
         onnx_tuning: onnx_tuning.cloned(),
         offline,
     };
@@ -776,6 +785,7 @@ mod memory_guard_tests {
                 scheduler_queue_delay_ms: 0,
                 topology: "data-parallel".to_string(),
                 tp_degree: 1,
+                serving_backend: None,
                 onnx_tuning: None,
                 offline: true,
             },
@@ -833,5 +843,49 @@ mod memory_guard_tests {
         let _worker = start_worker_with_supervisor(worker);
         tokio::time::sleep(Duration::from_millis(2600)).await;
         assert!(released.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod command_tests {
+    use super::*;
+
+    fn spec(serving_backend: Option<ServingBackendPolicy>) -> WorkerSpec {
+        WorkerSpec {
+            model_id: 7,
+            model_path: PathBuf::from("/models/m.aimod"),
+            batch_size: 1,
+            scheduler_queue_size: 1,
+            scheduler_max_micro_batch: 1,
+            scheduler_queue_delay_ms: 0,
+            topology: "data-parallel".to_string(),
+            tp_degree: 1,
+            serving_backend,
+            onnx_tuning: None,
+            offline: false,
+        }
+    }
+
+    fn args(spec: &WorkerSpec) -> Vec<String> {
+        build_worker_command(spec, "/tmp/kapsl-test.sock")
+            .expect("worker command")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A worker re-plans its model from its own command line, so a load
+    /// request that chose the engine has to travel with it.
+    #[test]
+    fn a_worker_is_started_with_the_requested_serving_backend() {
+        let with_request = args(&spec(Some(ServingBackendPolicy::LlamaCpp)));
+        let at = with_request
+            .iter()
+            .position(|arg| arg == "--serving-backend")
+            .expect("the request is passed on");
+        assert_eq!(with_request[at + 1], "llama_cpp");
+
+        let without = args(&spec(None));
+        assert!(!without.iter().any(|arg| arg == "--serving-backend"));
     }
 }

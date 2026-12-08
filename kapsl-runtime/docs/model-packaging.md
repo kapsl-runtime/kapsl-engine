@@ -89,14 +89,24 @@ kapsl build ./model.safetensors \
 | `auto` | SafeTensors without a matching external target | Built-in native backend when compiled; otherwise rejected before ONNX Runtime |
 | `auto` | anything else | Built-in backend factory |
 
+A load can choose instead of the package, for example for a pulled package
+that names no backend: `kapsl run`, `kapsl add-model`, `kapsl backend-plan`
+and `kapsl backend ensure` take `--serving-backend`, and
+`POST /api/models/start` takes `serving_backend`. The request replaces the
+package's policy (a requested `auto` included) and is checked against the
+same table; `metadata.serving.backend_pack` still applies. An idle reload or
+a scaled-out replica keeps the request.
+
 Inspect the decision for this host, or for another host with `--cuda`:
 
 ```bash
 kapsl backend-plan ./model.aimod
 kapsl backend-plan ./model.aimod --cuda true
+kapsl backend-plan ./model.aimod --serving-backend vllm --cuda true
 ```
 
-The JSON output includes `policy`, `selected_backend`, `profile`, `installed`,
+The JSON output includes `policy`, `policy_source` (`package` or
+`load_request`), `selected_backend`, `profile`, `installed`,
 `download_required`, `download_bytes`, `memory_admission`, `execution_mode`,
 `external_process`, `onnx_route`, `reason`, and `serving_reason`.
 `external_process` is true for vLLM and SGLang because Kapsl supervises a

@@ -27,7 +27,8 @@ impl ModelLoadingConfig {
                 scheduler_queue_size: args.scheduler_queue_size,
                 scheduler_max_micro_batch: args.scheduler_max_micro_batch,
                 scheduler_queue_delay_ms: args.scheduler_queue_delay_ms,
-                options: ModelLoadOptions::new(args.topology.clone(), args.tp_degree),
+                options: ModelLoadOptions::new(args.topology.clone(), args.tp_degree)
+                    .with_serving_backend(args.serving_backend.map(Into::into)),
             },
             tuning_provider: Arc::new(build_onnx_session_config_profile(args)?),
         })
