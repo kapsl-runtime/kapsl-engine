@@ -32,7 +32,7 @@ From the repository root:
 
 ```sh
 cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl-backend-host native --locked
-cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http --features gpu-device-pool --locked -- --test-threads=1
+cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers --features gpu-device-pool --locked -- --test-threads=1
 ```
 
 Both commands are host-only. The second compiles the production CUDA pool

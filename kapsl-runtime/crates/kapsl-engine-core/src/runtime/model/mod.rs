@@ -43,7 +43,7 @@ mod serving_policy;
 pub(crate) use activity::*;
 pub use autoscaler::*;
 #[cfg(any(test, feature = "test-util"))]
-pub(crate) use backend::BackendLoadFailure;
+pub use backend::BackendLoadFailure;
 pub use backend_packs::*;
 pub use idle_reload::*;
 pub use idle_unload::*;

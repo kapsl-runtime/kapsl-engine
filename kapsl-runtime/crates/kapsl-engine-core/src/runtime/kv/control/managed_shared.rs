@@ -10,17 +10,17 @@ use crate::runtime::kv::control::{participant_matches_managed_base, ExternalKvCo
 /// Registration, activation and live use of the one shared-pool participant
 /// that a managed backend registered under its supervised base ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ManagedSharedKvSnapshot {
+pub struct ManagedSharedKvSnapshot {
     /// Changes whenever the participant registers again.
-    pub(crate) participant_epoch: u64,
+    pub participant_epoch: u64,
     /// Every binding is attached and activated.
-    pub(crate) active: bool,
+    pub active: bool,
     /// Physically mapped bytes over every device. An elastic pool changes this
     /// when it resizes.
-    pub(crate) mapped_bytes: u64,
+    pub mapped_bytes: u64,
     /// Bytes of mapped blocks that live leases hold.
-    pub(crate) leased_bytes: u64,
-    pub(crate) active_leases: u64,
+    pub leased_bytes: u64,
+    pub active_leases: u64,
 }
 
 impl ExternalKvCoordinator {
@@ -30,7 +30,7 @@ impl ExternalKvCoordinator {
     /// participant, or one that registered without a shared pool, fails
     /// closed: a backend launched against a runtime pool must not become
     /// routable on capacity the runtime never provisioned.
-    pub(crate) fn managed_shared_kv_snapshot(
+    pub fn managed_shared_kv_snapshot(
         &self,
         participant_base: &str,
     ) -> Result<Option<ManagedSharedKvSnapshot>, String> {

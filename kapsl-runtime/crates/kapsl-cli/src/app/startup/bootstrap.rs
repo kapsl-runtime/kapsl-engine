@@ -19,11 +19,6 @@ use kapsl_engine_core::runtime::config::{
     export_gguf_threads, resolve_model_load_parallelism, seal_env_auto_sizing,
 };
 use kapsl_engine_core::runtime::env::MODEL_LOAD_PARALLELISM_ENV;
-use kapsl_engine_core::runtime::managed::{
-    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
-    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
-};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::install_cuda_ordinal_map;
 #[cfg(feature = "gpu-device-pool")]
@@ -43,6 +38,11 @@ use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
+};
+use kapsl_managed_servers::{
+    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
+    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
+    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
 };
 use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;

@@ -15,7 +15,7 @@ use std::time::Duration;
 mod control;
 mod shared;
 
-pub(crate) use control::*;
+pub use control::*;
 pub(crate) use shared::*;
 
 #[derive(Clone, Debug)]
