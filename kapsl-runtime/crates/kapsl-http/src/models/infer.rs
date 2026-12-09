@@ -18,6 +18,8 @@ use kapsl_scheduler::ReplicaScheduler;
 use std::sync::Arc;
 use warp::Filter;
 
+/// What the synchronous and the streaming infer routes need.
+#[derive(Clone)]
 pub(crate) struct ModelInferRouteConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) inference: Arc<InferenceService>,
