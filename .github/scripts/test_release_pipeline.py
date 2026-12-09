@@ -932,6 +932,8 @@ class CpuSmokeWorkflowTests(TestCase):
         # Git Bash's stdin looks like a terminal on Windows, where `kapsl build`
         # would then ask for metadata.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
 
     def test_modes_and_unconditional_evidence_remain_intact(self):
         self.assertIn("name: ORT CPU Smoke and Release Parity", self.source)

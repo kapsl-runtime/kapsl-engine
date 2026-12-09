@@ -241,8 +241,13 @@ jobs:
             exit 1
           fi
           key_file="$RUNNER_TEMP/ort-cpu-test-key.pem"
-          openssl genpkey -algorithm ED25519 -out "$key_file"
-          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          # Git Bash on Windows rewrites an argument or environment value that
+          # starts with / as a Windows path, so this test key never does.
+          public_key=/
+          while [[ "$public_key" == /* ]]; do
+            openssl genpkey -algorithm ED25519 -out "$key_file"
+            public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          done
           echo "KAPSL_ORT_PARITY_PUBLIC_KEY=$public_key" >> "$GITHUB_ENV"
           .github/scripts/generate-backend-index.py \
             --version "$KAPSL_VERSION" \
