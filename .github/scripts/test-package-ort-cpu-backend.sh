@@ -181,7 +181,7 @@ integrations_ref="$(git -C "$integrations_dir" rev-parse HEAD)"
 output_dir="$test_root/dist"
 # Windows runs convert the output path with cygpath; outside Git Bash it is the identity.
 mkdir -p "$test_root/bin"
-printf '#!/bin/sh\n[ "$1" = -w ] && shift\nprintf "%%s\\n" "$1"\n' > "$test_root/bin/cygpath"
+printf '#!/bin/sh\ncase "$1" in -u | -w | -m) shift ;; esac\nprintf "%%s\\n" "$1"\n' > "$test_root/bin/cygpath"
 chmod +x "$test_root/bin/cygpath"
 
 # run_packager OS ARCH: package for the platform of a runner with that OS and arch.

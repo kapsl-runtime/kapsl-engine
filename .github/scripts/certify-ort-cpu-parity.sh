@@ -29,29 +29,61 @@ case "$conformance_mode" in
     ;;
 esac
 
-if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-  echo "ORT CPU parity is currently certified only on Linux x86_64." >&2
+# The PR smoke runs on every platform with an ORT CPU pack (Windows under Git
+# Bash); performance parity is certified on Linux x86_64 only.
+host_os="${RUNNER_OS:-$(uname -s)}"
+host_arch="${RUNNER_ARCH:-$(uname -m)}"
+case "$host_os-$host_arch" in
+  Linux-X64 | Linux-x86_64) platform=linux-x86_64 ;;
+  Linux-ARM64 | Linux-aarch64) platform=linux-aarch64 ;;
+  macOS-ARM64 | Darwin-arm64) platform=macos-aarch64 ;;
+  Windows-X64 | MINGW64_NT*-x86_64 | MSYS_NT*-x86_64) platform=windows-x86_64 ;;
+  *)
+    echo "ORT CPU conformance runs on linux-x86_64, linux-aarch64, macos-aarch64 or windows-x86_64, not $host_os $host_arch." >&2
+    exit 1
+    ;;
+esac
+if [ "$conformance_mode" = performance ] && [ "$platform" != linux-x86_64 ]; then
+  echo "ORT CPU performance parity is certified only on Linux x86_64." >&2
   exit 1
 fi
+python_bin="${KAPSL_PYTHON:-python3}"
+if [ "$platform" = windows-x86_64 ] && [ -z "${KAPSL_PYTHON:-}" ]; then
+  python_bin=python
+fi
+# Kapsl and Python on Windows take C:/... paths, which Git Bash also accepts.
+native_path() {
+  if [ "$platform" = windows-x86_64 ]; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+sha256_of() {
+  "$python_bin" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
 
-repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-integrations_repo_dir="${KAPSL_ORT_INTEGRATIONS_REPO_DIR:-$repo_root/kapsl-integrations-ort}"
-model_repo_dir="${KAPSL_ORT_PARITY_MODEL_REPO_DIR:-$repo_root/kapsl-sdk-ort-model}"
-artifacts_dir="${KAPSL_ORT_PARITY_ARTIFACTS_DIR:-$repo_root/dist}"
-evidence_dir="${KAPSL_ORT_PARITY_EVIDENCE_DIR:-$artifacts_dir/ort-cpu-$conformance_mode}"
+repo_root="$(native_path "$(cd "$(dirname "$0")/../.." && pwd)")"
+integrations_repo_dir="$(native_path "${KAPSL_ORT_INTEGRATIONS_REPO_DIR:-$repo_root/kapsl-integrations-ort}")"
+model_repo_dir="$(native_path "${KAPSL_ORT_PARITY_MODEL_REPO_DIR:-$repo_root/kapsl-sdk-ort-model}")"
+artifacts_dir="$(native_path "${KAPSL_ORT_PARITY_ARTIFACTS_DIR:-$repo_root/dist}")"
+evidence_dir="$(native_path "${KAPSL_ORT_PARITY_EVIDENCE_DIR:-$artifacts_dir/ort-cpu-$conformance_mode}")"
 index_path="$artifacts_dir/backend-index.json"
-archive_name="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+archive_name="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-${platform}.tar.gz"
 archive_path="$artifacts_dir/$archive_name"
-parity_harness="$KAPSL_ORT_PARITY_HARNESS"
+parity_harness="$(native_path "$KAPSL_ORT_PARITY_HARNESS")"
 source_model="$model_repo_dir/$KAPSL_ORT_PARITY_MODEL_PATH"
 engine_binary="$repo_root/kapsl-runtime/target/release/kapsl"
-work_root="$(mktemp -d)"
+if [ "$platform" = windows-x86_64 ]; then
+  engine_binary="$engine_binary.exe"
+fi
+work_root="$(native_path "$(mktemp -d)")"
 cleanup() {
   rm -rf "$work_root"
 }
 trap cleanup EXIT INT TERM
 
-for command_name in cargo git python3 sha256sum; do
+for command_name in cargo git "$python_bin"; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "$command_name is required for ORT CPU parity certification." >&2
     exit 1
@@ -92,12 +124,12 @@ if [ "$(realpath "$parity_harness")" != "$(realpath "$expected_parity_harness")"
   echo "ORT parity harness is not the locked integrations checkout entrypoint." >&2
   exit 1
 fi
-actual_harness_sha256="$(sha256sum "$parity_harness" | awk '{ print $1 }')"
+actual_harness_sha256="$(sha256_of "$parity_harness")"
 if [ "$actual_harness_sha256" != "$KAPSL_ORT_PARITY_HARNESS_SHA256" ]; then
   echo "Pinned ORT parity harness digest is $actual_harness_sha256, expected $KAPSL_ORT_PARITY_HARNESS_SHA256" >&2
   exit 1
 fi
-actual_model_sha256="$(sha256sum "$source_model" | awk '{ print $1 }')"
+actual_model_sha256="$(sha256_of "$source_model")"
 if [ "$actual_model_sha256" != "$KAPSL_ORT_PARITY_MODEL_SHA256" ]; then
   echo "Pinned ORT parity model digest is $actual_model_sha256, expected $KAPSL_ORT_PARITY_MODEL_SHA256" >&2
   exit 1
@@ -127,7 +159,7 @@ model_package="$work_root/identity-logits.aimod"
   --model-type opaque \
   --task forward \
   --version 1.0.0
-model_package_sha256="$(sha256sum "$model_package" | awk '{ print $1 }')"
+model_package_sha256="$(sha256_of "$model_package")"
 
 bundle_path="$work_root/ort-cpu-parity.kapsl-bundle"
 KAPSL_BACKEND_CACHE_DIR="$work_root/bundle-builder-backends" \
@@ -135,7 +167,7 @@ KAPSL_BACKEND_INDEX_PATH="$index_path" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
   "$engine_binary" bundle "$model_package" \
     --output "$bundle_path" \
-    --target linux-x86_64-cpu \
+    --target "$platform-cpu" \
     --backend-artifacts-dir "$artifacts_dir"
 
 # `backend ensure` installs the bundle's pack and caches its signed index, so
@@ -150,7 +182,7 @@ KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
   "$engine_binary" backend list --json >"$work_root/backend-list.json"
 
-python3 - "$work_root/backend-list.json" <<'PY'
+"$python_bin" - "$work_root/backend-list.json" <<'PY'
 import json
 import pathlib
 import sys
@@ -167,7 +199,7 @@ PY
 
 shared_model_cache="$work_root/model-cache"
 config_path="$work_root/ort-cpu-parity.json"
-python3 - \
+"$python_bin" - \
   "$config_path" \
   "$engine_binary" \
   "$repo_root" \
@@ -277,7 +309,8 @@ command = [
     "--metrics-port",
     "19095",
     "--socket",
-    "{output_dir}/kapsl.sock",
+    # Kapsl's native transport is a named pipe on Windows.
+    r"\\.\pipe\kapsl-ort-cpu-conformance" if sys.platform == "win32" else "{output_dir}/kapsl.sock",
     "--offline",
 ]
 common_env = {
@@ -351,7 +384,7 @@ pathlib.Path(config_path).write_text(json.dumps(config, indent=2) + "\n", encodi
 PY
 
 certification_status=0
-PYTHONDONTWRITEBYTECODE=1 python3 "$parity_harness" certify \
+PYTHONDONTWRITEBYTECODE=1 "$python_bin" "$parity_harness" certify \
   --config "$config_path" \
   --output-dir "$evidence_dir" || certification_status=$?
 
@@ -363,7 +396,7 @@ cp "$config_path" "$evidence_dir/certification-config.json"
 
 if [ "$conformance_mode" = "smoke" ]; then
   smoke_validation_status=0
-  python3 - \
+  "$python_bin" - \
     "$evidence_dir" \
     "$evidence_dir/smoke-validation.json" \
     "$certification_status" <<'PY' || smoke_validation_status=$?
@@ -442,7 +475,7 @@ PY
   certification_status=$smoke_validation_status
 fi
 
-python3 - \
+"$python_bin" - \
   "$evidence_dir/certification-inputs.json" \
   "$engine_ref" \
   "$KAPSL_ORT_INTEGRATIONS_REF" \
@@ -452,7 +485,7 @@ python3 - \
   "$KAPSL_ORT_PARITY_MODEL_PATH" \
   "$KAPSL_ORT_PARITY_MODEL_SHA256" \
   "$model_package_sha256" \
-  "$(sha256sum "$archive_path" | awk '{ print $1 }')" <<'PY'
+  "$(sha256_of "$archive_path")" <<'PY'
 import json
 import pathlib
 import sys
