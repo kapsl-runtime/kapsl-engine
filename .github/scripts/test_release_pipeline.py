@@ -985,6 +985,9 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         # Git Bash would rewrite a test key starting with / as a Windows path.
         self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
+        self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
+        self.assertNotIn('!= "OpenSSL 3"*', self.source)
 
     def test_modes_and_unconditional_evidence_remain_intact(self):
         self.assertIn("name: ORT CPU Smoke and Release Parity", self.source)
