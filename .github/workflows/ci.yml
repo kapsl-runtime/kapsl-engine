@@ -85,10 +85,11 @@ jobs:
           INCLUDE: ${{ github.workspace }}/kapsl-runtime/crates/kapsl-cli;$env:INCLUDE
         run: cargo check --manifest-path kapsl-runtime/Cargo.toml --target x86_64-pc-windows-msvc -p kapsl --features grpc-server,mcp-server
 
-  no-compiled-in-backends:
+  no-built-in-engines:
     # Kapsl serves GGUF and ONNX models only from signed backend packs
-    # (issue #439): no build may link llama.cpp or ONNX Runtime again.
-    name: Kapsl links neither llama.cpp nor ONNX Runtime
+    # (issue #439). Fails if a release build of kapsl depends on llama.cpp
+    # or ONNX Runtime crates again.
+    name: No built-in inference engines
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
