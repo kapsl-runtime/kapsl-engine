@@ -152,8 +152,7 @@ mkdir -p "$model_input_dir"
 model_copy="$model_input_dir/identity_logits.onnx"
 cp "$source_model" "$model_copy"
 model_package="$work_root/identity-logits.aimod"
-# No stdin: `kapsl build` asks for metadata when stdin looks like a terminal,
-# which Git Bash's does on Windows.
+# No stdin: `kapsl build` asks for missing metadata when stdin is a terminal.
 "$engine_binary" build "$model_copy" \
   --output "$model_package" \
   --project-name ort-cpu-parity \

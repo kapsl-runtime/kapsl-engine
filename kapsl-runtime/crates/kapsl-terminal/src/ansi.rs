@@ -5,15 +5,7 @@ use std::io::IsTerminal;
 
 /// Whether standard input is a terminal, so that a question can be asked.
 pub fn cli_stdin_is_tty() -> bool {
-    #[cfg(unix)]
-    {
-        std::io::stdin().is_terminal()
-    }
-    // Prompts have always been offered on other platforms.
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    std::io::stdin().is_terminal()
 }
 
 /// Whether standard output is a terminal, as opposed to a pipe or a file.

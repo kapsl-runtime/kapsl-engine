@@ -929,8 +929,7 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertIn("ORT CPU performance parity is certified only on Linux x86_64.", certifier)
         self.assertIn(r'r"\\.\pipe\kapsl-ort-cpu-conformance" if sys.platform == "win32"', certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash's stdin looks like a terminal on Windows, where `kapsl build`
-        # would then ask for metadata.
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         # Git Bash would rewrite a test key starting with / as a Windows path.
         self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
