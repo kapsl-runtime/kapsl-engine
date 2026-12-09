@@ -2,8 +2,9 @@ use crate::native::{
     copy_native_backend_api, copy_output_tensor, describe_backend, native_bridge_runtime,
     native_stream_chunk, pack_capabilities_from_abi, parse_generic_native_packs_switch,
     resolve_generic_native_packs_switch, status_engine_error, validate_native_backend_api,
-    validate_native_backend_descriptor, KapslBackendApiPrefixV1, NativeCancelTarget,
-    NativeCancellationWatches, NativeStreamCallbackContext, NativeStreamDropGuard, RequestBridge,
+    validate_native_backend_descriptor, without_verbatim_prefix, KapslBackendApiPrefixV1,
+    NativeCancelTarget, NativeCancellationWatches, NativeStreamCallbackContext,
+    NativeStreamDropGuard, RequestBridge,
 };
 use crate::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
@@ -11,6 +12,7 @@ use kapsl_engine_api::{
     BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
 };
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -708,14 +710,50 @@ fn descriptor_is_released_through_the_same_function_table() {
 
 #[test]
 fn migration_switch_is_strict_and_explicit() {
-    assert!(resolve_generic_native_packs_switch(None, "linux-x86_64").unwrap());
-    assert!(!resolve_generic_native_packs_switch(None, "windows-x86_64").unwrap());
-    assert!(!resolve_generic_native_packs_switch(None, "macos-aarch64").unwrap());
-    assert!(resolve_generic_native_packs_switch(Some("1"), "windows-x86_64").unwrap());
+    // Every release platform has signed ONNX packs, so they are the default.
+    for platform in [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-aarch64",
+        "windows-x86_64",
+    ] {
+        assert!(
+            resolve_generic_native_packs_switch(None, platform).unwrap(),
+            "{platform}"
+        );
+    }
+    assert!(!resolve_generic_native_packs_switch(None, "freebsd-x86_64").unwrap());
+    assert!(resolve_generic_native_packs_switch(Some("1"), "freebsd-x86_64").unwrap());
     assert!(!resolve_generic_native_packs_switch(Some("0"), "linux-x86_64").unwrap());
     assert!(parse_generic_native_packs_switch("1").unwrap());
     assert!(!parse_generic_native_packs_switch("off").unwrap());
     assert!(parse_generic_native_packs_switch("enabled").is_err());
+}
+
+#[test]
+fn pack_libraries_load_from_the_plain_form_of_a_canonical_windows_path() {
+    let plain = |path: &str| {
+        without_verbatim_prefix(Path::new(path))
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(
+        plain(r"\\?\C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"),
+        r"C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"
+    );
+    assert_eq!(
+        plain(r"\\?\UNC\server\share\onnx\kapsl_ort.dll"),
+        r"\\server\share\onnx\kapsl_ort.dll"
+    );
+    // Other verbatim forms and ordinary paths are left as they are.
+    assert_eq!(
+        plain(r"\\?\Volume{1234}\pack.dll"),
+        r"\\?\Volume{1234}\pack.dll"
+    );
+    assert_eq!(
+        plain("/opt/kapsl/onnx/libkapsl_ort.so"),
+        "/opt/kapsl/onnx/libkapsl_ort.so"
+    );
 }
 
 #[test]

@@ -42,7 +42,9 @@ How packs run:
   supervised child process.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
-  `LD_LIBRARY_PATH`. Tensors cross the boundary as borrowed views, and CUDA
+  `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for
+  the entrypoint's DLLs before the system directories. Tensors cross the
+  boundary as borrowed views, and CUDA
   memory (ONNX CUDA and TensorRT allocations, `llama-cpp/cuda12` KV blocks)
   comes from the same Kapsl-owned GPU device pool, with no second process or
   allocator.
@@ -55,7 +57,12 @@ Selection rules:
   model format, type, task, provider, platform, architecture, ABI, and required
   capabilities before downloading anything; an ambiguous choice or an
   unsupported explicit pin (`metadata.serving.backend_pack`) is an error.
-- Signed ONNX packs are the default ONNX route on Linux x86_64, and the
+- llama.cpp and ONNX Runtime packs are published for Linux x86_64 (CPU, CUDA
+  and TensorRT) and for Linux arm64, macOS arm64 and Windows x86_64 (CPU only).
+  On the CPU-only platforms a model is served from the CPU pack whatever GPU
+  the host has, so an ONNX package there must allow the `cpu` provider, and a
+  `-cuda` or `-tensorrt` target for them is an error.
+- Signed ONNX packs are the default ONNX route on those platforms, and the
   embedded ONNX Runtime is the default elsewhere. Once the signed route is
   selected, failures never fall back to embedded ORT.
 - GGUF models never install ONNX or vLLM packs, and ONNX models never install
@@ -174,10 +181,10 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_BACKEND_CACHE_DIR` | Backend cache root |
 | `KAPSL_BUNDLE_CACHE_DIR` | Cache for verified, extracted bundles |
 | `KAPSL_OFFLINE=1` | No network access for the backend index or artifacts |
-| `KAPSL_LAZY_BACKENDS=0` | No automatic installs: vLLM and SGLang packs must already be installed, llama.cpp packs are not used (only a compiled-in llama.cpp), and on Linux x86_64 ONNX models are refused unless `KAPSL_GENERIC_NATIVE_PACKS=0` |
+| `KAPSL_LAZY_BACKENDS=0` | No automatic installs: vLLM and SGLang packs must already be installed, llama.cpp packs are not used (only a compiled-in llama.cpp), and where ONNX packs are published ONNX models are refused unless `KAPSL_GENERIC_NATIVE_PACKS=0` |
 | `KAPSL_LAZY_ONNX_PACKS=0` | No ONNX pack installs. This does not enable embedded ORT: ONNX loads fail while the signed route is selected |
-| `KAPSL_GENERIC_NATIVE_PACKS` | `0` selects the embedded ONNX Runtime, `1` insists on signed packs. Unset: signed packs on Linux x86_64, embedded ORT elsewhere. Any other value is an error |
-| `KAPSL_LAZY_LLAMA_CPP_PACKS` | `1` uses llama.cpp packs, `0` the compiled-in llama.cpp. Default on Linux x86_64: packs when the build has no compiled-in llama.cpp, or is a CUDA build that can use no CUDA device (for example `CUDA_VISIBLE_DEVICES=`) |
+| `KAPSL_GENERIC_NATIVE_PACKS` | `0` selects the embedded ONNX Runtime, `1` insists on signed packs. Unset: signed packs where they are published, embedded ORT elsewhere. Any other value is an error |
+| `KAPSL_LAZY_LLAMA_CPP_PACKS` | `1` uses llama.cpp packs, `0` the compiled-in llama.cpp. Default where the packs are published: packs when the build has no compiled-in llama.cpp, or is a CUDA build that can use no CUDA device (for example `CUDA_VISIBLE_DEVICES=`) |
 | `KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=1` | Allow a CUDA llama.cpp pack whose signed `kv_mode` is `native` (backend-owned KV). Published CUDA packs use `shared_pool` and do not need it |
 | `KAPSL_PROVIDER_PATH` | Extra Kapsl provider-manifest roots. Verified ONNX pack roots are added automatically; this is not a library search path |
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
