@@ -1,30 +1,21 @@
+use super::infer::ModelInferRouteConfig;
 use crate::auth::reader_caller;
 use crate::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
 };
 use crate::rag_service::{
     parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
-    RagService,
 };
 use crate::reply::{idle_reload_error_response, reply_into_response, status_code_for_engine_error};
 use futures::StreamExt;
-use kapsl_auth::{ApiCaller, AuthService};
+use kapsl_auth::ApiCaller;
 use kapsl_engine_api::InferenceRequest;
-use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
-use kapsl_engine_core::runtime::serving::{
-    redact_identifier_for_logs, InferenceService, RequestLoad,
-};
+use kapsl_engine_core::runtime::config::validate_inference_request_against_model_info;
+use kapsl_engine_core::runtime::model::IdleReloadError;
+use kapsl_engine_core::runtime::serving::{redact_identifier_for_logs, RequestLoad};
+use kapsl_scheduler::ReplicaScheduler;
 use std::sync::Arc;
 use warp::Filter;
-
-pub(crate) struct ModelInferStreamRouteConfig {
-    pub(crate) models: Arc<ModelManager>,
-    pub(crate) inference: Arc<InferenceService>,
-    pub(crate) log_sensitive_ids: bool,
-    pub(crate) rag: RagService,
-    /// Authorizes the route's callers.
-    pub(crate) auth: AuthService,
-}
 
 /// `POST /api/models/:id/infer/stream` — Server-Sent Events token streaming.
 ///
@@ -35,9 +26,9 @@ pub(crate) struct ModelInferStreamRouteConfig {
 /// `data: [DONE]`. `text` is the decoded token; the kapsl-enterprise gateway
 /// reads it to back OpenAI streaming chat completions.
 pub(crate) fn build_model_infer_stream_route(
-    config: ModelInferStreamRouteConfig,
+    config: ModelInferRouteConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let ModelInferStreamRouteConfig {
+    let ModelInferRouteConfig {
         models,
         inference,
         log_sensitive_ids,
@@ -81,13 +72,13 @@ pub(crate) fn build_model_infer_stream_route(
                     }
                 }
 
-                if models.pool(model_id).is_none() {
+                let Some(pool) = models.pool(model_id) else {
                     log::warn!("Infer-stream request received for unknown model_id={}", model_id);
                     return Ok::<_, warp::Rejection>(json_error(
                         StatusCode::NOT_FOUND,
                         format!("Model {model_id} not found"),
                     ));
-                }
+                };
 
                 let model_framework = models
                     .registry()
@@ -97,7 +88,7 @@ pub(crate) fn build_model_infer_stream_route(
 
                 // Parse the request, preferring the fast-path envelope (what the
                 // gateway and SDK send) and falling back to the framework adapter.
-                let (rag_options, mut request) =
+                let (payload_has_media, rag_options, mut request) =
                     if let Ok(envelope) = serde_json::from_slice::<
                         InferPayloadEnvelope<InferenceRequest>,
                     >(body.as_ref())
@@ -112,7 +103,7 @@ pub(crate) fn build_model_infer_stream_route(
                                 return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, error));
                             }
                         };
-                        (rag_options, envelope_request)
+                        (false, rag_options, envelope_request)
                     } else {
                         let payload: serde_json::Value = match serde_json::from_slice(body.as_ref())
                         {
@@ -130,6 +121,7 @@ pub(crate) fn build_model_infer_stream_route(
                                 ));
                             }
                         };
+                        let payload_has_media = payload.get("media").is_some();
                         let rag_options = match parse_infer_rag_options(&payload) {
                             Ok(options) => options,
                             Err(RagAugmentError::BadRequest(error)) => {
@@ -170,8 +162,23 @@ pub(crate) fn build_model_infer_stream_route(
                                 return Ok(json_error(status, client_error));
                             }
                         };
-                        (rag_options, request)
+                        (payload_has_media, rag_options, request)
                     };
+
+                // A tensor decoded from media must fit the model's input, as
+                // on the synchronous route.
+                if payload_has_media {
+                    if let Some(model_info) = pool.model_info() {
+                        if let Err(error) =
+                            validate_inference_request_against_model_info(&request, &model_info)
+                        {
+                            return Ok(json_error(
+                                StatusCode::BAD_REQUEST,
+                                format!("Media tensor validation failed: {error}"),
+                            ));
+                        }
+                    }
+                }
 
                 if let Some(rag_options) = rag_options {
                     match rag
