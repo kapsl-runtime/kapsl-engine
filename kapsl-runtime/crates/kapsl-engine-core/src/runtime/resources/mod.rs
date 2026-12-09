@@ -244,7 +244,7 @@ impl RuntimeResources {
         self.memory.cuda_pool(device_id)
     }
 
-    #[cfg(feature = "gpu-device-pool")]
+    #[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
     pub(crate) fn uses_env_allocators(&self, device_id: usize) -> bool {
         self.memory.uses_cuda_environment_allocator(device_id)
     }

@@ -679,7 +679,10 @@ pub(crate) fn arena_claims_held(kind: EngineKind, onnx_pool_opt_in: bool) -> boo
 
 /// Whether the embedded ORT environment allocator is registered with the pool
 /// for a provider: only for ONNX on CUDA/TensorRT, and only with the opt-in.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "gpu-device-pool", feature = "embedded-backends")),
+    allow(dead_code)
+)]
 pub(crate) fn ort_pool_registration_wanted(provider: &str, onnx_pool_opt_in: bool) -> bool {
     onnx_pool_opt_in
         && (provider.eq_ignore_ascii_case("cuda") || provider.eq_ignore_ascii_case("tensorrt"))

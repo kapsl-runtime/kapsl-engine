@@ -47,7 +47,7 @@ pub(super) struct PreparedBackend {
 }
 
 impl PreparedBackend {
-    #[cfg(any(feature = "gpu-device-pool", test))]
+    #[cfg(any(all(feature = "gpu-device-pool", feature = "embedded-backends"), test))]
     pub(super) fn with_pool_clients(mut self, clients: Vec<PoolClientLease>) -> Self {
         self._pool_clients.extend(clients);
         self
