@@ -174,7 +174,16 @@ class ReleaseAssetWaitTests(unittest.TestCase):
             "  stable-release-cpu-conformance:\n", 1
         )[0]
         self.assertIn("needs: [prepare-version, upload-release-assets, upload-r2]", caller)
-        self.assertIn("if: needs.prepare-version.outputs.is_release == 'true'", caller)
+        # A waived GPU job fails an ancestor, so the condition names the results
+        # publication requires instead of relying on the default success().
+        condition = caller.split("    if: >-\n", 1)[1].split("    permissions:\n", 1)[0]
+        for clause in (
+            "!cancelled()",
+            "needs.prepare-version.outputs.is_release == 'true'",
+            "needs.upload-release-assets.result == 'success'",
+            "needs.upload-r2.result == 'success'",
+        ):
+            self.assertIn(clause, condition)
         self.assertIn("packages: write", caller)
         self.assertIn("uses: ./.github/workflows/release-docker-images.yml", caller)
 
