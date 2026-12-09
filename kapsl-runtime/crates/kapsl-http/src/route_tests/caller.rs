@@ -4,7 +4,6 @@
 use crate::auth::map_api_auth_rejection;
 use crate::models::{
     build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
-    ModelInferStreamRouteConfig,
 };
 use crate::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::route_tests::{
@@ -64,7 +63,7 @@ async fn every_inference_route_authorizes_its_caller_before_reading_the_body() {
         rag: generation_rag("auth-before-body-infer-rag"),
         auth: auth.clone(),
     });
-    let stream = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+    let stream = build_model_infer_stream_route(ModelInferRouteConfig {
         models: models.clone(),
         inference: inference.clone(),
         log_sensitive_ids: false,
