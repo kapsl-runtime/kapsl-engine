@@ -57,7 +57,6 @@ binaries do not include.
 | [`build`](#build-packages-kapsl-build) | Build an `.aimod` package from a model file or directory |
 | [`push`, `pull`, `login`](#push-pull-and-log-in) | Share packages through a registry |
 | [`bundle`, `backend-plan`, `backend`](#backends-and-offline-bundles) | Prepare backends and offline bundles |
-| `provider install cuda12\|tensorrt10` | Add GPU support on Windows x86_64 ([Deployment](../kapsl-runtime/docs/deployment.md)) |
 | [`extension install`](#extensions) | Install an extension from Kapsl Hub into a running runtime |
 
 `kapsl <command> --help` lists every option.

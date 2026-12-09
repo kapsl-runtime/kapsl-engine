@@ -266,14 +266,6 @@ fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
 }
 
 #[test]
-fn removed_provider_command_is_not_read_as_model_paths() {
-    let cli = Cli::try_parse_from(["kapsl", "provider", "install", "cuda12", "--force"])
-        .expect("parse the removed provider command");
-    assert!(matches!(cli.command, Some(KapslCommand::Provider(_))));
-    assert!(cli.run.input.is_empty());
-}
-
-#[test]
 fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let cli =
         Cli::try_parse_from(["kapsl", "run", "a.aimod", "--serving-backend", "vllm"]).unwrap();

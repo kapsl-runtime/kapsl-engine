@@ -55,9 +55,6 @@ pub(crate) enum KapslCommand {
     Login(LoginCommandArgs),
     /// Manage extensions in a running Kapsl Engine
     Extension(ExtensionCommandArgs),
-    /// Removed in 0.3.2; says what replaced it
-    #[command(hide = true)]
-    Provider(RemovedCommandArgs),
     /// Hot-load a model into an already-running runtime (no restart required)
     AddModel(AddModelCommandArgs),
     /// List models loaded in a running Kapsl Engine

@@ -3,7 +3,7 @@ use crate::app::cli::{
     execute_bundle_command, execute_chat_command, execute_extension_command, execute_list_command,
     execute_login_command, execute_pull_command, execute_push_command,
     execute_remove_model_command, execute_try_command, parse_runtime_args_and_matches,
-    runtime_argv_from_invocation, Cli, KapslCommand, PROVIDER_COMMAND_REMOVED,
+    runtime_argv_from_invocation, Cli, KapslCommand,
 };
 use crate::app::config::resolve_runtime_config;
 use crate::app::error::error_report;
@@ -54,7 +54,6 @@ async fn run() -> Result<(), DynError> {
         Some(KapslCommand::Pull(args)) => return execute_pull_command(args),
         Some(KapslCommand::Login(args)) => return execute_login_command(args),
         Some(KapslCommand::Extension(args)) => return execute_extension_command(args),
-        Some(KapslCommand::Provider(_)) => return Err(PROVIDER_COMMAND_REMOVED.into()),
         Some(KapslCommand::AddModel(args)) => return execute_add_model_command(args),
         Some(KapslCommand::List(args)) => return execute_list_command(args),
         Some(KapslCommand::Chat(args)) => return execute_chat_command(args),

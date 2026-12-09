@@ -168,18 +168,3 @@ impl From<BackendPruneCommandArgs> for BackendPruneRequest {
         }
     }
 }
-
-/// The arguments of a removed command, taken so that the command can say what
-/// replaced it rather than be read as model paths for `kapsl run`.
-#[derive(clap::Args, Debug)]
-pub(crate) struct RemovedCommandArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-    _ignored: Vec<String>,
-}
-
-/// What `kapsl provider` reports since its provider packs were removed.
-pub(crate) const PROVIDER_COMMAND_REMOVED: &str =
-    "`kapsl provider` was removed in Kapsl 0.3.2. ONNX Runtime now comes from signed \
-     backend packs, which a model load installs when it needs one; to install one \
-     ahead of time, run `kapsl backend install onnx`. CUDA and TensorRT packs are \
-     published for Linux x86_64 only.";
