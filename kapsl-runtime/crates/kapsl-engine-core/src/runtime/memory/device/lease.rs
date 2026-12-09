@@ -12,7 +12,8 @@ pub(crate) struct DeviceMemoryLease {
     pub(super) manager: Arc<DeviceMemoryManager>,
     pub(super) device_id: usize,
     pub(super) memory_owner: MemoryOwner,
-    pub(super) pool_owner: PoolOwner,
+    /// `None` when the model was not admitted to the device pool.
+    pub(super) pool_owner: Option<PoolOwner>,
     pub(super) reservations: Vec<ExternalReservation>,
 }
 

@@ -14,7 +14,9 @@ pub(crate) struct DeviceMemoryAdmission {
     pub(super) manager: Arc<DeviceMemoryManager>,
     pub(super) device_id: usize,
     pub(super) memory_owner: MemoryOwner,
-    pub(super) pool_owner: PoolOwner,
+    /// The workload admitted to the device pool; `None` when the backend
+    /// takes nothing from the pool and was not admitted there.
+    pub(super) pool_owner: Option<PoolOwner>,
     pub(super) reservations: Vec<ExternalReservation>,
     pub(super) free_before_load: usize,
     pub(super) ledger_used_before_load: usize,

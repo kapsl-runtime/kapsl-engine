@@ -450,7 +450,8 @@ impl ModelRuntime {
         let admission = self
             .resources
             .memory()
-            .begin_load(&plan, EngineKind::Native)
+            // Managed vLLM takes nothing from the device pool.
+            .begin_load(&plan, EngineKind::Native, false)
             .await
             .map_err(|error| {
                 format!(

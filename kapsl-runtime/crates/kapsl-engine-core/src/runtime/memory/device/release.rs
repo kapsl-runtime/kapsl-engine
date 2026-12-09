@@ -77,11 +77,13 @@ impl DeviceMemoryManager {
     pub(super) fn release_one(
         self: &Arc<Self>,
         device_id: usize,
-        owner: PoolOwner,
+        owner: Option<PoolOwner>,
         reservations: &[ExternalReservation],
     ) {
         self.release_external_reservations(device_id, reservations);
-        self.release_pool_one(device_id, owner);
+        if let Some(owner) = owner {
+            self.release_pool_one(device_id, owner);
+        }
     }
 
     pub(super) fn publish_metrics(

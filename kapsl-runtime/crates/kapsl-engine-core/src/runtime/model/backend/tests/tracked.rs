@@ -6,7 +6,9 @@ use crate::runtime::memory::{
     PoolClients,
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
-use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
+use crate::runtime::model::backend::{
+    embedded_backend, load_runtime_backend, MemoryTrackedEngine, PreparedBackend,
+};
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
@@ -482,7 +484,7 @@ async fn live_backend_reports_resize_the_persistent_lease() {
     .report();
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::OnnxGenerate)
+        .begin_load(&plan, EngineKind::OnnxGenerate, true)
         .await
         .unwrap();
     admission.reconcile(&initial).unwrap();
@@ -648,6 +650,27 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
         .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
 }
 
+/// An embedded backend draws from the device pool only through ORT's
+/// environment allocator, registered for the pool opt-in. Without that
+/// registration its load must not be admitted to the pool (#443).
+#[test]
+fn an_embedded_backend_uses_the_device_pool_only_through_its_pool_clients() {
+    let engine = || {
+        PreparedBackend::from(Box::new(MutableMemoryEngine {
+            bytes: Arc::new(AtomicUsize::new(MIB)),
+        }))
+    };
+    assert!(engine().uses_device_pool);
+    assert!(!embedded_backend(engine(), Vec::new()).uses_device_pool);
+
+    let clients = Arc::new(PoolClients::default());
+    let registration = clients
+        .acquire("embedded-ort", || Ok(Box::new(|| Ok(()))))
+        .unwrap();
+    assert!(embedded_backend(engine(), vec![registration]).uses_device_pool);
+    assert!(!engine().without_device_pool().uses_device_pool);
+}
+
 #[cfg(feature = "gpu-device-pool")]
 #[tokio::test]
 async fn swap_resamples_and_contracts_activation_peak_before_returning() {
@@ -661,7 +684,7 @@ async fn swap_resamples_and_contracts_activation_peak_before_returning() {
     let plan = MemoryPlan::from_backend_report(owner, &initial_report);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::Native)
+        .begin_load(&plan, EngineKind::Native, true)
         .await
         .unwrap();
     admission.reconcile(&initial_report).unwrap();

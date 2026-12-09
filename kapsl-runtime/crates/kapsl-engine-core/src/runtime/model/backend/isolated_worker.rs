@@ -416,9 +416,11 @@ pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
     let priority = resources.priority().register(owner, priority_weight);
+    // The worker allocates in its own process, which has no share of this
+    // process's device pool.
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind)
+        .begin_load(&plan, engine_kind, false)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
     admission

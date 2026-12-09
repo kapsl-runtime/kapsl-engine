@@ -105,10 +105,13 @@ impl MemoryAuthority {
 
     /// Begin a model-load transaction. Host and provider claims are reserved
     /// first; CUDA adapters then serialize load sampling per device.
+    /// `uses_device_pool` says whether the backend allocates from the device
+    /// pool; only then is the model admitted there, with its guarantee.
     pub(crate) async fn begin_load(
         self: &Arc<Self>,
         plan: &MemoryPlan,
         kind: EngineKind,
+        uses_device_pool: bool,
     ) -> Result<MemoryAdmission, String> {
         let non_cuda_plan = MemoryPlan {
             claims: plan
@@ -172,7 +175,7 @@ impl MemoryAuthority {
         }
 
         #[cfg(not(feature = "gpu-device-pool"))]
-        let _ = kind;
+        let _ = (kind, uses_device_pool);
 
         #[cfg(feature = "gpu-device-pool")]
         if let Some(manager) = self.cuda.as_ref() {
@@ -180,7 +183,7 @@ impl MemoryAuthority {
                 let report = admission.cuda_plan.external_report_for_cuda(device_id);
                 let owner = owner_for_device(&admission.cuda_plan, device_id)?;
                 if let Some(cuda) = manager
-                    .begin_admission(device_id, owner, kind, &report)
+                    .begin_admission(device_id, owner, kind, &report, uses_device_pool)
                     .await?
                 {
                     admission.cuda.push(cuda);
