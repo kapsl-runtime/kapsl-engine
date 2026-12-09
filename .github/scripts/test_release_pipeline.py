@@ -1040,8 +1040,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         certifier = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
         self.assertIn('--target "$platform-cpu"', certifier)
         self.assertIn(r"socket='\\.\pipe\kapsl-llama-cpu-'", certifier)
-        # Git Bash's stdin looks like a terminal on Windows, where `kapsl build`
-        # would then ask for metadata.
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
         # Git Bash would rewrite a test key starting with / as a Windows path.

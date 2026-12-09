@@ -123,8 +123,7 @@ mkdir -p "$model_input_dir"
 ln "$parity_model" "$model_input_dir/model.gguf" 2>/dev/null \
   || cp "$parity_model" "$model_input_dir/model.gguf"
 model_package="$work_root/llama-cpu-parity.aimod"
-# No stdin: `kapsl build` asks for metadata when stdin looks like a terminal,
-# which Git Bash's does on Windows.
+# No stdin: `kapsl build` asks for missing metadata when stdin is a terminal.
 "$engine_binary" build "$model_input_dir/model.gguf" \
   --output "$model_package" \
   --project-name llama-cpu-parity \
