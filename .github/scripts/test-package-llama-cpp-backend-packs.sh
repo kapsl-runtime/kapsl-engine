@@ -17,7 +17,7 @@ mkdir -p \
 
 printf 'fixture NVIDIA redistribution terms\n' > "$test_root/NVIDIA-CONTAINER-LICENSE"
 
-cp "$repo_root/.github/scripts/package-linux-llama-cpp-backend-packs.sh" \
+cp "$repo_root/.github/scripts/package-llama-cpp-backend-packs.sh" \
   "$test_root/repo/.github/scripts/"
 cp "$repo_root/.github/licenses/LLAMA-CPP-LICENSE" "$test_root/repo/.github/licenses/"
 cp "$repo_root/kapsl-runtime/include/kapsl_llama_cpp_backend.h" \
@@ -105,7 +105,7 @@ chmod +x "$test_root/bin/patchelf"
   KAPSL_LLAMA_CPU_LIBRARY="$test_root/libllama-cpu.so" \
   KAPSL_LLAMA_CUDA_LIBRARY="$test_root/libllama-cuda.so" \
   KAPSL_LLAMA_PACK_VERSION="llama.cpp-1.2.3-fixture.4+0123456789ab" \
-  .github/scripts/package-linux-llama-cpp-backend-packs.sh
+  .github/scripts/package-llama-cpp-backend-packs.sh
 )
 
 openssl genpkey -algorithm ED25519 -out "$test_root/backend-key.pem" >/dev/null 2>&1

@@ -27,8 +27,8 @@ on:
       - ".github/scripts/test-verify-ort-integration-checkout.sh"
       - ".github/scripts/test-onnx-backend-release-contract.sh"
       - ".github/licenses/ONNX-RUNTIME-LICENSE"
-      - ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
-      - ".github/scripts/test-package-linux-llama-cpp-backend-packs.sh"
+      - ".github/scripts/package-llama-cpp-backend-packs.sh"
+      - ".github/scripts/test-package-llama-cpp-backend-packs.sh"
       - ".github/scripts/test-llama-cpp-backend-release-contract.sh"
       - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
       - ".github/scripts/test-verify-llama-cpp-integration-checkout.sh"
@@ -250,8 +250,8 @@ jobs:
           bash -n .github/scripts/test-package-linux-ort-accelerator-backends.sh
           bash -n .github/scripts/test-verify-ort-integration-checkout.sh
           bash -n .github/scripts/test-onnx-backend-release-contract.sh
-          bash -n .github/scripts/package-linux-llama-cpp-backend-packs.sh
-          bash -n .github/scripts/test-package-linux-llama-cpp-backend-packs.sh
+          bash -n .github/scripts/package-llama-cpp-backend-packs.sh
+          bash -n .github/scripts/test-package-llama-cpp-backend-packs.sh
           bash -n .github/scripts/test-llama-cpp-backend-release-contract.sh
           bash -n .github/scripts/verify-llama-cpp-integration-checkout.sh
           bash -n .github/scripts/test-verify-llama-cpp-integration-checkout.sh
@@ -328,7 +328,7 @@ jobs:
 
       - name: Test native llama.cpp backend packs
         if: ${{ !cancelled() }}
-        run: .github/scripts/test-package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/test-package-llama-cpp-backend-packs.sh
 
       - name: Test llama.cpp backend release contract
         if: ${{ !cancelled() }}

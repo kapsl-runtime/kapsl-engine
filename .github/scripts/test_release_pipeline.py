@@ -455,7 +455,7 @@ class AssemblyTests(TestCase):
 
 
 class NativeCacheTests(TestCase):
-    PACKAGER = ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+    PACKAGER = ".github/scripts/package-llama-cpp-backend-packs.sh"
     SYS_LOCK = ('version = 4\n\n[[package]]\nname = "kapsl-llama-cpp-2"\nversion = "0.1.146-kapsl.3"\n\n'
                 '[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.146-kapsl.2"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
@@ -575,6 +575,41 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
             self.assertRegex(expected, r"^[A-Za-z0-9._+-]+$")
         packager = (ROOT / self.PACKAGER).read_text()
         self.assertNotRegex(packager, r'"pack_version":\s*"llama\.cpp-')
+
+    def test_arm64_linux_packages_only_the_cpu_pack(self):
+        stubs = {
+            "file": "echo 'fixture: ELF 64-bit LSB shared object, ARM aarch64'",
+            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
+                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "ldd": "", "patchelf": "",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            repo, _, values, log, _ = self.fixture(Path(directory), self.SYS_LOCK, stubs)
+            values |= {"RUNNER_ARCH": "ARM64"}
+            result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cuda12"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cuda12 pack is published only for linux-x86_64", result.stderr)
+            # macOS waits for a llama.cpp build without Metal.
+            result = self.package(repo, values | {"RUNNER_OS": "macOS"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not macOS ARM64", result.stderr)
+            self.assertFalse(log.exists())
+            result = self.package(repo, values)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archive = repo / "dist/kapsl-backend-llama-cpp-cpu-0.2.7-linux-aarch64.tar.gz"
+            self.assertEqual(sorted(path.name for path in (repo / "dist").iterdir()),
+                             [archive.name, archive.name + ".manifest.json", archive.name + ".sha256"])
+            self.assertEqual(len(log.read_text().splitlines()), 1)
+            template = json.loads(Path(str(archive) + ".manifest.json").read_text())
+            self.assertEqual((template["platform"], template["architecture"]),
+                             ("linux-aarch64", "aarch64"))
+            self.assertEqual(template["entrypoint"], "lib/libkapsl_backend_llama_cpp.so")
+            with tarfile.open(archive, "r:gz") as bundle:
+                payload = json.loads(bundle.extractfile("./backend-pack.json").read())
+            self.assertEqual(payload["platform"], "linux-aarch64")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            self.assertEqual(Path(str(archive) + ".sha256").read_text(),
+                             f"{digest}  dist/{archive.name}\n")
 
     def test_a_checkout_that_does_not_lock_one_llama_cpp_fails_before_the_build(self):
         ambiguous = self.SYS_LOCK + '\n[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.147"\n'
@@ -990,7 +1025,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
                 ".github/scripts/certify-llama-cpp-cpu-parity.sh",
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
-                ".github/scripts/package-linux-llama-cpp-backend-packs.sh",
+                ".github/scripts/package-llama-cpp-backend-packs.sh",
             ):
                 with self.subTest(event=event, path=path):
                     self.assertTrue(matches(path))

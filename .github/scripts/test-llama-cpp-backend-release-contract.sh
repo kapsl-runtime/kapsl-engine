@@ -13,7 +13,7 @@ require_literal() {
 header="kapsl-runtime/include/kapsl_llama_cpp_backend.h"
 manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
 loader="kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/mod.rs"
-packager=".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+packager=".github/scripts/package-llama-cpp-backend-packs.sh"
 integration_lock=".github/llama-cpp-integration.lock"
 integration_verifier=".github/scripts/verify-llama-cpp-integration-checkout.sh"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
@@ -58,7 +58,11 @@ require_literal "$packager" '"execution_mode": "native"'
 require_literal "$packager" '"adapter_abi": "kapsl-backend-v1"'
 require_literal "$packager" 'kapsl_backend_v1 for pooled GGUF tasks'
 require_literal "$loader" 'validate_llama_cpp_pooled_contract'
-require_literal "$packager" '"entrypoint": "lib/libkapsl_backend_llama_cpp.so"'
+require_literal "$packager" 'library_name="libkapsl_backend_llama_cpp.so"'
+require_literal "$packager" 'library_name="kapsl_backend_llama_cpp.dll"'
+require_literal "$packager" 'entrypoint="lib/$library_name"'
+require_literal "$packager" 'check_windows_dependencies "$library"'
+require_literal "$packager" 'The llama.cpp cuda12 pack is published only for linux-x86_64.'
 
 for workflow in \
   .github/workflows/beta-runtime-installers.yml \
@@ -67,7 +71,7 @@ for workflow in \
 done
 
 build_workflow=".github/workflows/build-linux-accelerators.yml"
-require_literal "$build_workflow" '.github/scripts/package-linux-llama-cpp-backend-packs.sh'
+require_literal "$build_workflow" '.github/scripts/package-llama-cpp-backend-packs.sh'
 require_literal "$build_workflow" 'Package llama.cpp backend packs from published SDK crates'
 require_literal "$build_workflow" 'cargo build --manifest-path kapsl-runtime/Cargo.toml --locked'
 require_literal "$build_workflow" '.github/llama-cpp-integration.lock'

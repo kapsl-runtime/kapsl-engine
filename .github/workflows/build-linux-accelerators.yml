@@ -153,7 +153,7 @@ jobs:
           KAPSL_LLAMA_TARGET_ROOT: ${{ github.workspace }}/kapsl-runtime/target-llama
           KAPSL_LLAMA_BUILD_ONLY: ${{ inputs.cache_only }}
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Resolve certified vLLM integrations commit
         if: matrix.component == 'vllm'

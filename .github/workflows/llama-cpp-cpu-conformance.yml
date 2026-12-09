@@ -12,7 +12,7 @@ on:
       - ".github/scripts/certify-llama-cpp-cpu-parity.sh"
       - ".github/scripts/llama_cpp_cpu_parity.py"
       - ".github/scripts/generate-backend-index.py"
-      - ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+      - ".github/scripts/package-llama-cpp-backend-packs.sh"
       - ".github/llama-cpp-integration.lock"
       - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
       - "rust-toolchain.toml"
@@ -168,7 +168,7 @@ jobs:
           KAPSL_LLAMA_PACK_PROFILE: cpu
           KAPSL_LLAMA_TARGET_ROOT: ${{ github.workspace }}/kapsl-runtime/target-llama
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Sign the pack into a test backend index
         shell: bash
