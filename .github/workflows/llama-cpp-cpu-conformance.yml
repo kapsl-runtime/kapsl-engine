@@ -195,16 +195,21 @@ jobs:
         run: |
           set -euo pipefail
           model="$RUNNER_TEMP/kapsl-parity-model/$MODEL_PATH"
-          actual_bytes="$(stat -c %s "$model")"
-          if [ "$actual_bytes" != "$MODEL_BYTES" ]; then
-            echo "Parity model is $actual_bytes bytes, expected $MODEL_BYTES" >&2
-            exit 1
-          fi
-          actual_sha256="$(sha256sum "$model" | awk '{ print $1 }')"
-          if [ "$actual_sha256" != "$MODEL_SHA256" ]; then
-            echo "Parity model digest is $actual_sha256, expected $MODEL_SHA256" >&2
-            exit 1
-          fi
+          # Python, not stat and sha256sum: on Windows the runner's D:\ path
+          # makes sha256sum escape its output.
+          python3 - "$model" "$MODEL_BYTES" "$MODEL_SHA256" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          model, size, digest = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+          actual_size = model.stat().st_size
+          if actual_size != size:
+              raise SystemExit(f"Parity model is {actual_size} bytes, expected {size}")
+          actual_digest = hashlib.sha256(model.read_bytes()).hexdigest()
+          if actual_digest != digest:
+              raise SystemExit(f"Parity model digest is {actual_digest}, expected {digest}")
+          PY
           echo "KAPSL_LLAMA_PARITY_MODEL=$model" >> "$GITHUB_ENV"
           echo "KAPSL_LLAMA_PARITY_MODEL_SHA256=$MODEL_SHA256" >> "$GITHUB_ENV"
 
