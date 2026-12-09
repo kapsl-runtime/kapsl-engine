@@ -135,10 +135,6 @@ jobs:
         if: matrix.component == 'engine'
         run: cargo build --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl --release --no-default-features --features cuda
 
-      - name: Collect TensorRT 10 user-space runtime
-        if: matrix.component == 'engine' && !inputs.cache_only
-        run: .github/scripts/collect-linux-tensorrt-runtime.sh
-
       - name: Package CUDA runtime bundle
         if: matrix.component == 'engine' && !inputs.cache_only
         run: .github/scripts/package-linux-cuda-runtime.sh
@@ -256,10 +252,78 @@ jobs:
           retention-days: ${{ inputs.stable_release && 7 || 1 }}
           overwrite: true
 
+  # The ONNX Runtime CUDA and TensorRT packs of a beta. They run on the host, not
+  # in the CUDA container: the pinned integrations tooling collects the CUDA and
+  # cuDNN libraries from a digest-pinned NVIDIA image with Docker. A stable build
+  # imports the signed packs of the governed ORT release instead (see assemble).
+  ort-gpu:
+    name: Build ONNX Runtime ${{ matrix.profile }} pack
+    needs: prepare
+    if: '!inputs.cache_only && !inputs.stable_release'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [cuda12, tensorrt10]
+    env:
+      KAPSL_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ORT GPU packaging tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends patchelf
+
+      - name: Resolve certified ORT integrations commit
+        id: ort-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/ort-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_ORT_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified ORT adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.ort-integrations.outputs.ref }}
+          path: kapsl-integrations-ort
+
+      - name: Install certified ORT packaging toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-ort/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Package the ONNX Runtime ${{ matrix.profile }} pack
+        env:
+          KAPSL_ORT_PACK_PROFILE: ${{ matrix.profile }}
+        run: .github/scripts/package-linux-ort-accelerator-backends.sh
+
+      - name: Upload independently retryable build component
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-ort-${{ matrix.profile }}-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
   assemble:
     name: Assemble and sign the CUDA release candidate
-    needs: [prepare, components]
-    if: '!inputs.cache_only'
+    needs: [prepare, components, ort-gpu]
+    # ort-gpu runs for betas only, so a stable build goes on without it.
+    if: >-
+      !cancelled() && !inputs.cache_only
+      && needs.components.result == 'success'
+      && (needs.ort-gpu.result == 'success'
+      || (inputs.stable_release && needs.ort-gpu.result == 'skipped'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:

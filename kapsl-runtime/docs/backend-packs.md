@@ -30,7 +30,7 @@ Packs are published for Linux x86_64:
 | `sglang/cu130` | Managed SGLang, only for a package whose serving backend is `sglang` |
 
 Stable releases ship the three ONNX packs named in
-`.github/ort-release.lock.json`; beta releases build only `onnx/cpu`, from
+`.github/ort-release.lock.json`; beta releases build all three from
 `.github/ort-integration.lock`. The llama.cpp, vLLM connector, and SGLang packs
 are built from the `kapsl-integrations` commits in
 `.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`, and
