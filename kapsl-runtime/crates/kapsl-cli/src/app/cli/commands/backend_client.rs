@@ -1,20 +1,16 @@
-//! Client side of `kapsl backend`, `kapsl provider` and `kapsl bundle`: the
-//! pack host does the work and reports what it did; this module words it.
+//! Client side of `kapsl backend` and `kapsl bundle`: the pack host does the
+//! work and reports what it did; this module words it.
 //!
 //! On a terminal the results get markers, sizes and summaries. Piped or
 //! redirected, every command prints the lines it always printed, so scripts
 //! keep working; `kapsl backend list --json` prints the entries as they are.
 
 use crate::app::cli::format::format_file_size;
-use crate::app::cli::{
-    BackendCommandArgs, BackendSubcommand, BundleCommandArgs, ProviderCommandArgs,
-    ProviderSubcommand,
-};
+use crate::app::cli::{BackendCommandArgs, BackendSubcommand, BundleCommandArgs};
 use crate::DynError;
 use kapsl_backend_host::{
-    ensure_backends, install_backend, install_provider, list_backends, prune_backends,
-    write_bundle, BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints,
-    ProviderInstallEvent, ProviderInstallRequest, ProviderPackage, PruneSummary,
+    ensure_backends, install_backend, list_backends, prune_backends, write_bundle,
+    BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints, PruneSummary,
 };
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
@@ -42,21 +38,6 @@ pub(crate) fn execute_backend_command(args: BackendCommandArgs) -> Result<(), Dy
         }
         BackendSubcommand::Prune(args) => {
             print!("{}", render_pruned(prune_backends(args.into())?, &output));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn execute_provider_command(args: ProviderCommandArgs) -> Result<(), DynError> {
-    let output = Output::for_stdout();
-    match args.command {
-        ProviderSubcommand::Install(args) => {
-            let request: ProviderInstallRequest = args.into();
-            let provider = request.provider;
-            install_provider(request, |event| {
-                print!("{}", render_provider_event(&event, &output))
-            })?;
-            print!("{}", render_provider_done(provider, &output));
         }
     }
     Ok(())
@@ -240,70 +221,6 @@ fn render_pruned(summary: PruneSummary, output: &Output) -> String {
     )
 }
 
-/// What a provider pack makes available, printed after the install.
-fn provider_advice(provider: ProviderPackage) -> &'static [&'static str] {
-    match provider {
-        ProviderPackage::Cuda12 => {
-            &["CUDA 12 is now available to Kapsl's automatic provider selection."]
-        }
-        ProviderPackage::TensorRt10 => &[
-            "TensorRT 10 is now available to packages that declare `preferred_provider: tensorrt`.",
-            "Set KAPSL_PROVIDER_POLICY=manifest to require the package-declared provider.",
-        ],
-    }
-}
-
-/// The line for one step of a provider install, printed as it happens.
-fn render_provider_event(event: &ProviderInstallEvent, output: &Output) -> String {
-    let a = &output.ansi;
-    match (event, output.decorated) {
-        (ProviderInstallEvent::AlreadyInstalled { pack }, false) => {
-            format!("{pack} provider pack is already installed.\n")
-        }
-        (ProviderInstallEvent::Downloading { pack, version }, false) => {
-            format!("Downloading {pack} provider pack for Kapsl {version}...\n")
-        }
-        (ProviderInstallEvent::Installed { pack, install_dir }, false) => {
-            format!("Installed {pack} into {}.\n", install_dir.display())
-        }
-        (ProviderInstallEvent::AlreadyInstalled { pack }, true) => {
-            done_line(output, &a.bold(pack), "already installed")
-        }
-        (ProviderInstallEvent::Downloading { pack, version }, true) => format!(
-            "  {}  {}  {}\n",
-            a.teal("↓"),
-            a.bold(pack),
-            a.dim(&format!("downloading the pack for Kapsl {version}…"))
-        ),
-        (ProviderInstallEvent::Installed { pack, install_dir }, true) => {
-            let mut text = done_line(output, &a.bold(pack), "installed");
-            text.push_str(&format!(
-                "     {}\n",
-                a.teal(&install_dir.display().to_string())
-            ));
-            text
-        }
-    }
-}
-
-/// What the installed packs make available, printed once all are in place.
-fn render_provider_done(provider: ProviderPackage, output: &Output) -> String {
-    let advice = provider_advice(provider);
-    if !output.decorated {
-        let mut text = String::from("\nProvider installation complete.\n");
-        for line in advice {
-            text.push_str(line);
-            text.push('\n');
-        }
-        return text;
-    }
-    let mut text = String::from("\n");
-    for line in advice {
-        text.push_str(&format!("  {}\n", output.ansi.dim(line)));
-    }
-    text
-}
-
 fn render_bundle(summary: &BundleSummary, output: &Output) -> String {
     let a = &output.ansi;
     if !output.decorated {
@@ -348,13 +265,11 @@ fn count(n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        constraints_text, render_backend_list, render_bundle, render_ensured, render_provider_done,
-        render_provider_event, render_pruned,
+        constraints_text, render_backend_list, render_bundle, render_ensured, render_pruned,
     };
     use crate::app::cli::commands::test_support::strip_ansi;
     use kapsl_backend_host::{
-        BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints, ProviderInstallEvent,
-        ProviderPackage, PruneSummary,
+        BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints, PruneSummary,
     };
     use kapsl_terminal::Output;
     use std::path::PathBuf;
@@ -523,59 +438,6 @@ mod tests {
                 &Output::decorated(false)
             ),
             "  ✓  Nothing to prune\n"
-        );
-    }
-
-    /// A TensorRT install where CUDA 12 was already there.
-    fn tensorrt_events() -> Vec<ProviderInstallEvent> {
-        vec![
-            ProviderInstallEvent::AlreadyInstalled { pack: "CUDA 12" },
-            ProviderInstallEvent::Downloading {
-                pack: "TensorRT 10",
-                version: "0.3.1".to_string(),
-            },
-            ProviderInstallEvent::Installed {
-                pack: "TensorRT 10",
-                install_dir: PathBuf::from("C:/Kapsl"),
-            },
-        ]
-    }
-
-    /// What `kapsl provider install tensorrt10` prints for `tensorrt_events()`.
-    fn provider_output(output: &Output) -> String {
-        let mut text: String = tensorrt_events()
-            .iter()
-            .map(|event| render_provider_event(event, output))
-            .collect();
-        text.push_str(&render_provider_done(ProviderPackage::TensorRt10, output));
-        text
-    }
-
-    #[test]
-    fn piped_provider_install_keeps_its_wording() {
-        assert_eq!(
-            provider_output(&Output::plain()),
-            "CUDA 12 provider pack is already installed.\n\
-             Downloading TensorRT 10 provider pack for Kapsl 0.3.1...\n\
-             Installed TensorRT 10 into C:/Kapsl.\n\
-             \n\
-             Provider installation complete.\n\
-             TensorRT 10 is now available to packages that declare `preferred_provider: tensorrt`.\n\
-             Set KAPSL_PROVIDER_POLICY=manifest to require the package-declared provider.\n"
-        );
-    }
-
-    #[test]
-    fn provider_install_on_a_terminal_marks_each_pack() {
-        assert_eq!(
-            provider_output(&Output::decorated(false)),
-            "  ✓  CUDA 12  already installed\n\
-             \x20 ↓  TensorRT 10  downloading the pack for Kapsl 0.3.1…\n\
-             \x20 ✓  TensorRT 10  installed\n\
-             \x20    C:/Kapsl\n\
-             \n\
-             \x20 TensorRT 10 is now available to packages that declare `preferred_provider: tensorrt`.\n\
-             \x20 Set KAPSL_PROVIDER_POLICY=manifest to require the package-declared provider.\n"
         );
     }
 

@@ -131,13 +131,9 @@ jobs:
           key: release-linux-x86_64-cuda1263-ubuntu2204-${{ matrix.component }}
           workspaces: kapsl-integrations-llama -> ../kapsl-runtime/${{ matrix.target }}
 
-      - name: Build kapsl with statically compiled GGUF CUDA
+      - name: Build the CUDA runtime
         if: matrix.component == 'engine'
         run: cargo build --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl --release --no-default-features --features cuda
-
-      - name: Collect ONNX Runtime sidecars
-        if: matrix.component == 'engine' && !inputs.cache_only
-        run: .github/scripts/collect-ort-sidecars.sh
 
       - name: Collect TensorRT 10 user-space runtime
         if: matrix.component == 'engine' && !inputs.cache_only

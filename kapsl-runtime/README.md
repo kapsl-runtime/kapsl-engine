@@ -16,7 +16,7 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 - `crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
 - `crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving)
 - `crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
-- `crates/kapsl-backend-host/`: the host of signed backend packs: pack management, native pack host, pack routes, offline bundles, Windows provider packs
+- `crates/kapsl-backend-host/`: the host of signed backend packs: pack management, native pack host, pack routes, offline bundles
 - `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, RAG and extension services, embedded dashboard
 - `crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
 - `crates/kapsl-mcp/`: optional MCP Streamable HTTP adapter

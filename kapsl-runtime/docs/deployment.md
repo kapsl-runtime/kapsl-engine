@@ -17,7 +17,7 @@
 # Portable runtime for Linux and macOS
 curl -fsSL https://downloads.kapsl.net/install.sh | sh
 
-# Linux x86_64 CUDA runtime: llama.cpp compiled for CUDA plus the ONNX CUDA provider
+# Linux x86_64 CUDA runtime: CUDA llama.cpp and ONNX Runtime packs
 curl -fsSL https://downloads.kapsl.net/install-cuda.sh | sh
 
 # CUDA runtime plus TensorRT 10
@@ -39,18 +39,11 @@ preliminary memory admission, into a cache per runtime version;
 On Windows PowerShell:
 
 ```powershell
-irm https://downloads.kapsl.net/install.ps1 | iex            # core runtime
-irm https://downloads.kapsl.net/install-cuda.ps1 | iex       # with CUDA 12
-irm https://downloads.kapsl.net/install-tensorrt.ps1 | iex   # with CUDA 12 and TensorRT 10
-
-# Add acceleration to an existing installation (TensorRT installs CUDA 12 first)
-kapsl provider install cuda12
-kapsl provider install tensorrt10
+irm https://downloads.kapsl.net/install.ps1 | iex
 ```
 
-For an MSI installation under `C:\Program Files`, run `kapsl provider install`
-from an Administrator PowerShell. A saved `install.ps1` also accepts
-`-Accelerator cuda` or `-Accelerator tensorrt`.
+Windows and macOS installs run on the CPU: their llama.cpp and ONNX Runtime
+packs are CPU builds.
 
 The beta channel has the same entry points with a `-beta` suffix
 (`install-beta.sh`, `install-beta-cuda.sh`, `install-beta.ps1`,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Package the portable Unix runtime that installers/install.sh downloads when
 # no accelerator is requested: the bare executable, and a .tar.gz bundle that
-# adds the ONNX Runtime core libraries beside it.
+# holds it. llama.cpp and ONNX Runtime come from signed backend packs.
 #
 # Every release channel runs this script, so a channel cannot publish its
 # installer scripts without the assets they request.
@@ -10,7 +10,6 @@ set -euo pipefail
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
 
 binary="${KAPSL_PORTABLE_BINARY:-kapsl-runtime/target/release/kapsl}"
-sidecar_dir="${KAPSL_PORTABLE_SIDECAR_DIR:-ort-core-libs}"
 output_dir="${KAPSL_PORTABLE_OUTPUT_DIR:-dist}"
 
 case "${RUNNER_OS:-$(uname -s)}" in
@@ -57,9 +56,6 @@ rm -rf "$bundle_root"
 mkdir -p "$bundle_root"
 cp "$binary" "${bundle_root}/kapsl"
 chmod +x "${bundle_root}/kapsl"
-if [ -d "$sidecar_dir" ]; then
-  cp -L "$sidecar_dir"/* "${bundle_root}/" 2>/dev/null || true
-fi
 tar_path="${output_dir}/${bin_name}.tar.gz"
 tar -C "$bundle_root" -czf "$tar_path" .
 rm -rf "$bundle_root"

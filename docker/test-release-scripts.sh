@@ -8,8 +8,6 @@ test_root="$(mktemp -d)"
 release_dir="${test_root}/release"
 portable_payload_dir="${test_root}/payload-portable"
 cuda_payload_dir="${test_root}/payload-cuda"
-cuda_provider_payload_dir="${test_root}/payload-provider-cuda"
-tensorrt_provider_payload_dir="${test_root}/payload-provider-tensorrt"
 server_log="${test_root}/http-server.log"
 server_pid=""
 base_url="http://127.0.0.1:18080"
@@ -26,9 +24,7 @@ trap cleanup EXIT INT TERM
 mkdir -p \
     "${release_dir}" \
     "${portable_payload_dir}" \
-    "${cuda_payload_dir}" \
-    "${cuda_provider_payload_dir}" \
-    "${tensorrt_provider_payload_dir}"
+    "${cuda_payload_dir}"
 cat > "${portable_payload_dir}/kapsl" <<'EOF'
 #!/bin/sh
 echo "kapsl portable release-script test"
@@ -39,10 +35,6 @@ cat > "${cuda_payload_dir}/kapsl" <<'EOF'
 echo "kapsl cuda release-script test"
 EOF
 chmod +x "${cuda_payload_dir}/kapsl"
-echo '{}' > "${cuda_payload_dir}/kapsl-provider-cuda12.json"
-echo 'cuda provider' > "${cuda_payload_dir}/libonnxruntime_providers_cuda.so"
-echo '{}' > "${cuda_provider_payload_dir}/kapsl-provider-cuda12.json"
-echo '{}' > "${tensorrt_provider_payload_dir}/kapsl-provider-tensorrt10.json"
 
 assert_output() {
     expected_line="$1"
@@ -110,8 +102,6 @@ create_asset() {
 create_asset "kapsl-${version}-linux-x86_64.tar.gz" "${portable_payload_dir}"
 create_asset "kapsl-${version}-linux-aarch64.tar.gz" "${portable_payload_dir}"
 create_asset "kapsl-${version}-linux-x86_64-cuda12.tar.gz" "${cuda_payload_dir}"
-create_asset "kapsl-provider-cuda12-${version}-linux-x86_64.tar.gz" "${cuda_provider_payload_dir}"
-create_asset "kapsl-provider-tensorrt10-${version}-linux-x86_64.tar.gz" "${tensorrt_provider_payload_dir}"
 
 python3 -m http.server 18080 \
     --bind 127.0.0.1 \
@@ -150,13 +140,6 @@ sha256sum \
     "${release_dir}/kapsl-${version}-linux-x86_64-cuda12.tar.gz" \
     >"${release_dir}/kapsl-${version}-linux-x86_64-cuda12.tar.gz.sha256"
 
-# The normal CUDA/Docker path is one archive. Remove the legacy standalone
-# provider pack after the readiness test to prove neither CUDA nor TensorRT
-# installation downloads it.
-rm \
-    "${release_dir}/kapsl-provider-cuda12-${version}-linux-x86_64.tar.gz" \
-    "${release_dir}/kapsl-provider-cuda12-${version}-linux-x86_64.tar.gz.sha256"
-
 install_dir="${test_root}/install"
 KAPSL_VERSION="${version}" \
 KAPSL_RELEASE_BASE_URL="${base_url}" \
@@ -178,21 +161,7 @@ case "$(uname -m)" in
             echo "CUDA installer did not select the CUDA-enabled runtime asset." >&2
             exit 1
         fi
-        test -f "${cuda_install_dir}/kapsl-provider-cuda12.json"
-        test -f "${cuda_install_dir}/libonnxruntime_providers_cuda.so"
 
-        tensorrt_install_dir="${test_root}/install-tensorrt"
-        KAPSL_VERSION="${version}" \
-        KAPSL_RELEASE_BASE_URL="${base_url}" \
-        KAPSL_INSTALL_DIR="${tensorrt_install_dir}" \
-            sh docker/install-release-assets.sh tensorrt
-        if [ "$("${tensorrt_install_dir}/kapsl")" != "kapsl cuda release-script test" ]; then
-            echo "TensorRT installer did not select the CUDA-enabled runtime asset." >&2
-            exit 1
-        fi
-        test -f "${tensorrt_install_dir}/kapsl-provider-cuda12.json"
-        test -f "${tensorrt_install_dir}/libonnxruntime_providers_cuda.so"
-        test -f "${tensorrt_install_dir}/kapsl-provider-tensorrt10.json"
         ;;
 esac
 

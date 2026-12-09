@@ -78,11 +78,8 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
         &["kapsl login", "kapsl login --device-code"],
     ),
     (
-        "# Add optional Windows GPU acceleration",
-        &[
-            "kapsl provider install cuda12",
-            "kapsl provider install tensorrt10",
-        ],
+        "# Install a backend before the first model needs it",
+        &["kapsl backend install llama-cpp", "kapsl backend install onnx"],
     ),
 ];
 

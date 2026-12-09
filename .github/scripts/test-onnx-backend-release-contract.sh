@@ -15,7 +15,6 @@ manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.r
 manager_select="kapsl-runtime/crates/kapsl-backend-host/src/manager/select.rs"
 manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
 activator="kapsl-runtime/crates/kapsl-backend-host/src/onnx.rs"
-packager=".github/scripts/package-linux-onnx-backend-packs.sh"
 cpu_packager=".github/scripts/package-linux-ort-cpu-backend.sh"
 accelerator_packager=".github/scripts/package-linux-ort-accelerator-backends.sh"
 integration_verifier=".github/scripts/verify-ort-integration-checkout.sh"
@@ -82,10 +81,6 @@ done
 require_literal "$native_host" 'pointer.cast::<KapslBackendApiPrefixV1>().read()'
 require_literal "$native_instance" 'pack.api.shutdown'
 require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
-require_literal "$packager" 'package_profile cuda12 cuda 2'
-require_literal "$packager" 'package_profile tensorrt10 tensorrt 3'
-require_literal "$packager" '"execution_mode": "native"'
-require_literal "$packager" '"entrypoint": "libkapsl_backend_onnx.so"'
 require_literal "$cpu_packager" ': "${KAPSL_ORT_INTEGRATIONS_REF:?'
 require_literal "$cpu_packager" 'verify-ort-integration-checkout.sh'
 require_literal "$cpu_packager" 'integrations/ort/packaging/build_cpu_pack.sh'
@@ -208,39 +203,28 @@ assert catalog["signature"].startswith("ed25519:")
 assert re.fullmatch(r"[0-9a-f]{64}", catalog["signature_asset"]["sha256"])
 PY
 
-if grep -Fq 'package_profile cpu ' "$packager"; then
-  echo "$packager must not publish the legacy provider-only CPU bundle" >&2
-  exit 1
-fi
-
 if grep -Eq 'EmbeddedRollback|LLMBackend|kapsl_backends' "$runtime_backend"; then
   echo "$runtime_backend must build ONNX models only from signed packs" >&2
-  exit 1
-fi
-
-if grep -Fq 'LD_LIBRARY_PATH' "$packager"; then
-  echo "$packager must not modify LD_LIBRARY_PATH" >&2
   exit 1
 fi
 
 for workflow in \
   .github/workflows/beta-runtime-installers.yml \
   "$release_workflow"; do
-  if grep -Fq '.github/scripts/package-linux-onnx-backend-packs.sh' "$workflow"; then
-    echo "$workflow must not build legacy ONNX accelerator backend packs." >&2
-    exit 1
-  fi
   require_literal "$workflow" './.github/workflows/build-linux-accelerators.yml'
-  # Portable installers retain explicit embedded rollback provider libraries.
-  require_literal "$workflow" '.github/scripts/collect-ort-sidecars.sh'
-  require_literal "$workflow" '.github/scripts/package-linux-provider-packs.sh'
 done
 
-if grep -Fq '.github/scripts/package-linux-onnx-backend-packs.sh' "$build_workflow"; then
-  echo "$build_workflow must not build legacy ONNX accelerator backend packs." >&2
-  exit 1
-fi
-require_literal "$build_workflow" '.github/scripts/collect-ort-sidecars.sh'
+# ONNX Runtime ships only in signed packs: no installer or runtime archive
+# carries its libraries, and there are no provider packs.
+for workflow in \
+  .github/workflows/beta-runtime-installers.yml \
+  "$release_workflow" \
+  "$build_workflow"; do
+  if grep -Eq 'collect-ort-sidecars|package-linux-provider-packs|package-linux-onnx-backend-packs|libonnxruntime' "$workflow"; then
+    echo "$workflow must not package ONNX Runtime libraries outside signed packs." >&2
+    exit 1
+  fi
+done
 require_literal "$build_workflow" '.github/scripts/package-linux-ort-cpu-backend.sh'
 require_literal "$build_workflow" '.github/ort-integration.lock'
 require_literal "$build_workflow" 'ref: ${{ steps.ort-integrations.outputs.ref }}'

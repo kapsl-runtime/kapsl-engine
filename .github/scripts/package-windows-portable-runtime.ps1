@@ -1,5 +1,6 @@
 # Package the portable Windows runtime that installers/install.ps1 downloads:
-# the bare executable, and a .zip bundle that adds the core DLLs beside it.
+# the bare executable, and a .zip bundle that holds it. llama.cpp and ONNX
+# Runtime come from signed backend packs.
 #
 # Every release channel runs this script after package-windows-runtime.ps1,
 # which stages the core files in wix/core, so a channel cannot publish its
@@ -42,7 +43,6 @@ $bundlePath = Join-Path $OutputDirectory $bundleName
 $bundleRoot = Join-Path $OutputDirectory "kapsl-$Version-windows-$arch"
 New-Item -ItemType Directory -Path $bundleRoot -Force | Out-Null
 Copy-Item (Join-Path $CoreDirectory "kapsl.exe") (Join-Path $bundleRoot "kapsl.exe") -Force
-Copy-Item (Join-Path $CoreDirectory "*.dll") $bundleRoot -Force
 if (Test-Path $bundlePath) {
     Remove-Item $bundlePath -Force
 }

@@ -3,7 +3,7 @@ name = "kapsl-backend-host"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "The backend-pack host of kapsl-engine: signed pack management, the native pack host, the llama.cpp and ONNX pack routes, offline bundles, and the Windows provider packs"
+description = "The backend-pack host of kapsl-engine: signed pack management, the native pack host, the llama.cpp and ONNX pack routes, and offline bundles"
 license = "Apache-2.0"
 publish = false
 

@@ -676,7 +676,6 @@ class WorkflowTests(TestCase):
         self.assertIn("matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}", block)
         self.assertIn("fail-fast: false", block)
         self.assertNotIn("cargo clean", source)
-        self.assertNotIn("package-linux-onnx-backend-packs.sh", source)
         self.assertNotIn("gpu-device-pool-integration.yml", source)
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
@@ -1001,9 +1000,7 @@ class InstallerAssetTests(TestCase):
                 windows = step(build, "Package raw binary (Windows)")
                 self.assertIn("if: runner.os == 'Windows'", windows)
                 self.assertIn("run: .github/scripts/package-windows-portable-runtime.ps1", windows)
-                # The bundles need the sidecars and the core files staged for the MSI.
-                self.assertLess(build.index("collect-ort-sidecars.sh"),
-                                build.index("Package raw binary (Unix)"))
+                # The Windows bundle takes kapsl.exe from the files staged for the MSI.
                 self.assertLess(build.index("package-windows-runtime.ps1"),
                                 build.index("Package raw binary (Windows)"))
                 self.assertLess(build.index("Package raw binary (Windows)"),
@@ -1130,11 +1127,7 @@ class InstallerAssetTests(TestCase):
             root = Path(directory)
             binary = root / "kapsl"
             binary.write_text("#!/bin/sh\necho fixture\n")
-            sidecars = root / "ort-core-libs"
-            sidecars.mkdir()
-            (sidecars / "libonnxruntime.so.1").write_bytes(b"core sidecar")
-            values = os.environ | {"KAPSL_VERSION": "1.2.3", "KAPSL_PORTABLE_BINARY": str(binary),
-                                   "KAPSL_PORTABLE_SIDECAR_DIR": str(sidecars)}
+            values = os.environ | {"KAPSL_VERSION": "1.2.3", "KAPSL_PORTABLE_BINARY": str(binary)}
             for runner_os, runner_arch, platform in (("Linux", "X64", "linux-x86_64"),
                                                      ("Linux", "ARM64", "linux-aarch64"),
                                                      ("macOS", "ARM64", "macos-aarch64")):
@@ -1157,8 +1150,7 @@ class InstallerAssetTests(TestCase):
                         digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
                         self.assertTrue((dist / (name + ".sha256")).read_text().startswith(digest + "  "))
                     with tarfile.open(dist / (stem + ".tar.gz"), "r:gz") as bundle:
-                        self.assertEqual(sorted(bundle.getnames()),
-                                         [".", "./kapsl", "./libonnxruntime.so.1"])
+                        self.assertEqual(sorted(bundle.getnames()), [".", "./kapsl"])
                         self.assertTrue(bundle.getmember("./kapsl").mode & 0o100)
                     if platform != "linux-x86_64":
                         # A CPU-only platform passes the publication check as packaged.
