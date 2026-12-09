@@ -178,8 +178,13 @@ jobs:
           ref: ${{ steps.release-inputs.outputs.integrations_ref }}
           path: kapsl-integrations-ort
 
+      # The action also runs the harness's own tests, which integrations CI
+      # runs on Linux only; on macOS one misses its 5 s readiness deadline.
+      # Elsewhere the certifier uses the locked harness file, whose digest it
+      # checks either way.
       - name: Resolve exact ORT parity harness
         id: ort-parity-harness
+        if: runner.os == 'Linux'
         uses: ./kapsl-integrations-ort/integrations/ort/conformance
 
       - name: Checkout exact ORT parity model source
@@ -263,7 +268,7 @@ jobs:
       - name: Run signed ORT CPU pack conformance
         env:
           KAPSL_ORT_CONFORMANCE_MODE: ${{ steps.conformance-mode.outputs.mode }}
-          KAPSL_ORT_PARITY_HARNESS: ${{ steps.ort-parity-harness.outputs.harness_path }}
+          KAPSL_ORT_PARITY_HARNESS: ${{ steps.ort-parity-harness.outputs.harness_path || format('{0}/kapsl-integrations-ort/{1}', github.workspace, steps.release-inputs.outputs.conformance_path) }}
           KAPSL_ORT_PARITY_HARNESS_PATH: ${{ steps.release-inputs.outputs.conformance_path }}
           KAPSL_ORT_PARITY_HARNESS_SHA256: ${{ steps.release-inputs.outputs.conformance_entrypoint_sha256 }}
           KAPSL_ORT_PARITY_MODEL_REF: ${{ steps.release-inputs.outputs.model_ref }}

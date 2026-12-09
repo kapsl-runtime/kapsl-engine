@@ -919,6 +919,11 @@ class CpuSmokeWorkflowTests(TestCase):
                           if item["platform"] == "linux-x86_64"])
         self.assertEqual(json.loads(other)["include"][0]["cache"], "ubuntu22.04")
         self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
+        # The harness's own tests run on Linux only; elsewhere the locked file is used.
+        self.assertIn("        if: runner.os == 'Linux'\n"
+                      "        uses: ./kapsl-integrations-ort/integrations/ort/conformance", block)
+        self.assertIn("steps.ort-parity-harness.outputs.harness_path || format('{0}/kapsl-integrations-ort/{1}', "
+                      "github.workspace, steps.release-inputs.outputs.conformance_path)", block)
         certifier = (ROOT / ".github/scripts/certify-ort-cpu-parity.sh").read_text()
         self.assertIn('--target "$platform-cpu"', certifier)
         self.assertIn("ORT CPU performance parity is certified only on Linux x86_64.", certifier)
