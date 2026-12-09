@@ -34,14 +34,58 @@ jobs:
   # limit, so this non-required smoke saves no build or model cache and does
   # not evict the required CI caches.
   llama-cpp-cpu-smoke:
-    name: llama.cpp CPU correctness smoke
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    name: llama.cpp CPU correctness smoke${{ matrix.platform != 'linux-x86_64' && format(' ({0})', matrix.platform) || '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      # Every platform with a llama.cpp CPU pack; macOS has none until the SDK
+      # builds llama.cpp there without Metal.
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            timeout: 60
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+            timeout: 90
+          - platform: windows-x86_64
+            runner: windows-latest
+            timeout: 120
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: "0"
     steps:
+      # The scripts run under Git Bash, and the integrations checkout must
+      # match its commit byte for byte.
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
       - name: Checkout engine
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: matrix.platform != 'linux-x86_64'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # The workflow's steps and the index publisher call python3, which
+      # Windows runners do not have.
+      - name: Provide python3 on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          shim_dir="$RUNNER_TEMP/python3-shim"
+          mkdir -p "$shim_dir"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$shim_dir/python3"
+          chmod +x "$shim_dir/python3"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
 
       - name: Resolve exact parity inputs
         id: parity-inputs
@@ -90,9 +134,10 @@ jobs:
           PY
 
       - name: Install native build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils build-essential cmake file libssl-dev openssl patchelf pkg-config
+          sudo apt-get install -y --no-install-recommends binutils build-essential clang cmake file libclang-dev libssl-dev openssl patchelf pkg-config
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
@@ -174,6 +219,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # generate-backend-index.py signs with the openssl that Python finds.
+          openssl_version="$(python3 -c 'import subprocess; print(subprocess.check_output(["openssl", "version"], text=True).strip())')"
+          if [[ "$openssl_version" != "OpenSSL 3"* ]]; then
+            echo "Signing the test index needs OpenSSL 3, found: $openssl_version" >&2
+            exit 1
+          fi
           key_file="$RUNNER_TEMP/llama-cpu-test-key.pem"
           openssl genpkey -algorithm ED25519 -out "$key_file"
           public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
@@ -200,13 +251,20 @@ jobs:
           PY
 
       - name: Run installed versus bundled llama.cpp CPU pack parity
-        run: .github/scripts/certify-llama-cpp-cpu-parity.sh
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            # kapsl's Windows resources include a header from kapsl-cli.
+            INCLUDE="$(cygpath -w "$PWD/kapsl-runtime/crates/kapsl-cli")${INCLUDE:+;$INCLUDE}"
+            export INCLUDE
+          fi
+          .github/scripts/certify-llama-cpp-cpu-parity.sh
 
       - name: Upload llama.cpp CPU parity evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: llama-cpp-cpu-smoke-${{ github.run_id }}
+          name: llama-cpp-cpu-smoke${{ matrix.platform != 'linux-x86_64' && format('-{0}', matrix.platform) || '' }}-${{ github.run_id }}
           path: dist/llama-cpp-cpu-smoke
           if-no-files-found: ignore
           retention-days: 14

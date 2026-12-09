@@ -1021,6 +1021,23 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.source = workflow("llama-cpp-cpu-conformance")
         self.lock = json.loads((ROOT / ".github/llama-cpp-cpu-parity.lock.json").read_text())
 
+    def test_the_smoke_runs_on_every_platform_with_a_llama_cpp_cpu_pack(self):
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)", block)
+        self.assertEqual(dict(rows), {"linux-x86_64": "ubuntu-22.04",
+                                      "linux-aarch64": "ubuntu-22.04-arm",
+                                      "windows-x86_64": "windows-latest"})
+        self.assertEqual(tuple(platform for platform, _ in rows if platform != "linux-x86_64"),
+                         build.LLAMA_CPU_PLATFORMS)
+        self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
+        certifier = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
+        self.assertIn('--target "$platform-cpu"', certifier)
+        self.assertIn(r"socket='\\.\pipe\kapsl-llama-cpu-'", certifier)
+        # Git Bash's stdin looks like a terminal on Windows, where `kapsl build`
+        # would then ask for metadata.
+        self.assertIn("--version 1.0.0 </dev/null", certifier)
+        self.assertNotIn("sha256sum", certifier)
+
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
         block = re.split(r"\n  [a-z_]+:\n", block, maxsplit=1)[0]
@@ -1090,7 +1107,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertLess(self.source.index("Verify pinned parity model"),
                         self.source.index("Run installed versus bundled llama.cpp CPU pack parity"))
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
-        self.assertIn('sha256sum "$KAPSL_LLAMA_PARITY_MODEL"', certify)
+        self.assertIn('parity_model="$(native_path "$KAPSL_LLAMA_PARITY_MODEL")"', certify)
+        self.assertIn('actual_model_sha256="$(sha256_of "$parity_model")"', certify)
 
     def test_both_routes_run_offline_and_are_proven_by_their_logs(self):
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
