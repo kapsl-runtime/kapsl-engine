@@ -30,7 +30,10 @@ Packs are published for Linux x86_64:
 | `sglang/cu130` | Managed SGLang, only for a package whose serving backend is `sglang` |
 
 Beta releases also publish `onnx/cpu` for Linux aarch64, macOS on Apple
-silicon, and Windows x86_64, each built natively on that platform.
+silicon, and Windows x86_64, and `llama-cpp/cpu` for Linux aarch64 and
+Windows x86_64, each built natively on that platform. A llama.cpp pack for
+macOS waits for a llama.cpp build without Metal. The Windows packs need the
+Visual C++ runtime, as Kapsl itself does.
 
 Stable releases ship the three ONNX packs named in
 `.github/ort-release.lock.json`; beta releases build them, and the other
