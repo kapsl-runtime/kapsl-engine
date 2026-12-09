@@ -340,6 +340,13 @@ SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, and ONNX on a signed
 `onnx/cuda12` or `onnx/tensorrt10` pack. Embedded ONNX Runtime without the
 opt-in keeps its own arena.
 
+Only a pooled model is admitted to the pool, with a guarantee: up to a
+quarter of the pool, unless `KAPSL_GPU_GGUF_GUARANTEED_BYTES`,
+`KAPSL_GPU_ONNX_GUARANTEED_BYTES` or `KAPSL_GPU_NATIVE_GUARANTEED_BYTES` sets
+it. Other models, managed vLLM and SGLang servers and isolated workers
+reserve their memory on the device but hold no share of the pool, so they do
+not shrink what pooled models can use.
+
 | Variable | Description |
 |----------|-------------|
 | `KAPSL_GPU_DEVICE_POOL_MODE[_N]` | `auto`, `fixed`, or `off`; a per-device value wins. Omitted: `auto` in the CUDA release build, `fixed` when bytes are given, `off` in other builds. |

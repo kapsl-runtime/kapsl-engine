@@ -3,7 +3,9 @@ use crate::runtime::memory::PoolClientLease;
 use crate::runtime::memory::{ElasticKvPolicy, MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
 use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::load_plan::{onnx_cuda_pool_opt_in, ort_pool_registration_wanted};
+use crate::runtime::model::load_plan::{
+    llama_cpp_kv_is_elastic, onnx_cuda_pool_opt_in, ort_pool_registration_wanted,
+};
 use crate::runtime::model::{OnnxBackendRoute, ResolvedServingBackend};
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
@@ -29,6 +31,11 @@ use tracked::*;
 /// destruction. Drop the engine before releasing allocator callback storage.
 pub(super) struct PreparedBackend {
     inner: Box<dyn kapsl_engine_api::Engine>,
+    /// Whether the backend allocates from the device pool, so its load must
+    /// admit the model there, with a guarantee (a quarter of the pool unless
+    /// set). Routes known to take nothing from the pool clear it; every
+    /// other route keeps it, as every load did before (#443).
+    uses_device_pool: bool,
     #[cfg(any(feature = "gpu-device-pool", test))]
     _pool_clients: Vec<PoolClientLease>,
 }
@@ -39,12 +46,20 @@ impl PreparedBackend {
         self._pool_clients.extend(clients);
         self
     }
+
+    /// Mark a backend whose route takes nothing from the device pool: its
+    /// load reserves its memory on the device but holds no share of the pool.
+    pub(super) fn without_device_pool(mut self) -> Self {
+        self.uses_device_pool = false;
+        self
+    }
 }
 
 impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
     fn from(inner: Box<dyn kapsl_engine_api::Engine>) -> Self {
         Self {
             inner,
+            uses_device_pool: true,
             #[cfg(any(feature = "gpu-device-pool", test))]
             _pool_clients: Vec::new(),
         }
@@ -113,6 +128,21 @@ pub(super) fn acquire_embedded_ort_pool_clients(
         }
     }
     Ok(clients)
+}
+
+/// An embedded backend gets no handle on the device pool. Only ORT's
+/// environment allocator draws from it, through the clients registered for
+/// the pool opt-in; without them the backend takes nothing from the pool.
+#[cfg(any(feature = "gpu-device-pool", test))]
+fn embedded_backend(
+    backend: PreparedBackend,
+    pool_clients: Vec<PoolClientLease>,
+) -> PreparedBackend {
+    if pool_clients.is_empty() {
+        backend.without_device_pool()
+    } else {
+        backend.with_pool_clients(pool_clients)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,7 +234,14 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
             model_id,
             replica_id,
         )? {
-            return Ok(backend.into());
+            let backend = PreparedBackend::from(backend);
+            // A model with its own elastic KV pool keeps its blocks and their
+            // table there, and takes nothing from the device pool.
+            #[cfg(feature = "gpu-device-pool")]
+            if llama_cpp_kv_is_elastic(engine_kind, manifest, true) {
+                return Ok(backend.without_device_pool());
+            }
+            return Ok(backend);
         }
         // No pack serves this model, so the llama.cpp built into this binary
         // does, and elastic KV exists only on the pack's runtime-owned pool.
@@ -331,7 +368,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         );
         let backend = PreparedBackend::from(Box::new(backend));
         #[cfg(feature = "gpu-device-pool")]
-        let backend = backend.with_pool_clients(pool_clients);
+        let backend = embedded_backend(backend, pool_clients);
         return Ok(backend);
     }
 
@@ -360,7 +397,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
     )?;
     let backend = PreparedBackend::from(backend);
     #[cfg(feature = "gpu-device-pool")]
-    let backend = backend.with_pool_clients(pool_clients);
+    let backend = embedded_backend(backend, pool_clients);
     Ok(backend)
 }
 
@@ -440,7 +477,7 @@ pub(super) async fn load_runtime_backend(
     let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind)
+        .begin_load(&plan, engine_kind, backend.uses_device_pool)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
 

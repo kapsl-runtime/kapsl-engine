@@ -404,8 +404,10 @@ async fn load_managed_server_replica(
             device_id: *device_id,
         })
         .collect::<Vec<_>>();
+    // The server's ranks take their KV through exported regions, never from
+    // the device pool, so the load holds no share of it.
     let backend = load_runtime_backend(
-        backend,
+        backend.without_device_pool(),
         &plan.model_file_path,
         &memory_domains,
         resources,

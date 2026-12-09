@@ -13,8 +13,6 @@ use crate::runtime::memory::MemoryAllocationClass;
 use crate::runtime::memory::{MemoryClaim, MemoryDomain, MemoryOwner};
 use cudarc::driver::CudaDevice;
 use kapsl_hal::device::DeviceInfo;
-#[cfg(test)]
-use kapsl_hal::gpu_arena::PoolAllocationClass;
 use kapsl_hal::gpu_arena::{PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 use kapsl_llm::cuda_ordinal::CudaMatch;
@@ -570,11 +568,8 @@ impl DeviceMemoryLease {
             manager: Arc::clone(manager),
             device_id,
             memory_owner: owner,
-            pool_owner: PoolOwner::onnx(
-                owner.model_id,
-                owner.replica_id,
-                PoolAllocationClass::PersistentWeights,
-            ),
+            // Ledger charges only: never admitted to a device pool.
+            pool_owner: None,
             reservations: allocation_ids
                 .iter()
                 .map(|id| ExternalReservation {

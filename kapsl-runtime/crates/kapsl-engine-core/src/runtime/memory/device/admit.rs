@@ -96,18 +96,24 @@ impl DeviceMemoryManager {
     /// serialized per device so the before/after CUDA samples can be attributed
     /// to one backend. The returned guard rolls both reservations back if load
     /// fails before `commit` is called.
+    ///
+    /// A workload that takes nothing from the device pool
+    /// (`uses_device_pool: false`) is not admitted there: it holds no
+    /// guarantee, and it does not keep the pool from being resized or
+    /// released (#443).
     pub(crate) async fn begin_admission(
         self: &Arc<Self>,
         device_id: usize,
         memory_owner: MemoryOwner,
         kind: EngineKind,
         planned_report: &ExternalDeviceMemoryReport,
+        uses_device_pool: bool,
     ) -> Result<Option<DeviceMemoryAdmission>, String> {
         let Some(authority) = self.devices.get(&device_id) else {
             return Ok(None);
         };
         let load_guard = Arc::clone(&authority.load_lock).lock_owned().await;
-        let pool_owner = pool_owner_for(kind, memory_owner);
+        let pool_owner = uses_device_pool.then(|| pool_owner_for(kind, memory_owner));
         let mut planned_allocations: Vec<_> = planned_report
             .allocations
             .iter()
@@ -162,15 +168,19 @@ impl DeviceMemoryManager {
             current
         };
         self.publish_metrics(device_id, snapshot);
-        if let Err(error) = self.admit_pool(device_id, pool_owner) {
-            self.release_external_reservations(device_id, &reservations);
-            return Err(error);
+        if let Some(pool_owner) = pool_owner {
+            if let Err(error) = self.admit_pool(device_id, pool_owner) {
+                self.release_external_reservations(device_id, &reservations);
+                return Err(error);
+            }
         }
         let free_before_load = match self.free_device_bytes(device_id) {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.release_external_reservations(device_id, &reservations);
-                self.release_pool_one(device_id, pool_owner);
+                if let Some(pool_owner) = pool_owner {
+                    self.release_pool_one(device_id, pool_owner);
+                }
                 return Err(error);
             }
         };
@@ -179,9 +189,12 @@ impl DeviceMemoryManager {
             .map(|allocation| allocation.bytes)
             .sum::<usize>();
         log::info!(
-            "[device-memory] admitted {} ({:?}) on CUDA device {}: planned_external={} global_used={} global_available={} bytes",
+            "[device-memory] admitted {} ({}) on CUDA device {}: planned_external={} global_used={} global_available={} bytes",
             memory_owner,
-            pool_owner,
+            pool_owner.map_or_else(
+                || "outside the device pool".to_string(),
+                |owner| format!("{owner:?}")
+            ),
             device_id,
             planned_external_bytes,
             snapshot.used_bytes(),
