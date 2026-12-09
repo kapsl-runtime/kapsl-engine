@@ -3,7 +3,6 @@
 
 use crate::models::{
     build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
-    ModelInferStreamRouteConfig,
 };
 use crate::rag_service::RagService;
 use crate::route_tests::{
@@ -32,7 +31,7 @@ async fn test_infer_stream_route_returns_not_found_for_unknown_model() {
     );
 
     let models = ModelManager::new(Arc::new(ModelRegistry::new()));
-    let route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+    let route = build_model_infer_stream_route(ModelInferRouteConfig {
         auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),
@@ -111,7 +110,7 @@ async fn the_infer_route_delivers_top_level_generation_parameters_to_the_backend
 async fn the_infer_stream_route_delivers_top_level_generation_parameters_to_the_backend() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let models = generation_models(seen.clone());
-    let route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+    let route = build_model_infer_stream_route(ModelInferRouteConfig {
         auth: open_auth(),
         models: models.clone(),
         inference: test_inference_service(models),

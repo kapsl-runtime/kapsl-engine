@@ -1,30 +1,19 @@
+use super::infer::ModelInferRouteConfig;
 use crate::auth::reader_caller;
 use crate::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
 };
 use crate::rag_service::{
     parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
-    RagService,
 };
 use crate::reply::{idle_reload_error_response, reply_into_response, status_code_for_engine_error};
 use futures::StreamExt;
-use kapsl_auth::{ApiCaller, AuthService};
+use kapsl_auth::ApiCaller;
 use kapsl_engine_api::InferenceRequest;
-use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
-use kapsl_engine_core::runtime::serving::{
-    redact_identifier_for_logs, InferenceService, RequestLoad,
-};
+use kapsl_engine_core::runtime::model::IdleReloadError;
+use kapsl_engine_core::runtime::serving::{redact_identifier_for_logs, RequestLoad};
 use std::sync::Arc;
 use warp::Filter;
-
-pub(crate) struct ModelInferStreamRouteConfig {
-    pub(crate) models: Arc<ModelManager>,
-    pub(crate) inference: Arc<InferenceService>,
-    pub(crate) log_sensitive_ids: bool,
-    pub(crate) rag: RagService,
-    /// Authorizes the route's callers.
-    pub(crate) auth: AuthService,
-}
 
 /// `POST /api/models/:id/infer/stream` — Server-Sent Events token streaming.
 ///
@@ -35,9 +24,9 @@ pub(crate) struct ModelInferStreamRouteConfig {
 /// `data: [DONE]`. `text` is the decoded token; the kapsl-enterprise gateway
 /// reads it to back OpenAI streaming chat completions.
 pub(crate) fn build_model_infer_stream_route(
-    config: ModelInferStreamRouteConfig,
+    config: ModelInferRouteConfig,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    let ModelInferStreamRouteConfig {
+    let ModelInferRouteConfig {
         models,
         inference,
         log_sensitive_ids,
