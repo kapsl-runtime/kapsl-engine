@@ -1,24 +1,27 @@
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
+use crate::runtime::model::backend::acquire_embedded_ort_pool_clients;
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::backend::{
-    acquire_embedded_ort_pool_clients, planned_gguf_report_for_worker,
-};
+use crate::runtime::model::backend::planned_gguf_report_for_worker;
 use crate::runtime::model::backend::{
     create_runtime_backend_for_device, load_runtime_backend, monitor_runtime_backend,
     reserve_isolated_worker_memory, PreparedBackend,
 };
-#[cfg(feature = "gpu-device-pool")]
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
 use crate::runtime::model::load_plan::onnx_cuda_pool_opt_in;
 use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 use crate::runtime::model::OnnxBackendRoute;
 use crate::runtime::resources::RuntimeResources;
-use crate::runtime::serving::{provider_policy, RemoteEngine};
+#[cfg(feature = "embedded-backends")]
+use crate::runtime::serving::provider_policy;
+use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
 use kapsl_core::{EngineKind, ModelInfo};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
+#[cfg(feature = "embedded-backends")]
 use kapsl_llm::llm_backend::LLMBackend;
 use kapsl_scheduler::Scheduler;
 use std::sync::Arc;
@@ -403,6 +406,20 @@ fn create_pipeline_backend(
     resources: &RuntimeResources,
 ) -> Result<PreparedBackend, String> {
     validate_pipeline_backend_route(EngineKind::resolve(&plan.loader.manifest), onnx_route)?;
+    create_embedded_pipeline_backend(plan, onnx_route, logical_provider, device_ids, resources)
+}
+
+/// The multi-device pipeline executor, which is the embedded `LLMBackend`.
+#[cfg(feature = "embedded-backends")]
+fn create_embedded_pipeline_backend(
+    plan: &ModelLoadPlan,
+    onnx_route: Option<&OnnxBackendRoute>,
+    logical_provider: &str,
+    device_ids: &[usize],
+    resources: &RuntimeResources,
+) -> Result<PreparedBackend, String> {
+    #[cfg(not(feature = "gpu-device-pool"))]
+    let _ = onnx_route;
     #[cfg(feature = "gpu-device-pool")]
     let pool_clients = if matches!(onnx_route, Some(OnnxBackendRoute::EmbeddedRollback { .. })) {
         acquire_embedded_ort_pool_clients(resources, logical_provider, device_ids)?
@@ -453,6 +470,21 @@ fn create_pipeline_backend(
     #[cfg(feature = "gpu-device-pool")]
     let backend = backend.with_pool_clients(pool_clients);
     Ok(backend)
+}
+
+#[cfg(not(feature = "embedded-backends"))]
+fn create_embedded_pipeline_backend(
+    plan: &ModelLoadPlan,
+    _onnx_route: Option<&OnnxBackendRoute>,
+    _logical_provider: &str,
+    _device_ids: &[usize],
+    _resources: &RuntimeResources,
+) -> Result<PreparedBackend, String> {
+    Err(format!(
+        "model `{}` uses the multi-device pipeline executor, which runs on the embedded ONNX \
+         Runtime; this build of Kapsl does not have it",
+        plan.loader.manifest.project_name
+    ))
 }
 
 fn validate_pipeline_backend_route(
@@ -656,7 +688,10 @@ mod tests {
         let rollback = OnnxBackendRoute::EmbeddedRollback {
             reason: "explicit rollback".into(),
         };
-        assert!(create_pipeline_backend(&plan, Some(&rollback), "cpu", &[0], &resources).is_ok());
+        assert_eq!(
+            create_pipeline_backend(&plan, Some(&rollback), "cpu", &[0], &resources).is_ok(),
+            cfg!(feature = "embedded-backends")
+        );
         assert!(validate_pipeline_backend_route(EngineKind::Native, Some(&rollback)).is_err());
         assert!(validate_pipeline_backend_route(EngineKind::Native, None).is_ok());
     }

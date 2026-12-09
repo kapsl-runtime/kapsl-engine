@@ -6,11 +6,16 @@ use crate::runtime::memory::{
     MemoryAllocationClass, MemoryAuthority, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
 };
 use kapsl_engine_api::InferenceRequest;
+#[cfg(any(feature = "embedded-backends", test))]
 use kapsl_llm::block_manager::{new_shared_allocator, SharedBlockAllocator};
-use kapsl_llm::global_scheduler::{EngineHandle as KvEngineHandle, GlobalKvScheduler};
+#[cfg(any(feature = "embedded-backends", test))]
+use kapsl_llm::global_scheduler::EngineHandle as KvEngineHandle;
+use kapsl_llm::global_scheduler::GlobalKvScheduler;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(feature = "embedded-backends", test))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct KvEngineRecord {
@@ -30,12 +35,14 @@ pub(crate) struct KvCoordinatorInner {
     /// The sole source of physical-domain capacity and pressure state.
     memory: Arc<MemoryAuthority>,
     /// Per-device shared KV block allocators (lazily created).
+    #[cfg(any(feature = "embedded-backends", test))]
     logical_block_allocators: Mutex<HashMap<usize, SharedBlockAllocator>>,
     /// Cross-model token-budget coordinator (hard admission gate in Phase 2).
     /// Uses parking_lot::Mutex so a panic in one engine's thread cannot poison
     /// the lock and propagate to all other engines.
     scheduler: Arc<parking_lot::Mutex<GlobalKvScheduler>>,
     /// Monotonically increasing counter for stable engine IDs.
+    #[cfg(any(feature = "embedded-backends", test))]
     next_engine_id: AtomicU32,
     /// Explicit engine identity and placement. Keeping device identity here is
     /// what lets cap rebalancing operate independently on each device.
@@ -60,10 +67,12 @@ impl KvCoordinatorInner {
         }
         Arc::new(Self {
             memory,
+            #[cfg(any(feature = "embedded-backends", test))]
             logical_block_allocators: Mutex::new(HashMap::new()),
             scheduler: Arc::new(parking_lot::Mutex::new(GlobalKvScheduler::new(
                 estimated_kv_tokens.max(16_384),
             ))),
+            #[cfg(any(feature = "embedded-backends", test))]
             next_engine_id: AtomicU32::new(1),
             engine_records: Mutex::new(HashMap::new()),
             last_health_epoch: AtomicU64::new(0),
@@ -71,6 +80,7 @@ impl KvCoordinatorInner {
     }
 
     /// Return (or lazily create) the shared block allocator for `device_id`.
+    #[cfg(any(feature = "embedded-backends", test))]
     pub(crate) fn get_or_create_pool(&self, device_id: usize) -> SharedBlockAllocator {
         let mut allocators = self.logical_block_allocators.lock();
         if let Some(existing) = allocators.get(&device_id) {
@@ -91,6 +101,7 @@ impl KvCoordinatorInner {
     /// - the recommended per-engine `total_blocks` cap
     /// - an `Arc` to the global scheduler (for `LLMBackend::with_global_scheduler`)
     /// - the stable engine ID assigned to this engine
+    #[cfg(any(feature = "embedded-backends", test))]
     pub(crate) fn attach_engine(
         &self,
         device_id: usize,
@@ -150,6 +161,7 @@ impl KvCoordinatorInner {
     /// from the scheduler registry, drops its live KV cap, purges it from the
     /// model→engine map, and rebalances remaining engines. Idempotent: a second
     /// call for an already-detached engine is a no-op.
+    #[cfg(feature = "embedded-backends")]
     pub(crate) fn detach_engine(&self, engine_id: u32) {
         self.scheduler.lock().deregister(engine_id);
         self.engine_records.lock().remove(&engine_id);

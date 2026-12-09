@@ -12,10 +12,10 @@ use crate::runtime::model::load_plan::{
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::OnnxBackendRoute;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_backends::OnnxRuntimeTuning;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;

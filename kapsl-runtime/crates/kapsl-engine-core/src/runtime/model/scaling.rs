@@ -320,11 +320,7 @@ mod tests {
                 "{error}"
             );
 
-            // An engine the model can have: the replica gets it. A build with
-            // `gguf-native` refuses llama.cpp whoever asks, so it stops here.
-            if cfg!(feature = "gguf-native") {
-                return;
-            }
+            // An engine the model can have: the replica gets it.
             runtime.models().remember_load_options(
                 MODEL_ID,
                 ModelLoadOptions::new("data-parallel", 1)

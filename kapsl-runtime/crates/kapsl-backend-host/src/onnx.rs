@@ -18,9 +18,9 @@ use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::config::{env_switch, select_mesh_devices};
 use kapsl_engine_core::runtime::memory::{MemoryDomain, MemorySnapshot};
 use kapsl_engine_core::runtime::model::{
-    manifest_backend_pack_pin, NativeBackendPackIdentity, OnnxBackendRoute,
+    manifest_backend_pack_pin, NativeBackendPackIdentity, OnnxBackendRoute, OnnxRuntimeTuning,
 };
-use kapsl_engine_core::runtime::resources::RuntimeResources;
+use kapsl_engine_core::runtime::resources::{RuntimeResources, BUILD_CARRIES_EMBEDDED_BACKENDS};
 use kapsl_engine_core::runtime::serving::provider_policy;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
@@ -58,7 +58,7 @@ pub(crate) fn onnx_pack_session_buckets(profile: &str, configured: Option<usize>
 /// native host passes these values without linking to the backend's Rust types.
 pub(crate) fn onnx_adapter_options(
     profile: &str,
-    tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
+    tuning: Option<&OnnxRuntimeTuning>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let configured_buckets = tuning.and_then(|tuning| tuning.session_buckets);
     let session_buckets = onnx_pack_session_buckets(profile, configured_buckets);
@@ -94,7 +94,7 @@ pub(crate) fn create_onnx_pack_engine(
     device_id: usize,
     model_id: u32,
     replica_id: u32,
-    tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
+    tuning: Option<&OnnxRuntimeTuning>,
 ) -> Result<Box<dyn Engine>, String> {
     let adapter_options = onnx_adapter_options(&identity.profile, tuning);
     create_native_backend_pack_engine(
@@ -304,6 +304,23 @@ pub(crate) fn embedded_onnx_rollback_reason(manifest: &Manifest) -> Result<Strin
     })
 }
 
+/// [`embedded_onnx_rollback_reason`] for a model this process serves. A build
+/// without the embedded ONNX Runtime refuses the rollback; bundles for other
+/// targets keep the plain check, since their own runtime serves the model.
+pub(crate) fn embedded_onnx_rollback_reason_for_this_build(
+    manifest: &Manifest,
+) -> Result<String, String> {
+    let reason = embedded_onnx_rollback_reason(manifest)?;
+    if BUILD_CARRIES_EMBEDDED_BACKENDS {
+        return Ok(reason);
+    }
+    Err(format!(
+        "model `{}` needs the embedded ONNX Runtime ({reason}), which this build of Kapsl does \
+         not have; it serves ONNX models only from signed ONNX packs",
+        manifest.project_name
+    ))
+}
+
 pub(crate) fn onnx_lazy_packs_supported_for_platform(platform: &str) -> bool {
     platform == "linux-x86_64"
 }
@@ -331,7 +348,7 @@ pub(crate) fn ensure_onnx_backend_pack(
         return Ok(None);
     }
     if !generic_native_backend_packs_enabled()? {
-        let reason = embedded_onnx_rollback_reason(manifest)?;
+        let reason = embedded_onnx_rollback_reason_for_this_build(manifest)?;
         log::warn!(
             "Using embedded ORT rollback for model `{}`: {}",
             manifest.project_name,
@@ -745,7 +762,7 @@ mod tests {
 
     fn sent_session_buckets(
         profile: &str,
-        tuning: Option<&kapsl_backends::OnnxRuntimeTuning>,
+        tuning: Option<&OnnxRuntimeTuning>,
     ) -> serde_json::Value {
         onnx_adapter_options(profile, tuning)["onnx_tuning"]["session_buckets"].clone()
     }
@@ -755,7 +772,7 @@ mod tests {
         // What `--onnx-session-buckets 8`, or the engine's own default of 4 to
         // 8, used to send: eight pools, each with a copy of the weights in the
         // device pool.
-        let configured = kapsl_backends::OnnxRuntimeTuning {
+        let configured = OnnxRuntimeTuning {
             session_buckets: Some(8),
             memory_pattern: Some(false),
             ..Default::default()
@@ -765,7 +782,7 @@ mod tests {
             // A pack that receives no tuning keeps four pools, so the single
             // pool is sent even when nothing was configured.
             assert_eq!(sent_session_buckets(profile, None), 1);
-            let unset = kapsl_backends::OnnxRuntimeTuning::default();
+            let unset = OnnxRuntimeTuning::default();
             assert_eq!(sent_session_buckets(profile, Some(&unset)), 1);
         }
         // The rest of the tuning is passed through unchanged.
@@ -776,7 +793,7 @@ mod tests {
 
     #[test]
     fn the_cpu_pack_keeps_the_configured_session_pools() {
-        let configured = kapsl_backends::OnnxRuntimeTuning {
+        let configured = OnnxRuntimeTuning {
             session_buckets: Some(8),
             ..Default::default()
         };
@@ -784,7 +801,7 @@ mod tests {
             sent_session_buckets(ONNX_CPU_PACK_PROFILE, Some(&configured)),
             8
         );
-        let unset = kapsl_backends::OnnxRuntimeTuning::default();
+        let unset = OnnxRuntimeTuning::default();
         assert!(sent_session_buckets(ONNX_CPU_PACK_PROFILE, Some(&unset)).is_null());
         // No tuning at all still reaches the CPU pack as "no tuning".
         assert!(onnx_adapter_options(ONNX_CPU_PACK_PROFILE, None)["onnx_tuning"].is_null());

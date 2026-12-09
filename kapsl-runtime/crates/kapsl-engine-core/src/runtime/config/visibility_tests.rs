@@ -5,11 +5,10 @@
 //! engine enumerates at startup.
 
 use crate::runtime::config::{
-    check_requested_device_usable, select_mesh_devices_with, without_cuda_when_none_usable,
-    MeshDeviceSelection,
+    check_requested_device_usable, select_mesh_devices_with, validate_hardware_requirements,
+    without_cuda_when_none_usable, MeshDeviceSelection,
 };
 use crate::runtime::resources::{ignored_cuda_notice, no_cuda_reason, restrict_to_build};
-use kapsl_backends::BackendFactory;
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
 use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
@@ -247,16 +246,15 @@ fn requirements_validation_compares_min_cuda_version_numerically() {
         min_cuda_version: Some(min.to_string()),
         ..requirements(device_id, None)
     };
-    // "13.0" < "9.0" as strings; the SDK compares numerically.
-    BackendFactory::validate_requirements(&with_min("9.0", Some(0)), &info).expect("13.0 >= 9.0");
-    BackendFactory::validate_requirements(&with_min("12.10", Some(0)), &info)
-        .expect("13.0 >= 12.10");
+    // "13.0" < "9.0" as strings; the check compares numerically.
+    validate_hardware_requirements(&with_min("9.0", Some(0)), &info).expect("13.0 >= 9.0");
+    validate_hardware_requirements(&with_min("12.10", Some(0)), &info).expect("13.0 >= 12.10");
     // 12.6 does not satisfy 13.0, and the message keeps the readable versions.
-    let error = BackendFactory::validate_requirements(&with_min("13.0", Some(1)), &info)
-        .expect_err("12.6 < 13.0");
+    let error =
+        validate_hardware_requirements(&with_min("13.0", Some(1)), &info).expect_err("12.6 < 13.0");
     assert!(error.contains("12.6 < required 13.0"), "{error}");
     // Unparseable on either side fails closed.
-    assert!(BackendFactory::validate_requirements(&with_min("twelve", Some(0)), &info).is_err());
+    assert!(validate_hardware_requirements(&with_min("twelve", Some(0)), &info).is_err());
 }
 
 #[test]
@@ -344,7 +342,7 @@ fn a_build_without_cuda_plans_a_gpu_machine_as_a_cpu_only_host() {
         .iter()
         .all(|device| device.backend == DeviceBackend::Cpu));
     assert!(
-        BackendFactory::validate_requirements(requirements, &info).is_ok(),
+        validate_hardware_requirements(requirements, &info).is_ok(),
         "a package that names no provider loads on the CPU"
     );
 }

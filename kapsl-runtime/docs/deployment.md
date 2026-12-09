@@ -102,8 +102,12 @@ cd kapsl-engine/kapsl-runtime
 The binary is `target/release/kapsl`. The script forces the embedded dashboard
 to be rebuilt, which keeps it correct after timestamp-preserving copies such as
 `rsync -a`, and passes its arguments to `cargo build`, so add features with
-`--features`. The features (`cuda`, `grpc-server`, `mcp-server`, `native`, and
-others) are listed with comments in `crates/kapsl-cli/Cargo.toml`.
+`--features`. The features (`cuda`, `grpc-server`, `mcp-server`,
+`embedded-backends`, and others) are listed with comments in
+`crates/kapsl-cli/Cargo.toml`. `embedded-backends`, on by default, compiles
+llama.cpp and ONNX Runtime into the binary; a build with
+`--no-default-features` serves GGUF and ONNX models only from signed backend
+packs, which exist for linux-x86_64.
 
 ## Quick start
 

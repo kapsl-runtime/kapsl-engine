@@ -16,6 +16,7 @@ pub(crate) struct PoolClients {
 }
 
 impl PoolClients {
+    #[cfg(any(feature = "embedded-backends", test))]
     pub(crate) fn acquire(
         self: &Arc<Self>,
         client: &'static str,
@@ -81,6 +82,7 @@ pub(crate) struct PoolClientLease {
     on_release: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
+#[cfg(any(feature = "embedded-backends", test))]
 impl PoolClientLease {
     fn new(clients: Arc<PoolClients>, client: &'static str) -> Self {
         Self {

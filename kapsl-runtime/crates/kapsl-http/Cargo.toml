@@ -21,7 +21,8 @@ kapsl-scheduler = "0.5.1"
 # The OpenAI routes apply the request size limit of the wire transports.
 kapsl-communication = "0.6.1"
 kapsl-monitor = "0.3.1"
-kapsl-llm = "0.4.1"
+# Prompt templates, RAG prompts and model paths only: no inference engines.
+kapsl-llm = { version = "0.4.1", default-features = false }
 kapsl-rag = "0.4.0"
 kapsl-rag-sdk = "0.4.0"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
