@@ -1,3 +1,4 @@
+use crate::runtime::config::validate_hardware_requirements;
 use crate::runtime::config::{
     check_requested_device_usable, export_gguf_auto_sizing_hint, log_queue_policy_caveat,
     manifest_llm_pipeline_stages, pin_default_cuda_device, resolve_effective_topology_choice,
@@ -11,6 +12,7 @@ use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::BackendPacks;
+use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
     validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
@@ -20,7 +22,6 @@ use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
 };
 use crate::DynError;
-use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_hal::device::DeviceInfo;
@@ -334,13 +335,14 @@ pub(super) fn build_model_load_plan(
         worker_tp_degree,
         use_pipeline_backend,
     } = topology_choice;
-    BackendFactory::validate_requirements(&loader.manifest.hardware_requirements, device_info)
-        .map_err(|error| {
+    validate_hardware_requirements(&loader.manifest.hardware_requirements, device_info).map_err(
+        |error| {
             format!(
                 "Requirements validation failed for model {} replica {}: {}",
                 base_model_id, replica_id, error
             )
-        })?;
+        },
+    )?;
     export_gguf_auto_sizing_hint(
         &loader.manifest,
         defaults.batch_size,
@@ -501,11 +503,8 @@ pub fn device_memory_bootstrap_plan<'a>(
             continue;
         }
         for &device_id in &cuda_device_ids {
-            // Pooled GGUF tasks always run on llama.cpp, even in gguf-native
-            // builds, so they always share weights by path.
-            let llama_cpp_weights =
-                kind.is_gguf_pooled() || (kind.is_gguf() && !cfg!(feature = "gguf-native"));
-            let allocation_id = if llama_cpp_weights {
+            // Every GGUF model runs on llama.cpp, so it shares weights by path.
+            let allocation_id = if kind.is_gguf() {
                 // llama.cpp shares immutable weights by canonical model path.
                 format!("bootstrap-gguf:{}", plan.model_file_path.display())
             } else {
@@ -623,12 +622,7 @@ pub(crate) fn kind_uses_shared_pool(
     }
     // Pooled GGUF tasks run on plain llama.cpp buffers with no shared-pool
     // participation, whichever generation backend the build compiles in.
-    (kind.is_gguf_generate()
-        && (cfg!(any(
-            feature = "gguf-native",
-            feature = "gguf-cuda-shared-kv"
-        )) || llama_cpp_packs))
-        || (kind == EngineKind::Native && cfg!(feature = "native"))
+    kind.is_gguf_generate() && (cfg!(feature = "gguf-cuda-shared-kv") || llama_cpp_packs)
 }
 
 /// Whether a GGUF model on the signed llama.cpp pack keeps its KV, and the
@@ -791,14 +785,7 @@ fn planned_external_weight_bytes(kind: EngineKind, model_path: &Path) -> Result<
     let bytes = std::fs::metadata(model_path)
         .map_err(|error| format!("stat model {}: {error}", model_path.display()))?
         .len() as usize;
-    if kind.is_gguf_generate() && cfg!(feature = "gguf-native") {
-        // The native GGUF path may expand quantized tensors while uploading.
-        // Two times the source size is a conservative host-only bootstrap bound;
-        // post-load reconciliation remains authoritative.
-        Ok(bytes.saturating_mul(2))
-    } else {
-        Ok(bytes)
-    }
+    Ok(bytes)
 }
 
 /// Spawn the isolated worker, if the plan asks for one. `memory` is the
@@ -897,12 +884,7 @@ mod device_memory_plan_tests {
         std::fs::write(&model, vec![0u8; 4096]).unwrap();
 
         let bytes = planned_external_weight_bytes(EngineKind::GgufGenerate, &model).unwrap();
-        let expected = if cfg!(feature = "gguf-native") {
-            8192
-        } else {
-            4096
-        };
-        assert_eq!(bytes, expected);
+        assert_eq!(bytes, 4096);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1076,10 +1058,7 @@ mod device_memory_plan_tests {
     fn a_gguf_model_without_the_signed_pack_follows_the_compiled_in_backend() {
         assert_eq!(
             kind_uses_shared_pool(EngineKind::GgufGenerate, false, false),
-            cfg!(any(
-                feature = "gguf-native",
-                feature = "gguf-cuda-shared-kv"
-            ))
+            cfg!(feature = "gguf-cuda-shared-kv")
         );
         // Pooled GGUF tasks stay on plain llama.cpp buffers either way.
         assert!(!kind_uses_shared_pool(EngineKind::GgufEmbed, false, true));
@@ -1114,10 +1093,11 @@ mod device_memory_plan_tests {
             }
         }
         for llama_cpp_packs in [false, true] {
-            assert_eq!(
-                kind_uses_shared_pool(EngineKind::Native, false, llama_cpp_packs),
-                cfg!(feature = "native")
-            );
+            assert!(!kind_uses_shared_pool(
+                EngineKind::Native,
+                false,
+                llama_cpp_packs
+            ));
         }
     }
 

@@ -7,8 +7,8 @@
 //! [`RuntimeResources`](crate::runtime::resources::RuntimeResources).
 
 use crate::runtime::memory::MemorySnapshot;
+use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::resources::RuntimeResources;
-use kapsl_backends::OnnxRuntimeTuning;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::Engine;
 use kapsl_hal::device::DeviceInfo;

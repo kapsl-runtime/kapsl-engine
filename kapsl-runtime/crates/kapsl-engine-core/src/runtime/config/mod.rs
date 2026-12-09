@@ -17,11 +17,13 @@ use std::path::{Path, PathBuf};
 
 mod auto_sizing;
 mod environment;
+mod hardware_requirements;
 mod load_policy;
 mod system;
 
 pub use auto_sizing::*;
 pub use environment::*;
+pub(crate) use hardware_requirements::validate_hardware_requirements;
 pub use load_policy::*;
 pub use system::*;
 

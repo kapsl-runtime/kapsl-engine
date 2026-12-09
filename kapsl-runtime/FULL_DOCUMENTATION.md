@@ -751,10 +751,8 @@ manager, and non-CUDA providers use accounting adapters. Physical allocations
 shared by replicas are charged once while each replica keeps its own ownership
 reference.
 
-When a CUDA pool is materialized, the native and `gguf-native` paths allocate
-weights, scratch/workspace, block tables, request buffers, and KV blocks from
-typed views over that pool. ONNX CUDA/TensorRT sessions use the pool through the
-ORT environment allocator. Compatible rank-4 autoregressive ONNX graphs also
+When a CUDA pool is materialized, ONNX CUDA/TensorRT sessions use the pool
+through the ORT environment allocator. Compatible rank-4 autoregressive ONNX graphs also
 retain authoritative `present.*` KV OrtValues on CUDA and bind them directly as
 the next step's `past_key_values.*`; an unsupported graph, disabled/fallback
 allocator, isolated worker, or binding failure uses the host KV implementation.

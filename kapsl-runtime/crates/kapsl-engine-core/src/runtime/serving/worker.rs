@@ -6,9 +6,9 @@ use crate::runtime::env::{
 #[cfg(unix)]
 use crate::runtime::env::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
 use crate::runtime::memory::parse_cuda_memory_limit;
+use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::ServingBackendPolicy;
 use futures::stream;
-use kapsl_backends::OnnxRuntimeTuning;
 #[cfg(unix)]
 use kapsl_communication::transport::protocol::{
     blocking as wire, CodecError, StreamResponse, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, OP_INFER_STREAM,
