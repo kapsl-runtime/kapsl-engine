@@ -145,16 +145,20 @@ pub(crate) fn llama_cpp_pack_profile_for_manifest(
     manifest: &Manifest,
     device_info: &DeviceInfo,
 ) -> Option<LlamaCppBackendPackProfile> {
+    llama_cpp_pack_profile_for_target(manifest, llama_cpp_host_accelerator(device_info))
+}
+
+/// The accelerator a GGUF load on this host picks its llama.cpp pack for.
+pub(crate) fn llama_cpp_host_accelerator(device_info: &DeviceInfo) -> BackendAccelerator {
     // A portable core has no CUDA allocation authority and therefore selects
     // the CPU pack even if a driver happens to be visible. CUDA release builds
     // retain the eager shared-KV path unless an operator explicitly forces the
     // lazy pack during rollout.
-    let accelerator = if cfg!(feature = "gpu-device-pool") && device_info.has_cuda {
+    if cfg!(feature = "gpu-device-pool") && device_info.has_cuda {
         BackendAccelerator::Cuda
     } else {
         BackendAccelerator::Cpu
-    };
-    llama_cpp_pack_profile_for_target(manifest, accelerator)
+    }
 }
 
 fn target_for_profile(

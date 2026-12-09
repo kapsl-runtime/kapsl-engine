@@ -4,9 +4,12 @@ use crate::manager::{
     BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
     BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
     BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
-    BackendTarget, InstalledPackRecord, LlamaCppBackendPackProfile, OnnxBackendPackProfile,
-    PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
+    BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
+    LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
+    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
+    LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
+    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
+    STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -37,22 +40,29 @@ fn sign_artifact(key: &SigningKey, digest: &str) -> String {
 }
 
 fn build_pack(path: &Path) {
+    write_pack_archive(
+        path,
+        &BackendPayloadManifest {
+            schema_version: 1,
+            backend: "vllm".to_string(),
+            profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
+            pack_version: "0.26.1".to_string(),
+            runtime_abi: 1,
+            adapter_abi: None,
+            platform: current_platform(),
+            execution_mode: BackendExecutionMode::External,
+            kv_mode: None,
+            entrypoint: "bin/python".to_string(),
+        },
+    );
+}
+
+/// A pack archive: `payload` and an executable at its entrypoint.
+fn write_pack_archive(path: &Path, payload: &BackendPayloadManifest) {
     let file = File::create(path).unwrap();
     let gzip = GzEncoder::new(file, Compression::fast());
     let mut builder = Builder::new(gzip);
-    let payload = BackendPayloadManifest {
-        schema_version: 1,
-        backend: "vllm".to_string(),
-        profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
-        pack_version: "0.26.1".to_string(),
-        runtime_abi: 1,
-        adapter_abi: None,
-        platform: current_platform(),
-        execution_mode: BackendExecutionMode::External,
-        kv_mode: None,
-        entrypoint: "bin/python".to_string(),
-    };
-    let manifest = serde_json::to_vec_pretty(&payload).unwrap();
+    let manifest = serde_json::to_vec_pretty(payload).unwrap();
     let mut header = tar::Header::new_gnu();
     header.set_size(manifest.len() as u64);
     header.set_mode(0o644);
@@ -66,7 +76,7 @@ fn build_pack(path: &Path) {
     header.set_mode(0o755);
     header.set_cksum();
     builder
-        .append_data(&mut header, "bin/python", executable.as_slice())
+        .append_data(&mut header, &payload.entrypoint, executable.as_slice())
         .unwrap();
     builder.finish().unwrap();
 }
@@ -719,6 +729,225 @@ fn llama_cpp_pack_requires_a_signed_kv_mode() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("must sign an explicit kv_mode"));
+}
+
+/// `target` on Linux x86_64, the platform with published llama.cpp and ONNX
+/// packs, whatever host runs the test.
+fn linux(target: BackendTarget) -> BackendTarget {
+    BackendTarget {
+        platform: "linux-x86_64".to_string(),
+        architecture: "x86_64".to_string(),
+        ..target
+    }
+}
+
+/// `pack` for Linux x86_64, with an archive whose payload manifest matches
+/// it, signed like the fixture's pack.
+fn installable(
+    root: &Path,
+    signing: &SigningKey,
+    mut pack: BackendPackManifest,
+) -> BackendPackManifest {
+    pack.platform = "linux-x86_64".to_string();
+    pack.architecture = "x86_64".to_string();
+    let artifact = root.join(format!("{}-{}.tar.gz", pack.backend, pack.profile));
+    write_pack_archive(
+        &artifact,
+        &BackendPayloadManifest {
+            schema_version: pack.schema_version,
+            backend: pack.backend.clone(),
+            profile: pack.profile.clone(),
+            pack_version: pack.pack_version.clone(),
+            runtime_abi: pack.runtime_abi,
+            adapter_abi: pack.adapter_abi.clone(),
+            platform: pack.platform.clone(),
+            execution_mode: pack.execution_mode,
+            kv_mode: pack.kv_mode.clone(),
+            entrypoint: pack.entrypoint.clone(),
+        },
+    );
+    let digest = sha256_file(&artifact).unwrap();
+    pack.artifact = format!("file://{}", artifact.display());
+    pack.download_bytes = fs::metadata(&artifact).unwrap().len();
+    pack.signature = sign_artifact(signing, &digest);
+    pack.sha256 = digest;
+    pack
+}
+
+fn llama_cpp_pack(
+    base: &BackendPackManifest,
+    profile: &str,
+    accelerator: &str,
+) -> BackendPackManifest {
+    let mut pack = base.clone();
+    pack.backend = "llama-cpp".to_string();
+    pack.profile = profile.to_string();
+    pack.accelerator_profile = accelerator.to_string();
+    pack.minimum_cuda = (accelerator != "cpu").then(|| "12.0".to_string());
+    pack.execution_mode = BackendExecutionMode::Native;
+    pack.kv_mode = Some("native".to_string());
+    pack
+}
+
+/// `backend/profile` of the pack `install_backend` installed for `target`.
+fn installed_backend(
+    manager: &BackendManager,
+    backend: InstallableBackend,
+    target: BackendTarget,
+) -> String {
+    match manager
+        .install_backend(backend, linux(target), false)
+        .unwrap()
+    {
+        EnsuredBackend::Pack {
+            backend,
+            profile,
+            path,
+            constraints,
+            ..
+        } => {
+            assert!(path.join("bin/python").is_file(), "{}", path.display());
+            assert!(constraints.is_none());
+            format!("{backend}/{profile}")
+        }
+        other => panic!("expected a pack, got {other:?}"),
+    }
+}
+
+#[test]
+fn install_picks_each_backends_pack_by_accelerator() {
+    let (root, manager, base, signing) = fixture();
+    let packs = vec![
+        llama_cpp_pack(&base, LLAMA_CPP_CPU_PACK_PROFILE, "cpu"),
+        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
+        standard_native_pack(base.clone(), "onnx", ONNX_CPU_PACK_PROFILE, "cpu"),
+        standard_native_pack(base.clone(), "onnx", ONNX_CUDA12_PACK_PROFILE, "cuda"),
+        standard_native_pack(
+            base.clone(),
+            "onnx",
+            ONNX_TENSORRT10_PACK_PROFILE,
+            "tensorrt",
+        ),
+    ]
+    .into_iter()
+    .map(|pack| installable(root.path(), &signing, pack))
+    .collect();
+    write_signed_index(root.path(), packs, &signing);
+
+    let llama = |target| installed_backend(&manager, InstallableBackend::LlamaCpp, target);
+    let onnx = |target| installed_backend(&manager, InstallableBackend::Onnx, target);
+    assert_eq!(
+        llama(cpu_target()),
+        format!("llama-cpp/{LLAMA_CPP_CPU_PACK_PROFILE}")
+    );
+    assert_eq!(
+        llama(cuda_target()),
+        format!("llama-cpp/{LLAMA_CPP_CUDA12_PACK_PROFILE}")
+    );
+    // llama.cpp has no TensorRT pack; a TensorRT host runs the CUDA one.
+    assert_eq!(
+        llama(tensorrt_target()),
+        format!("llama-cpp/{LLAMA_CPP_CUDA12_PACK_PROFILE}")
+    );
+    assert_eq!(onnx(cpu_target()), format!("onnx/{ONNX_CPU_PACK_PROFILE}"));
+    assert_eq!(
+        onnx(cuda_target()),
+        format!("onnx/{ONNX_CUDA12_PACK_PROFILE}")
+    );
+    assert_eq!(
+        onnx(tensorrt_target()),
+        format!("onnx/{ONNX_TENSORRT10_PACK_PROFILE}")
+    );
+}
+
+#[test]
+fn install_reports_constraints_for_an_explicit_target() {
+    let (root, manager, base, signing) = fixture();
+    let pack = installable(
+        root.path(),
+        &signing,
+        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
+    );
+    write_signed_index(root.path(), vec![pack], &signing);
+    match manager
+        .install_backend(InstallableBackend::LlamaCpp, linux(cuda_target()), true)
+        .unwrap()
+    {
+        EnsuredBackend::Pack { constraints, .. } => {
+            let constraints = constraints.expect("an explicit target reports constraints");
+            assert_eq!(constraints.accelerator, "cuda");
+            assert_eq!(constraints.minimum_cuda.as_deref(), Some("12.0"));
+        }
+        other => panic!("expected a pack, got {other:?}"),
+    }
+}
+
+#[test]
+fn install_needs_the_standard_adapter_abi_for_onnx() {
+    let (root, manager, base, signing) = fixture();
+    let mut pack = standard_native_pack(base, "onnx", ONNX_CPU_PACK_PROFILE, "cpu");
+    pack.adapter_abi = None;
+    let pack = installable(root.path(), &signing, pack);
+    write_signed_index(root.path(), vec![pack], &signing);
+    let error = manager
+        .install_backend(InstallableBackend::Onnx, linux(cpu_target()), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("onnx"), "{error}");
+}
+
+#[test]
+fn install_refuses_a_platform_without_published_packs() {
+    let (_root, manager, _, _) = fixture();
+    for backend in [InstallableBackend::LlamaCpp, InstallableBackend::Onnx] {
+        let target = BackendTarget {
+            platform: "macos-aarch64".to_string(),
+            architecture: "aarch64".to_string(),
+            ..cpu_target()
+        };
+        let error = manager
+            .install_backend(backend, target, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not published for macos-aarch64"), "{error}");
+    }
+}
+
+#[test]
+fn install_fetches_each_managed_servers_one_cuda_pack() {
+    let (root, manager, base, signing) = fixture();
+    let packs = vec![
+        installable(root.path(), &signing, base.clone()),
+        installable(root.path(), &signing, sglang_pack(&base)),
+    ];
+    write_signed_index(root.path(), packs, &signing);
+
+    let vllm = format!("vllm/{MANAGED_VLLM_PACK_PROFILE}");
+    let installed = |backend, target| installed_backend(&manager, backend, target);
+    assert_eq!(installed(InstallableBackend::Vllm, cuda_target()), vllm);
+    // A TensorRT host runs the same CUDA pack.
+    assert_eq!(installed(InstallableBackend::Vllm, tensorrt_target()), vllm);
+    assert_eq!(
+        installed(InstallableBackend::Sglang, cuda_target()),
+        format!("sglang/{MANAGED_SGLANG_PACK_PROFILE}")
+    );
+}
+
+#[test]
+fn install_refuses_managed_servers_on_a_cpu_target() {
+    let (root, manager, base, signing) = fixture();
+    let packs = vec![
+        installable(root.path(), &signing, base.clone()),
+        installable(root.path(), &signing, sglang_pack(&base)),
+    ];
+    write_signed_index(root.path(), packs, &signing);
+    for backend in [InstallableBackend::Vllm, InstallableBackend::Sglang] {
+        let error = manager
+            .install_backend(backend, linux(cpu_target()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("runs on CUDA only"), "{error}");
+    }
 }
 
 #[test]

@@ -6,8 +6,8 @@ use clap::{Subcommand, ValueEnum};
 
 use super::ServingBackendArg;
 use kapsl_backend_host::{
-    BackendEnsureRequest, BackendPlanRequest, BackendPruneRequest, ProviderInstallRequest,
-    ProviderPackage,
+    BackendEnsureRequest, BackendInstallRequest, BackendPlanRequest, BackendPruneRequest,
+    InstallableBackend, ProviderInstallRequest, ProviderPackage,
 };
 
 #[derive(clap::Args, Debug)]
@@ -52,6 +52,8 @@ pub(crate) struct BackendCommandArgs {
 pub(crate) enum BackendSubcommand {
     /// Resolve, verify, and cache every backend required by a model
     Ensure(BackendEnsureCommandArgs),
+    /// Resolve, verify, and cache one backend's pack before any model needs it
+    Install(BackendInstallCommandArgs),
     /// List installed backend packs
     List(BackendListCommandArgs),
     /// Remove interrupted staging data and, optionally, old runtime caches
@@ -79,6 +81,59 @@ pub(crate) struct BackendEnsureCommandArgs {
     /// them: auto, llama_cpp, vllm, or sglang.
     #[arg(long, value_enum, value_name = "BACKEND")]
     pub(crate) serving_backend: Option<ServingBackendArg>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct BackendInstallCommandArgs {
+    /// Backend whose pack to install. The pack is the one a model of that
+    /// backend loads on the target's accelerator; vllm and sglang need CUDA.
+    #[arg(value_enum)]
+    pub(crate) backend: InstallableBackendArg,
+
+    /// Refuse network access and report a missing pack
+    #[arg(long)]
+    pub(crate) offline: bool,
+
+    /// Install the pack for this target without probing hardware, for example
+    /// linux-x86_64-cuda, linux-x86_64-cpu, or linux-x86_64-tensorrt. Intended
+    /// for installers and image builds on hosts that lack the accelerator.
+    #[arg(long, value_name = "TARGET")]
+    pub(crate) target: Option<String>,
+}
+
+/// The values `kapsl backend install` accepts: the command-line form of the
+/// pack host's `InstallableBackend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum InstallableBackendArg {
+    #[value(name = "llama-cpp", alias = "llama_cpp", alias = "llama.cpp")]
+    LlamaCpp,
+    #[value(name = "onnx")]
+    Onnx,
+    #[value(name = "vllm")]
+    Vllm,
+    #[value(name = "sglang")]
+    Sglang,
+}
+
+impl From<InstallableBackendArg> for InstallableBackend {
+    fn from(value: InstallableBackendArg) -> Self {
+        match value {
+            InstallableBackendArg::LlamaCpp => Self::LlamaCpp,
+            InstallableBackendArg::Onnx => Self::Onnx,
+            InstallableBackendArg::Vllm => Self::Vllm,
+            InstallableBackendArg::Sglang => Self::Sglang,
+        }
+    }
+}
+
+impl From<BackendInstallCommandArgs> for BackendInstallRequest {
+    fn from(args: BackendInstallCommandArgs) -> Self {
+        Self {
+            backend: args.backend.into(),
+            offline: args.offline,
+            target: args.target,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
