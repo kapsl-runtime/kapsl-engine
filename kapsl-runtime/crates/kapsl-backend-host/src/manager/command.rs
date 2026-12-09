@@ -223,7 +223,7 @@ pub fn ensure_backends(
             }
         } else if uses_onnx && !signed_onnx_route {
             report(EnsuredBackend::EmbeddedOnnx {
-                reason: crate::embedded_onnx_rollback_reason(&manifest)?,
+                reason: crate::embedded_onnx_rollback_reason_for_this_build(&manifest)?,
                 model: manifest.project_name.clone(),
             });
         } else if !decision.selected.is_managed_server() {

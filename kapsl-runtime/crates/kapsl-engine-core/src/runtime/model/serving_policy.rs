@@ -429,20 +429,13 @@ pub fn validate_runtime_serving_backend(
             decision.reason
         ));
     }
-    if decision.selected == ResolvedServingBackend::LlamaCpp && cfg!(feature = "gguf-native") {
-        return Err(
-            "selected `llama_cpp`, but this binary was compiled with `gguf-native`, which replaces llama.cpp compute. Use the stable default/`cuda` runtime profile or remove the explicit policy after reviewing the backend change."
-                .to_string(),
-        );
-    }
     if decision.selected == ResolvedServingBackend::Builtin
         && EngineKind::resolve(manifest) == EngineKind::Native
-        && !cfg!(feature = "native")
     {
         return Err(
-            "SafeTensors selected the built-in native backend, but this binary was compiled \
-             without the `native` feature. Refusing to pass SafeTensors weights to ONNX Runtime; \
-             use a native-enabled binary or select the certified managed vLLM deployment"
+            "SafeTensors selected the built-in native backend, which Kapsl does not have. \
+             Refusing to pass SafeTensors weights to ONNX Runtime; select the certified managed \
+             vLLM deployment"
                 .to_string(),
         );
     }
@@ -932,9 +925,8 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "native"))]
     #[test]
-    fn in_process_loader_rejects_safetensors_without_native_feature() {
+    fn in_process_loader_rejects_safetensors() {
         let manifest = manifest("safetensors", "opaque", "forward");
         let decision = ServingBackendDecision {
             requested: None,
@@ -943,7 +935,7 @@ mod tests {
             reason: "legacy package",
         };
         let error = validate_runtime_serving_backend(&manifest, decision).unwrap_err();
-        assert!(error.contains("without the `native` feature"));
+        assert!(error.contains("which Kapsl does not have"));
         assert!(error.contains("Refusing to pass SafeTensors weights to ONNX Runtime"));
     }
 

@@ -8,7 +8,11 @@ rust-version.workspace = true
 # Release profiles. Portable installers use `default`; the Linux CUDA bundle
 # uses the stable shared-KV `cuda` alias below. The explicit `gguf-cuda`
 # feature remains available as the llama.cpp native-KV rollback profile.
-default = []
+default = ["embedded-backends"]
+# The llama.cpp and ONNX Runtime compiled into the binary (see
+# kapsl-engine-core). Without it GGUF and ONNX models load only from signed
+# backend packs.
+embedded-backends = ["kapsl-engine-core/embedded-backends", "dep:ort"]
 mcp-server = ["dep:kapsl-mcp"]
 grpc-server = ["dep:kapsl-grpc"]
 cuda = ["gguf-cuda-shared-kv"]
@@ -21,11 +25,9 @@ gpu-device-pool = [
     "kapsl-managed-servers/gpu-device-pool",
 ]
 
-# Advanced backend profiles used by development and targeted deployments.
-native = ["gpu-device-pool", "kapsl-engine-core/native"]
-gguf-native = ["gpu-device-pool", "kapsl-engine-core/gguf-native"]
-gguf-cuda = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda"]
-gguf-cuda-shared-kv = ["gpu-device-pool", "kapsl-engine-core/gguf-cuda-shared-kv"]
+# llama.cpp on CUDA compiled into the binary.
+gguf-cuda = ["embedded-backends", "gpu-device-pool", "kapsl-engine-core/gguf-cuda"]
+gguf-cuda-shared-kv = ["embedded-backends", "gpu-device-pool", "kapsl-engine-core/gguf-cuda-shared-kv"]
 
 [dependencies]
 kapsl-grpc = { version = "0.4.0", optional = true }
@@ -33,7 +35,6 @@ kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
 kapsl-communication = "0.6.1"
-kapsl-backends = "0.6.0"
 kapsl-scheduler = "0.5.1"
 kapsl-monitor = "0.3.1"
 kapsl-backend-abi = "=0.2.0"
@@ -58,7 +59,9 @@ futures = "0.3"
 async-trait = "0.1"
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
 tempfile = "3.10"
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"] }
+# Not named in the code: selects the ONNX Runtime build the embedded backends
+# link.
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"], optional = true }
 
 [dev-dependencies]
 # The engine's tests build and edit auth state by hand.

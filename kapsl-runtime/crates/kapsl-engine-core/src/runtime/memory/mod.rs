@@ -60,7 +60,7 @@ pub(crate) use gpu_regions::GpuRegionSnapshot;
 pub(crate) use gpu_shared_pool::GpuSharedPoolProvisioner;
 pub use lease::*;
 pub use plan::*;
-#[cfg(feature = "gpu-device-pool")]
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
 pub(crate) use pool_clients::PoolClientCleanup;
 #[cfg(any(feature = "gpu-device-pool", test))]
 pub(crate) use pool_clients::PoolClientLease;

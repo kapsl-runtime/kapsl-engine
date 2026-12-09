@@ -391,7 +391,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
                 Some(plan.profile),
             )
         } else if uses_onnx && !signed_onnx_route {
-            selection_reason = crate::embedded_onnx_rollback_reason(&manifest)?;
+            selection_reason = crate::embedded_onnx_rollback_reason_for_this_build(&manifest)?;
             (
                 "embedded_ort".to_string(),
                 true,

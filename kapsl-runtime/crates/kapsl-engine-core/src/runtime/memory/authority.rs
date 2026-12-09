@@ -13,7 +13,7 @@ use crate::runtime::memory::{
 };
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::{MemoryOwner, MemoryPlan};
-#[cfg(feature = "gpu-device-pool")]
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
 use crate::runtime::memory::{PoolClientCleanup, PoolClientLease};
 use kapsl_hal::device::DeviceInfo;
 use parking_lot::Mutex;
@@ -488,14 +488,14 @@ impl MemoryAuthority {
             .and_then(|manager| manager.pool(device_id))
     }
 
-    #[cfg(feature = "gpu-device-pool")]
+    #[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
     pub(crate) fn uses_cuda_environment_allocator(&self, device_id: usize) -> bool {
         self.cuda
             .as_ref()
             .is_some_and(|manager| manager.has_pool(device_id))
     }
 
-    #[cfg(feature = "gpu-device-pool")]
+    #[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
     pub(crate) fn acquire_cuda_pool_client(
         &self,
         device_id: usize,

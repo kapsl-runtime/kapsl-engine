@@ -1,19 +1,25 @@
+#[cfg(feature = "embedded-backends")]
+use crate::runtime::memory::ElasticKvPolicy;
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::PoolClientLease;
-use crate::runtime::memory::{ElasticKvPolicy, MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
-use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
+use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::load_plan::{
-    llama_cpp_kv_is_elastic, onnx_cuda_pool_opt_in, ort_pool_registration_wanted,
-};
-use crate::runtime::model::{OnnxBackendRoute, ResolvedServingBackend};
+use crate::runtime::model::load_plan::llama_cpp_kv_is_elastic;
+use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
+use crate::runtime::model::load_plan::{onnx_cuda_pool_opt_in, ort_pool_registration_wanted};
+#[cfg(feature = "embedded-backends")]
+use crate::runtime::model::ResolvedServingBackend;
+use crate::runtime::model::{OnnxBackendRoute, OnnxRuntimeTuning};
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-use kapsl_backends::{BackendFactory, OnnxRuntimeTuning};
+#[cfg(feature = "embedded-backends")]
+use kapsl_backends::BackendFactory;
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{EngineError, EngineHandle};
 use kapsl_hal::device::DeviceInfo;
+#[cfg(feature = "embedded-backends")]
 use kapsl_llm::llm_backend::LLMBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
@@ -41,7 +47,7 @@ pub(super) struct PreparedBackend {
 }
 
 impl PreparedBackend {
-    #[cfg(any(feature = "gpu-device-pool", test))]
+    #[cfg(any(all(feature = "gpu-device-pool", feature = "embedded-backends"), test))]
     pub(super) fn with_pool_clients(mut self, clients: Vec<PoolClientLease>) -> Self {
         self._pool_clients.extend(clients);
         self
@@ -93,7 +99,7 @@ impl Drop for PreparedBackend {
     }
 }
 
-#[cfg(feature = "gpu-device-pool")]
+#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
 pub(super) fn acquire_embedded_ort_pool_clients(
     resources: &RuntimeResources,
     provider: &str,
@@ -133,7 +139,7 @@ pub(super) fn acquire_embedded_ort_pool_clients(
 /// An embedded backend gets no handle on the device pool. Only ORT's
 /// environment allocator draws from it, through the clients registered for
 /// the pool opt-in; without them the backend takes nothing from the pool.
-#[cfg(any(feature = "gpu-device-pool", test))]
+#[cfg(any(all(feature = "gpu-device-pool", feature = "embedded-backends"), test))]
 fn embedded_backend(
     backend: PreparedBackend,
     pool_clients: Vec<PoolClientLease>,
@@ -207,24 +213,15 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
     replica_id: u32,
     allow_pool: bool,
 ) -> Result<PreparedBackend, String> {
-    #[cfg(not(any(
-        feature = "native",
-        feature = "gguf-native",
-        feature = "gguf-cuda-shared-kv"
-    )))]
+    #[cfg(not(feature = "gguf-cuda-shared-kv"))]
     let _ = allow_pool;
     let engine_kind = EngineKind::resolve(manifest);
-    #[cfg(not(any(
-        feature = "native",
-        feature = "gguf-native",
-        feature = "gguf-cuda-shared-kv"
-    )))]
-    let _ = (resources, model_id, replica_id);
 
     if engine_kind.is_gguf() {
-        // The `create_gguf_*` constructors below take no device list; give the GGUF
-        // placement code the inventory so it can map this engine device to a
-        // llama.cpp CUDA device by PCI bus id.
+        // The built-in llama.cpp constructors take no device list; give the
+        // GGUF placement code the inventory so it can map this engine device to
+        // a llama.cpp CUDA device by PCI bus id.
+        #[cfg(feature = "embedded-backends")]
         BackendFactory::register_gguf_engine_devices(device_info);
         if let Some(backend) = resources.backend_packs().create_llama_cpp_engine(
             manifest,
@@ -245,6 +242,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         }
         // No pack serves this model, so the llama.cpp built into this binary
         // does, and elastic KV exists only on the pack's runtime-owned pool.
+        #[cfg(feature = "embedded-backends")]
         if ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str())?
             .is_some()
         {
@@ -255,27 +253,9 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         }
     }
 
-    // The native and shared-KV GGUF backends serve generation only; pooled
-    // GGUF tasks fall through to the SDK factory's llama.cpp pooled backend.
-    #[cfg(feature = "gguf-native")]
-    if engine_kind.is_gguf_generate() {
-        let backend = if let Some(pool) = allow_pool
-            .then(|| resources.device_pool(device_id))
-            .flatten()
-        {
-            BackendFactory::create_gguf_native_device_pool_for_replica(
-                device_id as i32,
-                pool,
-                model_id,
-                replica_id,
-            )?
-        } else {
-            BackendFactory::create_gguf_native(device_id as i32, None)?
-        };
-        return Ok(Box::new(backend).into());
-    }
-
-    #[cfg(all(feature = "gguf-cuda-shared-kv", not(feature = "gguf-native")))]
+    // The shared-KV GGUF backend serves generation only; pooled GGUF tasks
+    // fall through to the SDK factory's llama.cpp pooled backend.
+    #[cfg(feature = "gguf-cuda-shared-kv")]
     if engine_kind.is_gguf_generate() {
         let backend = if let Some(pool) = allow_pool
             .then(|| resources.device_pool(device_id))
@@ -291,22 +271,6 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
             BackendFactory::create_gguf_cuda_shared_kv(device_id as i32, None)?
         };
         return Ok(Box::new(backend).into());
-    }
-
-    #[cfg(feature = "native")]
-    if engine_kind == EngineKind::Native {
-        if let Some(pool) = allow_pool
-            .then(|| resources.device_pool(device_id))
-            .flatten()
-        {
-            return BackendFactory::create_native_device_pool_for_replica(
-                device_id as i32,
-                pool,
-                model_id,
-                replica_id,
-            )
-            .map(|backend| PreparedBackend::from(Box::new(backend)));
-        }
     }
 
     if engine_kind.uses_onnx_session() {
@@ -333,6 +297,14 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
                     .map(PreparedBackend::from);
             }
             OnnxBackendRoute::EmbeddedRollback { reason } => {
+                #[cfg(not(feature = "embedded-backends"))]
+                return Err(format!(
+                    "ONNX model `{}` was routed to the embedded ONNX Runtime ({reason}), which \
+                     this build of Kapsl does not have; it serves ONNX models only from signed \
+                     backend packs",
+                    manifest.project_name
+                ));
+                #[cfg(feature = "embedded-backends")]
                 log::warn!(
                     "Activating embedded ORT rollback route for model `{}`: {}",
                     manifest.project_name,
@@ -347,6 +319,35 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         ));
     }
 
+    create_built_in_backend(
+        manifest,
+        engine_kind,
+        provider,
+        device_id,
+        device_info,
+        tuning,
+        resources,
+        model_id,
+        replica_id,
+    )
+}
+
+/// The backend compiled into this binary, for a model no pack serves.
+#[cfg(feature = "embedded-backends")]
+#[allow(clippy::too_many_arguments)]
+fn create_built_in_backend(
+    manifest: &Manifest,
+    engine_kind: EngineKind,
+    provider: &str,
+    device_id: usize,
+    device_info: &DeviceInfo,
+    tuning: Option<&OnnxRuntimeTuning>,
+    resources: &RuntimeResources,
+    model_id: u32,
+    replica_id: u32,
+) -> Result<PreparedBackend, String> {
+    #[cfg(not(feature = "gpu-device-pool"))]
+    let _ = resources;
     #[cfg(feature = "gpu-device-pool")]
     let pool_clients = if engine_kind.uses_onnx_session() {
         // Signed packs returned above. Only the explicit embedded route can
@@ -391,7 +392,7 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
         provider,
         device_id,
         device_info,
-        tuning,
+        &tuning.into(),
         model_id,
         replica_id,
     )?;
@@ -399,6 +400,37 @@ pub(super) fn create_runtime_backend_for_device_with_pool(
     #[cfg(feature = "gpu-device-pool")]
     let backend = embedded_backend(backend, pool_clients);
     Ok(backend)
+}
+
+/// A build without `embedded-backends` has no backend of its own: GGUF and
+/// ONNX models are served only from signed backend packs.
+#[cfg(not(feature = "embedded-backends"))]
+#[allow(clippy::too_many_arguments)]
+fn create_built_in_backend(
+    manifest: &Manifest,
+    engine_kind: EngineKind,
+    _provider: &str,
+    _device_id: usize,
+    _device_info: &DeviceInfo,
+    _tuning: Option<&OnnxRuntimeTuning>,
+    _resources: &RuntimeResources,
+    _model_id: u32,
+    _replica_id: u32,
+) -> Result<PreparedBackend, String> {
+    Err(if engine_kind.is_gguf() {
+        format!(
+            "no llama.cpp backend pack serves GGUF model `{}`, and this build of Kapsl has no \
+             built-in llama.cpp; the packs exist for linux-x86_64 and are used unless \
+             KAPSL_LAZY_BACKENDS or KAPSL_LAZY_LLAMA_CPP_PACKS turns them off",
+            manifest.project_name
+        )
+    } else {
+        format!(
+            "model `{}` ({}) needs a built-in backend, and this build of Kapsl has none",
+            manifest.project_name,
+            engine_kind.label()
+        )
+    })
 }
 
 /// A backend's own load failure behind the load context. The backend's error

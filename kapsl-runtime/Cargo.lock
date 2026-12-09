@@ -2292,7 +2292,6 @@ dependencies = [
  "kapsl-auth",
  "kapsl-backend-abi",
  "kapsl-backend-host",
- "kapsl-backends",
  "kapsl-communication",
  "kapsl-core",
  "kapsl-engine-api",
@@ -2355,7 +2354,6 @@ dependencies = [
  "fs2",
  "futures",
  "kapsl-backend-abi",
- "kapsl-backends",
  "kapsl-core",
  "kapsl-engine-api",
  "kapsl-engine-core",
@@ -2383,17 +2381,13 @@ checksum = "82592c9684263b5442705a7da413ffcb2cf08d3f1df02fccbe60660613c512f9"
 dependencies = [
  "async-stream",
  "async-trait",
- "cudarc",
  "futures",
  "half",
  "image",
  "kapsl-core",
  "kapsl-engine-api",
  "kapsl-hal",
- "kapsl-kernels",
- "kapsl-llama-cpp-2",
  "kapsl-llm",
- "kapsl-loader",
  "libc",
  "log",
  "lru",
@@ -2578,19 +2572,6 @@ dependencies = [
  "tracing",
  "ureq",
  "warp",
-]
-
-[[package]]
-name = "kapsl-kernels"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "956c26c7c13744da76d0013777a27c4ec9043b492826a0368cd46eab549b993a"
-dependencies = [
- "cudarc",
- "half",
- "kapsl-hal",
- "log",
- "rayon",
 ]
 
 [[package]]

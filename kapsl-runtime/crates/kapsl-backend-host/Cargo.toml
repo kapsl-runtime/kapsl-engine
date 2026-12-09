@@ -23,8 +23,8 @@ kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
-kapsl-backends = "0.6.0"
-kapsl-llm = "0.4.1"
+# Only `cuda_ordinal`, which needs neither llama.cpp nor ONNX Runtime.
+kapsl-llm = { version = "0.4.1", default-features = false }
 kapsl-loader = "0.3.2"
 kapsl-backend-abi = "=0.2.0"
 tokio = { version = "1.0", features = ["full"] }

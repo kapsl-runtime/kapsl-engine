@@ -7,10 +7,10 @@ use crate::{
     lazy_llama_cpp_packs_enabled, lazy_onnx_packs_enabled, onnx_pack_profile_for_manifest,
     OnnxBackendPackProfile,
 };
-use kapsl_backends::OnnxRuntimeTuning;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::memory::MemorySnapshot;
+use kapsl_engine_core::runtime::model::OnnxRuntimeTuning;
 use kapsl_engine_core::runtime::model::{
     BackendPacks, NativeBackendPackIdentity, OnnxBackendRoute,
 };

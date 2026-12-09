@@ -7,7 +7,9 @@ use crate::runtime::env::{
 };
 use crate::runtime::memory::device_limits::effective_ceiling_bytes;
 use crate::runtime::memory::gpu_regions::GpuRegionSnapshot;
-use crate::runtime::memory::pool_clients::{PoolClientCleanup, PoolClientLease, PoolClients};
+use crate::runtime::memory::pool_clients::PoolClients;
+#[cfg(feature = "embedded-backends")]
+use crate::runtime::memory::pool_clients::{PoolClientCleanup, PoolClientLease};
 #[cfg(test)]
 use crate::runtime::memory::MemoryAllocationClass;
 use crate::runtime::memory::{MemoryClaim, MemoryDomain, MemoryOwner};
@@ -328,6 +330,7 @@ impl DeviceMemoryManager {
             .map(|pool| pool.region.arena().expect("managed arena is live").clone())
     }
 
+    #[cfg(feature = "embedded-backends")]
     pub(crate) fn acquire_pool_client(
         self: &Arc<Self>,
         device_id: usize,
