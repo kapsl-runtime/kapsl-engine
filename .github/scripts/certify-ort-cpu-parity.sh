@@ -316,12 +316,21 @@ config = {
     "workload": workload,
     "gates": gates,
     "sequence": sequence,
-    "allowed_variant_env_differences": ["KAPSL_LAZY_BACKENDS"],
+    # The pinned harness tells its variants apart by KAPSL_GENERIC_NATIVE_PACKS
+    # (0 for the baseline, 1 for the candidate). Kapsl no longer reads it.
+    "allowed_variant_env_differences": [
+        "KAPSL_GENERIC_NATIVE_PACKS",
+        "KAPSL_LAZY_BACKENDS",
+    ],
     "baseline": {
         "base_url": "http://127.0.0.1:19095",
         "command": command,
         "cwd": repo_root,
-        "env": {**common_env, "KAPSL_LAZY_BACKENDS": "0"},
+        "env": {
+            **common_env,
+            "KAPSL_GENERIC_NATIVE_PACKS": "0",
+            "KAPSL_LAZY_BACKENDS": "0",
+        },
         "required_log_markers": pack_markers,
         "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
@@ -329,7 +338,11 @@ config = {
         "base_url": "http://127.0.0.1:19095",
         "command": command,
         "cwd": repo_root,
-        "env": {**common_env, "KAPSL_LAZY_BACKENDS": "1"},
+        "env": {
+            **common_env,
+            "KAPSL_GENERIC_NATIVE_PACKS": "1",
+            "KAPSL_LAZY_BACKENDS": "1",
+        },
         "required_log_markers": pack_markers,
         "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
