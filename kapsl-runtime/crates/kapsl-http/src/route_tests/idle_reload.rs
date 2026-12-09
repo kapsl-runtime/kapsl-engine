@@ -3,7 +3,6 @@
 
 use crate::models::{
     build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
-    ModelInferStreamRouteConfig,
 };
 use crate::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::route_tests::{
@@ -178,7 +177,7 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
         log_sensitive_ids: false,
         rag: generation_rag("idle-reload-infer-rag"),
     });
-    let stream = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+    let stream = build_model_infer_stream_route(ModelInferRouteConfig {
         auth: open_auth(),
         models: models.clone(),
         inference,
