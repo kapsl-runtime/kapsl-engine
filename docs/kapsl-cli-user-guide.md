@@ -25,7 +25,7 @@ side of the pipe (`curl ... | KAPSL_CHANNEL=beta sh`):
 | `--version VERSION` (`KAPSL_VERSION`) | Exact version (default: the latest) |
 | `--install-dir DIR` (`KAPSL_INSTALL_DIR`) | Install directory |
 | `--base-url URL` (`KAPSL_BASE_URL`) | Download server, for example a local staging copy |
-| `--prefetch-backends vllm` (`KAPSL_PREFETCH_BACKENDS`) | With a CUDA or TensorRT install, download the managed vLLM pack now instead of on first use |
+| `--prefetch-backends LIST` (`KAPSL_PREFETCH_BACKENDS`) | Download and verify backend packs now instead of on first use. A comma-separated list of `vllm` and `sglang` (CUDA or TensorRT installs), `llama-cpp` and `onnx` (Linux x86_64), or `all` |
 
 ```bash
 curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --version 0.3.1
@@ -156,6 +156,7 @@ it.
 ```bash
 kapsl backend-plan model.aimod                       # backend, download and memory decision
 kapsl backend ensure model.aimod                     # download and verify ahead of time
+kapsl backend install llama-cpp                      # one backend's pack (or onnx, vllm, sglang), no model needed
 kapsl backend list                                   # installed packs (--json for scripts)
 kapsl backend prune --old-versions                   # remove staging data and other versions' caches
 kapsl bundle model.aimod --output model.kapsl-bundle # one file for a host without network

@@ -12,9 +12,9 @@ use crate::app::cli::{
 };
 use crate::DynError;
 use kapsl_backend_host::{
-    ensure_backends, install_provider, list_backends, prune_backends, write_bundle,
-    BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints, ProviderInstallEvent,
-    ProviderInstallRequest, ProviderPackage, PruneSummary,
+    ensure_backends, install_backend, install_provider, list_backends, prune_backends,
+    write_bundle, BackendCacheEntry, BundleSummary, EnsuredBackend, PackConstraints,
+    ProviderInstallEvent, ProviderInstallRequest, ProviderPackage, PruneSummary,
 };
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 
@@ -25,6 +25,12 @@ pub(crate) fn execute_backend_command(args: BackendCommandArgs) -> Result<(), Dy
             ensure_backends(args.into(), |outcome| {
                 print!("{}", render_ensured(&outcome, &output))
             })?;
+        }
+        BackendSubcommand::Install(args) => {
+            print!(
+                "{}",
+                render_ensured(&install_backend(args.into())?, &output)
+            );
         }
         BackendSubcommand::List(args) => {
             let entries = list_backends()?;

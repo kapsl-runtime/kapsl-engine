@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use super::{
-    Cli, KapslCommand, ProviderCommandArgs, ProviderInstallCommandArgs, ProviderPackageArg,
-    ProviderSubcommand, ServingBackendArg,
+    Cli, InstallableBackendArg, KapslCommand, ProviderCommandArgs, ProviderInstallCommandArgs,
+    ProviderPackageArg, ProviderSubcommand, ServingBackendArg,
 };
 
 #[test]
@@ -215,6 +215,45 @@ fn backend_ensure_target_is_optional() {
         panic!("expected backend ensure");
     };
     assert_eq!(args.target, None);
+}
+
+#[test]
+fn backend_install_accepts_each_backend_and_a_target() {
+    for (value, expected) in [
+        ("llama-cpp", InstallableBackendArg::LlamaCpp),
+        ("llama_cpp", InstallableBackendArg::LlamaCpp),
+        ("llama.cpp", InstallableBackendArg::LlamaCpp),
+        ("onnx", InstallableBackendArg::Onnx),
+        ("vllm", InstallableBackendArg::Vllm),
+        ("sglang", InstallableBackendArg::Sglang),
+    ] {
+        let cli = Cli::try_parse_from([
+            "kapsl",
+            "backend",
+            "install",
+            value,
+            "--target",
+            "linux-x86_64-cuda",
+            "--offline",
+        ])
+        .unwrap();
+        let Some(KapslCommand::Backend(args)) = cli.command else {
+            panic!("expected backend command");
+        };
+        let crate::app::cli::BackendSubcommand::Install(args) = args.command else {
+            panic!("expected backend install");
+        };
+        assert_eq!(args.backend, expected);
+        assert_eq!(args.target.as_deref(), Some("linux-x86_64-cuda"));
+        assert!(args.offline);
+    }
+}
+
+#[test]
+fn backend_install_refuses_names_that_are_not_one_backend() {
+    for value in ["auto", "triton", "all"] {
+        assert!(Cli::try_parse_from(["kapsl", "backend", "install", value]).is_err());
+    }
 }
 
 #[test]

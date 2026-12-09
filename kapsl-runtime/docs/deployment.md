@@ -25,12 +25,15 @@ curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --accelerator tenso
 ```
 
 The installer takes `--accelerator cpu|cuda|tensorrt`, `--channel
-stable|beta`, and `--prefetch-backends vllm|all|none`. Accelerator builds are
+stable|beta`, and `--prefetch-backends` with a comma-separated list of `vllm`,
+`sglang`, `llama-cpp` and `onnx`, or `all` or `none`. Accelerator builds are
 Linux x86_64 only, and an unavailable accelerator build is an error, never a
 CPU substitute. Signed backend packs (managed vLLM and SGLang, ONNX accelerator
 packs, llama.cpp CPU packs) are installed on first use instead, after
 preliminary memory admission, into a cache per runtime version;
-`--prefetch-backends vllm` installs the vLLM pack up front. See
+`--prefetch-backends` installs the listed packs up front (`sglang`, `llama-cpp`
+and `onnx` through `kapsl backend install`, for the installed accelerator).
+`vllm` and `sglang` need a CUDA or TensorRT install. See
 [Lazy Backend Packs](backend-packs.md).
 
 On Windows PowerShell:
