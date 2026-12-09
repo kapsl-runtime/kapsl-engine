@@ -71,24 +71,18 @@ pub struct BackendPruneRequest {
     pub old_versions: bool,
 }
 
-/// What `ensure_backends` found or did for one model, reported as soon as it
-/// is known, in model order. A pack shared by several models is reported once.
+/// A backend pack a model needs, installed and verified at `path`; reported
+/// as soon as it is known, in model order. A pack shared by several models is
+/// reported once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnsuredBackend {
-    /// The pack is installed and verified at `path`.
-    Pack {
-        backend: String,
-        profile: String,
-        path: PathBuf,
-        /// Why this pack was chosen, when a choice was made.
-        selection_reason: Option<String>,
-        /// The pack's host constraints, reported for an explicit `--target`.
-        constraints: Option<PackConstraints>,
-    },
-    /// The model runs on the embedded ONNX Runtime rollback; no pack needed.
-    EmbeddedOnnx { model: String, reason: String },
-    /// The model runs on a backend built into this runtime; no pack needed.
-    InProcess { model: String, backend: String },
+pub struct EnsuredBackend {
+    pub backend: String,
+    pub profile: String,
+    pub path: PathBuf,
+    /// Why this pack was chosen, when a choice was made.
+    pub selection_reason: Option<String>,
+    /// The pack's host constraints, reported for an explicit `--target`.
+    pub constraints: Option<PackConstraints>,
 }
 
 /// What `prune_backends` removed.
@@ -100,11 +94,10 @@ pub struct PruneSummary {
 
 /// Resolves, verifies and caches every backend the models need.
 ///
-/// `report` is called synchronously, in model order: with `Pack` once that
-/// pack is installed and verified (a pack an earlier model already reported
-/// is not reported again), and with `EmbeddedOnnx` or `InProcess` once a
-/// model is found to need no pack. A failure comes back as the error; the
-/// models reported before it keep their packs.
+/// `report` is called synchronously, in model order, once each pack is
+/// installed and verified (a pack an earlier model already reported is not
+/// reported again). A failure, a model no pack serves included, comes
+/// back as the error; the models reported before it keep their packs.
 pub fn ensure_backends(
     args: BackendEnsureRequest,
     mut report: impl FnMut(EnsuredBackend),
@@ -145,42 +138,23 @@ pub fn ensure_backends(
             )
             .into());
         }
-        let uses_onnx = kapsl_core::EngineKind::resolve(&manifest).uses_onnx_session();
-        let signed_onnx_route = match requested.as_ref() {
-            Some(target) => crate::generic_native_backend_packs_enabled_for(&target.platform)?,
-            None => crate::generic_native_backend_packs_enabled()?,
-        };
-        let lazy_onnx = match requested.as_ref() {
-            Some(target) => crate::onnx_lazy_packs_supported_for_platform(&target.platform),
-            None => crate::lazy_onnx_packs_enabled(),
-        };
-        let onnx_profile = if uses_onnx && signed_onnx_route {
-            if !lazy_onnx {
-                return Err(format!(
-                    "model `{}` requires a signed native backend pack, but ONNX pack installation is disabled or unsupported on {}; set {}=0 only for an explicit embedded ORT rollback",
-                    manifest.project_name,
-                    crate::current_platform(),
-                    crate::GENERIC_NATIVE_PACKS_ENV
-                )
-                .into());
-            }
+        let kind = kapsl_core::EngineKind::resolve(&manifest);
+        if !decision.selected.is_managed_server()
+            && (kind.uses_onnx_session() || kind.is_gguf())
+            && !crate::packs_published_for(&target.platform)
+        {
+            return Err(crate::packs_unpublished(&manifest, &target.platform).into());
+        }
+        let onnx_profile = if kind.uses_onnx_session() {
             ensure_onnx_profile(&manifest, &device_info, requested.as_ref())?
         } else {
             None
         };
-        let lazy_llama = match requested.as_ref() {
-            Some(target) => crate::llama_cpp_lazy_packs_supported_for_platform(&target.platform),
-            None => crate::lazy_llama_cpp_packs_enabled(),
-        };
-        let llama_profile = if lazy_llama {
-            ensure_llama_profile(&manifest, &device_info, requested.as_ref())
-        } else {
-            None
-        };
+        let llama_profile = ensure_llama_profile(&manifest, &device_info, requested.as_ref());
         if decision.selected == kapsl_engine_core::runtime::model::ResolvedServingBackend::Vllm
             && ensured.insert(("vllm".to_string(), MANAGED_VLLM_PACK_PROFILE.to_string()))
         {
-            report(EnsuredBackend::Pack {
+            report(EnsuredBackend {
                 backend: "vllm".to_string(),
                 profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
                 path: manager.ensure_vllm(&target)?,
@@ -194,7 +168,7 @@ pub fn ensure_backends(
                 MANAGED_SGLANG_PACK_PROFILE.to_string(),
             ))
         {
-            report(EnsuredBackend::Pack {
+            report(EnsuredBackend {
                 backend: "sglang".to_string(),
                 profile: MANAGED_SGLANG_PACK_PROFILE.to_string(),
                 path: manager.ensure_sglang(&target)?,
@@ -212,7 +186,7 @@ pub fn ensure_backends(
             let plan = manager.plan_compatible_backend(&requirements, &onnx_target)?;
             let identity = (plan.selected_backend.clone(), plan.profile.clone());
             if ensured.insert(identity) {
-                report(EnsuredBackend::Pack {
+                report(EnsuredBackend {
                     path: manager.ensure_pack(&plan.manifest)?,
                     constraints: requested
                         .as_ref()
@@ -249,7 +223,7 @@ pub fn ensure_backends(
                         .into());
                     }
                 }
-                report(EnsuredBackend::Pack {
+                report(EnsuredBackend {
                     backend: "llama-cpp".to_string(),
                     profile: profile.profile().to_string(),
                     path: manager.ensure_pack(&plan.manifest)?,
@@ -259,16 +233,13 @@ pub fn ensure_backends(
                         .map(|_| PackConstraints::of(&plan.manifest)),
                 });
             }
-        } else if uses_onnx && !signed_onnx_route {
-            report(EnsuredBackend::EmbeddedOnnx {
-                reason: crate::embedded_onnx_rollback_reason_for_this_build(&manifest)?,
-                model: manifest.project_name.clone(),
-            });
         } else if !decision.selected.is_managed_server() {
-            report(EnsuredBackend::InProcess {
-                model: manifest.project_name.clone(),
-                backend: decision.selected.as_str().to_string(),
-            });
+            return Err(format!(
+                "model `{}` ({}) has no backend in Kapsl",
+                manifest.project_name,
+                kind.label()
+            )
+            .into());
         }
     }
     Ok(())
@@ -361,11 +332,8 @@ impl BackendManager {
     ) -> Result<EnsuredBackend, BackendManagerError> {
         let name = backend.name();
         let published = match backend {
-            InstallableBackend::LlamaCpp => {
-                crate::llama_cpp_lazy_packs_supported_for_platform(&target.platform)
-            }
-            InstallableBackend::Onnx => {
-                crate::onnx_lazy_packs_supported_for_platform(&target.platform)
+            InstallableBackend::LlamaCpp | InstallableBackend::Onnx => {
+                crate::packs_published_for(&target.platform)
             }
             // The signed index alone says where the managed server packs exist.
             InstallableBackend::Vllm | InstallableBackend::Sglang => true,
@@ -427,7 +395,7 @@ impl BackendManager {
                 }
             }
         };
-        Ok(EnsuredBackend::Pack {
+        Ok(EnsuredBackend {
             path: self.ensure_pack(&pack)?,
             constraints: report_constraints.then(|| PackConstraints::of(&pack)),
             backend: pack.backend,

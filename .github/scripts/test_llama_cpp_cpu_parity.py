@@ -151,7 +151,7 @@ class EndToEndTests(TestCase):
     def test_requests_are_greedy_and_seeded_and_matching_servers_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            code, reference, requests = self.run_against(lambda prompt: f"echo {prompt}", root, "embedded")
+            code, reference, requests = self.run_against(lambda prompt: f"echo {prompt}", root, "installed")
             self.assertEqual(code, 0)
             self.assertEqual(len(requests), 2 * len(parity.PROMPTS))
             for body in requests:
@@ -160,7 +160,7 @@ class EndToEndTests(TestCase):
                 self.assertEqual(body["top_p"], 1)
                 self.assertEqual(body["seed"], parity.SEED)
                 self.assertEqual(body["max_tokens"], 16)
-            code, candidate, _ = self.run_against(lambda prompt: f"echo {prompt}", root, "pack")
+            code, candidate, _ = self.run_against(lambda prompt: f"echo {prompt}", root, "bundle")
             self.assertEqual(code, 0)
             report = root / "comparison.json"
             with redirect_stdout(io.StringIO()):
@@ -168,19 +168,20 @@ class EndToEndTests(TestCase):
                                               "--candidate", str(candidate), "--output", str(report)]), 0)
             self.assertEqual(json.loads(report.read_text())["mismatches"], [])
 
-    def test_a_diverging_pack_fails_the_comparison(self):
+    def test_a_diverging_run_fails_the_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            _, reference, _ = self.run_against(lambda prompt: f"echo {prompt}", root, "embedded")
+            _, reference, _ = self.run_against(lambda prompt: f"echo {prompt}", root, "installed")
             _, candidate, _ = self.run_against(
-                lambda prompt: "different" if "ocean" in prompt else f"echo {prompt}", root, "pack"
+                lambda prompt: "different" if "ocean" in prompt else f"echo {prompt}", root, "bundle"
             )
             report = root / "comparison.json"
             with redirect_stderr(io.StringIO()) as errors:
                 code = parity.main(["compare", "--reference", str(reference),
                                     "--candidate", str(candidate), "--output", str(report)])
             self.assertEqual(code, 1)
-            self.assertIn("ocean (unary content)", errors.getvalue())
+            self.assertIn("ocean (unary content): installed", errors.getvalue())
+            self.assertIn("the bundle run diverged from the installed run", errors.getvalue())
             self.assertEqual(len(json.loads(report.read_text())["mismatches"]), 3)
 
 

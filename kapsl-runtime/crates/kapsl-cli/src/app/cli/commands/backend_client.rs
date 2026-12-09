@@ -93,74 +93,45 @@ fn constraints_text(constraints: &PackConstraints) -> String {
 fn render_ensured(outcome: &EnsuredBackend, output: &Output) -> String {
     let a = &output.ansi;
     let mut text = String::new();
-    match outcome {
-        EnsuredBackend::Pack {
-            backend,
-            profile,
-            path,
-            selection_reason,
-            constraints,
-        } => {
-            if output.decorated {
-                let reason = selection_reason
-                    .as_deref()
-                    .map(|reason| format!("  {}", a.dim(&format!("({reason})"))))
-                    .unwrap_or_default();
-                text.push_str(&format!(
-                    "  {}  {}  {}{}\n",
-                    a.green("✓"),
-                    a.bold(&format!("{backend}/{profile}")),
-                    a.teal(&path.display().to_string()),
-                    reason
-                ));
-                if let Some(constraints) = constraints {
-                    text.push_str(&format!(
-                        "     {}\n",
-                        a.dim(&format!("constraints: {}", constraints_text(constraints)))
-                    ));
-                }
-            } else {
-                text.push_str(&format!(
-                    "Ensured backend {backend}/{profile} at {}",
-                    path.display()
-                ));
-                if let Some(reason) = selection_reason {
-                    text.push_str(&format!(" ({reason})"));
-                }
-                text.push('\n');
-                if let Some(constraints) = constraints {
-                    text.push_str(&format!(
-                        "  constraints: {}\n",
-                        constraints_text(constraints)
-                    ));
-                }
-            }
+    let EnsuredBackend {
+        backend,
+        profile,
+        path,
+        selection_reason,
+        constraints,
+    } = outcome;
+    if output.decorated {
+        let reason = selection_reason
+            .as_deref()
+            .map(|reason| format!("  {}", a.dim(&format!("({reason})"))))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "  {}  {}  {}{}\n",
+            a.green("✓"),
+            a.bold(&format!("{backend}/{profile}")),
+            a.teal(&path.display().to_string()),
+            reason
+        ));
+        if let Some(constraints) = constraints {
+            text.push_str(&format!(
+                "     {}\n",
+                a.dim(&format!("constraints: {}", constraints_text(constraints)))
+            ));
         }
-        EnsuredBackend::EmbeddedOnnx { model, reason } => {
-            if output.decorated {
-                text.push_str(&done_line(
-                    output,
-                    &format!("{}  uses the embedded ORT rollback", a.bold(model)),
-                    &format!("({reason})"),
-                ));
-            } else {
-                text.push_str(&format!(
-                    "{model} uses the embedded ORT rollback ({reason})\n"
-                ));
-            }
+    } else {
+        text.push_str(&format!(
+            "Ensured backend {backend}/{profile} at {}",
+            path.display()
+        ));
+        if let Some(reason) = selection_reason {
+            text.push_str(&format!(" ({reason})"));
         }
-        EnsuredBackend::InProcess { model, backend } => {
-            if output.decorated {
-                text.push_str(&done_line(
-                    output,
-                    &format!("{}  uses the in-process {backend} backend", a.bold(model)),
-                    "(no pack needed)",
-                ));
-            } else {
-                text.push_str(&format!(
-                    "{model} uses the in-process {backend} backend; no lazy pack is required by this runtime build\n"
-                ));
-            }
+        text.push('\n');
+        if let Some(constraints) = constraints {
+            text.push_str(&format!(
+                "  constraints: {}\n",
+                constraints_text(constraints)
+            ));
         }
     }
     text
@@ -416,14 +387,14 @@ mod tests {
 
     fn outcomes() -> Vec<EnsuredBackend> {
         vec![
-            EnsuredBackend::Pack {
+            EnsuredBackend {
                 backend: "vllm".to_string(),
                 profile: "cuda12".to_string(),
                 path: PathBuf::from("/cache/vllm"),
                 selection_reason: None,
                 constraints: None,
             },
-            EnsuredBackend::Pack {
+            EnsuredBackend {
                 backend: "onnxruntime".to_string(),
                 profile: "cuda12".to_string(),
                 path: PathBuf::from("/cache/ort"),
@@ -433,14 +404,6 @@ mod tests {
                     minimum_cuda: Some("12.0".to_string()),
                     minimum_driver: Some("525.60".to_string()),
                 }),
-            },
-            EnsuredBackend::EmbeddedOnnx {
-                model: "vision".to_string(),
-                reason: "KAPSL_GENERIC_NATIVE_PACKS=0".to_string(),
-            },
-            EnsuredBackend::InProcess {
-                model: "chat".to_string(),
-                backend: "llama".to_string(),
             },
         ]
     }
@@ -459,9 +422,7 @@ mod tests {
             ensure_output(&Output::plain()),
             "Ensured backend vllm/cuda12 at /cache/vllm\n\
              Ensured backend onnxruntime/cuda12 at /cache/ort (best match for CUDA 12.6)\n\
-             \x20 constraints: accelerator=cuda minimum_cuda=12.0 minimum_driver=525.60\n\
-             vision uses the embedded ORT rollback (KAPSL_GENERIC_NATIVE_PACKS=0)\n\
-             chat uses the in-process llama backend; no lazy pack is required by this runtime build\n"
+             \x20 constraints: accelerator=cuda minimum_cuda=12.0 minimum_driver=525.60\n"
         );
     }
 
@@ -471,9 +432,7 @@ mod tests {
             ensure_output(&Output::decorated(false)),
             "  ✓  vllm/cuda12  /cache/vllm\n\
              \x20 ✓  onnxruntime/cuda12  /cache/ort  (best match for CUDA 12.6)\n\
-             \x20    constraints: accelerator=cuda minimum_cuda=12.0 minimum_driver=525.60\n\
-             \x20 ✓  vision  uses the embedded ORT rollback  (KAPSL_GENERIC_NATIVE_PACKS=0)\n\
-             \x20 ✓  chat  uses the in-process llama backend  (no pack needed)\n"
+             \x20    constraints: accelerator=cuda minimum_cuda=12.0 minimum_driver=525.60\n"
         );
     }
 

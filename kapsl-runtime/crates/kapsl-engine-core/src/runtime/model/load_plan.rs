@@ -171,7 +171,6 @@ pub struct ModelLoadPlan {
     pub(super) scheduler_queue_delay_ms: u64,
     pub(super) queue_overflow_policy: kapsl_scheduler::QueueOverflowPolicy,
     pub(super) priority_weight: u32,
-    pub(super) pipeline_stages: Option<Vec<String>>,
     pub(super) mesh_topology: kapsl_hal::device_mesh::MeshTopology,
     pub(super) worker_topology: &'static str,
     pub(super) worker_tp_degree: usize,
@@ -364,7 +363,6 @@ pub(super) fn build_model_load_plan(
         scheduler_queue_delay_ms,
         queue_overflow_policy,
         priority_weight,
-        pipeline_stages,
         mesh_topology,
         worker_topology,
         worker_tp_degree,
@@ -412,7 +410,6 @@ pub fn device_memory_bootstrap_plan<'a>(
     backend_packs: &dyn BackendPacks,
 ) -> Result<DeviceMemoryBootstrapPlan, String> {
     let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-    let llama_cpp_packs = backend_packs.llama_cpp_packs_enabled();
     for plan in plans {
         let selection =
             select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
@@ -439,17 +436,11 @@ pub fn device_memory_bootstrap_plan<'a>(
         let onnx_pool_opt_in = onnx_cuda_pool_opt_in();
         let signed_accelerator_pack = kind.uses_onnx_session()
             && backend_packs.onnx_uses_accelerator_pack(&plan.loader.manifest, device_info);
-        let own_kv_pool = llama_cpp_kv_is_elastic(kind, &plan.loader.manifest, llama_cpp_packs);
+        let own_kv_pool = llama_cpp_kv_is_elastic(kind, &plan.loader.manifest);
         let wants_pool = plan_pool_route(
             &mut bootstrap,
             &cuda_device_ids,
-            !own_kv_pool
-                && route_uses_shared_pool(
-                    kind,
-                    onnx_pool_opt_in,
-                    signed_accelerator_pack,
-                    llama_cpp_packs,
-                ),
+            !own_kv_pool && route_uses_shared_pool(kind, onnx_pool_opt_in, signed_accelerator_pack),
         );
 
         if kind.uses_onnx_session() {
@@ -553,9 +544,8 @@ fn plan_pool_route(
 
 /// Plan one ONNX model's device memory for automatic pool sizing.
 ///
-/// On ORT's own arena (embedded ORT without the pool opt-in) it is external
-/// demand sized to its peak under load. When its allocations come from the
-/// runtime pool (the pool opt-in's registered environment allocator, or a
+/// On ORT's own arena it is external demand sized to its peak under load.
+/// When its allocations come from the runtime pool (the pool opt-in, or a
 /// signed native accelerator pack's governed allocator), weights plus
 /// per-session arenas/workspaces are pooled demand, sized explicitly:
 /// serialized model bytes alone are not a peak device-memory plan.
@@ -608,21 +598,16 @@ pub(crate) fn onnx_cuda_pool_opt_in() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `kind` draws its device memory from the shared pool.
-/// `llama_cpp_packs` says this process serves GGUF models from the signed
-/// llama.cpp pack, whose KV lives in the pool.
+/// Whether `kind` draws its device memory from the shared pool. A GGUF
+/// generation model on the signed llama.cpp pack keeps its KV there.
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn kind_uses_shared_pool(
-    kind: EngineKind,
-    onnx_pool_opt_in: bool,
-    llama_cpp_packs: bool,
-) -> bool {
+pub(crate) fn kind_uses_shared_pool(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
     if kind.uses_onnx_session() {
         return onnx_pool_opt_in;
     }
     // Pooled GGUF tasks run on plain llama.cpp buffers with no shared-pool
-    // participation, whichever generation backend the build compiles in.
-    kind.is_gguf_generate() && (cfg!(feature = "gguf-cuda-shared-kv") || llama_cpp_packs)
+    // participation.
+    kind.is_gguf_generate()
 }
 
 /// Whether a GGUF model on the signed llama.cpp pack keeps its KV, and the
@@ -632,13 +617,8 @@ pub(crate) fn kind_uses_shared_pool(
 /// is one fixed allocation, and its growth room would sit unused. A setting
 /// that does not parse counts as off here; the load itself refuses it.
 #[cfg(feature = "gpu-device-pool")]
-pub(crate) fn llama_cpp_kv_is_elastic(
-    kind: EngineKind,
-    manifest: &Manifest,
-    llama_cpp_packs: bool,
-) -> bool {
-    llama_cpp_packs
-        && kind.is_gguf_generate()
+pub(crate) fn llama_cpp_kv_is_elastic(kind: EngineKind, manifest: &Manifest) -> bool {
+    kind.is_gguf_generate()
         && matches!(
             ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str()),
             Ok(Some(_))
@@ -656,9 +636,8 @@ pub(crate) fn route_uses_shared_pool(
     kind: EngineKind,
     onnx_pool_opt_in: bool,
     signed_accelerator_pack: bool,
-    llama_cpp_packs: bool,
 ) -> bool {
-    kind_uses_shared_pool(kind, onnx_pool_opt_in, llama_cpp_packs)
+    kind_uses_shared_pool(kind, onnx_pool_opt_in)
         || (kind.uses_onnx_session() && signed_accelerator_pack)
 }
 
@@ -675,17 +654,6 @@ pub(crate) fn onnx_arena_claims_held(kind: EngineKind) -> bool {
 pub(crate) fn arena_claims_held(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
     // Only the opt-in puts an ONNX session on the shared pool.
     kind.uses_onnx_session() && !onnx_pool_opt_in
-}
-
-/// Whether the embedded ORT environment allocator is registered with the pool
-/// for a provider: only for ONNX on CUDA/TensorRT, and only with the opt-in.
-#[cfg_attr(
-    not(all(feature = "gpu-device-pool", feature = "embedded-backends")),
-    allow(dead_code)
-)]
-pub(crate) fn ort_pool_registration_wanted(provider: &str, onnx_pool_opt_in: bool) -> bool {
-    onnx_pool_opt_in
-        && (provider.eq_ignore_ascii_case("cuda") || provider.eq_ignore_ascii_case("tensorrt"))
 }
 
 /// Per-session workspace an ONNX CUDA session reaches under concurrent load
@@ -926,32 +894,25 @@ mod device_memory_plan_tests {
     fn signed_onnx_accelerator_packs_use_the_pool_by_default() {
         for kind in ONNX_KINDS {
             assert!(
-                route_uses_shared_pool(kind, false, true, false),
+                route_uses_shared_pool(kind, false, true),
                 "{kind:?} signed GPU pack"
             );
             assert!(
-                !route_uses_shared_pool(kind, false, false, false),
-                "{kind:?} embedded ORT keeps its own arena"
+                !route_uses_shared_pool(kind, false, false),
+                "{kind:?} CPU pack keeps its own arena"
             );
             assert!(
-                route_uses_shared_pool(kind, true, false, false),
+                route_uses_shared_pool(kind, true, false),
                 "{kind:?} opted in"
-            );
-            // The llama.cpp pack says nothing about ONNX models.
-            assert!(
-                !route_uses_shared_pool(kind, false, false, true),
-                "{kind:?} beside the llama.cpp pack"
             );
         }
         // The signed ONNX route says nothing about GGUF or native models.
         for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            for llama_cpp_packs in [false, true] {
-                assert_eq!(
-                    route_uses_shared_pool(kind, false, true, llama_cpp_packs),
-                    kind_uses_shared_pool(kind, false, llama_cpp_packs),
-                    "{kind:?}"
-                );
-            }
+            assert_eq!(
+                route_uses_shared_pool(kind, false, true),
+                kind_uses_shared_pool(kind, false),
+                "{kind:?}"
+            );
         }
     }
 
@@ -967,7 +928,7 @@ mod device_memory_plan_tests {
         let pooled = plan_pool_route(
             &mut bootstrap,
             &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, true, false),
+            route_uses_shared_pool(EngineKind::OnnxClassify, false, true),
         );
         plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
         let (minimum_pooled, external) = bootstrap
@@ -976,12 +937,12 @@ mod device_memory_plan_tests {
         assert_eq!(minimum_pooled, resnet + 256 * MIB);
         assert_eq!(external, 0, "the pool holds it; no ORT arena outside it");
 
-        // Embedded ORT on the same host: its own arena, external, no pool.
+        // A route on ORT's own arena: external, no pool.
         let mut bootstrap = DeviceMemoryBootstrapPlan::default();
         let pooled = plan_pool_route(
             &mut bootstrap,
             &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, false, false),
+            route_uses_shared_pool(EngineKind::OnnxClassify, false, false),
         );
         plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
         assert_eq!(bootstrap.implicit_pool_demand(0), None);
@@ -993,7 +954,7 @@ mod device_memory_plan_tests {
     #[test]
     fn a_default_gguf_start_on_the_signed_pack_plans_a_pool() {
         let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-        let uses_pool = kind_uses_shared_pool(EngineKind::GgufGenerate, false, true);
+        let uses_pool = kind_uses_shared_pool(EngineKind::GgufGenerate, false);
         plan_pool_route(&mut bootstrap, &[0], uses_pool);
         bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
         bootstrap.add_external_allocation(0, "bootstrap-scratch:1:0:0", 268_435_456);
@@ -1025,46 +986,33 @@ mod device_memory_plan_tests {
         };
         let elastic = manifest("true");
         let generate = EngineKind::GgufGenerate;
-        assert!(llama_cpp_kv_is_elastic(generate, &elastic, true));
-        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("false"), true));
-        // The llama.cpp compiled into the binary ignores the setting and
-        // keeps the model's KV in the device pool.
-        assert!(!llama_cpp_kv_is_elastic(generate, &elastic, false));
-        // Pooled tasks ignore it too; they have no KV pool of either kind.
-        assert!(!llama_cpp_kv_is_elastic(
-            EngineKind::GgufEmbed,
-            &elastic,
-            true
-        ));
+        assert!(llama_cpp_kv_is_elastic(generate, &elastic));
+        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("false")));
+        // Pooled tasks ignore it; they have no KV pool of either kind.
+        assert!(!llama_cpp_kv_is_elastic(EngineKind::GgufEmbed, &elastic));
         // A value the load will refuse does not change the plan.
-        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("5"), true));
+        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("5")));
 
         for (manifest, pool) in [
             (&elastic, None),
             (&manifest("false"), Some((0, 491_400_032))),
         ] {
             let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-            let own_kv_pool = llama_cpp_kv_is_elastic(generate, manifest, true);
+            let own_kv_pool = llama_cpp_kv_is_elastic(generate, manifest);
             plan_pool_route(
                 &mut bootstrap,
                 &[0],
-                !own_kv_pool && route_uses_shared_pool(generate, false, false, true),
+                !own_kv_pool && route_uses_shared_pool(generate, false, false),
             );
             bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
             assert_eq!(bootstrap.implicit_pool_demand(0), pool);
         }
     }
 
-    /// Without the signed pack, only a build that carries its own pool-aware
-    /// llama.cpp puts a GGUF model on the pool.
+    /// Pooled GGUF tasks stay on plain llama.cpp buffers.
     #[test]
-    fn a_gguf_model_without_the_signed_pack_follows_the_compiled_in_backend() {
-        assert_eq!(
-            kind_uses_shared_pool(EngineKind::GgufGenerate, false, false),
-            cfg!(feature = "gguf-cuda-shared-kv")
-        );
-        // Pooled GGUF tasks stay on plain llama.cpp buffers either way.
-        assert!(!kind_uses_shared_pool(EngineKind::GgufEmbed, false, true));
+    fn pooled_gguf_tasks_take_nothing_from_the_device_pool() {
+        assert!(!kind_uses_shared_pool(EngineKind::GgufEmbed, false));
     }
 
     #[test]
@@ -1076,32 +1024,19 @@ mod device_memory_plan_tests {
             EngineKind::OnnxEmbed,
             EngineKind::OnnxGenerate,
         ] {
-            assert!(
-                !kind_uses_shared_pool(kind, false, true),
-                "{kind:?} default"
-            );
-            assert!(
-                kind_uses_shared_pool(kind, true, false),
-                "{kind:?} opted in"
-            );
+            assert!(!kind_uses_shared_pool(kind, false), "{kind:?} default");
+            assert!(kind_uses_shared_pool(kind, true), "{kind:?} opted in");
         }
         // The opt-in is about ONNX only: GGUF and native decide as before.
         for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            for llama_cpp_packs in [false, true] {
-                assert_eq!(
-                    kind_uses_shared_pool(kind, false, llama_cpp_packs),
-                    kind_uses_shared_pool(kind, true, llama_cpp_packs),
-                    "{kind:?} must not depend on the ONNX opt-in"
-                );
-            }
+            assert_eq!(
+                kind_uses_shared_pool(kind, false),
+                kind_uses_shared_pool(kind, true),
+                "{kind:?} must not depend on the ONNX opt-in"
+            );
         }
-        for llama_cpp_packs in [false, true] {
-            assert!(!kind_uses_shared_pool(
-                EngineKind::Native,
-                false,
-                llama_cpp_packs
-            ));
-        }
+        assert!(kind_uses_shared_pool(EngineKind::GgufGenerate, false));
+        assert!(!kind_uses_shared_pool(EngineKind::Native, false));
     }
 
     #[test]
@@ -1125,15 +1060,6 @@ mod device_memory_plan_tests {
             assert!(!arena_claims_held(kind, false), "{kind:?}");
             assert!(!arena_claims_held(kind, true), "{kind:?}");
         }
-    }
-
-    #[test]
-    fn the_ort_allocator_is_registered_with_the_pool_only_when_opted_in() {
-        assert!(!ort_pool_registration_wanted("cuda", false));
-        assert!(!ort_pool_registration_wanted("tensorrt", false));
-        assert!(ort_pool_registration_wanted("cuda", true));
-        assert!(ort_pool_registration_wanted("TensorRT", true));
-        assert!(!ort_pool_registration_wanted("cpu", true));
     }
 
     /// Ledger rows (4 sessions all busy, ORT's own arena) from GPU runs 5 and 6.

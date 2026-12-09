@@ -161,27 +161,23 @@ fn a_process_that_sees_no_device_gets_an_empty_enumeration_that_hides_every_devi
 #[test]
 fn internal_disable_wins_over_every_public_pool_setting() {
     assert_eq!(
-        resolve_device_pool_mode_values(true, Some(8), Some(("MODE", "auto")), true).unwrap(),
+        resolve_device_pool_mode_values(true, Some(8), Some(("MODE", "auto"))).unwrap(),
         DevicePoolMode::Off
     );
 }
 
 #[test]
-fn implicit_auto_is_application_profile_specific() {
+fn no_configured_mode_or_bytes_is_implicit_automatic_sizing() {
     assert_eq!(
-        resolve_device_pool_mode_values(false, None, None, true).unwrap(),
+        resolve_device_pool_mode_values(false, None, None).unwrap(),
         DevicePoolMode::Auto { explicit: false }
-    );
-    assert_eq!(
-        resolve_device_pool_mode_values(false, None, None, false).unwrap(),
-        DevicePoolMode::Off
     );
 }
 
 #[test]
 fn exact_bytes_remain_a_fixed_override() {
     assert_eq!(
-        resolve_device_pool_mode_values(false, Some(4096), None, true).unwrap(),
+        resolve_device_pool_mode_values(false, Some(4096), None).unwrap(),
         DevicePoolMode::Fixed(4096)
     );
     assert_eq!(
@@ -189,7 +185,6 @@ fn exact_bytes_remain_a_fixed_override() {
             false,
             Some(4096),
             Some(("KAPSL_GPU_DEVICE_POOL_MODE", "fixed")),
-            true,
         )
         .unwrap(),
         DevicePoolMode::Fixed(4096)
@@ -202,25 +197,19 @@ fn mode_conflicts_are_rejected_instead_of_silently_resizing() {
         false,
         Some(4096),
         Some(("KAPSL_GPU_DEVICE_POOL_MODE", "auto")),
-        true,
     )
     .unwrap_err();
     assert!(error.contains("conflicts"), "{error}");
 
-    let error = resolve_device_pool_mode_values(
-        false,
-        None,
-        Some(("KAPSL_GPU_DEVICE_POOL_MODE", "fixed")),
-        true,
-    )
-    .unwrap_err();
+    let error =
+        resolve_device_pool_mode_values(false, None, Some(("KAPSL_GPU_DEVICE_POOL_MODE", "fixed")))
+            .unwrap_err();
     assert!(error.contains("requires"), "{error}");
 
     let error = resolve_device_pool_mode_values(
         false,
         Some(4096),
         Some(("KAPSL_GPU_DEVICE_POOL_MODE_0", "off")),
-        true,
     )
     .unwrap_err();
     assert!(error.contains("conflicts"), "{error}");
@@ -233,26 +222,19 @@ fn explicit_mode_is_case_insensitive_and_invalid_values_fail() {
             false,
             None,
             Some(("KAPSL_GPU_DEVICE_POOL_MODE", " AuTo ")),
-            false,
         )
         .unwrap(),
         DevicePoolMode::Auto { explicit: true }
     );
     assert_eq!(
-        resolve_device_pool_mode_values(
-            false,
-            None,
-            Some(("KAPSL_GPU_DEVICE_POOL_MODE", "off")),
-            true,
-        )
-        .unwrap(),
+        resolve_device_pool_mode_values(false, None, Some(("KAPSL_GPU_DEVICE_POOL_MODE", "off")),)
+            .unwrap(),
         DevicePoolMode::Off
     );
     assert!(resolve_device_pool_mode_values(
         false,
         None,
         Some(("KAPSL_GPU_DEVICE_POOL_MODE", "elastic")),
-        true,
     )
     .unwrap_err()
     .contains("expected auto, fixed, or off"));

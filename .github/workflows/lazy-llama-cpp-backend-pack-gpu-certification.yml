@@ -51,11 +51,6 @@ on:
         required: false
         default: "0"
         type: string
-      benchmark_requests:
-        description: Measured streaming requests for each eager/lazy performance case
-        required: false
-        default: "20"
-        type: string
 
 permissions:
   contents: read
@@ -108,23 +103,16 @@ jobs:
             '.packs | map(select(.backend == "onnx" and .profile == $profile and .pack_version == $version)) | length == 1' \
             "${RUNNER_TEMP}/backend-index.json"
 
-      - name: Build eager shared-KV reference runtime
-        run: >-
-          cargo build --manifest-path kapsl-runtime/Cargo.toml
-          --release --target-dir kapsl-runtime/target-cert-eager
-          -p kapsl --no-default-features --features cuda
-
-      - name: Build lazy-pack candidate core
+      - name: Build the CUDA runtime
         run: >-
           cargo build --manifest-path kapsl-runtime/Cargo.toml
           --release --target-dir kapsl-runtime/target-cert-lazy
-          -p kapsl --no-default-features --features gpu-device-pool
+          -p kapsl --no-default-features --features cuda
 
       - name: Certify public download, shared ownership, contention, and reload cleanup
         env:
           KAPSL_GPU_INTEGRATION: "1"
           KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK: "1"
-          KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK: "1"
           KAPSL_GPU_TEST_ORT_PROFILE: ${{ inputs.ort_profile }}
           KAPSL_GPU_TEST_ORT_PACK_VERSION: ${{ inputs.ort_pack_version }}
           KAPSL_GPU_TEST_BINARY: ${{ github.workspace }}/kapsl-runtime/target-cert-lazy/release/kapsl
@@ -134,10 +122,7 @@ jobs:
           KAPSL_GPU_TEST_POOL_BYTES: ${{ inputs.pool_bytes }}
           KAPSL_GPU_TEST_CUDA_VISIBLE_DEVICES: ${{ inputs.cuda_visible_devices }}
           KAPSL_GPU_TEST_OUTPUT_DIR: ${{ runner.temp }}/lazy-llama-integration-${{ github.run_id }}-${{ github.run_attempt }}
-          KAPSL_LAZY_LLAMA_CPP_PACKS: "1"
           KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV: "0"
-          KAPSL_GENERIC_NATIVE_PACKS: "1"
-          KAPSL_LAZY_ONNX_PACKS: "1"
           KAPSL_BACKEND_INDEX_URL: ${{ inputs.backend_index_url }}
           KAPSL_BACKEND_PUBLIC_KEYS: ${{ inputs.backend_public_keys }}
           KAPSL_BACKEND_CACHE_DIR: ${{ runner.temp }}/lazy-llama-integration-cache-${{ github.run_id }}-${{ github.run_attempt }}
@@ -147,25 +132,15 @@ jobs:
         if: inputs.gguf_second_model_path != ''
         env:
           KAPSL_GPU_INTEGRATION: "1"
-          KAPSL_GPU_TEST_BINARY: ${{ github.workspace }}/kapsl-runtime/target-cert-eager/release/kapsl
+          KAPSL_GPU_TEST_BINARY: ${{ github.workspace }}/kapsl-runtime/target-cert-lazy/release/kapsl
           KAPSL_GPU_TEST_GGUF_MODEL: ${{ inputs.gguf_model_path }}
           KAPSL_GPU_TEST_GGUF_MODEL_B: ${{ inputs.gguf_second_model_path }}
           KAPSL_GPU_TEST_CUDA_VISIBLE_DEVICES: ${{ inputs.cuda_visible_devices }}
           KAPSL_GPU_TEST_OUTPUT_DIR: ${{ runner.temp }}/gguf-ledger-closure-${{ github.run_id }}-${{ github.run_attempt }}
+          KAPSL_BACKEND_INDEX_URL: ${{ inputs.backend_index_url }}
+          KAPSL_BACKEND_PUBLIC_KEYS: ${{ inputs.backend_public_keys }}
+          KAPSL_BACKEND_CACHE_DIR: ${{ runner.temp }}/lazy-llama-integration-cache-${{ github.run_id }}-${{ github.run_attempt }}
         run: .github/scripts/test-gguf-ledger-closure.sh
-
-      - name: Enforce native-pack performance budgets
-        env:
-          KAPSL_GPU_CERTIFICATION: "1"
-          KAPSL_GPU_CERT_EAGER_BINARY: ${{ github.workspace }}/kapsl-runtime/target-cert-eager/release/kapsl
-          KAPSL_GPU_CERT_LAZY_BINARY: ${{ github.workspace }}/kapsl-runtime/target-cert-lazy/release/kapsl
-          KAPSL_GPU_CERT_GGUF_MODEL: ${{ inputs.gguf_model_path }}
-          KAPSL_GPU_CERT_BACKEND_INDEX_URL: ${{ inputs.backend_index_url }}
-          KAPSL_GPU_CERT_BACKEND_PUBLIC_KEYS: ${{ inputs.backend_public_keys }}
-          KAPSL_GPU_CERT_CUDA_VISIBLE_DEVICES: ${{ inputs.cuda_visible_devices }}
-          KAPSL_GPU_CERT_REQUESTS: ${{ inputs.benchmark_requests }}
-          KAPSL_GPU_CERT_OUTPUT_DIR: ${{ runner.temp }}/lazy-llama-performance-${{ github.run_id }}-${{ github.run_attempt }}
-        run: .github/scripts/certify-llama-cpp-backend-pack-performance.sh
 
       - name: Upload certification evidence
         if: always()
@@ -174,7 +149,6 @@ jobs:
           name: lazy-llama-cpp-certification-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/lazy-llama-integration-${{ github.run_id }}-${{ github.run_attempt }}
-            ${{ runner.temp }}/lazy-llama-performance-${{ github.run_id }}-${{ github.run_attempt }}
             ${{ runner.temp }}/gguf-ledger-closure-${{ github.run_id }}-${{ github.run_attempt }}
             ${{ runner.temp }}/backend-index.json
             ${{ runner.temp }}/backend-index.json.sig

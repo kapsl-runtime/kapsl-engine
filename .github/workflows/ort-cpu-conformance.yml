@@ -214,7 +214,7 @@ jobs:
               raise SystemExit("signed index does not contain exactly one standard-ABI ORT CPU pack")
           PY
 
-      - name: Run embedded versus packaged ORT CPU conformance
+      - name: Run signed ORT CPU pack conformance
         env:
           KAPSL_ORT_CONFORMANCE_MODE: ${{ steps.conformance-mode.outputs.mode }}
           KAPSL_ORT_PARITY_HARNESS: ${{ steps.ort-parity-harness.outputs.harness_path }}

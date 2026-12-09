@@ -88,7 +88,5 @@ fi
 
 require_literal ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml" \
   'KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK'
-require_literal ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml" \
-  'certify-llama-cpp-backend-pack-performance.sh'
 
 echo "llama.cpp backend release contract tests passed."

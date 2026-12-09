@@ -15,37 +15,20 @@ default = []
 # to the tests of the crates built on it. For tests only.
 test-util = []
 
-# The llama.cpp and ONNX Runtime compiled into the binary, through
-# kapsl-backends and kapsl-llm. Without it, GGUF and ONNX models load only
-# from signed backend packs, and a model that no pack serves fails to load.
-embedded-backends = [
-    "dep:kapsl-backends",
-    "dep:ort",
-    "kapsl-llm/gguf",
-    "kapsl-llm/onnx-default-providers",
-]
-
-# Shared implementation switch for runtime-owned CUDA memory. It remains a
-# separate feature so CI can type-check the memory authority without compiling
-# a GGUF CUDA backend.
+# Runtime-owned CUDA memory: the device pool, the memory authority's CUDA
+# domain and the CUDA side of the backend packs.
 gpu-device-pool = [
     "dep:cudarc",
     # cudarc 0.12 only publishes bindings through CUDA 12.6. Pin that stable
     # driver API instead of rejecting newer, backward-compatible toolkits at
     # build time (the conformance image currently carries CUDA 13.0).
     "cudarc/cuda-12060",
-    "kapsl-backends?/onnx-cuda-pool",
     "kapsl-hal/cuda",
     # Probe CUDA devices through NVML. `nvidia-smi` takes 1.4-1.8 s on Cloud
     # Run L4, past the 800 ms probe timeout, which reported has_cuda=false.
     # NVML failure falls back to the nvidia-smi probe.
     "kapsl-hal/nvml",
 ]
-
-# llama.cpp on CUDA compiled into the binary: the shared KV pool (the `kapsl`
-# `cuda` profile) and the native-KV rollback.
-gguf-cuda = ["embedded-backends", "gpu-device-pool", "kapsl-backends/gguf-cuda", "kapsl-llm/gguf-cuda"]
-gguf-cuda-shared-kv = ["embedded-backends", "gpu-device-pool", "kapsl-backends/gguf-cuda-shared-kv", "kapsl-llm/gguf-cuda-shared-kv"]
 
 [build-dependencies]
 cc = "1"
@@ -56,12 +39,11 @@ kapsl-hal = "=0.3.4"
 nvml-wrapper = "0.10"
 nvml-wrapper-sys = "0.8"
 kapsl-engine-api = "0.3.0"
-kapsl-backends = { version = "0.6.0", optional = true }
 kapsl-scheduler = "0.5.1"
 kapsl-communication = "0.6.1"
 kapsl-monitor = "0.3.1"
-# Default features off: the engine itself uses only helpers that need neither
-# llama.cpp nor ONNX Runtime; `embedded-backends` turns those engines on.
+# Default features off: the engine uses only helpers that need neither
+# llama.cpp nor ONNX Runtime. Both run only from signed backend packs.
 kapsl-llm = { version = "0.4.1", default-features = false }
 kapsl-kv-abi = "0.6.3"
 kapsl-auth = { path = "../kapsl-auth" }
@@ -84,10 +66,6 @@ dirs = "6.0.0"
 cudarc = { version = "0.12", optional = true }
 libc = "0.2"
 tempfile = "3.10"
-# Not named in the code. It selects the ONNX Runtime build that
-# kapsl-backends links, the same one the `kapsl` package selects, so that
-# this crate's own tests link what the executable links.
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"], optional = true }
 
 [dev-dependencies]
 # `ApiCaller::for_tests`, for the serving tests' callers.

@@ -795,23 +795,18 @@ fn installed_backend(
     backend: InstallableBackend,
     target: BackendTarget,
 ) -> String {
-    match manager
+    let EnsuredBackend {
+        backend,
+        profile,
+        path,
+        constraints,
+        ..
+    } = manager
         .install_backend(backend, linux(target), false)
-        .unwrap()
-    {
-        EnsuredBackend::Pack {
-            backend,
-            profile,
-            path,
-            constraints,
-            ..
-        } => {
-            assert!(path.join("bin/python").is_file(), "{}", path.display());
-            assert!(constraints.is_none());
-            format!("{backend}/{profile}")
-        }
-        other => panic!("expected a pack, got {other:?}"),
-    }
+        .unwrap();
+    assert!(path.join("bin/python").is_file(), "{}", path.display());
+    assert!(constraints.is_none());
+    format!("{backend}/{profile}")
 }
 
 #[test]
@@ -869,17 +864,13 @@ fn install_reports_constraints_for_an_explicit_target() {
         llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
     );
     write_signed_index(root.path(), vec![pack], &signing);
-    match manager
+    let constraints = manager
         .install_backend(InstallableBackend::LlamaCpp, linux(cuda_target()), true)
         .unwrap()
-    {
-        EnsuredBackend::Pack { constraints, .. } => {
-            let constraints = constraints.expect("an explicit target reports constraints");
-            assert_eq!(constraints.accelerator, "cuda");
-            assert_eq!(constraints.minimum_cuda.as_deref(), Some("12.0"));
-        }
-        other => panic!("expected a pack, got {other:?}"),
-    }
+        .constraints
+        .expect("an explicit target reports constraints");
+    assert_eq!(constraints.accelerator, "cuda");
+    assert_eq!(constraints.minimum_cuda.as_deref(), Some("12.0"));
 }
 
 #[test]
@@ -1261,18 +1252,17 @@ fn packs_are_published_per_platform_and_accelerator() {
     );
     for platform in ["linux-aarch64", "macos-aarch64", "windows-x86_64"] {
         assert_eq!(published_pack_accelerators(platform), &[Cpu], "{platform}");
-        assert!(crate::llama_cpp_lazy_packs_supported_for_platform(platform));
-        assert!(crate::onnx_lazy_packs_supported_for_platform(platform));
+        assert!(crate::packs_published_for(platform));
     }
     for platform in ["macos-x86_64", "freebsd-x86_64"] {
         assert!(
             published_pack_accelerators(platform).is_empty(),
             "{platform}"
         );
-        assert!(!crate::llama_cpp_lazy_packs_supported_for_platform(
-            platform
-        ));
-        assert!(!crate::onnx_lazy_packs_supported_for_platform(platform));
+        assert!(!crate::packs_published_for(platform));
+        assert!(
+            crate::packs_unpublished(&cuda_preferring_onnx_manifest(), platform).contains(platform)
+        );
     }
 }
 

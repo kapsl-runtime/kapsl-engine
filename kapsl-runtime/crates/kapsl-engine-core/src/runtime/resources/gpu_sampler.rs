@@ -146,17 +146,6 @@ pub(crate) fn fill_cuda_versions<'a>(
 /// turns on): every other build refuses any CUDA memory claim at admission.
 pub const BUILD_USES_CUDA: bool = cfg!(feature = "gpu-device-pool");
 
-/// Whether this binary carries its own llama.cpp (one of the `gguf-*`
-/// profiles). A build without one serves GGUF models from the signed
-/// llama.cpp pack.
-pub const BUILD_CARRIES_LLAMA_CPP: bool =
-    cfg!(any(feature = "gguf-cuda", feature = "gguf-cuda-shared-kv"));
-
-/// Whether this binary has the llama.cpp and ONNX Runtime compiled in
-/// (`embedded-backends`). A build without them serves GGUF and ONNX models
-/// only from signed backend packs.
-pub const BUILD_CARRIES_EMBEDDED_BACKENDS: bool = cfg!(feature = "embedded-backends");
-
 /// Why a model that needs CUDA cannot have it, for an error message: on a
 /// machine with a GPU, a build without CUDA must not report "no CUDA device".
 pub fn no_cuda_reason(build_uses_cuda: bool) -> &'static str {

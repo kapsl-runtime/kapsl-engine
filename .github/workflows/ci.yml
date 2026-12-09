@@ -60,12 +60,12 @@ jobs:
           -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers --features gpu-device-pool
           -- --test-threads=1
 
-      - name: Verify stable CUDA profile uses shared KV
+      - name: Verify the CUDA profile is the GPU device pool
         if: runner.os == 'Linux'
         run: |
           cargo metadata --manifest-path kapsl-runtime/Cargo.toml \
             --locked --no-deps --format-version 1 \
-            | jq -e '[.packages[] | select(.name == "kapsl") | .features.cuda] == [["gguf-cuda-shared-kv"]]'
+            | jq -e '[.packages[] | select(.name == "kapsl") | .features.cuda] == [["gpu-device-pool"]]'
 
       - name: Test GPU integration harness contract
         if: runner.os == 'Linux'
@@ -85,11 +85,10 @@ jobs:
           INCLUDE: ${{ github.workspace }}/kapsl-runtime/crates/kapsl-cli;$env:INCLUDE
         run: cargo check --manifest-path kapsl-runtime/Cargo.toml --target x86_64-pc-windows-msvc -p kapsl --features grpc-server,mcp-server
 
-  without-embedded-backends:
-    # The build without llama.cpp and ONNX Runtime compiled in: GGUF and ONNX
-    # models load only from signed backend packs (issue #439). Without
-    # -p kapsl nothing turns `embedded-backends` on.
-    name: Cargo test without embedded backends
+  no-compiled-in-backends:
+    # Kapsl serves GGUF and ONNX models only from signed backend packs
+    # (issue #439): no build may link llama.cpp or ONNX Runtime again.
+    name: Kapsl links neither llama.cpp nor ONNX Runtime
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,37 +96,16 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - name: Cache Cargo
-        uses: ./.github/actions/cache-rust-build
-        with:
-          key: ci-without-embedded-backends
-
-      - name: Test the runtime libraries
-        run: >-
-          cargo test --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl-engine-core
-          -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers -p kapsl-packaging
-          -p kapsl-auth -p kapsl-terminal
-
-      - name: Test the runtime libraries with the GPU device pool
-        run: >-
-          cargo test --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl-engine-core
-          -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers --features gpu-device-pool
-          -- --test-threads=1
-
-      - name: Test kapsl without embedded backends
-        run: >-
-          cargo test --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl
-          --no-default-features --features grpc-server,mcp-server
-
-      - name: Check that kapsl links neither llama.cpp nor ONNX Runtime
+      - name: Check the dependency tree of every release profile
         run: |
-          deps=$(cargo tree --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl \
-            --no-default-features --features grpc-server,mcp-server,gpu-device-pool \
-            -e normal,build --prefix none --format '{p}')
-          if grep -E '^(ort|ort-sys|kapsl-backends|kapsl-llama-cpp-2|kapsl-llama-cpp-sys-2) ' <<<"$deps"; then
-            echo "kapsl without embedded-backends still depends on the crates above" >&2
-            exit 1
-          fi
+          for features in grpc-server,mcp-server grpc-server,mcp-server,cuda; do
+            deps=$(cargo tree --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl \
+              --features "$features" -e normal,build --prefix none --format '{p}')
+            if grep -E '^(ort|ort-sys|kapsl-backends|kapsl-llama-cpp-2|kapsl-llama-cpp-sys-2) ' <<<"$deps"; then
+              echo "kapsl with features $features depends on the crates above" >&2
+              exit 1
+            fi
+          done
 
   msrv:
     name: Cargo check (MSRV)

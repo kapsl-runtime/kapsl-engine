@@ -1,28 +1,19 @@
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
-#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-use crate::runtime::model::backend::acquire_embedded_ort_pool_clients;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::backend::planned_gguf_report_for_worker;
 use crate::runtime::model::backend::{
     create_runtime_backend_for_device, load_runtime_backend, monitor_runtime_backend,
-    reserve_isolated_worker_memory, PreparedBackend,
+    reserve_isolated_worker_memory,
 };
-#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-use crate::runtime::model::load_plan::onnx_cuda_pool_opt_in;
 use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
 use crate::runtime::model::serving_backend::serving_backend_strategy;
-use crate::runtime::model::OnnxBackendRoute;
 use crate::runtime::resources::RuntimeResources;
-#[cfg(feature = "embedded-backends")]
-use crate::runtime::serving::provider_policy;
 use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
 use kapsl_core::{EngineKind, ModelInfo};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
-#[cfg(feature = "embedded-backends")]
-use kapsl_llm::llm_backend::LLMBackend;
 use kapsl_scheduler::Scheduler;
 use std::sync::Arc;
 
@@ -100,6 +91,9 @@ pub(super) async fn load_in_process_replica(
     resources: Arc<RuntimeResources>,
     shared_metrics: &kapsl_monitor::metrics::KapslMetrics,
 ) -> Result<LoadedReplica, DynError> {
+    if plan.use_pipeline_backend {
+        return Err(pipeline_executor_unavailable(&plan).into());
+    }
     // Resolve and verify native packs before any backend library or model
     // session is constructed. Preliminary admission runs before a download.
     let memory_snapshot = resources.memory().snapshot();
@@ -116,8 +110,7 @@ pub(super) async fn load_in_process_replica(
         Some(&memory_snapshot),
     )?;
 
-    let needs_mesh = role.is_primary() || plan.use_pipeline_backend;
-    let (mut device_mesh, mut logical_provider) = if needs_mesh {
+    let (mut device_mesh, mut logical_provider) = if role.is_primary() {
         use kapsl_hal::device_mesh::DeviceMesh;
 
         let selected =
@@ -139,19 +132,6 @@ pub(super) async fn load_in_process_replica(
             mesh.world_size,
             mesh.topology
         );
-        if plan.use_pipeline_backend {
-            if let Some(stages) = plan.pipeline_stages.as_ref() {
-                if stages.len() > mesh.world_size {
-                    return Err(format!(
-                        "Pipeline stages ({}) exceed available devices ({})",
-                        stages.len(),
-                        mesh.world_size
-                    )
-                    .into());
-                }
-            }
-        }
-
         (Some(mesh), Some(logical_provider))
     } else {
         (None, None)
@@ -206,7 +186,7 @@ pub(super) async fn load_in_process_replica(
     let worker =
         start_isolated_worker(&plan, worker_memory, resources.backend_packs().offline()).await?;
     let mut engines = if let Some(worker) = worker {
-        let engine_count = if role.is_primary() && !plan.use_pipeline_backend {
+        let engine_count = if role.is_primary() {
             device_mesh
                 .as_ref()
                 .map(|mesh| mesh.world_size)
@@ -224,52 +204,10 @@ pub(super) async fn load_in_process_replica(
                 )
             })
             .collect()
-    } else if plan.use_pipeline_backend {
-        let mesh = device_mesh
-            .as_ref()
-            .expect("pipeline loads always initialize a device mesh");
-        let device_ids: Vec<usize> = (0..mesh.world_size)
-            .filter_map(|rank| mesh.get_device(rank))
-            .map(|device| device.id)
-            .collect();
-        let memory_domains: Vec<_> = (0..mesh.world_size)
-            .filter_map(|rank| mesh.get_device(rank))
-            .map(|device| MemoryDomain::for_provider(&device.backend.to_string(), device.id))
-            .collect();
-        let backend = create_pipeline_backend(
-            &plan,
-            onnx_route.as_ref(),
-            logical_provider
-                .as_deref()
-                .expect("pipeline loads always select a provider"),
-            &device_ids,
-            &resources,
-        )?;
-        let backend = load_runtime_backend(
-            backend,
-            &plan.model_file_path,
-            &memory_domains,
-            &resources,
-            plan.base_model_id,
-            plan.replica_id,
-            EngineKind::resolve(&plan.loader.manifest),
-            plan.priority_weight,
-            &role.load_context(&plan, None),
-        )
-        .await?;
-        vec![monitor_runtime_backend(
-            backend,
-            plan.base_model_id,
-            &plan.loader.manifest.version,
-            shared_metrics,
-        )]
     } else if role.is_primary() {
         let mesh = device_mesh
             .as_ref()
             .expect("primary loads always initialize a device mesh");
-        let provider = logical_provider
-            .as_deref()
-            .expect("primary loads always select a provider");
         let mut engines = Vec::with_capacity(mesh.world_size);
         for rank in 0..mesh.world_size {
             let Some(device) = mesh.get_device(rank) else {
@@ -278,7 +216,6 @@ pub(super) async fn load_in_process_replica(
             let backend = create_runtime_backend_for_device(
                 &plan.loader.manifest,
                 onnx_route.as_ref(),
-                provider,
                 device.id,
                 device_info,
                 plan.backend_tuning.onnx(),
@@ -328,13 +265,9 @@ pub(super) async fn load_in_process_replica(
             .first()
             .map(|device| device.id)
             .ok_or_else(|| format!("No usable device for {}", role.selection_context(&plan)))?;
-        // Use the exact provider selected from the manifest/fallback policy.
-        // The generic factory's final CPU fallback would otherwise let an
-        // autoscaled CUDA/TensorRT replica silently change execution mode.
         let backend = create_runtime_backend_for_device(
             &plan.loader.manifest,
             onnx_route.as_ref(),
-            &selection.logical_provider,
             device_id,
             device_info,
             plan.backend_tuning.onnx(),
@@ -398,108 +331,14 @@ pub(super) async fn load_in_process_replica(
     })
 }
 
-fn create_pipeline_backend(
-    plan: &ModelLoadPlan,
-    onnx_route: Option<&OnnxBackendRoute>,
-    logical_provider: &str,
-    device_ids: &[usize],
-    resources: &RuntimeResources,
-) -> Result<PreparedBackend, String> {
-    validate_pipeline_backend_route(EngineKind::resolve(&plan.loader.manifest), onnx_route)?;
-    create_embedded_pipeline_backend(plan, onnx_route, logical_provider, device_ids, resources)
-}
-
-/// The multi-device pipeline executor, which is the embedded `LLMBackend`.
-#[cfg(feature = "embedded-backends")]
-fn create_embedded_pipeline_backend(
-    plan: &ModelLoadPlan,
-    onnx_route: Option<&OnnxBackendRoute>,
-    logical_provider: &str,
-    device_ids: &[usize],
-    resources: &RuntimeResources,
-) -> Result<PreparedBackend, String> {
-    #[cfg(not(feature = "gpu-device-pool"))]
-    let _ = onnx_route;
-    #[cfg(feature = "gpu-device-pool")]
-    let pool_clients = if matches!(onnx_route, Some(OnnxBackendRoute::EmbeddedRollback { .. })) {
-        acquire_embedded_ort_pool_clients(resources, logical_provider, device_ids)?
-    } else {
-        Vec::new()
-    };
-    let backend_device_ids: Vec<i32> = device_ids.iter().map(|&id| id as i32).collect();
-    let mut backend = if EngineKind::resolve(&plan.loader.manifest).uses_onnx_session()
-        || provider_policy() == "manifest"
-    {
-        LLMBackend::with_devices(logical_provider.to_owned(), backend_device_ids.clone())
-    } else {
-        LLMBackend::with_device_ids(backend_device_ids.clone())
-    }
-    .with_memory_owner(plan.base_model_id, plan.replica_id);
-    #[cfg(feature = "gpu-device-pool")]
-    {
-        // An ONNX pipeline uses the pool's environment allocator only with the
-        // opt-in; the other kinds follow the pool on their devices.
-        let pool_allowed = !EngineKind::resolve(&plan.loader.manifest).uses_onnx_session()
-            || onnx_cuda_pool_opt_in();
-        backend = backend.with_env_allocators(
-            pool_allowed
-                && device_ids
-                    .iter()
-                    .any(|&device_id| resources.uses_env_allocators(device_id)),
-        );
-    }
-
-    let primary_device = device_ids.first().copied().unwrap_or(0);
-    let (kv_pool, kv_blocks_cap, global_sched, sched_engine_id, live_cap) =
-        resources.kv().attach_engine(
-            primary_device,
-            plan.base_model_id,
-            plan.replica_id,
-            plan.priority_weight,
-        );
-    backend = backend
-        .with_shared_pool(kv_pool)
-        .with_kv_blocks_cap(kv_blocks_cap)
-        .with_global_scheduler(global_sched, sched_engine_id)
-        .with_live_kv_cap(live_cap)
-        .with_on_engine_death({
-            let kv = resources.kv().clone();
-            Arc::new(move |engine_id| kv.detach_engine(engine_id))
-        });
-    let backend = PreparedBackend::from(Box::new(backend));
-    #[cfg(feature = "gpu-device-pool")]
-    let backend = backend.with_pool_clients(pool_clients);
-    Ok(backend)
-}
-
-#[cfg(not(feature = "embedded-backends"))]
-fn create_embedded_pipeline_backend(
-    plan: &ModelLoadPlan,
-    _onnx_route: Option<&OnnxBackendRoute>,
-    _logical_provider: &str,
-    _device_ids: &[usize],
-    _resources: &RuntimeResources,
-) -> Result<PreparedBackend, String> {
-    Err(format!(
-        "model `{}` uses the multi-device pipeline executor, which runs on the embedded ONNX \
-         Runtime; this build of Kapsl does not have it",
+/// The multi-device pipeline executor ran on the ONNX Runtime compiled into
+/// earlier Kapsl versions. Signed backend packs do not implement it.
+fn pipeline_executor_unavailable(plan: &ModelLoadPlan) -> String {
+    format!(
+        "model `{}` asks for the multi-device pipeline executor, which ran on the ONNX \
+         Runtime compiled into earlier Kapsl versions; signed backend packs do not provide it",
         plan.loader.manifest.project_name
-    ))
-}
-
-fn validate_pipeline_backend_route(
-    engine_kind: EngineKind,
-    onnx_route: Option<&OnnxBackendRoute>,
-) -> Result<(), String> {
-    match (engine_kind.uses_onnx_session(), onnx_route) {
-        (true, Some(OnnxBackendRoute::EmbeddedRollback { .. })) | (false, None) => Ok(()),
-        (true, Some(OnnxBackendRoute::SignedPack { .. })) => Err(
-            "signed native ONNX packs do not support the embedded pipeline executor; refusing embedded ORT fallback"
-                .to_string(),
-        ),
-        (true, None) => Err("ONNX pipeline requires an immutable backend route decision".to_string()),
-        (false, Some(_)) => Err("non-ONNX pipeline received an ONNX backend route".to_string()),
-    }
+    )
 }
 
 pub(super) fn model_info_for_plan(
@@ -603,8 +442,7 @@ mod tests {
     use super::*;
     use crate::runtime::model::load_plan::BackendLoadTuning;
     use crate::runtime::model::{
-        NativeBackendPackIdentity, NoBackendPacks, ResolvedServingBackend, ServingBackendDecision,
-        ServingBackendSource,
+        NoBackendPacks, ResolvedServingBackend, ServingBackendDecision, ServingBackendSource,
     };
     use kapsl_core::PackageLoader;
     use std::path::PathBuf;
@@ -630,7 +468,6 @@ mod tests {
             scheduler_queue_delay_ms: 0,
             queue_overflow_policy: kapsl_scheduler::QueueOverflowPolicy::Block,
             priority_weight: 1,
-            pipeline_stages: None,
             mesh_topology: kapsl_hal::device_mesh::MeshTopology::DataParallel,
             worker_topology: "data-parallel",
             worker_tp_degree: 1,
@@ -650,9 +487,10 @@ mod tests {
         assert_eq!(info.device, "cpu");
     }
 
-    #[test]
-    fn signed_pipeline_selection_cannot_construct_an_embedded_backend() {
-        let plan = test_plan();
+    #[tokio::test]
+    async fn a_pipeline_load_is_refused_before_any_pack_is_fetched() {
+        let mut plan = test_plan();
+        plan.use_pipeline_backend = true;
         let device_info = DeviceInfo {
             cpu_cores: 1,
             total_memory: 1024 * 1024 * 1024,
@@ -665,35 +503,20 @@ mod tests {
             devices: Vec::new(),
         };
         let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
-        for profile in ["cpu", "cuda12", "tensorrt10"] {
-            let route = OnnxBackendRoute::SignedPack {
-                identity: NativeBackendPackIdentity {
-                    backend: "onnx".into(),
-                    profile: profile.into(),
-                    pack_version: "test".into(),
-                },
-                reason: "explicit signed selection".into(),
-            };
-            let error = create_pipeline_backend(&plan, Some(&route), "cuda", &[0], &resources)
-                .err()
-                .expect("signed route cannot enter embedded pipeline construction");
-            assert!(error.contains("refusing embedded ORT fallback"));
-        }
-        assert!(
-            create_pipeline_backend(&plan, None, "cpu", &[0], &resources)
-                .err()
-                .unwrap()
-                .contains("immutable backend route")
-        );
-        let rollback = OnnxBackendRoute::EmbeddedRollback {
-            reason: "explicit rollback".into(),
-        };
-        assert_eq!(
-            create_pipeline_backend(&plan, Some(&rollback), "cpu", &[0], &resources).is_ok(),
-            cfg!(feature = "embedded-backends")
-        );
-        assert!(validate_pipeline_backend_route(EngineKind::Native, Some(&rollback)).is_err());
-        assert!(validate_pipeline_backend_route(EngineKind::Native, None).is_ok());
+        let metrics =
+            kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(prometheus::Registry::new()));
+        let error = load_in_process_replica(
+            plan,
+            ReplicaLoadRole::Primary,
+            &device_info,
+            resources,
+            &metrics,
+        )
+        .await
+        .err()
+        .expect("signed packs have no pipeline executor");
+
+        assert!(error.to_string().contains("multi-device pipeline executor"));
     }
 
     #[test]

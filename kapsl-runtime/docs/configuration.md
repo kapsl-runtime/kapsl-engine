@@ -84,8 +84,8 @@ variable: `--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
 
 Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
-`KAPSL_LAZY_*`, `KAPSL_GENERIC_NATIVE_PACKS`, index and key overrides, and the
-vLLM and SGLang environment overrides) are listed in
+`KAPSL_LAZY_BACKENDS`, index and key overrides, and the vLLM and SGLang
+environment overrides) are listed in
 [Lazy Backend Packs](backend-packs.md#operator-overrides).
 
 ### When a startup model does not load
@@ -310,9 +310,8 @@ each level would free now.
 
 ### GPU memory and shared KV
 
-The CUDA release build (`cuda` feature, which enables `gguf-cuda-shared-kv`)
-sizes one process-owned CUDA pool automatically on each device a pooled model
-uses. Before any backend or ONNX session is built, Kapsl plans the startup
+The CUDA release build (`cuda` feature) sizes one process-owned CUDA pool
+automatically on each device a pooled model uses. Before any backend or ONNX session is built, Kapsl plans the startup
 models and chooses, per device:
 
 ```text
@@ -418,9 +417,8 @@ metadata:
   before.
 
 `live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
-the runtime-owned KV pool, on Linux (see `KAPSL_LAZY_LLAMA_CPP_PACKS` in
-[Backend Packs](backend-packs.md)). The llama.cpp compiled into the binary,
-CPU models, and pooled tasks (embed, rerank, classify) ignore it with a
+the runtime-owned KV pool, on Linux (see [Backend Packs](backend-packs.md)).
+CPU models and pooled tasks (embed, rerank, classify) ignore it with a
 warning. It has not yet been verified on a GPU.
 
 ### Serving backend policy

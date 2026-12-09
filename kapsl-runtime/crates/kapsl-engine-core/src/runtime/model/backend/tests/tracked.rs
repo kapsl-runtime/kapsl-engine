@@ -3,12 +3,9 @@
 
 use crate::runtime::memory::{
     ElasticKvPool, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
-    PoolClients,
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
-use crate::runtime::model::backend::{
-    embedded_backend, load_runtime_backend, MemoryTrackedEngine, PreparedBackend,
-};
+use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
@@ -48,13 +45,12 @@ enum LoadFailure {
     Reconciliation,
 }
 
-struct PoolAwareEngine {
-    clients: Arc<PoolClients>,
+struct LifecycleEngine {
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
     failure: LoadFailure,
 }
 
-impl PoolAwareEngine {
+impl LifecycleEngine {
     fn report(&self, live: bool) -> MemoryReport {
         MemoryReport {
             allocations: [
@@ -80,19 +76,15 @@ impl PoolAwareEngine {
     }
 }
 
-impl Drop for PoolAwareEngine {
+impl Drop for LifecycleEngine {
     fn drop(&mut self) {
         self.events.lock().unwrap().push("destroy");
     }
 }
 
 #[async_trait::async_trait]
-impl kapsl_engine_api::Engine for PoolAwareEngine {
+impl kapsl_engine_api::Engine for LifecycleEngine {
     fn planned_memory(&self, _path: &Path) -> Result<MemoryReport, EngineError> {
-        assert!(
-            !self.clients.retire().unwrap(),
-            "registration must precede planning"
-        );
         self.events.lock().unwrap().push("plan");
         if self.failure == LoadFailure::Planning {
             return Err(EngineError::backend("planned failure"));
@@ -101,10 +93,6 @@ impl kapsl_engine_api::Engine for PoolAwareEngine {
     }
 
     async fn load(&mut self, _path: &Path) -> Result<(), EngineError> {
-        assert!(
-            !self.clients.retire().unwrap(),
-            "registration must survive loading"
-        );
         self.events.lock().unwrap().push("load");
         if self.failure == LoadFailure::Cancellation {
             return std::future::pending().await;
@@ -142,7 +130,7 @@ impl kapsl_engine_api::Engine for PoolAwareEngine {
 }
 
 #[tokio::test]
-async fn pool_registration_survives_planning_and_releases_after_backend_destruction() {
+async fn every_load_outcome_destroys_the_backend_and_releases_its_memory() {
     use kapsl_engine_api::Engine;
     let file = tempfile::NamedTempFile::new().unwrap();
     for failure in [
@@ -154,30 +142,11 @@ async fn pool_registration_survives_planning_and_releases_after_backend_destruct
         LoadFailure::Reconciliation,
     ] {
         let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
-        let clients = Arc::new(PoolClients::default());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let cleanup_events = events.clone();
-        let client = clients
-            .acquire("fake-adapter", || {
-                events.lock().unwrap().push("register");
-                Ok(Box::new(move || {
-                    let mut events = cleanup_events.lock().unwrap();
-                    assert_eq!(
-                        events.last(),
-                        Some(&"destroy"),
-                        "allocator outlives backend destructor"
-                    );
-                    events.push("unregister");
-                    Ok(())
-                }))
-            })
-            .unwrap();
-        let prepared = PreparedBackend::from(Box::new(PoolAwareEngine {
-            clients: clients.clone(),
+        let prepared = PreparedBackend::from(Box::new(LifecycleEngine {
             events: events.clone(),
             failure,
-        }))
-        .with_pool_clients(vec![client]);
+        }));
         let mut loading = Box::pin(load_runtime_backend(
             prepared,
             file.path(),
@@ -192,27 +161,21 @@ async fn pool_registration_survives_planning_and_releases_after_backend_destruct
         if failure == LoadFailure::Cancellation {
             assert!(futures::poll!(loading.as_mut()).is_pending());
             assert!(events.lock().unwrap().contains(&"load"));
-            assert!(!clients.retire().unwrap());
             drop(loading);
         } else {
             let result = loading.await;
             if failure == LoadFailure::None {
                 let mut backend = result.unwrap();
-                assert!(!clients.retire().unwrap());
                 backend.unload();
-                assert!(
-                    !clients.retire().unwrap(),
-                    "backend can still hold allocator pointers until destruction"
-                );
+                assert!(!events.lock().unwrap().contains(&"destroy"));
                 drop(backend);
             } else {
                 assert!(result.is_err(), "{failure:?} should reject loading");
             }
         }
-        assert!(clients.retire().unwrap());
         let events = events.lock().unwrap();
-        assert_eq!(events.first(), Some(&"register"));
-        assert_eq!(&events[events.len() - 2..], &["destroy", "unregister"]);
+        assert_eq!(events.first(), Some(&"plan"));
+        assert_eq!(events.last(), Some(&"destroy"));
         if matches!(failure, LoadFailure::Planning | LoadFailure::Admission) {
             assert!(
                 !events.contains(&"load"),
@@ -650,24 +613,16 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
         .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
 }
 
-/// An embedded backend draws from the device pool only through ORT's
-/// environment allocator, registered for the pool opt-in. Without that
-/// registration its load must not be admitted to the pool (#443).
+/// A backend is admitted to the device pool unless its route is known to
+/// take nothing from it (#443).
 #[test]
-fn an_embedded_backend_uses_the_device_pool_only_through_its_pool_clients() {
+fn a_backend_uses_the_device_pool_unless_its_route_takes_nothing_from_it() {
     let engine = || {
         PreparedBackend::from(Box::new(MutableMemoryEngine {
             bytes: Arc::new(AtomicUsize::new(MIB)),
         }))
     };
     assert!(engine().uses_device_pool);
-    assert!(!embedded_backend(engine(), Vec::new()).uses_device_pool);
-
-    let clients = Arc::new(PoolClients::default());
-    let registration = clients
-        .acquire("embedded-ort", || Ok(Box::new(|| Ok(()))))
-        .unwrap();
-    assert!(embedded_backend(engine(), vec![registration]).uses_device_pool);
     assert!(!engine().without_device_pool().uses_device_pool);
 }
 

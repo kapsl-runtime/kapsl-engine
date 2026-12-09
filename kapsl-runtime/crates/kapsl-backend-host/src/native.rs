@@ -32,7 +32,6 @@ pub use ffi::*;
 use instance::*;
 use stream::*;
 
-pub(crate) const GENERIC_NATIVE_PACKS_ENV: &str = "KAPSL_GENERIC_NATIVE_PACKS";
 const MAX_JSON_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESULT_TENSORS: usize = 1024;
 const MAX_TENSOR_RANK: usize = 32;
@@ -69,61 +68,6 @@ pub(crate) fn native_pack_identity(manifest: &BackendPackManifest) -> NativeBack
 fn active_native_packs() -> &'static Mutex<Vec<Arc<ActiveNativePack>>> {
     static ACTIVE: OnceLock<Mutex<Vec<Arc<ActiveNativePack>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Whether ONNX models on this host take the signed native pack route.
-///
-/// Signed ONNX packs are published only for some platforms (see
-/// `onnx_lazy_packs_supported_for_platform`). Where they exist they are the
-/// default; elsewhere the default is the embedded ONNX Runtime, because a
-/// signed route that can never install a pack would refuse every ONNX model.
-/// An explicit `KAPSL_GENERIC_NATIVE_PACKS` value always wins: `0` is the
-/// rollback to embedded ORT, `1` insists on signed packs.
-pub(crate) fn generic_native_backend_packs_enabled() -> Result<bool, String> {
-    generic_native_backend_packs_enabled_for(&crate::current_platform())
-}
-
-/// The same decision for packs that will be installed on `platform`, which is
-/// not the current host when preparing packs or bundles for another target.
-pub(crate) fn generic_native_backend_packs_enabled_for(platform: &str) -> Result<bool, String> {
-    let value = generic_native_packs_switch_value()?;
-    resolve_generic_native_packs_switch(value.as_deref(), platform)
-}
-
-/// Whether `KAPSL_GENERIC_NATIVE_PACKS` is set at all, so messages can tell an
-/// explicit rollback from the platform default.
-pub(crate) fn generic_native_packs_switch_is_set() -> Result<bool, String> {
-    Ok(generic_native_packs_switch_value()?.is_some())
-}
-
-fn generic_native_packs_switch_value() -> Result<Option<String>, String> {
-    match std::env::var(GENERIC_NATIVE_PACKS_ENV) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
-            "{GENERIC_NATIVE_PACKS_ENV} must be valid UTF-8 and set to 0 or 1"
-        )),
-    }
-}
-
-fn resolve_generic_native_packs_switch(
-    value: Option<&str>,
-    platform: &str,
-) -> Result<bool, String> {
-    match value {
-        Some(value) => parse_generic_native_packs_switch(value),
-        None => Ok(crate::onnx_lazy_packs_supported_for_platform(platform)),
-    }
-}
-
-fn parse_generic_native_packs_switch(value: &str) -> Result<bool, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!(
-            "{GENERIC_NATIVE_PACKS_ENV} must be a boolean (0/1, false/true, no/yes, or off/on)"
-        )),
-    }
 }
 
 /// Load the entry library of an installed pack.

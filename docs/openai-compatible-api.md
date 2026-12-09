@@ -243,7 +243,6 @@ template (such as Qwen3-Reranker) use it; others use llama-server's
   a packaged Hugging Face `tokenizer.json`.
 - **GGUF embedding, rerank and classification run on the CPU llama.cpp
   pack.** GPU packs must use the governed device allocator, which llama.cpp's
-  CUDA buffers do not support. Builds with a built-in llama.cpp (the
-  `gguf-cuda` features) run these tasks in process.
+  CUDA buffers do not support.
 - **No function or tool calling, structured output or `logprobs`, and no
   `/v1/completions`.**

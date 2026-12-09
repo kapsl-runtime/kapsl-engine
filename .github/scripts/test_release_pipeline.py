@@ -123,7 +123,9 @@ class PublishedSdkTests(TestCase):
     def test_independent_crate_versions_and_current_lockfile_pass(self):
         sdk.validate_packages(self.packages(), require_checksums=True)
         sdk.verify_lockfile(ROOT / "kapsl-runtime/Cargo.lock")
-        for name in ("kapsl-ipc", "kapsl-shm", "kapsl-transport"):
+        # The engine links neither ONNX Runtime nor llama.cpp; packs carry them.
+        for name in ("kapsl-ipc", "kapsl-shm", "kapsl-transport", "kapsl-backends",
+                     "kapsl-llama-cpp-2", "kapsl-llama-cpp-sys-2"):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.1")
@@ -131,12 +133,10 @@ class PublishedSdkTests(TestCase):
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.3")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.4.1")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llama-cpp-sys-2"], "0.1.146-kapsl.2")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
         for name, wrong in (("kapsl-hal", "0.3.1"), ("kapsl-communication", "0.4.0"), ("kapsl-engine-api", "0.4.0"),
-                            ("kapsl-kv-abi", "0.6.1"), ("kapsl-llm", "0.3.7"),
-                            ("kapsl-llama-cpp-2", "0.1.146-kapsl.1")):
+                            ("kapsl-kv-abi", "0.6.1"), ("kapsl-llm", "0.3.7")):
             packages = self.packages()
             next(p for p in packages if p["name"] == name)["version"] = wrong
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": expected"):
@@ -936,17 +936,19 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertRegex(model["path"], r"\A[\w.-]+\.gguf\Z")
         self.assertIn("/resolve/$MODEL_COMMIT/$MODEL_PATH", self.source)
         self.assertLess(self.source.index("Verify pinned parity model"),
-                        self.source.index("Run embedded versus pack llama.cpp CPU parity"))
+                        self.source.index("Run installed versus bundled llama.cpp CPU pack parity"))
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
         self.assertIn('sha256sum "$KAPSL_LLAMA_PARITY_MODEL"', certify)
 
     def test_both_routes_run_offline_and_are_proven_by_their_logs(self):
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
-        self.assertIn("run_case embedded \"$reference_port\" 0 \"$model_package\"", certify)
-        self.assertIn("run_case pack \"$candidate_port\" 1 \"$bundle_path\"", certify)
+        self.assertIn(
+            'run_case installed "$reference_port" "$model_package" "KAPSL_LAZY_BACKENDS=0"', certify
+        )
+        self.assertIn('run_case bundle "$candidate_port" "$bundle_path"', certify)
         self.assertIn("--offline", certify)
         self.assertIn("Activated signed llama.cpp backend pack llama-cpp/cpu", certify)
-        self.assertIn("Using GgufBackend (llama.cpp)", certify)
+        self.assertIn("Downloading Kapsl backend", certify)
         # The default feature set is the one portable installers ship.
         build = certify.split("cargo build", 1)[1].split("\n\n", 1)[0]
         self.assertNotIn("--features", build)

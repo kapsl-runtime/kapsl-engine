@@ -7,9 +7,6 @@ use crate::runtime::env::{
 };
 use crate::runtime::memory::device_limits::effective_ceiling_bytes;
 use crate::runtime::memory::gpu_regions::GpuRegionSnapshot;
-use crate::runtime::memory::pool_clients::PoolClients;
-#[cfg(feature = "embedded-backends")]
-use crate::runtime::memory::pool_clients::{PoolClientCleanup, PoolClientLease};
 #[cfg(test)]
 use crate::runtime::memory::MemoryAllocationClass;
 use crate::runtime::memory::{MemoryClaim, MemoryDomain, MemoryOwner};
@@ -104,7 +101,6 @@ struct ExternalReservation {
 
 struct ManagedDevicePool {
     region: GpuRegionLease,
-    clients: Arc<PoolClients>,
 }
 
 impl std::ops::Deref for ManagedDevicePool {
@@ -328,32 +324,6 @@ impl DeviceMemoryManager {
             .unwrap()
             .get(&device_id)
             .map(|pool| pool.region.arena().expect("managed arena is live").clone())
-    }
-
-    #[cfg(feature = "embedded-backends")]
-    pub(crate) fn acquire_pool_client(
-        self: &Arc<Self>,
-        device_id: usize,
-        client: &'static str,
-        register: impl FnOnce(&Arc<GpuArenaRegion>) -> Result<PoolClientCleanup, String>,
-    ) -> Result<Option<PoolClientLease>, String> {
-        let Some(authority) = self.devices.get(&device_id) else {
-            return Ok(None);
-        };
-        let _init_guard = authority.pool_init_lock.lock().unwrap();
-        let Some(pool) = self.pools.lock().unwrap().get(&device_id).cloned() else {
-            return Ok(None);
-        };
-        let manager = Arc::downgrade(self);
-        pool.clients
-            .acquire(client, || register(pool.region.arena()?))
-            .map(|lease| {
-                Some(lease.on_release(move || {
-                    if let Some(manager) = manager.upgrade() {
-                        manager.try_reclaim_pool(device_id);
-                    }
-                }))
-            })
     }
 
     pub(crate) fn has_pool(&self, device_id: usize) -> bool {

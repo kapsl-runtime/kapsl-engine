@@ -16,14 +16,11 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 # host-only lockfile check and the GPU job's resolved-metadata check.
 EXPECTED_VERSIONS = {
     "kapsl-backend-abi": "0.2.0",
-    "kapsl-backends": "0.6.0",
     "kapsl-communication": "0.6.1",
     "kapsl-core": "0.4.0",
     "kapsl-engine-api": "0.3.1",
     "kapsl-hal": "0.3.4",
     "kapsl-kv-abi": "0.6.3",
-    "kapsl-llama-cpp-2": "0.1.146-kapsl.3",
-    "kapsl-llama-cpp-sys-2": "0.1.146-kapsl.2",
     "kapsl-llm": "0.4.1",
     "kapsl-loader": "0.3.2",
     "kapsl-monitor": "0.3.1",

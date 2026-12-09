@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Embedded llama.cpp versus signed llama-cpp/cpu pack correctness smoke.
+# Signed llama-cpp/cpu pack correctness smoke.
 #
-# The default portable Linux build serves CPU GGUF models through the signed
-# llama-cpp/cpu pack. This script builds that default engine once, installs the
-# locally packaged and test-signed pack from an offline bundle, and checks that
-# greedy chat completions through the pack match the embedded llama.cpp route
-# (KAPSL_LAZY_LLAMA_CPP_PACKS=0) exactly. Both routes construct the same
-# kapsl_llm::GgufBackend, so the comparison isolates the pack boundary.
+# Kapsl serves GGUF models only through signed llama.cpp packs. This script
+# builds the default engine once, installs the locally packaged and test-signed
+# pack from an offline bundle, and serves the same model twice, each from a
+# fresh process with no network: once as a model package with installed packs
+# only (KAPSL_LAZY_BACKENDS=0), once as the offline bundle. Both runs must
+# activate the pack, and their greedy chat completions must match exactly, so
+# the check covers both activation paths and the pack boundary's determinism.
 set -Eeuo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -15,7 +16,7 @@ set -Eeuo pipefail
 : "${KAPSL_LLAMA_PARITY_PUBLIC_KEY:?KAPSL_LLAMA_PARITY_PUBLIC_KEY is required}"
 
 if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-  echo "llama.cpp CPU parity runs only on Linux x86_64, where the pack is published." >&2
+  echo "llama.cpp CPU parity runs only on Linux x86_64, where this check packages the pack." >&2
   exit 1
 fi
 
@@ -73,9 +74,7 @@ actual_model_sha256="$(sha256sum "$KAPSL_LLAMA_PARITY_MODEL" | awk '{ print $1 }
 [ "$actual_model_sha256" = "$KAPSL_LLAMA_PARITY_MODEL_SHA256" ] \
   || die "parity model digest is $actual_model_sha256, expected $KAPSL_LLAMA_PARITY_MODEL_SHA256"
 
-# The default feature set is what portable Linux installers ship: no eager
-# GGUF backend, so the pack is the default CPU route and the embedded
-# kapsl_llm::GgufBackend is the explicit KAPSL_LAZY_LLAMA_CPP_PACKS=0 route.
+# The default feature set is what portable Linux installers ship.
 KAPSL_VERSION="$KAPSL_VERSION" cargo build \
   --manifest-path "$repo_root/kapsl-runtime/Cargo.toml" \
   --package kapsl \
@@ -101,22 +100,21 @@ bundle_path="$work_root/llama-cpu-parity.kapsl-bundle"
 KAPSL_BACKEND_CACHE_DIR="$work_root/bundle-builder-backends" \
 KAPSL_BACKEND_INDEX_PATH="$index_path" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_LLAMA_PARITY_PUBLIC_KEY" \
-KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
   "$engine_binary" bundle "$model_package" \
     --output "$bundle_path" \
     --target linux-x86_64-cpu \
     --backend-artifacts-dir "$artifacts_dir"
 
-candidate_backend_cache="$work_root/candidate-backends"
-candidate_bundle_cache="$work_root/candidate-bundles"
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
-KAPSL_BUNDLE_CACHE_DIR="$candidate_bundle_cache" \
+# `backend ensure` installs the bundle's pack and caches its signed index, so
+# both runs below find everything they need without a network.
+backend_cache="$work_root/backends"
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
+KAPSL_BUNDLE_CACHE_DIR="$work_root/ensure-bundles" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_LLAMA_PARITY_PUBLIC_KEY" \
-KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
   "$engine_binary" backend ensure "$bundle_path" --offline \
     >"$evidence_dir/backend-ensure.log" 2>&1 \
   || { cat "$evidence_dir/backend-ensure.log" >&2; die "offline bundle did not install its backend packs"; }
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_LLAMA_PARITY_PUBLIC_KEY" \
   "$engine_binary" backend list --json >"$evidence_dir/backend-list.json"
 python3 - "$evidence_dir/backend-list.json" <<'PY'
@@ -157,31 +155,25 @@ sys.exit(0 if entries else 1)
   die "runtime model did not become ready within ${load_timeout}s"
 }
 
-# run_case LABEL PORT LAZY_PACKS MODEL_OR_BUNDLE
+# run_case LABEL PORT MODEL_OR_BUNDLE [ENV=VALUE...]
 run_case() {
   local label="$1"
   local port="$2"
-  local lazy="$3"
-  local input="$4"
+  local input="$3"
+  shift 3
   local log_file="$evidence_dir/$label-runtime.log"
-  local backend_cache="$work_root/$label-backends"
-  local bundle_cache="$work_root/$label-bundles"
-  if [ "$label" = pack ]; then
-    backend_cache="$candidate_backend_cache"
-    bundle_cache="$candidate_bundle_cache"
-  fi
-  mkdir -p "$work_root/state-$label" "$work_root/model-cache-$label" "$backend_cache"
+  mkdir -p "$work_root/state-$label" "$work_root/model-cache-$label"
 
   env \
-    "KAPSL_LAZY_LLAMA_CPP_PACKS=$lazy" \
     "KAPSL_BACKEND_CACHE_DIR=$backend_cache" \
-    "KAPSL_BUNDLE_CACHE_DIR=$bundle_cache" \
+    "KAPSL_BUNDLE_CACHE_DIR=$work_root/bundles-$label" \
     "KAPSL_BACKEND_PUBLIC_KEYS=$KAPSL_LLAMA_PARITY_PUBLIC_KEY" \
     "KAPSL_MODEL_CACHE_DIR=$work_root/model-cache-$label" \
     "KAPSL_API_TOKEN_READER=" \
     "KAPSL_API_TOKEN_WRITER=" \
     "KAPSL_API_TOKEN_ADMIN=" \
     "RUST_LOG=info" \
+    "$@" \
     "$engine_binary" run "$input" \
       --offline \
       --transport socket \
@@ -201,25 +193,16 @@ run_case() {
     --output "$evidence_dir/$label-results.json"
   stop_runtime
 
-  if [ "$lazy" = 1 ]; then
-    grep -Fq 'Activated signed llama.cpp backend pack llama-cpp/cpu' "$log_file" \
-      || die "the pack run did not activate the signed llama-cpp/cpu pack"
-    ! grep -Fq 'Using GgufBackend (llama.cpp)' "$log_file" \
-      || die "the pack run fell back to the embedded llama.cpp backend"
-    ! grep -Fq 'Downloading Kapsl backend' "$log_file" \
-      || die "the offline pack run tried to download a backend"
-  else
-    grep -Fq 'Using GgufBackend (llama.cpp)' "$log_file" \
-      || die "the embedded run did not use the in-process llama.cpp backend"
-    ! grep -Fq 'Activated signed llama.cpp backend pack' "$log_file" \
-      || die "the embedded run activated a signed llama.cpp pack"
-  fi
+  grep -Fq 'Activated signed llama.cpp backend pack llama-cpp/cpu' "$log_file" \
+    || die "the $label run did not activate the signed llama-cpp/cpu pack"
+  ! grep -Fq 'Downloading Kapsl backend' "$log_file" \
+    || die "the offline $label run tried to download a backend"
 }
 
-run_case embedded "$reference_port" 0 "$model_package"
-run_case pack "$candidate_port" 1 "$bundle_path"
+run_case installed "$reference_port" "$model_package" "KAPSL_LAZY_BACKENDS=0"
+run_case bundle "$candidate_port" "$bundle_path"
 
 python3 "$parity_helper" compare \
-  --reference "$evidence_dir/embedded-results.json" \
-  --candidate "$evidence_dir/pack-results.json" \
+  --reference "$evidence_dir/installed-results.json" \
+  --candidate "$evidence_dir/bundle-results.json" \
   --output "$evidence_dir/comparison.json"

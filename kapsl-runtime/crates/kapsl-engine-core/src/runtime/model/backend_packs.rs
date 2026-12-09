@@ -22,17 +22,13 @@ pub struct NativeBackendPackIdentity {
     pub pack_version: String,
 }
 
-/// The route is resolved once per model load and carried to backend creation;
-/// backend construction may not infer a different route from process state.
+/// The signed pack an ONNX model runs on, and why it was chosen. It is
+/// resolved once per model load and carried to backend construction, which
+/// may not infer a different pack from process state.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OnnxBackendRoute {
-    SignedPack {
-        identity: NativeBackendPackIdentity,
-        reason: String,
-    },
-    EmbeddedRollback {
-        reason: String,
-    },
+pub struct OnnxBackendRoute {
+    pub identity: NativeBackendPackIdentity,
+    pub reason: String,
 }
 
 /// What the model lifecycle needs from the host of signed backend packs.
@@ -44,9 +40,6 @@ pub trait BackendPacks: Send + Sync {
     /// Whether packs may only come from what is already installed. An isolated
     /// worker inherits the answer from the process that starts it.
     fn offline(&self) -> bool;
-
-    /// Whether this process serves GGUF models from the signed llama.cpp pack.
-    fn llama_cpp_packs_enabled(&self) -> bool;
 
     /// Host-only and deterministic: whether [`Self::ensure_onnx_pack`] will
     /// route this ONNX model to a signed CUDA or TensorRT pack on this host.
@@ -62,8 +55,8 @@ pub trait BackendPacks: Send + Sync {
         memory_snapshot: Option<&MemorySnapshot>,
     ) -> Result<bool, String>;
 
-    /// Decide the route of an ONNX model and, for a signed route, resolve,
-    /// verify and activate its pack. `Ok(None)` for a model that is not ONNX.
+    /// Resolve, verify and activate the signed pack an ONNX model runs on.
+    /// `Ok(None)` for a model that is not ONNX.
     fn ensure_onnx_pack(
         &self,
         manifest: &Manifest,
@@ -98,9 +91,8 @@ pub trait BackendPacks: Send + Sync {
     ) -> Result<Box<dyn Engine>, String>;
 }
 
-/// A process without signed backend packs, for tests: every model is served
-/// by a compiled-in backend (an ONNX model by the embedded ONNX Runtime), and
-/// an engine that needs a pack is refused.
+/// A process without signed backend packs, for tests: a GGUF or ONNX model,
+/// which only a pack can serve, is refused.
 #[cfg(any(test, feature = "test-util"))]
 pub struct NoBackendPacks;
 
@@ -114,10 +106,6 @@ impl NoBackendPacks {
 #[cfg(any(test, feature = "test-util"))]
 impl BackendPacks for NoBackendPacks {
     fn offline(&self) -> bool {
-        false
-    }
-
-    fn llama_cpp_packs_enabled(&self) -> bool {
         false
     }
 
@@ -142,11 +130,13 @@ impl BackendPacks for NoBackendPacks {
         _device_info: &DeviceInfo,
         _memory_snapshot: Option<&MemorySnapshot>,
     ) -> Result<Option<OnnxBackendRoute>, String> {
-        Ok(kapsl_core::EngineKind::resolve(manifest)
-            .uses_onnx_session()
-            .then(|| OnnxBackendRoute::EmbeddedRollback {
-                reason: "this process has no backend packs".to_string(),
-            }))
+        if kapsl_core::EngineKind::resolve(manifest).uses_onnx_session() {
+            return Err(format!(
+                "ONNX model `{}` needs a signed backend pack: this process has no pack host",
+                manifest.project_name
+            ));
+        }
+        Ok(None)
     }
 
     fn create_llama_cpp_engine(

@@ -1,33 +1,31 @@
-//! Signed ONNX backend-pack selection and bridge-release rollback routing.
+//! Signed ONNX backend-pack selection.
 //!
 //! ONNX inference remains in-process. The pack manager resolves, verifies, and
 //! installs one compatible native adapter, then carries that immutable signed
-//! identity to replica construction. Embedded ORT is reachable only through
-//! the explicit rollback switch; selection or activation errors fail closed.
+//! identity to replica construction. Selection or activation errors fail
+//! closed: Kapsl has no other ONNX Runtime to fall back to.
 
 use crate::{
-    activate_native_backend_pack, create_native_backend_pack_engine,
-    generic_native_backend_packs_enabled, guarded_host_memory_bytes, native_pack_identity,
-    BackendAccelerator, BackendExecutionMode, BackendManager, BackendPackCapabilities,
-    BackendPackManifest, BackendPackRequirements, BackendTarget, OnnxBackendPackProfile,
-    GENERIC_NATIVE_PACKS_ENV, LAZY_BACKENDS_ENV, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
+    activate_native_backend_pack, create_native_backend_pack_engine, guarded_host_memory_bytes,
+    native_pack_identity, BackendAccelerator, BackendExecutionMode, BackendManager,
+    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendTarget,
+    OnnxBackendPackProfile, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
     ONNX_TENSORRT10_PACK_PROFILE, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::config::{env_switch, select_mesh_devices};
+use kapsl_engine_core::runtime::config::select_mesh_devices;
 use kapsl_engine_core::runtime::memory::{MemoryDomain, MemorySnapshot};
 use kapsl_engine_core::runtime::model::{
     manifest_backend_pack_pin, NativeBackendPackIdentity, OnnxBackendRoute, OnnxRuntimeTuning,
 };
-use kapsl_engine_core::runtime::resources::{RuntimeResources, BUILD_CARRIES_EMBEDDED_BACKENDS};
+use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_engine_core::runtime::serving::provider_policy;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const LAZY_ONNX_PACKS_ENV: &str = "KAPSL_LAZY_ONNX_PACKS";
 const PROVIDER_PATH_ENV: &str = "KAPSL_PROVIDER_PATH";
 const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
 const MINIMUM_ONNX_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
@@ -114,10 +112,7 @@ pub fn configure_onnx_backend_packs(offline: bool) -> Result<(), String> {
     if offline {
         OFFLINE.store(true, Ordering::Release);
     }
-    if !generic_native_backend_packs_enabled()? {
-        return Ok(());
-    }
-    if !lazy_onnx_packs_enabled() {
+    if !crate::packs_published_for(&crate::current_platform()) {
         return Ok(());
     }
     let cache_root = kapsl_engine_core::runtime::release::backend_cache_root()
@@ -297,60 +292,6 @@ pub(crate) fn onnx_backend_pack_requirements(
     Ok(requirements)
 }
 
-pub(crate) fn embedded_onnx_rollback_reason(manifest: &Manifest) -> Result<String, String> {
-    let explicit = crate::generic_native_packs_switch_is_set()?;
-    let platform = crate::current_platform();
-    if let Some(backend) = manifest_backend_pack_pin(manifest)? {
-        return Err(if explicit {
-            format!(
-                "model `{}` explicitly pins signed backend `{backend}`, which conflicts with the embedded ORT rollback selected by {GENERIC_NATIVE_PACKS_ENV}=0",
-                manifest.project_name
-            )
-        } else {
-            format!(
-                "model `{}` explicitly pins signed backend `{backend}`, which conflicts with the embedded ORT rollback used on {platform}, where signed ONNX packs are not published",
-                manifest.project_name
-            )
-        });
-    }
-    Ok(if explicit {
-        format!("explicit rollback selected by {GENERIC_NATIVE_PACKS_ENV}=0")
-    } else {
-        format!("signed ONNX packs are not published for {platform}, so the embedded ONNX Runtime is used")
-    })
-}
-
-/// [`embedded_onnx_rollback_reason`] for a model this process serves. A build
-/// without the embedded ONNX Runtime refuses the rollback; bundles for other
-/// targets keep the plain check, since their own runtime serves the model.
-pub(crate) fn embedded_onnx_rollback_reason_for_this_build(
-    manifest: &Manifest,
-) -> Result<String, String> {
-    let reason = embedded_onnx_rollback_reason(manifest)?;
-    if BUILD_CARRIES_EMBEDDED_BACKENDS {
-        return Ok(reason);
-    }
-    Err(format!(
-        "model `{}` needs the embedded ONNX Runtime ({reason}), which this build of Kapsl does \
-         not have; it serves ONNX models only from signed ONNX packs",
-        manifest.project_name
-    ))
-}
-
-pub(crate) fn onnx_lazy_packs_supported_for_platform(platform: &str) -> bool {
-    !crate::published_pack_accelerators(platform).is_empty()
-}
-
-pub(crate) fn lazy_onnx_packs_enabled() -> bool {
-    if !env_switch(LAZY_BACKENDS_ENV, true) {
-        return false;
-    }
-    env_switch(
-        LAZY_ONNX_PACKS_ENV,
-        onnx_lazy_packs_supported_for_platform(&crate::current_platform()),
-    )
-}
-
 /// Ensure and activate the exact ONNX pack selected for a model. This is safe
 /// to call for every lifecycle load; cache locks and the active-pack registry
 /// make the operation idempotent.
@@ -363,21 +304,9 @@ pub(crate) fn ensure_onnx_backend_pack(
     if !EngineKind::resolve(manifest).uses_onnx_session() {
         return Ok(None);
     }
-    if !generic_native_backend_packs_enabled()? {
-        let reason = embedded_onnx_rollback_reason_for_this_build(manifest)?;
-        log::warn!(
-            "Using embedded ORT rollback for model `{}`: {}",
-            manifest.project_name,
-            reason
-        );
-        return Ok(Some(OnnxBackendRoute::EmbeddedRollback { reason }));
-    }
-    if !lazy_onnx_packs_enabled() {
-        return Err(format!(
-            "model `{}` requires a signed native backend pack, but ONNX pack installation is disabled or unsupported on {}; set {GENERIC_NATIVE_PACKS_ENV}=0 only for an explicit embedded ORT rollback",
-            manifest.project_name,
-            crate::current_platform()
-        ));
+    let platform = crate::current_platform();
+    if !crate::packs_published_for(&platform) {
+        return Err(crate::packs_unpublished(manifest, &platform));
     }
     let Some(profile) = onnx_pack_profile_for_manifest(manifest, device_info)? else {
         return Ok(None);
@@ -388,8 +317,9 @@ pub(crate) fn ensure_onnx_backend_pack(
         .filter(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"))
         .map(|device| device.id)
         .collect::<HashSet<_>>();
-    let offline = OFFLINE.load(Ordering::Acquire);
-    let manager = BackendManager::from_env(offline).map_err(|error| error.to_string())?;
+    let manager =
+        BackendManager::from_env(crate::installed_packs_only(OFFLINE.load(Ordering::Acquire)))
+            .map_err(|error| error.to_string())?;
     let target = target_for_profile(profile, device_info);
     let requirements = onnx_backend_pack_requirements(manifest, profile)?;
     // Selection only needs the signed contract. Checking installation status
@@ -428,7 +358,7 @@ pub(crate) fn ensure_onnx_backend_pack(
         manifest.project_name,
         selection.reason
     );
-    Ok(Some(OnnxBackendRoute::SignedPack {
+    Ok(Some(OnnxBackendRoute {
         identity,
         reason: selection.reason,
     }))
@@ -688,19 +618,6 @@ mod tests {
             Some(SCOPED_DEVICE_ALLOCATOR_V1)
         );
         assert!(requirements.synchronize_before_free);
-    }
-
-    #[test]
-    fn explicit_signed_backend_pin_cannot_cross_to_embedded_rollback() {
-        let mut manifest = onnx_manifest(Some("cpu"), &[]);
-        manifest.metadata = Some(
-            serde_yaml::from_str("serving:\n  backend_pack: vendor-ort\n")
-                .expect("backend-pack pin metadata"),
-        );
-
-        let error = embedded_onnx_rollback_reason(&manifest).unwrap_err();
-        assert!(error.contains("explicitly pins signed backend `vendor-ort`"));
-        assert!(error.contains("conflicts with the embedded ORT rollback"));
     }
 
     #[test]

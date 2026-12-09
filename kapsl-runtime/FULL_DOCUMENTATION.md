@@ -666,9 +666,9 @@ Server pressure env vars:
 - `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`: max new tokens allowed per request in conserve state.
 - `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS`: max new tokens allowed per request in emergency state.
 
-Physical CUDA pool env vars (stable shared-KV CUDA profile):
+Physical CUDA pool env vars (CUDA build):
 
-- `KAPSL_GPU_DEVICE_POOL_MODE[_<id>]`: `auto`, `fixed`, or `off`. The stable `gguf-cuda-shared-kv` profile defaults to automatic sizing; other profiles remain off unless explicitly enabled.
+- `KAPSL_GPU_DEVICE_POOL_MODE[_<id>]`: `auto`, `fixed`, or `off`. Unset, a device that a pooled startup model uses gets automatic sizing.
 - `KAPSL_GPU_DEVICE_POOL_BYTES[_<id>]`: exact positive backing size and implicit fixed-mode override; accepts byte, `k`, `m`, and `g` suffixes.
 - `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_<id>]`: automatic-mode room retained for scratch, native-KV fallback, and later models; zero is valid.
 - `CUDA_DEVICE_MEMORY_LIMIT[_<id>]` / `KAPSL_GPU_MEMORY_LIMIT_MB`: strict automatic-sizing and admission ceiling.

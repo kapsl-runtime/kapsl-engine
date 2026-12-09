@@ -34,8 +34,6 @@ mod gpu_shared_pool;
 pub(crate) mod host;
 mod lease;
 mod plan;
-#[cfg(any(feature = "gpu-device-pool", test))]
-mod pool_clients;
 mod priority;
 mod provider;
 mod reclaim;
@@ -60,12 +58,6 @@ pub(crate) use gpu_regions::GpuRegionSnapshot;
 pub(crate) use gpu_shared_pool::GpuSharedPoolProvisioner;
 pub use lease::*;
 pub use plan::*;
-#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-pub(crate) use pool_clients::PoolClientCleanup;
-#[cfg(any(feature = "gpu-device-pool", test))]
-pub(crate) use pool_clients::PoolClientLease;
-#[cfg(test)]
-pub(crate) use pool_clients::PoolClients;
 pub(crate) use priority::*;
 // Nothing in `provider` is used outside the memory modules.
 use provider::*;

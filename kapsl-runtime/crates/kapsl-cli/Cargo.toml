@@ -5,29 +5,21 @@ edition = "2021"
 rust-version.workspace = true
 
 [features]
-# Release profiles. Portable installers use `default`; the Linux CUDA bundle
-# uses the stable shared-KV `cuda` alias below. The explicit `gguf-cuda`
-# feature remains available as the llama.cpp native-KV rollback profile.
-default = ["embedded-backends"]
-# The llama.cpp and ONNX Runtime compiled into the binary (see
-# kapsl-engine-core). Without it GGUF and ONNX models load only from signed
-# backend packs.
-embedded-backends = ["kapsl-engine-core/embedded-backends", "dep:ort"]
+# Release profiles: portable installers use `default`, the Linux CUDA bundle
+# `cuda`. Every build serves llama.cpp and ONNX Runtime models from signed
+# backend packs; neither is compiled in.
+default = []
 mcp-server = ["dep:kapsl-mcp"]
 grpc-server = ["dep:kapsl-grpc"]
-cuda = ["gguf-cuda-shared-kv"]
+cuda = ["gpu-device-pool"]
 
-# The CUDA profiles are implemented in kapsl-engine-core. Its manifest says
-# what each one selects. The pack host follows the core's memory authority.
+# Runtime-owned CUDA memory (see kapsl-engine-core). The pack host and the
+# managed servers follow the core's memory authority.
 gpu-device-pool = [
     "kapsl-engine-core/gpu-device-pool",
     "kapsl-backend-host/gpu-device-pool",
     "kapsl-managed-servers/gpu-device-pool",
 ]
-
-# llama.cpp on CUDA compiled into the binary.
-gguf-cuda = ["embedded-backends", "gpu-device-pool", "kapsl-engine-core/gguf-cuda"]
-gguf-cuda-shared-kv = ["embedded-backends", "gpu-device-pool", "kapsl-engine-core/gguf-cuda-shared-kv"]
 
 [dependencies]
 kapsl-grpc = { version = "0.4.0", optional = true }
@@ -59,9 +51,6 @@ futures = "0.3"
 async-trait = "0.1"
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
 tempfile = "3.10"
-# Not named in the code: selects the ONNX Runtime build the embedded backends
-# link.
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda", "tensorrt"], optional = true }
 
 [dev-dependencies]
 # The engine's tests build and edit auth state by hand.

@@ -7,7 +7,6 @@ use crate::runtime::memory::device::{
 use crate::runtime::memory::device_budget::{
     choose_auto_pool_capacity, AutoPoolSizingDecision, AutoPoolSizingInput,
 };
-use crate::runtime::memory::pool_clients::PoolClients;
 use crate::runtime::memory::DevicePoolError;
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 use std::sync::atomic::Ordering;
@@ -271,14 +270,6 @@ impl DeviceMemoryManager {
                 "the pool still has live allocations",
             )));
         }
-        if !pool.clients.retire().map_err(|error| {
-            format!("cannot rematerialize automatic CUDA pool on device {device_id}: {error}")
-        })? {
-            return Err(format!(
-                "cannot rematerialize automatic CUDA pool on device {device_id}: backend clients are still live"
-            )
-            .into());
-        }
         {
             let mut pools = self.pools.lock().unwrap();
             if Arc::strong_count(&pool) != 2 {
@@ -426,13 +417,10 @@ impl DeviceMemoryManager {
                 return Err(error.into());
             }
         };
-        self.pools.lock().unwrap().insert(
-            device_id,
-            Arc::new(ManagedDevicePool {
-                region,
-                clients: Arc::new(PoolClients::default()),
-            }),
-        );
+        self.pools
+            .lock()
+            .unwrap()
+            .insert(device_id, Arc::new(ManagedDevicePool { region }));
         self.publish_metrics(device_id, charged);
         Ok(())
     }

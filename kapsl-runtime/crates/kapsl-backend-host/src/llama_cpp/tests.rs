@@ -1,7 +1,6 @@
 use crate::llama_cpp::{
-    lazy_llama_cpp_packs_by_default, llama_cpp_pack_profile_for_target,
-    preliminary_llama_cpp_memory_admission, validate_api, validate_kv_mode_capability,
-    validate_llama_cpp_pooled_contract, LlamaCppPackKvMode,
+    llama_cpp_pack_profile_for_target, preliminary_llama_cpp_memory_admission, validate_api,
+    validate_kv_mode_capability, validate_llama_cpp_pooled_contract, LlamaCppPackKvMode,
 };
 use crate::{
     BackendAccelerator, BackendPackManifest, LlamaCppBackendPackProfile, MemoryAdmissionStatus,
@@ -9,21 +8,6 @@ use crate::{
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_hal::device::DeviceInfo;
-
-#[test]
-fn a_cuda_build_without_a_usable_cuda_device_uses_the_cpu_pack() {
-    // #329: a CUDA build with every GPU hidden fell back to the CPU in the
-    // planner, but its compiled-in llama.cpp still targeted CUDA device 0.
-    assert!(lazy_llama_cpp_packs_by_default(true, true, true));
-    // With a usable CUDA device the certified compiled-in path stays.
-    assert!(!lazy_llama_cpp_packs_by_default(true, true, false));
-    // Builds without their own llama.cpp always use the packs.
-    assert!(lazy_llama_cpp_packs_by_default(true, false, false));
-    assert!(lazy_llama_cpp_packs_by_default(true, false, true));
-    // No signed packs for this platform: nothing to switch to.
-    assert!(!lazy_llama_cpp_packs_by_default(false, true, true));
-    assert!(!lazy_llama_cpp_packs_by_default(false, false, false));
-}
 
 fn manifest(framework: &str) -> Manifest {
     Manifest {
