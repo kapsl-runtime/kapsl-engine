@@ -6,7 +6,7 @@ use crate::runtime::config::{
     EffectiveTopologyChoice,
 };
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::memory::DeviceMemoryBootstrapPlan;
+use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 #[cfg(feature = "gpu-device-pool")]
@@ -437,15 +437,17 @@ pub fn device_memory_bootstrap_plan<'a>(
         let onnx_pool_opt_in = onnx_cuda_pool_opt_in();
         let signed_accelerator_pack = kind.uses_onnx_session()
             && backend_packs.onnx_uses_accelerator_pack(&plan.loader.manifest, device_info);
+        let own_kv_pool = llama_cpp_kv_is_elastic(kind, &plan.loader.manifest, llama_cpp_packs);
         let wants_pool = plan_pool_route(
             &mut bootstrap,
             &cuda_device_ids,
-            route_uses_shared_pool(
-                kind,
-                onnx_pool_opt_in,
-                signed_accelerator_pack,
-                llama_cpp_packs,
-            ),
+            !own_kv_pool
+                && route_uses_shared_pool(
+                    kind,
+                    onnx_pool_opt_in,
+                    signed_accelerator_pack,
+                    llama_cpp_packs,
+                ),
         );
 
         if kind.uses_onnx_session() {
@@ -627,6 +629,26 @@ pub(crate) fn kind_uses_shared_pool(
             feature = "gguf-cuda-shared-kv"
         )) || llama_cpp_packs))
         || (kind == EngineKind::Native && cfg!(feature = "native"))
+}
+
+/// Whether a GGUF model on the signed llama.cpp pack keeps its KV, and the
+/// table that maps it, in its own elastic pool
+/// (`metadata.serving.llama_cpp.live_resize`). Such a model takes nothing from
+/// the device pool, so automatic mode must not provision one for it: the pool
+/// is one fixed allocation, and its growth room would sit unused. A setting
+/// that does not parse counts as off here; the load itself refuses it.
+#[cfg(feature = "gpu-device-pool")]
+pub(crate) fn llama_cpp_kv_is_elastic(
+    kind: EngineKind,
+    manifest: &Manifest,
+    llama_cpp_packs: bool,
+) -> bool {
+    llama_cpp_packs
+        && kind.is_gguf_generate()
+        && matches!(
+            ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str()),
+            Ok(Some(_))
+        )
 }
 
 /// Whether the route a model loads on draws its device memory from the runtime
@@ -991,6 +1013,61 @@ mod device_memory_plan_tests {
         bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
         bootstrap.add_external_allocation(0, "bootstrap-scratch:1:0:0", 268_435_456);
         assert_eq!(bootstrap.implicit_pool_demand(0), Some((0, 759_835_488)));
+    }
+
+    /// With `live_resize` the model's KV and block table live in its own
+    /// elastic pool, so a start with only such models provisions no device
+    /// pool, whose growth room nothing would use.
+    #[test]
+    fn a_gguf_model_with_its_own_elastic_kv_pool_plans_no_device_pool() {
+        let manifest = |live_resize: &str| Manifest {
+            project_name: "qwen".to_string(),
+            framework: "gguf".to_string(),
+            version: "1.0.0".to_string(),
+            created_at: String::new(),
+            model_file: "model.gguf".to_string(),
+            format: Some("gguf".to_string()),
+            model_type: None,
+            task: None,
+            metadata: Some(
+                serde_yaml::from_str(&format!(
+                    "serving:\n  llama_cpp:\n    live_resize: {live_resize}\n"
+                ))
+                .unwrap(),
+            ),
+            hardware_requirements: kapsl_core::HardwareRequirements::default(),
+            cron_jobs: Vec::new(),
+        };
+        let elastic = manifest("true");
+        let generate = EngineKind::GgufGenerate;
+        assert!(llama_cpp_kv_is_elastic(generate, &elastic, true));
+        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("false"), true));
+        // The llama.cpp compiled into the binary ignores the setting and
+        // keeps the model's KV in the device pool.
+        assert!(!llama_cpp_kv_is_elastic(generate, &elastic, false));
+        // Pooled tasks ignore it too; they have no KV pool of either kind.
+        assert!(!llama_cpp_kv_is_elastic(
+            EngineKind::GgufEmbed,
+            &elastic,
+            true
+        ));
+        // A value the load will refuse does not change the plan.
+        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("5"), true));
+
+        for (manifest, pool) in [
+            (&elastic, None),
+            (&manifest("false"), Some((0, 491_400_032))),
+        ] {
+            let mut bootstrap = DeviceMemoryBootstrapPlan::default();
+            let own_kv_pool = llama_cpp_kv_is_elastic(generate, manifest, true);
+            plan_pool_route(
+                &mut bootstrap,
+                &[0],
+                !own_kv_pool && route_uses_shared_pool(generate, false, false, true),
+            );
+            bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
+            assert_eq!(bootstrap.implicit_pool_demand(0), pool);
+        }
     }
 
     /// Without the signed pack, only a build that carries its own pool-aware

@@ -2,7 +2,8 @@
 //! reports, request leases and swap.
 
 use crate::runtime::memory::{
-    MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan, PoolClients,
+    ElasticKvPool, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+    PoolClients,
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
 use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
@@ -688,4 +689,105 @@ async fn swap_resamples_and_contracts_activation_peak_before_returning() {
     assert_eq!(row.reserved_bytes, MIB);
     assert_eq!(row.committed_bytes, MIB);
     assert_eq!(row.observed_bytes, MIB);
+}
+
+/// A backend whose KV lives in an elastic pool: it reports the KV a request
+/// will use, and records what the pool and the authority hold while one runs.
+struct ElasticKvEngine {
+    resources: Arc<RuntimeResources>,
+    pool: Arc<ElasticKvPool>,
+    owner: MemoryOwner,
+    /// `(bytes the pool has mapped, KV bytes the authority holds)`.
+    seen: Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for ElasticKvEngine {
+    fn planned_request_memory(&self, _request: &InferenceRequest) -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "gguf:request-kv".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: EngineMemoryClass::KvCache,
+                source: MemoryAllocationSource::RuntimeManaged,
+                bytes: 20 * MIB,
+            }],
+        }
+    }
+
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        let held = self
+            .resources
+            .memory()
+            .snapshot()
+            .rows
+            .iter()
+            .filter(|row| row.owner == self.owner && row.class == MemoryAllocationClass::KvCache)
+            .map(|row| row.reserved_bytes.max(row.committed_bytes))
+            .sum();
+        *self.seen.lock().unwrap() = Some((self.pool.mapped_bytes(), held));
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// KV in an elastic pool is admitted by the pool: the request's room is
+/// mapped before the backend runs, and the authority is not asked for the
+/// same bytes a second time.
+#[tokio::test]
+async fn a_request_holds_its_kv_room_in_the_models_elastic_pool() {
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
+    let owner = MemoryOwner::new(44, 0);
+    let pool = resources.elastic_kv().create_for_test(44, 0, 256, 4);
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let lease = resources
+        .memory()
+        .admit(&MemoryPlan::new())
+        .expect("empty model lease");
+    let priority = resources.priority().register(owner, 1);
+    let engine = MemoryTrackedEngine::new(
+        Box::new(ElasticKvEngine {
+            resources: resources.clone(),
+            pool: Arc::clone(&pool),
+            owner,
+            seen: Arc::clone(&seen),
+        }),
+        lease,
+        resources.clone(),
+        owner,
+        EngineKind::GgufGenerate,
+        priority,
+    );
+    let request = InferenceRequest::new(
+        BinaryTensorPacket::new(vec![1], TensorDtype::Uint8, vec![1]).unwrap(),
+    );
+    assert_eq!(pool.mapped_bytes(), 4 * MIB);
+    engine.infer(&request).unwrap();
+
+    // 20 MiB of room did not fit the 4 MiB floor, so the pool mapped a
+    // growth step before the backend ran, and that is all the authority
+    // holds: the request's own claim was not reserved beside it.
+    assert_eq!(*seen.lock().unwrap(), Some((68 * MIB, 68 * MIB)));
+    // The room ended with the request, so reclaim can have it back.
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 4);
+    // SAFETY: the fake backing maps nothing.
+    unsafe { pool.release_after_fence() }.unwrap();
 }

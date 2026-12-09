@@ -9,7 +9,9 @@
 //! with `metadata.serving.llama_cpp.live_resize`, from the model's own
 //! elastic pool in Kapsl core, which maps and unmaps GPU memory as sequences
 //! come and go. The pack sees no difference: block `n` is `n` block sizes
-//! above the base either way.
+//! above the base either way. An elastic pool also holds the block table, in
+//! its first blocks, so such a model takes nothing from the arena and loads
+//! on a device that has none.
 
 use kapsl_backend_abi::*;
 #[cfg(any(feature = "gpu-device-pool", test))]
@@ -209,10 +211,52 @@ impl ReservationBook {
     }
 }
 
+/// Where the block table sits when it lives in the model's elastic pool.
+/// Block 0 belongs to no sequence: table entries that are not reserved name
+/// it, so it must stay mapped and no sequence may write to it. The table
+/// takes the blocks after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "gpu-device-pool", test))]
+struct PoolTableLayout {
+    table_blocks: usize,
+}
+
+#[cfg(any(feature = "gpu-device-pool", test))]
+impl PoolTableLayout {
+    fn new(table_bytes: usize, bytes_per_block: usize) -> Self {
+        Self {
+            table_blocks: table_bytes.div_ceil(bytes_per_block.max(1)),
+        }
+    }
+
+    /// Blocks no sequence may own: block 0 and the table's.
+    fn reserved_blocks(&self) -> usize {
+        self.table_blocks.saturating_add(1)
+    }
+
+    /// The pool must have handed out exactly its lowest blocks, in order:
+    /// the table is one run of memory that starts at block 1.
+    fn check(&self, blocks: &[u32]) -> Result<(), String> {
+        let lowest = blocks.len() == self.reserved_blocks()
+            && blocks
+                .iter()
+                .enumerate()
+                .all(|(index, block)| *block as usize == index);
+        if lowest {
+            Ok(())
+        } else {
+            Err(format!(
+                "elastic KV pool did not hand out its first {} blocks for the block table",
+                self.reserved_blocks()
+            ))
+        }
+    }
+}
+
 #[cfg(feature = "gpu-device-pool")]
 mod cuda {
     use super::*;
-    use cudarc::driver::{result, sys};
+    use cudarc::driver::{result, sys, CudaDevice};
     use kapsl_engine_core::runtime::memory::gpu_pool::{
         GpuAllocationLease, GpuDevicePool, GpuRegionLease, LocalArenaBinding,
     };
@@ -223,7 +267,21 @@ mod cuda {
     use kapsl_hal::gpu_arena::{GpuKvPoolView, PoolAllocationClass, PoolOwner};
     use kapsl_hal::gpu_arena_region::GpuArenaRegion;
     use std::collections::HashSet;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+    /// Where a model's KV blocks and its block table come from.
+    enum KvSource {
+        /// The device's fixed arena, bound when the host is built and leased
+        /// once load admission has admitted the model.
+        Arena(LocalArenaBinding),
+        /// The model's own elastic pool (`live_resize`). Nothing comes from
+        /// the arena, so the device needs none.
+        Elastic {
+            regions: Arc<GpuDevicePool>,
+            pools: Arc<ElasticKvPools>,
+            policy: ElasticKvPolicy,
+        },
+    }
 
     /// Core-side state behind a shared-pool pack's host callbacks.
     ///
@@ -231,20 +289,19 @@ mod cuda {
     /// admission uses the plan the constructed instance reports), so the host
     /// only binds the device's arena here. The pack asks for its KV pool from
     /// inside `load_model`, after admission, and each shared pool leases the
-    /// arena then.
+    /// arena, or creates the model's elastic pool, then.
     pub(crate) struct LlamaCppSharedPoolHost {
-        arena: LocalArenaBinding,
+        kv: KvSource,
         device_id: usize,
         model_id: u32,
         replica_id: u32,
-        /// Set when the model's KV lives in its own elastic pool.
-        elastic_kv: Option<(Arc<ElasticKvPools>, ElasticKvPolicy)>,
         live_pools: Mutex<HashSet<usize>>,
     }
 
     impl LlamaCppSharedPoolHost {
-        /// Refuses a device that has no runtime-owned arena; does not require
-        /// (or create) this model's admission.
+        /// A host whose KV comes from the device's arena. Refuses a device
+        /// that has no runtime-owned arena; does not require (or create) this
+        /// model's admission.
         pub(crate) fn new(
             regions: &Arc<GpuDevicePool>,
             device_id: usize,
@@ -258,30 +315,49 @@ mod cuda {
                 )
             })?;
             Ok(Self {
-                arena,
+                kv: KvSource::Arena(arena),
                 device_id,
                 model_id,
                 replica_id,
-                elastic_kv: None,
                 live_pools: Mutex::new(HashSet::new()),
             })
         }
 
-        /// Take this model's KV blocks from an elastic pool of `pools`
-        /// instead of the arena. The block table stays in the arena.
-        pub(crate) fn with_elastic_kv(
-            mut self,
+        /// A host whose KV blocks and block table live in the model's own
+        /// elastic pool of `pools`. It takes nothing from the device's arena
+        /// and does not need one.
+        pub(crate) fn elastic(
+            regions: &Arc<GpuDevicePool>,
             pools: Arc<ElasticKvPools>,
             policy: ElasticKvPolicy,
+            device_id: usize,
+            model_id: u32,
+            replica_id: u32,
         ) -> Self {
-            self.elastic_kv = Some((pools, policy));
-            self
+            Self {
+                kv: KvSource::Elastic {
+                    regions: Arc::clone(regions),
+                    pools,
+                    policy,
+                },
+                device_id,
+                model_id,
+                replica_id,
+                live_pools: Mutex::new(HashSet::new()),
+            }
         }
 
         /// Lease the arena for this model/replica's KV. Refused unless load
-        /// admission has admitted the workload.
+        /// admission has admitted the workload, and for a model whose KV
+        /// lives in its own elastic pool.
         pub(crate) fn lease_arena(&self) -> Result<GpuRegionLease, String> {
-            self.arena.acquire()
+            match &self.kv {
+                KvSource::Arena(arena) => arena.acquire(),
+                KvSource::Elastic { .. } => Err(
+                    "this model's KV lives in its own elastic pool, not in the device arena"
+                        .to_string(),
+                ),
+            }
         }
 
         pub(crate) fn callbacks(&mut self) -> KapslLlamaHostCallbacksV1 {
@@ -339,32 +415,50 @@ mod cuda {
     /// `n` block sizes above the base the pack was given.
     enum KvBlocks {
         /// The device's fixed arena.
-        Arena(GpuKvPoolView),
+        Arena {
+            arena: Arc<GpuArenaRegion>,
+            view: GpuKvPoolView,
+        },
         /// The model's own pool, mapped as sequences need it (`live_resize`).
-        Elastic(Arc<ElasticKvPool>),
+        /// Its first `reserved_blocks` hold the block table, not KV.
+        Elastic {
+            pool: Arc<ElasticKvPool>,
+            reserved_blocks: usize,
+        },
     }
 
     impl KvBlocks {
-        /// Blocks the pool may hand out at most.
+        /// Device address of block 0.
+        fn device_base(&self) -> *mut c_void {
+            match self {
+                Self::Arena { arena, .. } => arena.base_ptr(),
+                Self::Elastic { pool, .. } => pool.base_address() as *mut c_void,
+            }
+        }
+
+        /// Blocks sequences may hold at most.
         fn cap_blocks(&self) -> usize {
             match self {
-                Self::Arena(view) => view.total_blocks(),
-                Self::Elastic(pool) => pool.max_blocks(),
+                Self::Arena { view, .. } => view.total_blocks(),
+                Self::Elastic {
+                    pool,
+                    reserved_blocks,
+                } => pool.max_blocks().saturating_sub(*reserved_blocks),
             }
         }
 
         /// Blocks the pack may address above the base.
         fn addressable_blocks(&self) -> usize {
             match self {
-                Self::Arena(view) => view.addressable_blocks(),
-                Self::Elastic(pool) => pool.max_blocks(),
+                Self::Arena { view, .. } => view.addressable_blocks(),
+                Self::Elastic { pool, .. } => pool.max_blocks(),
             }
         }
 
         /// Take `count` blocks, or none.
         fn allocate(&self, count: usize) -> Result<Vec<u32>, String> {
             match self {
-                Self::Arena(view) => {
+                Self::Arena { view, .. } => {
                     let mut fresh = Vec::with_capacity(count);
                     for _ in 0..count {
                         match view.alloc_block() {
@@ -379,18 +473,18 @@ mod cuda {
                     }
                     Ok(fresh)
                 }
-                Self::Elastic(pool) => pool.allocate(count),
+                Self::Elastic { pool, .. } => pool.allocate(count),
             }
         }
 
         fn free(&self, blocks: &[u32]) {
             match self {
-                Self::Arena(view) => {
+                Self::Arena { view, .. } => {
                     for block in blocks {
                         view.free_block(*block);
                     }
                 }
-                Self::Elastic(pool) => pool.free(blocks),
+                Self::Elastic { pool, .. } => pool.free(blocks),
             }
         }
 
@@ -398,16 +492,37 @@ mod cuda {
         /// the memory authority itself, so the report must not repeat them.
         fn reported_bytes(&self) -> usize {
             match self {
-                Self::Arena(view) => view.used_bytes(),
-                Self::Elastic(_) => 0,
+                Self::Arena { view, .. } => view.used_bytes(),
+                Self::Elastic { .. } => 0,
             }
         }
     }
 
+    impl Drop for KvBlocks {
+        fn drop(&mut self) {
+            if let Self::Elastic { pool, .. } = self {
+                // SAFETY: destroy_shared_pool follows the pack's completion
+                // contract; failed construction has not exposed the pool.
+                if let Err(error) = unsafe { pool.release_after_fence() } {
+                    log::error!("failed to release llama.cpp elastic KV pool: {error}");
+                }
+            }
+        }
+    }
+
+    /// Device memory that holds the block table.
+    enum TableStorage {
+        /// Its own allocation in the device arena.
+        Arena(Option<GpuAllocationLease>),
+        /// Blocks of the model's elastic pool, at an address known once that
+        /// pool exists. The pool owns the memory and frees it with the rest.
+        Pool(OnceLock<usize>),
+    }
+
     /// The device block table and its CPU mirror.
     struct BlockTable {
-        arena: Arc<GpuArenaRegion>,
-        allocation: Option<GpuAllocationLease>,
+        device: Arc<CudaDevice>,
+        storage: TableStorage,
         bytes: usize,
         book: Mutex<ReservationBook>,
     }
@@ -419,21 +534,44 @@ mod cuda {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
+        /// Device address of the table; null while it has none.
         fn pointer(&self) -> *mut u32 {
-            self.allocation
-                .as_ref()
-                .map(|allocation| allocation.pointer().unwrap_or(0) as *mut u32)
-                .unwrap_or(std::ptr::null_mut())
+            let address = match &self.storage {
+                TableStorage::Arena(allocation) => allocation
+                    .as_ref()
+                    .map(|allocation| allocation.pointer().unwrap_or(0) as usize)
+                    .unwrap_or(0),
+                TableStorage::Pool(address) => address.get().copied().unwrap_or(0),
+            };
+            address as *mut u32
+        }
+
+        /// Put a table that lives in an elastic pool at its address there.
+        fn place(&self, address: usize) {
+            if let TableStorage::Pool(slot) = &self.storage {
+                let _ = slot.set(address);
+            }
+        }
+
+        /// Table bytes the pack's memory report carries: none for a table in
+        /// an elastic pool, which charges the memory authority for all it maps.
+        fn reported_bytes(&self) -> usize {
+            match &self.storage {
+                TableStorage::Arena(_) => self.bytes,
+                TableStorage::Pool(_) => 0,
+            }
         }
 
         fn upload_locked(&self, book: &mut ReservationBook) -> Result<(), String> {
-            self.arena
-                .device()
+            let device_ptr = self.pointer() as usize as sys::CUdeviceptr;
+            if device_ptr == 0 {
+                return Err("runtime shared KV block table has no device memory".to_string());
+            }
+            self.device
                 .bind_to_thread()
                 .map_err(|error| format!("bind CUDA device for shared KV table upload: {error}"))?;
-            let device_ptr = self.pointer() as usize as sys::CUdeviceptr;
-            // SAFETY: the allocation owns exactly combined_host.len() u32s in
-            // the runtime pool and the synchronous copy completes before return.
+            // SAFETY: the table's memory holds at least combined_host.len()
+            // u32s and the synchronous copy completes before return.
             unsafe { result::memcpy_htod_sync(device_ptr, &book.combined_host) }
                 .map_err(|error| format!("upload runtime shared KV block table: {error}"))?;
             book.dirty = false;
@@ -458,11 +596,13 @@ mod cuda {
 
     impl Drop for BlockTable {
         fn drop(&mut self) {
-            if let Some(allocation) = self.allocation.take() {
-                // SAFETY: destroy_shared_pool follows the pack's completion
-                // contract; failed construction has not exposed this table.
-                if let Err(error) = unsafe { allocation.release_after_fence() } {
-                    log::error!("failed to release llama.cpp shared KV block table: {error}");
+            if let TableStorage::Arena(allocation) = &mut self.storage {
+                if let Some(allocation) = allocation.take() {
+                    // SAFETY: destroy_shared_pool follows the pack's completion
+                    // contract; failed construction has not exposed this table.
+                    if let Err(error) = unsafe { allocation.release_after_fence() } {
+                        log::error!("failed to release llama.cpp shared KV block table: {error}");
+                    }
                 }
             }
         }
@@ -488,41 +628,35 @@ mod cuda {
             let head_dim = geometry.key_head_dim as usize;
             let max_blocks_per_sequence = geometry.max_blocks_per_sequence as usize;
             let sequence_slots = (geometry.max_sequences as usize).max(1);
-            // The pack creates its KV pool during load_model, after load
-            // admission admitted this model/replica, so the lease's admission
-            // check applies here as it does to every local request.
-            let region = host
-                .lease_arena()
-                .map_err(|error| format!("lease runtime shared KV arena: {error}"))?;
-            let arena = Arc::clone(region.arena()?);
-            let owner = host.arena.owner();
-
-            let new_table = || -> Result<Arc<BlockTable>, String> {
-                let table_entries = sequence_slots
-                    .checked_mul(num_layers)
-                    .and_then(|value| value.checked_mul(max_blocks_per_sequence))
-                    .ok_or_else(|| "shared KV block-table size overflow".to_string())?;
-                let bytes = table_entries
-                    .checked_mul(std::mem::size_of::<u32>())
-                    .ok_or_else(|| "shared KV block-table byte size overflow".to_string())?;
-                let table_owner = owner.with_class(PoolAllocationClass::BlockTable);
-                let allocation = region
-                    .allocate(table_owner, bytes, std::mem::align_of::<u32>())
-                    .map_err(|error| format!("allocate runtime shared KV block table: {error}"))?;
-                Ok(Arc::new(BlockTable {
-                    arena: Arc::clone(&arena),
-                    allocation: Some(allocation),
-                    bytes,
+            let table_bytes = sequence_slots
+                .checked_mul(num_layers)
+                .and_then(|value| value.checked_mul(max_blocks_per_sequence))
+                .and_then(|entries| entries.checked_mul(std::mem::size_of::<u32>()))
+                .ok_or_else(|| "shared KV block-table size overflow".to_string())?;
+            let new_table = |device: &Arc<CudaDevice>, storage: TableStorage| {
+                Arc::new(BlockTable {
+                    device: Arc::clone(device),
+                    storage,
+                    bytes: table_bytes,
                     book: Mutex::new(ReservationBook::new(
                         num_layers,
                         max_blocks_per_sequence,
                         sequence_slots,
                     )),
-                }))
+                })
             };
 
-            let (blocks, table) = match &host.elastic_kv {
-                None => {
+            let (blocks, table) = match &host.kv {
+                KvSource::Arena(binding) => {
+                    // The pack creates its KV pool during load_model, after
+                    // load admission admitted this model/replica, so the
+                    // lease's admission check applies here as it does to
+                    // every local request.
+                    let region = host
+                        .lease_arena()
+                        .map_err(|error| format!("lease runtime shared KV arena: {error}"))?;
+                    let arena = Arc::clone(region.arena()?);
+                    let owner = binding.owner();
                     let view = GpuKvPoolView::from_device_pool(
                         Arc::clone(&arena),
                         owner,
@@ -538,9 +672,23 @@ mod cuda {
                             view.total_blocks()
                         ));
                     }
-                    (KvBlocks::Arena(view), new_table()?)
+                    let allocation = region
+                        .allocate(
+                            owner.with_class(PoolAllocationClass::BlockTable),
+                            table_bytes,
+                            std::mem::align_of::<u32>(),
+                        )
+                        .map_err(|error| {
+                            format!("allocate runtime shared KV block table: {error}")
+                        })?;
+                    let table = new_table(arena.device(), TableStorage::Arena(Some(allocation)));
+                    (KvBlocks::Arena { arena, view }, table)
                 }
-                Some((pools, policy)) => {
+                KvSource::Elastic {
+                    regions,
+                    pools,
+                    policy,
+                } => {
                     // The arena view's block size: K and V, f16 elements.
                     let bytes_per_block = 2usize
                         .checked_mul(num_kv_heads)
@@ -548,7 +696,11 @@ mod cuda {
                         .and_then(|bytes| bytes.checked_mul(head_dim))
                         .and_then(|bytes| bytes.checked_mul(geometry.element_bytes as usize))
                         .ok_or_else(|| "shared KV block size overflow".to_string())?;
-                    let table = new_table()?;
+                    let layout = PoolTableLayout::new(table_bytes, bytes_per_block);
+                    let max_blocks = requested_blocks
+                        .checked_add(layout.reserved_blocks())
+                        .ok_or_else(|| "shared KV block count overflow".to_string())?;
+                    let table = new_table(regions.device(), TableStorage::Pool(OnceLock::new()));
                     // Before the pool unmaps a tail, the device table must
                     // stop naming the blocks of sequences that have ended.
                     let before_release: ElasticKvBeforeRelease = {
@@ -561,16 +713,25 @@ mod cuda {
                         replica_id: host.replica_id,
                         geometry: ElasticKvGeometry {
                             bytes_per_block,
-                            max_blocks: requested_blocks,
-                            // One logical block of one sequence always fits,
-                            // and block 0, which unreserved table entries
-                            // name, always stays mapped.
-                            floor_blocks: num_layers,
+                            max_blocks,
+                            // The table and one logical block of one sequence
+                            // always fit, and always stay mapped.
+                            floor_blocks: layout.reserved_blocks().saturating_add(num_layers),
                         },
                         policy: *policy,
                         before_release: Some(before_release),
                     })?;
-                    (KvBlocks::Elastic(pool), table)
+                    let table_address = pool.base_address().saturating_add(bytes_per_block);
+                    // From here a failure releases the pool.
+                    let blocks = KvBlocks::Elastic {
+                        pool,
+                        reserved_blocks: layout.reserved_blocks(),
+                    };
+                    // A new pool hands out its lowest blocks first: block 0,
+                    // which no sequence may own, then the table's.
+                    layout.check(&blocks.allocate(layout.reserved_blocks())?)?;
+                    table.place(table_address);
+                    (blocks, table)
                 }
             };
             let pool = Self {
@@ -580,14 +741,6 @@ mod cuda {
             };
             pool.table.upload()?;
             Ok(pool)
-        }
-
-        /// Device address of block 0.
-        fn device_base(&self) -> *mut c_void {
-            match &self.blocks {
-                KvBlocks::Arena(_) => self.table.arena.base_ptr(),
-                KvBlocks::Elastic(pool) => pool.base_address() as *mut c_void,
-            }
         }
 
         fn reserve(
@@ -645,21 +798,9 @@ mod cuda {
             u64::try_from(
                 self.blocks
                     .reported_bytes()
-                    .saturating_add(self.table.bytes),
+                    .saturating_add(self.table.reported_bytes()),
             )
             .unwrap_or(u64::MAX)
-        }
-    }
-
-    impl Drop for RuntimeSharedPool {
-        fn drop(&mut self) {
-            if let KvBlocks::Elastic(pool) = &self.blocks {
-                // SAFETY: destroy_shared_pool follows the pack's completion
-                // contract; failed construction has not exposed the pool.
-                if let Err(error) = unsafe { pool.release_after_fence() } {
-                    log::error!("failed to release llama.cpp elastic KV pool: {error}");
-                }
-            }
         }
     }
 
@@ -757,7 +898,7 @@ mod cuda {
             let descriptor = KapslSharedPoolDescriptorV1 {
                 struct_size: std::mem::size_of::<KapslSharedPoolDescriptorV1>() as u32,
                 pool_context: pointer.cast(),
-                device_base: shared.device_base(),
+                device_base: shared.blocks.device_base(),
                 addressable_blocks: u64::try_from(shared.blocks.addressable_blocks())
                     .unwrap_or(u64::MAX),
                 block_table_device: shared.table.pointer(),
@@ -782,7 +923,7 @@ mod cuda {
                 host.replica_id,
                 shared.blocks.cap_blocks(),
                 shared.blocks.addressable_blocks(),
-                matches!(shared.blocks, KvBlocks::Elastic(_)),
+                matches!(shared.blocks, KvBlocks::Elastic { .. }),
             );
             KAPSL_STATUS_OK
         }))
@@ -1078,6 +1219,69 @@ mod tests {
             error.contains("requires the runtime-owned pool for device 0"),
             "{error}"
         );
+    }
+
+    /// A model with `live_resize` keeps its KV and its block table in its own
+    /// elastic pool, so its host is built on a device that has no arena, and
+    /// it never leases one.
+    #[cfg(feature = "gpu-device-pool")]
+    #[test]
+    fn an_elastic_pack_host_needs_no_runtime_pool_on_the_device() {
+        use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
+            pool_with_admission_arena, GATE_POOL_BYTES,
+        };
+        use kapsl_engine_core::runtime::memory::ElasticKvPolicy;
+        use kapsl_engine_core::runtime::resources::RuntimeResources;
+        use std::sync::Arc;
+
+        let (regions, arena, _admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
+        assert!(regions.retire_arena(&arena).unwrap());
+        let resources = RuntimeResources::new(
+            &kapsl_hal::device::DeviceInfo {
+                cpu_cores: 1,
+                total_memory: 1 << 30,
+                os_type: "test".to_string(),
+                os_release: "test".to_string(),
+                has_cuda: false,
+                has_metal: false,
+                has_rocm: false,
+                has_directml: false,
+                devices: Vec::new(),
+            },
+            crate::SignedBackendPacks::shared(),
+        )
+        .unwrap();
+        let host = LlamaCppSharedPoolHost::elastic(
+            &regions,
+            Arc::clone(resources.elastic_kv()),
+            ElasticKvPolicy::default(),
+            0,
+            1,
+            0,
+        );
+        let refused = host.lease_arena().err().expect("no arena lease");
+        assert!(refused.contains("its own elastic pool"), "{refused}");
+    }
+
+    #[test]
+    fn a_pool_held_block_table_follows_an_empty_block_zero() {
+        // 4 sequences x 32 layers x 512 blocks x 4 bytes = 256 KiB of table
+        // in 64 KiB blocks, after block 0.
+        let layout = PoolTableLayout::new(4 * 32 * 512 * 4, 64 * 1024);
+        assert_eq!(layout.reserved_blocks(), 5);
+        assert!(layout.check(&[0, 1, 2, 3, 4]).is_ok());
+
+        // A table smaller than a block still takes one, and a partly used
+        // block is taken whole.
+        assert_eq!(PoolTableLayout::new(1, 4096).reserved_blocks(), 2);
+        assert_eq!(PoolTableLayout::new(4097, 4096).reserved_blocks(), 3);
+
+        // Anything but the lowest blocks in order is not one run of memory
+        // starting at block 1.
+        for blocks in [&[0u32, 1, 2, 3][..], &[1, 2, 3, 4, 5], &[0, 1, 2, 4, 3]] {
+            let error = layout.check(blocks).unwrap_err();
+            assert!(error.contains("first 5 blocks"), "{error}");
+        }
     }
 
     #[test]

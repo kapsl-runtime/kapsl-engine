@@ -48,6 +48,7 @@ pub use authority::*;
 pub use device::*;
 pub use device_limits::*;
 pub use domain::*;
+pub(crate) use elastic_kv::ElasticKvRoom;
 pub use elastic_kv::{
     ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
     ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,

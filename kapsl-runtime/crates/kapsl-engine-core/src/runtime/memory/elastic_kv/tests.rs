@@ -660,3 +660,127 @@ fn live_resize_is_read_from_the_backend_serving_settings() {
         assert!(error.contains(expected), "{serving}: {error}");
     }
 }
+
+#[test]
+fn room_held_for_a_request_is_mapped_before_it_starts() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024, 4);
+    assert_eq!(pool.mapped_bytes(), 4 * MIB);
+
+    // 100 blocks do not fit the floor: the pool maps them now.
+    let room = pool.hold_room(100 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    assert_eq!(fixture.charged(), 100 * MIB);
+    // Neither reclaim nor the idle window takes held room.
+    assert!(pool.trim_candidate(Instant::now()).is_none());
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 100);
+    assert_eq!(
+        pool.release_idle_tail(Instant::now() + Duration::from_secs(120))
+            .unwrap(),
+        0
+    );
+
+    // The request's blocks come out of its room: nothing more is mapped,
+    // and the 40 blocks it has not taken yet stay held.
+    let blocks = pool.allocate(60).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 100);
+
+    // The request ends: its blocks come back and its room is given up.
+    pool.free(&blocks);
+    drop(room);
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 4);
+    assert_eq!(fixture.charged(), 4 * MIB);
+    release(&pool);
+}
+
+#[test]
+fn a_request_without_room_is_refused_before_it_starts() {
+    let fixture = Fixture::new(40 * MIB);
+    let (sender, mut demands) = mpsc::channel(4);
+    fixture.pools.install_growth_demand(sender);
+    let pool = fixture.pool(1024, 4);
+
+    // The 40 MiB the device has hold one request of 30 MiB, not two.
+    let first = pool.hold_room(30 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 30 * MIB);
+    let error = pool.hold_room(30 * BLOCK).err().unwrap();
+    assert!(error.contains("could not grow by"), "{error}");
+    assert_eq!(pool.mapped_bytes(), 30 * MIB);
+    assert_eq!(
+        demands.try_recv().unwrap(),
+        KvGrowthDemand {
+            model_id: 7,
+            bytes: vec![(MemoryDomain::Host, 30 * MIB)],
+        }
+    );
+
+    // When the first request has ended, its room serves the next one.
+    drop(first);
+    let second = pool.hold_room(30 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 30 * MIB);
+    drop(second);
+    release(&pool);
+}
+
+#[test]
+fn requests_that_wait_for_a_slot_hold_no_more_than_the_pool() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(64, 4);
+    // Three requests of 48 blocks are admitted; the pool holds 64.
+    let rooms: Vec<_> = (0..3)
+        .map(|_| pool.hold_room(48 * BLOCK).unwrap())
+        .collect();
+    assert_eq!(pool.mapped_bytes(), 64 * MIB);
+    drop(rooms);
+    release(&pool);
+}
+
+#[test]
+fn a_request_plan_gives_its_pooled_kv_claim_to_the_pool() {
+    let fixture = Fixture::new(512 * MIB);
+    let owner = MemoryOwner::new(7, 2);
+    let kv = |owner: MemoryOwner, bytes: usize| {
+        MemoryClaim::runtime_allocation(
+            MemoryDomain::Host,
+            owner,
+            MemoryAllocationClass::KvCache,
+            "gguf:request-kv",
+            bytes,
+        )
+    };
+    let scratch = MemoryClaim::runtime(
+        MemoryDomain::Host,
+        owner,
+        MemoryAllocationClass::RequestTransient,
+        MIB,
+    );
+    let mut plan = MemoryPlan::new();
+    plan.push(kv(owner, 20 * BLOCK)).push(scratch.clone());
+
+    // Without a pool the plan is the authority's as it stands.
+    assert!(fixture.pools.hold_request_room(&plan).unwrap().is_none());
+
+    let pool = fixture.pool(1024, 4);
+    let (rest, room) = fixture.pools.hold_request_room(&plan).unwrap().unwrap();
+    assert_eq!(rest.claims(), &[scratch]);
+    assert_eq!(room.len(), 1);
+    // 20 blocks did not fit the floor, so the pool mapped a growth step.
+    assert_eq!(pool.mapped_bytes(), 68 * MIB);
+
+    // Another replica's KV, and KV a backend holds itself, are not the
+    // pool's to admit.
+    let mut other = MemoryPlan::new();
+    other.push(kv(MemoryOwner::new(7, 3), BLOCK));
+    other.push(MemoryClaim::external(
+        MemoryDomain::Host,
+        owner,
+        MemoryAllocationClass::KvCache,
+        "own-kv",
+        BLOCK,
+    ));
+    assert!(fixture.pools.hold_request_room(&other).unwrap().is_none());
+
+    drop(room);
+    release(&pool);
+}

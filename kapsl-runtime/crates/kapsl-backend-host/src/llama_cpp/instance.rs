@@ -63,12 +63,20 @@ impl PackInstance {
             // This runs before load admission admits the model (admission
             // uses the plan this instance reports), so only bind the device's
             // arena here. The arena is leased when the pack creates its KV
-            // pool during load_model, once the workload is admitted.
+            // pool during load_model, once the workload is admitted. A model
+            // with its own elastic pool creates that pool then, and needs no
+            // arena.
             let regions = resources.memory().gpu_device_pool(device_id)?;
-            let host = LlamaCppSharedPoolHost::new(&regions, device_id, model_id, replica_id)?;
             Some(Box::new(match live_resize {
-                Some(policy) => host.with_elastic_kv(Arc::clone(resources.elastic_kv()), policy),
-                None => host,
+                Some(policy) => LlamaCppSharedPoolHost::elastic(
+                    &regions,
+                    Arc::clone(resources.elastic_kv()),
+                    policy,
+                    device_id,
+                    model_id,
+                    replica_id,
+                ),
+                None => LlamaCppSharedPoolHost::new(&regions, device_id, model_id, replica_id)?,
             }))
         } else {
             None
