@@ -152,13 +152,15 @@ mkdir -p "$model_input_dir"
 model_copy="$model_input_dir/identity_logits.onnx"
 cp "$source_model" "$model_copy"
 model_package="$work_root/identity-logits.aimod"
+# No stdin: `kapsl build` asks for metadata when stdin looks like a terminal,
+# which Git Bash's does on Windows.
 "$engine_binary" build "$model_copy" \
   --output "$model_package" \
   --project-name ort-cpu-parity \
   --format onnx \
   --model-type opaque \
   --task forward \
-  --version 1.0.0
+  --version 1.0.0 </dev/null
 model_package_sha256="$(sha256_of "$model_package")"
 
 bundle_path="$work_root/ort-cpu-parity.kapsl-bundle"

@@ -980,6 +980,9 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertIn("ORT CPU performance parity is certified only on Linux x86_64.", certifier)
         self.assertIn(r'r"\\.\pipe\kapsl-ort-cpu-conformance" if sys.platform == "win32"', certifier)
         self.assertNotIn("sha256sum", certifier)
+        # Git Bash's stdin looks like a terminal on Windows, where `kapsl build`
+        # would then ask for metadata.
+        self.assertIn("--version 1.0.0 </dev/null", certifier)
 
     def test_modes_and_unconditional_evidence_remain_intact(self):
         self.assertIn("name: ORT CPU Smoke and Release Parity", self.source)
