@@ -31,8 +31,8 @@ Linux x86_64 only, and an unavailable accelerator build is an error, never a
 CPU substitute. Signed backend packs (managed vLLM and SGLang, ONNX accelerator
 packs, llama.cpp CPU packs) are installed on first use instead, after
 preliminary memory admission, into a cache per runtime version;
-`--prefetch-backends` installs the listed packs up front (`sglang`, `llama-cpp`
-and `onnx` through `kapsl backend install`, for the installed accelerator).
+`--prefetch-backends` installs the listed packs up front, each through
+`kapsl backend install` for the installed accelerator, into that same cache.
 `vllm` and `sglang` need a CUDA or TensorRT install. See
 [Lazy Backend Packs](backend-packs.md).
 
