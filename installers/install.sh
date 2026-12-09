@@ -192,53 +192,6 @@ install_provider_pack() {
     tar -xzf "$pack_tmp" -C "$INSTALL_DIR"
 }
 
-install_vllm_backend_pack() {
-    if ! command -v bash >/dev/null 2>&1; then
-        echo "bash is required to install the certified managed-vLLM backend." >&2
-        exit 1
-    fi
-
-    pack_file="kapsl-backend-vllm-${VERSION}-${PLATFORM}.tar.gz"
-    pack_url="${BASE_URL}/${RUNTIME_PATH}/v${VERSION}/${pack_file}"
-    pack_tmp="${TMP_DIR}/${pack_file}"
-    checksum_tmp="${pack_tmp}.sha256"
-
-    echo "Installing certified Kapsl managed-vLLM backend..."
-    download "$pack_url" "$pack_tmp"
-    download "${pack_url}.sha256" "$checksum_tmp"
-    expected_hash="$(awk 'NR == 1 { print $1 }' "$checksum_tmp")"
-    actual_hash="$(sha256sum "$pack_tmp" | awk '{ print $1 }')"
-    if [ -z "$expected_hash" ] || [ "$actual_hash" != "$expected_hash" ]; then
-        echo "Managed-vLLM backend checksum mismatch." >&2
-        exit 1
-    fi
-
-    if ! tar -tzf "$pack_tmp" | awk '
-        $0 == "./" || $0 == "./backends/" || $0 == "./backends/vllm-bootstrap/" { next }
-        /^\.\/backends\/vllm-bootstrap\// && $0 !~ /(^|\/)\.\.(\/|$)/ { next }
-        { bad = 1 }
-        END { exit bad }
-    '; then
-        echo "Managed-vLLM backend archive contains an unexpected path." >&2
-        exit 1
-    fi
-
-    mkdir -p "$INSTALL_DIR/backends"
-    rm -rf "$INSTALL_DIR/backends/vllm-bootstrap"
-    tar -xzf "$pack_tmp" -C "$INSTALL_DIR"
-    rm -f "$pack_tmp"
-
-    bootstrap_root="$INSTALL_DIR/backends/vllm-bootstrap"
-    if [ ! -x "$bootstrap_root/bootstrap.sh" ]; then
-        echo "Managed-vLLM backend archive is missing bootstrap.sh." >&2
-        exit 1
-    fi
-    bash "$bootstrap_root/bootstrap.sh" \
-        "$bootstrap_root" \
-        "$INSTALL_DIR/backends/vllm"
-    rm -rf "$bootstrap_root"
-}
-
 # On Linux, confirm the installed binary's shared libraries resolve; a missing
 # one (typically libgomp.so.1) would otherwise fail at first run.
 check_runtime_libs() {
@@ -284,6 +237,9 @@ prefetch_backend_pack() {
     echo "Prefetching the signed ${backend} backend pack..."
     LD_LIBRARY_PATH="$with_libs" "$kapsl_bin" backend install "$backend" \
         --target "${PLATFORM}-${PACK_ACCELERATOR}"
+    if [ "$backend" = "vllm" ]; then
+        PREFETCHED_VLLM=1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -305,6 +261,7 @@ esac
 
 PREFETCH_ALL=""
 PREFETCH_VLLM=""
+PREFETCHED_VLLM=""
 PREFETCH_SGLANG=""
 PREFETCH_LLAMA_CPP=""
 PREFETCH_ONNX=""
@@ -416,21 +373,19 @@ case "$ACCELERATOR" in
         install_provider_pack "tensorrt" "10"
         ;;
 esac
-# Compatibility prefetch is explicit. Normal installations leave this
-# multi-gigabyte pack to Kapsl's signed lazy backend manager. PREFETCH_VLLM is
-# set only for CUDA and TensorRT installs.
-if [ -n "$PREFETCH_VLLM" ] \
-    && grep -aFq 'vllm-v1-packed-cuda-ipc/flash-attn' "${INSTALL_DIR}/${BIN_NAME}"; then
-    install_vllm_backend_pack
-fi
-
 check_runtime_libs
 
+# Prefetch is explicit. Normal installations leave these packs, some of them
+# several gigabytes, to Kapsl's signed lazy backend manager. PREFETCH_VLLM and
+# PREFETCH_SGLANG are set only for CUDA and TensorRT installs.
 if [ -n "$PREFETCH_LLAMA_CPP" ]; then
     prefetch_backend_pack llama-cpp
 fi
 if [ -n "$PREFETCH_ONNX" ]; then
     prefetch_backend_pack onnx
+fi
+if [ -n "$PREFETCH_VLLM" ]; then
+    prefetch_backend_pack vllm
 fi
 if [ -n "$PREFETCH_SGLANG" ]; then
     prefetch_backend_pack sglang
@@ -453,7 +408,8 @@ if [ "$ACCELERATOR" != "cpu" ]; then
     echo "Installed accelerator profile: ${ACCELERATOR}"
     echo "GGUF models: CUDA compiled into this runtime build."
     echo "ONNX models: CUDA execution provider installed."
-    if [ -x "${INSTALL_DIR}/backends/vllm/bin/python" ]; then
+    # A vLLM environment beside the binary comes from an earlier installer.
+    if [ -n "$PREFETCHED_VLLM" ] || [ -x "${INSTALL_DIR}/backends/vllm/bin/python" ]; then
         echo "SafeTensors generation models: managed vLLM backend installed."
     else
         echo "SafeTensors generation models: managed vLLM will be verified and installed on first eligible run."

@@ -77,7 +77,7 @@ fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy
 `backend install` fetches the pack a load on this host would use: llama.cpp or
 ONNX Runtime for the host's accelerator, or the one CUDA pack of vLLM or
 SGLang, which a CPU target or a build without CUDA support refuses. The
-installer's `--prefetch-backends llama-cpp,onnx,sglang` runs it with the
+installer's `--prefetch-backends` runs it for each listed backend with the
 installed accelerator as `--target`. It is an explicit request, so it
 ignores the `KAPSL_LAZY_BACKENDS` switches; whether a load then uses the cached
 pack still follows them. On a terminal `kapsl backend list` prints a table with

@@ -8,6 +8,7 @@ use crate::manager::{
     STANDARD_NATIVE_ADAPTER_ABI,
 };
 use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -297,18 +298,45 @@ pub fn install_backend(
         .into());
     }
     let report_constraints = requested.is_some();
-    let target = requested.unwrap_or_else(|| {
-        let device_info = kapsl_engine_core::runtime::resources::probe_devices();
-        let mut host = BackendTarget::current(&device_info);
-        // Pick what a load here would: a portable build serves GGUF from the
-        // CPU pack even where a CUDA device is visible.
-        if matches!(args.backend, InstallableBackend::LlamaCpp) {
-            host.accelerator = crate::llama_cpp_host_accelerator(&device_info);
-        }
-        host
-    });
+    let target = match requested {
+        Some(target) => target,
+        None => host_install_target(
+            args.backend,
+            &kapsl_engine_core::runtime::resources::probe_devices(),
+        )?,
+    };
     let manager = BackendManager::from_env(args.offline)?;
     Ok(manager.install_backend(args.backend, target, report_constraints)?)
+}
+
+/// The target a load of `backend` on this host would use, or why this host
+/// has none for it.
+pub(crate) fn host_install_target(
+    backend: InstallableBackend,
+    device_info: &DeviceInfo,
+) -> Result<BackendTarget, String> {
+    let mut host = BackendTarget::current(device_info);
+    match backend {
+        // A portable build serves GGUF from the CPU pack even where a CUDA
+        // device is visible.
+        InstallableBackend::LlamaCpp => {
+            host.accelerator = crate::llama_cpp_host_accelerator(device_info);
+        }
+        // The caller named no CPU target, so say what the probe found: a GPU
+        // the host cannot see, as in a container started without one, looks
+        // the same.
+        InstallableBackend::Vllm | InstallableBackend::Sglang
+            if host.accelerator == BackendAccelerator::Cpu =>
+        {
+            return Err(format!(
+                "no CUDA device was found on this host, and {} runs on CUDA only; pass --target {}-cuda to prepare the pack for another host",
+                backend.name(),
+                host.platform
+            ));
+        }
+        InstallableBackend::Onnx | InstallableBackend::Vllm | InstallableBackend::Sglang => {}
+    }
+    Ok(host)
 }
 
 impl BackendManager {

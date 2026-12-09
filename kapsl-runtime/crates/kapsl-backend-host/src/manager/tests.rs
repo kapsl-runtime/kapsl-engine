@@ -1,8 +1,8 @@
 use crate::manager::{
-    current_platform, ensure_has_cuda, ensure_onnx_profile, lexical_target_stays_inside,
-    read_json_bounded, sha256_file, validate_payload_manifest, version_at_least,
-    BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
-    BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
+    current_platform, ensure_has_cuda, ensure_onnx_profile, host_install_target,
+    lexical_target_stays_inside, read_json_bounded, sha256_file, validate_payload_manifest,
+    version_at_least, BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode,
+    BackendIndex, BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
     BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
     BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
     LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
@@ -947,6 +947,32 @@ fn install_refuses_managed_servers_on_a_cpu_target() {
             .unwrap_err()
             .to_string();
         assert!(error.contains("runs on CUDA only"), "{error}");
+    }
+}
+
+#[test]
+fn install_for_this_host_says_no_cuda_device_was_found() {
+    for backend in [InstallableBackend::Vllm, InstallableBackend::Sglang] {
+        let error = host_install_target(backend, &no_gpu_device_info()).unwrap_err();
+        assert!(
+            error.contains("no CUDA device was found on this host"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("--target {}-cuda", current_platform())),
+            "{error}"
+        );
+        let gpu = DeviceInfo {
+            has_cuda: true,
+            ..no_gpu_device_info()
+        };
+        let target = host_install_target(backend, &gpu).unwrap();
+        assert_eq!(target.accelerator, BackendAccelerator::Cuda);
+    }
+    // ONNX and llama.cpp publish CPU packs, so a host without CUDA gets one.
+    for backend in [InstallableBackend::Onnx, InstallableBackend::LlamaCpp] {
+        let target = host_install_target(backend, &no_gpu_device_info()).unwrap();
+        assert_eq!(target.accelerator, BackendAccelerator::Cpu);
     }
 }
 
