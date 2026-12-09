@@ -1042,6 +1042,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # would then ask for metadata.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
 
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
