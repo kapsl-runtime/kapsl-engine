@@ -15,7 +15,7 @@ manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.r
 manager_select="kapsl-runtime/crates/kapsl-backend-host/src/manager/select.rs"
 manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
 activator="kapsl-runtime/crates/kapsl-backend-host/src/onnx.rs"
-cpu_packager=".github/scripts/package-linux-ort-cpu-backend.sh"
+cpu_packager=".github/scripts/package-ort-cpu-backend.sh"
 accelerator_packager=".github/scripts/package-linux-ort-accelerator-backends.sh"
 integration_verifier=".github/scripts/verify-ort-integration-checkout.sh"
 release_importer=".github/scripts/import-signed-backend-release.py"
@@ -85,10 +85,15 @@ require_literal "$cpu_packager" ': "${KAPSL_ORT_INTEGRATIONS_REF:?'
 require_literal "$cpu_packager" 'verify-ort-integration-checkout.sh'
 require_literal "$cpu_packager" 'integrations/ort/packaging/build_cpu_pack.sh'
 require_literal "$cpu_packager" '"adapter_abi": "kapsl-backend-v1"'
-require_literal "$cpu_packager" 'runtime_soname = "libonnxruntime.so.1"'
-require_literal "$cpu_packager" 'v1.23.2/onnxruntime-linux-x64-1.23.2.tgz'
+require_literal "$cpu_packager" '"runtime": "libonnxruntime.so.1"'
+require_literal "$cpu_packager" 'microsoft/onnxruntime/releases/download/v1.23.2/'
+require_literal "$cpu_packager" '"archive": "onnxruntime-linux-x64-1.23.2.tgz"'
 require_literal "$cpu_packager" '1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b'
+require_literal "$cpu_packager" '"archive": "onnxruntime-linux-aarch64-1.23.2.tgz"'
+require_literal "$cpu_packager" '"archive": "onnxruntime-osx-arm64-1.23.2.tgz"'
+require_literal "$cpu_packager" '"archive": "onnxruntime-win-x64-1.23.2.zip"'
 require_literal "$cpu_packager" 'maximum_permitted_glibc'
+require_literal "$cpu_packager" 'maximum_permitted_macos'
 require_literal "$cpu_packager" 'engine index publisher owns the release key'
 require_literal "$accelerator_packager" ': "${KAPSL_ORT_INTEGRATIONS_REF:?'
 require_literal "$accelerator_packager" 'verify-ort-integration-checkout.sh'
@@ -229,7 +234,7 @@ for workflow in \
     exit 1
   fi
 done
-require_literal "$build_workflow" '.github/scripts/package-linux-ort-cpu-backend.sh'
+require_literal "$build_workflow" '.github/scripts/package-ort-cpu-backend.sh'
 require_literal "$build_workflow" '.github/ort-integration.lock'
 require_literal "$build_workflow" 'ref: ${{ steps.ort-integrations.outputs.ref }}'
 require_literal "$build_workflow" 'repository: kapsl-runtime/kapsl-integrations'
