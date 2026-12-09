@@ -12,7 +12,10 @@
 //!   bottom and the top of the range falls free when sequences end;
 //! - a tail segment that no live block reaches is unmapped once it stayed
 //!   unused for the policy's idle time, or at once when the reclaim planner
-//!   asks, and its charge returns to the authority.
+//!   asks, and its charge returns to the authority;
+//! - a request that says how much KV it will need has that room mapped and
+//!   held before it starts, so a device without room refuses the request
+//!   instead of failing it part-way.
 //!
 //! The pool knows nothing about the backend that uses it. The backend's host
 //! gives it the block geometry and, optionally, a hook that runs before
@@ -25,11 +28,11 @@
 
 use crate::runtime::memory::{
     KvGrowthDemand, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority, MemoryClaim,
-    MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
+    MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
 };
 use kapsl_core::loader::Manifest;
 use parking_lot::Mutex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -218,6 +221,10 @@ struct PoolState {
     window_started: Instant,
     /// Highest `frontier` since `window_started`.
     window_peak: u32,
+    /// Room held for admitted requests, oldest first: `(hold, blocks the
+    /// request has not taken yet)`.
+    held: VecDeque<(u64, u32)>,
+    next_hold: u64,
     pending: Option<PendingCleanup>,
     closed: bool,
 }
@@ -225,6 +232,45 @@ struct PoolState {
 impl PoolState {
     fn mapped_bytes(&self) -> usize {
         self.segment_ends.last().copied().unwrap_or(0)
+    }
+
+    fn live_blocks(&self) -> usize {
+        (self.frontier as usize).saturating_sub(self.free.len())
+    }
+
+    fn held_blocks(&self) -> usize {
+        self.held.iter().map(|(_, blocks)| *blocks as usize).sum()
+    }
+
+    /// Blocks just handed out come out of the room held for requests. The
+    /// pool cannot tell whose blocks they are, so the oldest hold gives
+    /// first; the total stays right, and every hold ends with its request.
+    fn take_held(&mut self, mut blocks: usize) {
+        for (_, held) in self.held.iter_mut() {
+            let taken = blocks.min(*held as usize);
+            *held -= taken as u32;
+            blocks -= taken;
+            if blocks == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Room an admitted request holds in a pool until it ends: blocks that stay
+/// mapped for it, whatever shrinks the pool meanwhile.
+pub(crate) struct ElasticKvRoom {
+    pool: Arc<ElasticKvPool>,
+    hold: u64,
+}
+
+impl Drop for ElasticKvRoom {
+    fn drop(&mut self) {
+        self.pool
+            .state
+            .lock()
+            .held
+            .retain(|(hold, _)| *hold != self.hold);
     }
 }
 
@@ -318,10 +364,14 @@ impl ElasticKvPool {
         blocks as usize * self.bytes_per_block
     }
 
-    /// The lowest segment end a shrink may reach: live blocks and the floor
-    /// stay mapped.
+    /// The lowest segment end a shrink may reach: live blocks, the room
+    /// held for requests and the floor stay mapped.
     fn shrink_floor(&self, state: &PoolState) -> usize {
-        let live_end = self.block_bytes(state.frontier);
+        let kept_blocks = state
+            .live_blocks()
+            .saturating_add(state.held_blocks())
+            .max(state.frontier as usize);
+        let live_end = kept_blocks.saturating_mul(self.bytes_per_block);
         state
             .segment_ends
             .iter()
@@ -536,7 +586,41 @@ impl ElasticKvPool {
             ));
         }
         state.window_peak = state.window_peak.max(state.frontier);
+        state.take_held(count);
         Ok(blocks)
+    }
+
+    /// Hold room for a request that will need `bytes` of blocks, mapping now
+    /// what is missing. A device without room refuses here, before the
+    /// request starts, and reclaim is asked for the memory. The room stays
+    /// the request's until it takes the blocks or the guard drops.
+    pub(crate) fn hold_room(self: &Arc<Self>, bytes: usize) -> Result<ElasticKvRoom, String> {
+        let blocks = bytes.div_ceil(self.bytes_per_block).min(self.max_blocks);
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(format!("elastic KV pool {} is released", self.id));
+        }
+        // More requests than sequence slots may be admitted at once; the
+        // ones that wait for a slot cannot all have room, and need none
+        // until a sequence ends.
+        let wanted = state
+            .live_blocks()
+            .saturating_add(state.held_blocks())
+            .saturating_add(blocks)
+            .min(self.max_blocks);
+        if wanted > self.blocks_in(state.mapped_bytes()) as usize {
+            let least = align_up(wanted * self.bytes_per_block, self.granularity)
+                .unwrap_or(self.virtual_bytes)
+                .min(self.virtual_bytes);
+            self.grow(&mut state, least)?;
+        }
+        let hold = state.next_hold;
+        state.next_hold += 1;
+        state.held.push_back((hold, blocks as u32));
+        Ok(ElasticKvRoom {
+            pool: Arc::clone(self),
+            hold,
+        })
     }
 
     /// Give blocks back. Their memory stays mapped until a shrink.
@@ -713,6 +797,46 @@ impl ElasticKvPools {
         self.live().into_iter().find(|pool| pool.id == id)
     }
 
+    /// Admit the KV a request plans to use where an elastic pool holds it.
+    ///
+    /// A backend reports that KV as a runtime-managed claim, which the
+    /// memory authority would measure against the device's fixed pool and
+    /// reserve beside the bytes the elastic pool maps for the same blocks.
+    /// Such a claim leaves the plan here and becomes room held in the pool of
+    /// its owner and domain. Returns the rest of the plan and the room, or
+    /// `None` when no claim of the plan belongs to a pool.
+    pub(crate) fn hold_request_room(
+        &self,
+        plan: &MemoryPlan,
+    ) -> Result<Option<(MemoryPlan, Vec<ElasticKvRoom>)>, String> {
+        let pools = self.live();
+        if pools.is_empty() {
+            return Ok(None);
+        }
+        let pool_of = |claim: &MemoryClaim| {
+            let pooled = claim.class == MemoryAllocationClass::KvCache
+                && matches!(claim.source, MemoryClaimSource::Runtime { .. });
+            pools
+                .iter()
+                .find(|pool| pooled && pool.owner == claim.owner && pool.domain == claim.domain)
+        };
+        if !plan.claims().iter().any(|claim| pool_of(claim).is_some()) {
+            return Ok(None);
+        }
+        let mut rest = MemoryPlan::new();
+        let mut room = Vec::new();
+        for claim in plan.claims() {
+            match pool_of(claim) {
+                Some(pool) if claim.bytes != 0 => room.push(pool.hold_room(claim.bytes)?),
+                Some(_) => {}
+                None => {
+                    rest.push(claim.clone());
+                }
+            }
+        }
+        Ok(Some((rest, room)))
+    }
+
     /// What each replica of the model could give back, as
     /// `(replica ID, candidate)`.
     pub(crate) fn trim_candidates(
@@ -811,6 +935,8 @@ impl ElasticKvPools {
                 last_grew: None,
                 window_started: Instant::now(),
                 window_peak: 0,
+                held: VecDeque::new(),
+                next_hold: 0,
                 pending: None,
                 closed: false,
             }),

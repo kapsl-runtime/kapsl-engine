@@ -334,7 +334,8 @@ next pooled model. With no startup models, the pool is created when the first
 pooled model targets the device.
 
 A model is pooled when its route allocates from the runtime pool: GGUF on the
-compiled shared-KV backend or the signed `llama-cpp/cuda12` pack (KV), native
+compiled shared-KV backend or the signed `llama-cpp/cuda12` pack (KV, unless
+the model uses [`live_resize`](#elastic-llamacpp-kv)), native
 SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, and ONNX on a signed
 `onnx/cuda12` or `onnx/tensorrt10` pack. Embedded ONNX Runtime without the
 opt-in keeps its own arena.
@@ -386,20 +387,28 @@ metadata:
   reservation needs, and at least 64 MiB or a quarter of the pool when the
   device has room for that. Each step is admitted against the device's memory
   budget first.
-- The pool starts at one block per layer, rounded up to the CUDA VMM
-  granule, and never shrinks below that.
+- The pool starts at its block table plus one block per layer, rounded up to
+  the CUDA VMM granule, and never shrinks below that.
 - Blocks are handed out lowest first. Memory above the highest block in use
   is returned after it stayed unused for `shrink_idle_seconds`, and at once
   when another model needs it (the `kv` level of
   [Releasing memory when it is short](#releasing-memory-when-it-is-short)).
   Memory below a block in use stays mapped, so one long-lived sequence near
   the top keeps what lies under it.
-- When the device has no room for a step, the reservation is refused as it is
-  when the fixed pool is full, and Kapsl asks other models for the memory, so
-  a later request can succeed.
-- The block table stays in the device pool, so that pool is still created at
-  its usual size, growth room included, although it no longer holds the
-  model's KV.
+- Before a request starts, Kapsl maps room for the KV it will need (prompt
+  plus `max_new_tokens`, at most the context) and holds it until the request
+  ends. When the device has no room for it, the request is refused with HTTP
+  429 before it starts, and Kapsl asks other models for the memory, so a
+  retry can succeed.
+- A sequence that needs more than that room maps more as it goes. If the
+  device is full at that moment, the requests in that decode step fail with
+  HTTP 500 (`decode failed`).
+- The model takes nothing from the device pool: the block table sits in the
+  first blocks of its own pool. In automatic mode a device whose pooled models
+  all use `live_resize` therefore gets no device pool, and the memory its
+  growth room would hold stays free for the models. A pool you set with
+  `KAPSL_GPU_DEVICE_POOL_MODE` or `KAPSL_GPU_DEVICE_POOL_BYTES` is created as
+  before.
 
 `live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
 the runtime-owned KV pool, on Linux (see `KAPSL_LAZY_LLAMA_CPP_PACKS` in
