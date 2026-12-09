@@ -17,7 +17,7 @@ mod scaling;
 mod swap;
 
 pub(crate) use infer::{build_model_infer_route, ModelInferRouteConfig};
-pub(crate) use infer_stream::{build_model_infer_stream_route, ModelInferStreamRouteConfig};
+pub(crate) use infer_stream::build_model_infer_stream_route;
 pub(crate) use lifecycle::{build_model_lifecycle_routes, ModelLifecycleRoutesConfig};
 use reader::{build_model_reader_routes, ModelReaderRoutesConfig};
 use scaling::{build_model_scaling_routes, ModelScalingRoutesConfig};
@@ -66,21 +66,15 @@ pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
         models: models.clone(),
     });
 
-    let infer_route = build_model_infer_route(ModelInferRouteConfig {
-        models: models.clone(),
-        inference: inference.clone(),
-        log_sensitive_ids: log_sensitive_ids_for_api,
-        rag: rag.clone(),
-        auth: auth.clone(),
-    });
-
-    let infer_stream_route = build_model_infer_stream_route(ModelInferStreamRouteConfig {
+    let infer_config = ModelInferRouteConfig {
         models: models.clone(),
         inference,
         log_sensitive_ids: log_sensitive_ids_for_api,
         rag,
         auth,
-    });
+    };
+    let infer_route = build_model_infer_route(infer_config.clone());
+    let infer_stream_route = build_model_infer_stream_route(infer_config);
 
     let scaling_routes = build_model_scaling_routes(ModelScalingRoutesConfig {
         auto_scaler: auto_scaler_api.clone(),
