@@ -226,8 +226,9 @@ jobs:
           set -euo pipefail
           # generate-backend-index.py signs with the openssl that Python finds.
           openssl_version="$(python3 -c 'import subprocess; print(subprocess.check_output(["openssl", "version"], text=True).strip())')"
-          if [[ "$openssl_version" != "OpenSSL 3"* ]]; then
-            echo "Signing the test index needs OpenSSL 3, found: $openssl_version" >&2
+          # `pkeyutl -sign -rawin` came in OpenSSL 3.0; Windows runners ship 4.x.
+          if [[ ! "$openssl_version" =~ ^OpenSSL\ ([0-9]+)\. ]] || (( BASH_REMATCH[1] < 3 )); then
+            echo "Signing the test index needs OpenSSL 3 or newer, found: $openssl_version" >&2
             exit 1
           fi
           key_file="$RUNNER_TEMP/llama-cpu-test-key.pem"

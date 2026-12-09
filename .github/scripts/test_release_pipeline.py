@@ -1047,6 +1047,9 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertNotIn("sha256sum", certifier)
         # Git Bash would rewrite a test key starting with / as a Windows path.
         self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
+        self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
+        self.assertNotIn('!= "OpenSSL 3"*', self.source)
 
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
