@@ -1036,22 +1036,21 @@ class InstallerAssetTests(TestCase):
     def test_the_asset_list_is_what_each_platform_installer_requests(self):
         self.assertEqual(self.listed("linux-x86_64"), [
             "kapsl-1.2.3-linux-x86_64.tar.gz", "kapsl-1.2.3-linux-x86_64",
-            "kapsl-1.2.3-linux-x86_64-cuda12.tar.gz",
-            "kapsl-provider-tensorrt10-1.2.3-linux-x86_64.tar.gz"])
+            "kapsl-1.2.3-linux-x86_64-cuda12.tar.gz"])
         for platform in ("linux-aarch64", "macos-aarch64", "macos-x86_64"):
             self.assertEqual(self.listed(platform),
                              [f"kapsl-1.2.3-{platform}.tar.gz", f"kapsl-1.2.3-{platform}"])
         self.assertEqual(self.listed("windows-x86_64"), [
-            "kapsl-1.2.3-windows-x86_64.zip", "kapsl-1.2.3-windows-x86_64.exe",
-            "kapsl-provider-cuda12-1.2.3-windows-x86_64.zip",
-            "kapsl-provider-tensorrt10-1.2.3-windows-x86_64.zip"])
+            "kapsl-1.2.3-windows-x86_64.zip", "kapsl-1.2.3-windows-x86_64.exe"])
+        # Since 0.3.2 no release publishes provider packs.
+        for platform in ("linux-x86_64", "windows-x86_64"):
+            self.assertFalse([name for name in self.listed(platform) if "provider" in name])
         self.assertNotEqual(self.verify("--list", "--platform", "solaris-sparc").returncode, 0)
         # The installers still build their download names this way.
         shell = (ROOT / "installers/install.sh").read_text()
         for literal in ('BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}.tar.gz"',
                         'BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}-cuda12.tar.gz"',
                         'BIN_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}"',
-                        'pack_file="kapsl-provider-${provider}${provider_version}-${VERSION}-${PLATFORM}.tar.gz"',
                         # Every backend prefetch goes through the runtime.
                         '"$kapsl_bin" backend install "$backend"'):
             self.assertIn(literal, shell)
@@ -1059,8 +1058,15 @@ class InstallerAssetTests(TestCase):
         powershell = (ROOT / "installers/install.ps1").read_text()
         for literal in ('$BundleFile = "$BinName-$Version-$Platform.zip"',
                         '$BinFile = "$BinName-$Version-$Platform.exe"',
-                        '$PackFile = "kapsl-provider-$Provider$ProviderVersion-$Version-$Platform.zip"'):
+                        '& $Exe backend install $Backend --target "$Platform-cpu"'):
             self.assertIn(literal, powershell)
+        # Provider packs are fetched only for releases that carry built-in engines.
+        self.assertIn('install_provider_pack "tensorrt" "10"', shell)
+        self.assertLess(shell.index('[ -f "${INSTALLED_BUNDLE_DIR}/kapsl-provider-cuda12.json" ]'),
+                        shell.index('install_provider_pack "tensorrt" "10"'))
+        self.assertNotIn('install_provider_pack "cuda"', shell)
+        self.assertLess(powershell.index('"onnxruntime_providers_shared.dll"'),
+                        powershell.index('Install-ProviderPack -Provider "cuda"'))
         packager = (ROOT / ".github/scripts/package-windows-portable-runtime.ps1").read_text()
         for literal in ('$binName = "kapsl-$Version-windows-$arch.exe"',
                         '$bundleName = "kapsl-$Version-windows-$arch.zip"'):
@@ -1075,7 +1081,7 @@ class InstallerAssetTests(TestCase):
                 (assets / name).write_bytes(b"fixture")
             result = self.verify(*platforms, "--assets-dir", str(assets))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("All 10 installer assets are present", result.stdout)
+            self.assertIn("All 7 installer assets are present", result.stdout)
             # A release with only the CUDA archive and the installers' packages.
             (assets / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
             (assets / "kapsl-1.2.3-linux-x86_64").unlink()
@@ -1110,7 +1116,7 @@ class InstallerAssetTests(TestCase):
                 arguments = ("--platform", "linux-x86_64", "--public-root", public)
                 result = self.verify(*arguments, environment=environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("All 4 installer assets are public", result.stdout)
+                self.assertIn("All 3 installer assets are public", result.stdout)
                 (release / "kapsl-1.2.3-linux-x86_64.tar.gz").unlink()
                 result = self.verify(*arguments, environment=environment)
                 self.assertNotEqual(result.returncode, 0)

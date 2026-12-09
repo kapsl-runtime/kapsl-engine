@@ -28,26 +28,30 @@ The installer takes `--accelerator cpu|cuda|tensorrt`, `--channel
 stable|beta`, and `--prefetch-backends` with a comma-separated list of `vllm`,
 `sglang`, `llama-cpp` and `onnx`, or `all` or `none`. Accelerator builds are
 Linux x86_64 only, and an unavailable accelerator build is an error, never a
-CPU substitute. Signed backend packs (managed vLLM and SGLang, ONNX accelerator
-packs, llama.cpp CPU packs) are installed on first use instead, after
-preliminary memory admission, into a cache per runtime version;
-`--prefetch-backends` installs the listed packs up front, each through
-`kapsl backend install` for the installed accelerator, into that same cache.
-`vllm` and `sglang` need a CUDA or TensorRT install. See
-[Lazy Backend Packs](backend-packs.md).
+CPU substitute. The runtime carries no inference engine: signed backend packs
+(llama.cpp and ONNX Runtime on every platform, managed vLLM and SGLang on
+Linux x86_64 with CUDA) are installed on first use instead, after preliminary
+memory admission, into a cache per runtime version. `--prefetch-backends`
+installs the listed packs up front, each through `kapsl backend install` for
+the installed accelerator, into that same cache. `vllm` and `sglang` need a
+CUDA or TensorRT install. A TensorRT install is the CUDA runtime with the
+TensorRT ONNX Runtime pack prefetched. See [Lazy Backend Packs](backend-packs.md).
 
 On Windows PowerShell:
 
 ```powershell
 irm https://downloads.kapsl.net/install.ps1 | iex
+# or, with the packs fetched now:
+& ([scriptblock]::Create((irm https://downloads.kapsl.net/install.ps1))) -PrefetchBackends llama-cpp,onnx
 ```
 
 Windows and macOS installs run on the CPU: their llama.cpp and ONNX Runtime
-packs are CPU builds.
+packs are CPU builds. Since 0.3.2 `install.ps1 -Accelerator cuda|tensorrt`
+(and `install-cuda.ps1`, `install-tensorrt.ps1`) stops with that explanation;
+for older versions it still installs their provider packs.
 
 The beta channel has the same entry points with a `-beta` suffix
-(`install-beta.sh`, `install-beta-cuda.sh`, `install-beta.ps1`,
-`install-beta-cuda.ps1`, `install-beta-tensorrt.ps1`). On Linux x86_64,
+(`install-beta.sh`, `install-beta-cuda.sh`, `install-beta.ps1`). On Linux x86_64,
 `install-beta.sh` picks the CUDA build when `nvidia-smi -L` works and the
 portable build otherwise; `KAPSL_ACCELERATOR` or `--accelerator` overrides it.
 

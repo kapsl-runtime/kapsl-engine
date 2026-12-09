@@ -1,12 +1,19 @@
 # Published Kapsl CLI installer for Windows
 # Usage: irm https://downloads.kapsl.net/install.ps1 | iex
-# Saved-script usage: .\install.ps1 -Accelerator cuda
+# Saved-script usage: .\install.ps1 -PrefetchBackends llama-cpp,onnx
+#
+# Kapsl runs on the CPU on Windows. llama.cpp and ONNX Runtime come from signed
+# CPU backend packs, which Kapsl downloads and verifies on first use;
+# -PrefetchBackends fetches them now. -Accelerator cuda and tensorrt remain for
+# releases before 0.3.2, which added GPU support through provider packs.
 [CmdletBinding()]
 param(
     [ValidateSet("cpu", "cuda", "cuda12", "tensorrt", "tensorrt10")]
     [string]$Accelerator = "cpu",
     [ValidateSet("stable", "beta")]
-    [string]$Channel = "stable"
+    [string]$Channel = "stable",
+    # A comma-separated list of llama-cpp and onnx, or all, or none.
+    [string]$PrefetchBackends = ""
 )
 
 Set-StrictMode -Version Latest
@@ -17,9 +24,12 @@ $BinName = "kapsl"
 $InstallDir = if ($env:KAPSL_INSTALL_DIR) { $env:KAPSL_INSTALL_DIR } else { "$env:LOCALAPPDATA\Kapsl\bin" }
 
 # Backward-compatible automation fallback. Interactive users should use
-# install-cuda.ps1, install-tensorrt.ps1, or the -Accelerator parameter.
+# the -Accelerator and -PrefetchBackends parameters.
 if (-not $PSBoundParameters.ContainsKey("Accelerator") -and $env:KAPSL_ACCELERATOR) {
     $Accelerator = $env:KAPSL_ACCELERATOR
+}
+if (-not $PSBoundParameters.ContainsKey("PrefetchBackends") -and $env:KAPSL_PREFETCH_BACKENDS) {
+    $PrefetchBackends = $env:KAPSL_PREFETCH_BACKENDS
 }
 $Accelerator = $Accelerator.ToLowerInvariant()
 $Channel = $Channel.ToLowerInvariant()
@@ -53,6 +63,8 @@ function Get-LatestVersion {
     }
 }
 
+# Releases before 0.3.2 carry ONNX Runtime beside kapsl.exe and add GPU support
+# through provider packs. Only those releases publish one.
 function Install-ProviderPack {
     param(
         [Parameter(Mandatory = $true)]
@@ -79,6 +91,31 @@ function Install-ProviderPack {
     Copy-Item -Path (Join-Path $PackExtract "*") -Destination $InstallDir -Recurse -Force
 }
 
+# Download, verify and cache one signed backend pack through the installed
+# runtime, which owns the pack index, its signature and the cache layout.
+function Install-BackendPack {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Backend
+    )
+
+    $Exe = Join-Path $InstallDir "$BinName.exe"
+    & $Exe backend install --help *> $null
+    if ($LASTEXITCODE -ne 0) {
+        if ($PrefetchAll) {
+            Write-Host "kapsl $Version cannot prefetch backend packs; it fetches the $Backend pack on first use."
+            return
+        }
+        throw "kapsl $Version has no 'kapsl backend install' command, so the $Backend pack cannot be prefetched. Install a newer version, or leave $Backend out of -PrefetchBackends."
+    }
+
+    Write-Host "Prefetching the signed $Backend backend pack..."
+    & $Exe backend install $Backend --target "$Platform-cpu"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Prefetching the $Backend backend pack failed (kapsl exited with $LASTEXITCODE)."
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -86,6 +123,21 @@ $Platform = Get-Platform
 
 if ($Accelerator -notin @("cpu", "cuda", "cuda12", "tensorrt", "tensorrt10")) {
     throw "Unsupported accelerator '$Accelerator'. Use cpu, cuda, or tensorrt."
+}
+
+# `all` means "whatever this install can use"; a named backend is a request
+# the installer must not silently drop.
+$PrefetchAll = $false
+$Prefetch = [System.Collections.Generic.List[string]]::new()
+foreach ($Backend in ($PrefetchBackends -split "[,\s]+")) {
+    switch ($Backend.ToLowerInvariant()) {
+        { $_ -in @("", "none") } { }
+        "all" { $PrefetchAll = $true; foreach ($b in @("llama-cpp", "onnx")) { if (-not $Prefetch.Contains($b)) { $Prefetch.Add($b) } } }
+        { $_ -in @("llama-cpp", "llama_cpp", "llama.cpp") } { if (-not $Prefetch.Contains("llama-cpp")) { $Prefetch.Add("llama-cpp") } }
+        "onnx" { if (-not $Prefetch.Contains("onnx")) { $Prefetch.Add("onnx") } }
+        { $_ -in @("vllm", "sglang") } { throw "vllm and sglang run on Linux x86_64 with CUDA only." }
+        default { throw "Unsupported backend prefetch '$Backend'. Use a comma-separated list of llama-cpp and onnx, or all, or none." }
+    }
 }
 
 $Version = $env:KAPSL_VERSION
@@ -110,6 +162,7 @@ New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 try {
     $TempBundle = Join-Path $TempDir $BundleFile
     $ExtractDir = Join-Path $TempDir "bundle"
+    $BundleDir = $null
 
     try {
         Invoke-WebRequest -Uri $BundleUrl -OutFile $TempBundle -UseBasicParsing
@@ -120,10 +173,21 @@ try {
         if (-not $BundleExe) {
             throw "Downloaded bundle does not contain $BinName.exe"
         }
-
-        Copy-Item -Path (Join-Path $BundleExe.Directory.FullName "*") -Destination $InstallDir -Recurse -Force
+        $BundleDir = $BundleExe.Directory.FullName
     } catch {
         Write-Host "Bundle install failed or is unavailable: $($_.Exception.Message)"
+    }
+
+    # A bundle from before 0.3.2 carries ONNX Runtime beside kapsl.exe. Releases
+    # old enough to have no bundle predate 0.3.2 too.
+    $BuiltInEngines = (-not $BundleDir) -or (Test-Path (Join-Path $BundleDir "onnxruntime_providers_shared.dll"))
+    if ($Accelerator -ne "cpu" -and -not $BuiltInEngines) {
+        throw "Kapsl $Version runs on the CPU on Windows: llama.cpp and ONNX Runtime come from CPU packs. GPU support on Windows (the CUDA and TensorRT provider packs) ended in Kapsl 0.3.2. Run the installer without -Accelerator, or use Linux x86_64 for CUDA."
+    }
+
+    if ($BundleDir) {
+        Copy-Item -Path (Join-Path $BundleDir "*") -Destination $InstallDir -Recurse -Force
+    } else {
         Write-Host "Falling back to single executable."
         $TempFile = Join-Path $TempDir $BinFile
         try {
@@ -147,6 +211,19 @@ try {
     Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Prefetch is explicit. Normal installations leave the packs to Kapsl's signed
+# lazy backend manager. A release with built-in engines needs none.
+foreach ($Backend in $Prefetch) {
+    if ($BuiltInEngines) {
+        if (-not $PrefetchAll) {
+            throw "kapsl $Version has llama.cpp and ONNX Runtime built in and uses no $Backend pack on Windows. Leave $Backend out of -PrefetchBackends."
+        }
+        Write-Host "kapsl $Version has llama.cpp and ONNX Runtime built in; there is no $Backend pack to prefetch."
+        continue
+    }
+    Install-BackendPack -Backend $Backend
+}
+
 $DestPath = Join-Path $InstallDir "$BinName.exe"
 Write-Host "Installed to $DestPath"
 
@@ -162,5 +239,8 @@ if ($UserPath -notlike "*$InstallDir*") {
 Write-Host ""
 if ($Accelerator -ne "cpu") {
     Write-Host "Installed accelerator profile: $Accelerator"
+}
+if (-not $BuiltInEngines) {
+    Write-Host "GGUF and ONNX models: signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use."
 }
 Write-Host "Run 'kapsl --help' to get started."
