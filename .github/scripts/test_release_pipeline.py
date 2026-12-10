@@ -378,14 +378,17 @@ class AssemblyTests(TestCase):
         self.output = self.root.parent / "dist"
         self.commit = "a" * 40
         self.version = "0.2.7"
-        for item in build.components(True):
-            directory = self.root / f"build-cuda-{item['component']}-{self.commit}"
+        self.add_parts(build.assembled_components(True))
+
+    def add_parts(self, names):
+        for name in names:
+            directory = self.root / f"build-cuda-{name}-{self.commit}"
             directory.mkdir()
-            archive = directory / f"kapsl-{item['component']}-{self.version}-linux-x86_64.tar.gz"
-            archive.write_bytes(item["component"].encode())
+            archive = directory / f"kapsl-{name}-{self.version}-linux-x86_64.tar.gz"
+            archive.write_bytes(name.encode())
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_name(archive.name + ".sha256").write_text(f"{digest}  dist/{archive.name}\n")
-            if item["component"] != "engine":
+            if name != "engine":
                 archive.with_name(archive.name + ".manifest.json").write_text("{}\n")
 
     def assemble(self):
@@ -397,6 +400,19 @@ class AssemblyTests(TestCase):
         # for each of the four stable packs (llama CPU and CUDA, vLLM, SGLang).
         self.assertEqual(len(list(self.output.iterdir())), 14)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
+
+    def test_a_beta_also_needs_its_ort_cpu_and_gpu_packs(self):
+        with self.assertRaisesRegex(ValueError, "component set"):
+            build.assemble(self.root, self.output, self.version, self.commit, False)
+        self.add_parts(["ort-cpu", "ort-cuda12"])
+        with self.assertRaisesRegex(ValueError, "component set"):
+            build.assemble(self.root, self.output, self.version, self.commit, False)
+        self.add_parts(["ort-tensorrt10"])
+        build.assemble(self.root, self.output, self.version, self.commit, False)
+        self.assertEqual(len(list(self.output.iterdir())), 23)
+        # A stable build imports the ORT packs, so built ones are refused there.
+        self.assertEqual(build.assembled_components(True),
+                         [item["component"] for item in build.components(True)])
 
     def test_missing_component_fails_without_moving_existing_outputs(self):
         next(self.root.iterdir()).rename(self.root.parent / "missing-component")
@@ -680,7 +696,7 @@ class WorkflowTests(TestCase):
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
-        self.assertIn("needs: [prepare, components]", assemble_job)
+        self.assertIn("needs: [prepare, components, ort-gpu]", assemble_job)
         self.assertIn("pattern: build-cuda-*-${{ github.sha }}", assemble_job)
         self.assertIn("merge-multiple: false", assemble_job)
         self.assertIn("name: runtime-cuda-linux-x86_64", assemble_job)
@@ -692,6 +708,28 @@ class WorkflowTests(TestCase):
                           job(caller_source, "prepare-version"))
             self.assertEqual(caller_source.count("pattern: runtime-*"),
                              caller_source.count("name: Download installer artifacts"))
+
+    def test_betas_build_the_ort_gpu_packs_on_the_host_and_stable_imports_them(self):
+        source = workflow("build-linux-accelerators")
+        block = job(source, "ort-gpu")
+        self.assertIn("needs: prepare", block)
+        self.assertIn("if: '!inputs.cache_only && !inputs.stable_release'", block)
+        # Docker collects the pinned CUDA runtime image, so no container here.
+        self.assertIn("runs-on: ubuntu-22.04", block)
+        self.assertNotIn("container:", block)
+        profiles = re.search(r"profile: \[([^\]]*)\]", block)[1]
+        self.assertEqual(tuple(p.strip() for p in profiles.split(",")), build.ORT_GPU_PROFILES)
+        self.assertIn("KAPSL_ORT_PACK_PROFILE: ${{ matrix.profile }}", block)
+        self.assertIn("run: .github/scripts/package-linux-ort-accelerator-backends.sh", block)
+        self.assertIn("name: build-cuda-ort-${{ matrix.profile }}-${{ github.sha }}", block)
+        self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
+        condition = " ".join(job(source, "assemble").split("runs-on:")[0].split())
+        self.assertIn("needs.components.result == 'success'", condition)
+        self.assertIn("(needs.ort-gpu.result == 'success' || (inputs.stable_release "
+                      "&& needs.ort-gpu.result == 'skipped'))", condition)
+        self.assertIn("if: inputs.stable_release",
+                      step(source, "Import immutable signed ORT backend packs"))
+        self.assertNotIn("collect-linux-tensorrt-runtime", source)
 
     def test_reusable_build_callers_grant_the_requested_permissions(self):
         # GitHub rejects the whole workflow before jobs start if a reusable

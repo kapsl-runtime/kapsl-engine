@@ -20,7 +20,6 @@ on:
       - ".github/ort-release.lock.json"
       - ".github/ort-cpu-parity.lock.json"
       - ".github/scripts/certify-ort-cpu-parity.sh"
-      - ".github/scripts/collect-linux-tensorrt-runtime.sh"
       - ".github/scripts/test-package-linux-ort-cpu-backend.sh"
       - ".github/scripts/test-package-linux-ort-accelerator-backends.sh"
       - ".github/scripts/test-verify-ort-integration-checkout.sh"
@@ -244,7 +243,6 @@ jobs:
           bash -n .github/scripts/package-linux-ort-accelerator-backends.sh
           bash -n .github/scripts/verify-ort-integration-checkout.sh
           bash -n .github/scripts/certify-ort-cpu-parity.sh
-          bash -n .github/scripts/collect-linux-tensorrt-runtime.sh
           bash -n .github/scripts/test-package-linux-ort-cpu-backend.sh
           bash -n .github/scripts/test-package-linux-ort-accelerator-backends.sh
           bash -n .github/scripts/test-verify-ort-integration-checkout.sh

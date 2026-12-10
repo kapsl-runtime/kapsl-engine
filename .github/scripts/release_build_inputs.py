@@ -12,6 +12,9 @@ import re
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?")
 # The exact kapsl-integrations commit the managed-vLLM connector is built from.
 VLLM_INTEGRATION_LOCK = Path(".github/vllm-integration.lock")
+# The ONNX Runtime GPU packs a beta builds in the workflow's host-only ort-gpu
+# job (outside the CUDA container matrix). Stable imports them instead.
+ORT_GPU_PROFILES = ("cuda12", "tensorrt10")
 
 
 def flag(environ, name):
@@ -48,6 +51,14 @@ def components(stable, cache_only=False):
     return result
 
 
+def assembled_components(stable):
+    """Every build part the assembly expects: the matrix plus a beta's ORT GPU packs."""
+    names = [item["component"] for item in components(stable)]
+    if not stable:
+        names += [f"ort-{profile}" for profile in ORT_GPU_PROFILES]
+    return names
+
+
 def plan(environ, manifest, vllm_lock):
     stable = flag(environ, "STABLE_RELEASE")
     cache_only = flag(environ, "CACHE_ONLY")
@@ -82,7 +93,7 @@ def plan(environ, manifest, vllm_lock):
 def assemble(root, output, version, commit, stable):
     if not VERSION.fullmatch(version) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Invalid release version or source commit")
-    expected = {f"build-cuda-{item['component']}-{commit}" for item in components(stable)}
+    expected = {f"build-cuda-{name}-{commit}" for name in assembled_components(stable)}
     if {path.name for path in root.iterdir()} != expected:
         raise ValueError("Downloaded component set does not match the release plan")
     if output.exists() and (output.is_symlink() or any(output.iterdir())):
