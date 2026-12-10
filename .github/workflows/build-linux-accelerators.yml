@@ -324,9 +324,8 @@ jobs:
 
   # The CPU packs of a beta for the platforms other than linux-x86_64 (built
   # by the ort-cpu and llama-cpu components), each built natively on its own
-  # runner: ONNX Runtime everywhere, llama.cpp where `llama` is true (the SDK
-  # links llama.cpp with Metal on macOS). Like ort-gpu, a stable build does
-  # not run this job.
+  # runner: ONNX Runtime everywhere, llama.cpp where `llama` is true. Like
+  # ort-gpu, a stable build does not run this job.
   cpu-packs:
     name: Build CPU backend packs (${{ matrix.platform }})
     needs: prepare
@@ -342,7 +341,7 @@ jobs:
             llama: true
           - platform: macos-aarch64
             runner: macos-latest
-            llama: false
+            llama: true
           - platform: windows-x86_64
             runner: windows-latest
             llama: true
@@ -467,7 +466,13 @@ jobs:
         env:
           KAPSL_LLAMA_PACK_PROFILE: cpu
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-llama-cpp-backend-packs.sh
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ] \
+            && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            export KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"
+          fi
+          .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Upload the llama.cpp CPU pack
         if: matrix.llama

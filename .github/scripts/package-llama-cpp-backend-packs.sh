@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Build the llama.cpp packs for this runner's platform: cpu and cuda12 on
-# linux-x86_64, cpu on linux-aarch64 and windows-x86_64 (under Git Bash).
-# Packs are built natively on each platform; there is no cross-compilation.
+# linux-x86_64, cpu on linux-aarch64, macos-aarch64 (without Metal) and
+# windows-x86_64 (under Git Bash). Packs are built natively on each platform;
+# there is no cross-compilation.
+#
+# On macOS, set KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK to re-sign the pack's
+# library with the Developer ID that signs kapsl (see
+# sign-macos-pack-libraries.sh).
 set -euo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -22,11 +27,10 @@ host_arch="${RUNNER_ARCH:-$(uname -m)}"
 case "$host_os-$host_arch" in
   Linux-X64 | Linux-x86_64) platform=linux-x86_64; architecture=x86_64 ;;
   Linux-ARM64 | Linux-aarch64) platform=linux-aarch64; architecture=aarch64 ;;
+  macOS-ARM64 | Darwin-arm64) platform=macos-aarch64; architecture=aarch64 ;;
   Windows-X64 | MINGW64_NT*-x86_64 | MSYS_NT*-x86_64) platform=windows-x86_64; architecture=x86_64 ;;
   *)
-    # The SDK links llama.cpp with Metal on macOS, so a macOS CPU pack waits
-    # for a CPU-only build there.
-    echo "llama.cpp native packs are published for linux-x86_64, linux-aarch64 and windows-x86_64, not $host_os $host_arch." >&2
+    echo "llama.cpp native packs are published for linux-x86_64, linux-aarch64, macos-aarch64 and windows-x86_64, not $host_os $host_arch." >&2
     exit 1
     ;;
 esac
@@ -34,17 +38,33 @@ if [ "$selected_profile" = cuda12 ] && [ "$platform" != linux-x86_64 ]; then
   echo "The llama.cpp cuda12 pack is published only for linux-x86_64." >&2
   exit 1
 fi
+signing_hook="${KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK:-}"
+if [ -n "$signing_hook" ] && [ "$platform" != macos-aarch64 ]; then
+  echo "KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK applies to macOS packs only." >&2
+  exit 1
+fi
 python_bin="${KAPSL_PYTHON:-python3}"
 if [ "$platform" = windows-x86_64 ] && [ -z "${KAPSL_PYTHON:-}" ]; then
   python_bin=python
 fi
-if [ "$platform" = windows-x86_64 ]; then
-  library_name="kapsl_backend_llama_cpp.dll"
-  required_commands=(cargo objdump "$python_bin" tar)
-else
-  library_name="libkapsl_backend_llama_cpp.so"
-  required_commands=(cargo file ldd nm patchelf "$python_bin" tar)
-fi
+case "$platform" in
+  windows-x86_64)
+    library_name="kapsl_backend_llama_cpp.dll"
+    required_commands=(cargo objdump "$python_bin" tar)
+    ;;
+  macos-aarch64)
+    library_name="libkapsl_backend_llama_cpp.dylib"
+    required_commands=(cargo codesign file nm otool "$python_bin" tar)
+    # The newest macOS a pack may require, the same as for the ORT CPU pack.
+    # rustc, cc and CMake all build for it.
+    maximum_macos=13.4
+    export MACOSX_DEPLOYMENT_TARGET="$maximum_macos"
+    ;;
+  *)
+    library_name="libkapsl_backend_llama_cpp.so"
+    required_commands=(cargo file ldd nm patchelf "$python_bin" tar)
+    ;;
+esac
 entrypoint="lib/$library_name"
 
 for command_name in "${required_commands[@]}"; do
@@ -190,17 +210,80 @@ build_profile() {
 }
 
 # The names a library exports: defined dynamic text symbols on Linux, the PE
-# export table on Windows.
+# export table on Windows, defined external text symbols without their leading
+# underscore on macOS.
 exported_names() {
-  if [ "$platform" = windows-x86_64 ]; then
-    objdump -p "$1" | tr -d '\r' | awk '
-      /\[Ordinal\/Name Pointer\] Table/ { table = 1; next }
-      table && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
-      table && NF == 0 { table = 0 }
-    '
-  else
-    nm -D --defined-only "$1" | awk '$2 == "T" { print $3 }'
+  case "$platform" in
+    windows-x86_64)
+      objdump -p "$1" | tr -d '\r' | awk '
+        /\[Ordinal\/Name Pointer\] Table/ { table = 1; next }
+        table && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
+        table && NF == 0 { table = 0 }
+      '
+      ;;
+    macos-aarch64)
+      nm -gU "$1" | awk '$2 == "T" { name = $3; sub(/^_/, "", name); print name }'
+      ;;
+    *)
+      nm -D --defined-only "$1" | awk '$2 == "T" { print $3 }'
+      ;;
+  esac
+}
+
+# A macOS pack names itself by @rpath, builds for at most $maximum_macos, and
+# depends only on macOS itself: libraries in /usr/lib and system frameworks,
+# which the dyld shared cache provides. The CPU pack must not link Metal.
+check_macos_library() {
+  library="$1"
+  install_name="$(otool -D "$library" | sed -n '2p')"
+  if [ "$install_name" != "@rpath/$library_name" ]; then
+    echo "llama.cpp pack install name is '$install_name', expected @rpath/$library_name" >&2
+    exit 1
   fi
+  # awk reads to the end, so otool never dies of SIGPIPE under pipefail.
+  minimum_macos="$(otool -l "$library" | awk '
+    $1 == "cmd" { build_version = ($2 == "LC_BUILD_VERSION") }
+    build_version && $1 == "minos" && !found { print $2; found = 1 }
+  ')"
+  if [ -z "$minimum_macos" ]; then
+    echo "llama.cpp pack declares no minimum macOS version: $library" >&2
+    exit 1
+  fi
+  if ! "$python_bin" - "$minimum_macos" "$maximum_macos" <<'PY'
+import sys
+
+def parse(version):
+    return tuple(int(part) for part in version.split("."))
+
+sys.exit(0 if parse(sys.argv[1]) <= parse(sys.argv[2]) else 1)
+PY
+  then
+    echo "llama.cpp pack requires macOS $minimum_macos; packs may require at most macOS $maximum_macos" >&2
+    exit 1
+  fi
+  dependencies="$(otool -L "$library" | tail -n +2 | awk '{ print $1 }')"
+  if [ -z "$dependencies" ]; then
+    echo "Cannot read the dylib dependencies of $library" >&2
+    exit 1
+  fi
+  while IFS= read -r dep; do
+    case "$dep" in
+      "$install_name")
+        ;;
+      /System/Library/Frameworks/Metal.framework/* | \
+        /System/Library/Frameworks/MetalKit.framework/* | \
+        /System/Library/Frameworks/MetalPerformanceShaders*.framework/*)
+        echo "The llama.cpp CPU pack links Metal: $dep" >&2
+        exit 1
+        ;;
+      /usr/lib/* | /System/Library/Frameworks/*)
+        ;;
+      *)
+        echo "llama.cpp pack depends on $dep, which is not part of macOS." >&2
+        exit 1
+        ;;
+    esac
+  done <<< "$dependencies"
 }
 
 # A Windows pack may depend only on Windows itself and on the Visual C++
@@ -309,17 +392,28 @@ package_profile() {
     echo "Built llama.cpp $profile dependencies for the trusted release cache."
     return
   fi
-  if [ "$platform" = windows-x86_64 ]; then
-    headers="$(objdump -p "$library" | tr -d '\r')"
-    if ! grep -q 'file format pei-x86-64' <<< "$headers" \
-      || ! grep -Eq '^[[:space:]]+DLL$' <<< "$headers"; then
-      echo "llama.cpp $profile entrypoint is not an x86-64 DLL: $library" >&2
-      exit 1
-    fi
-  elif ! file "$library" | grep -q 'ELF .* shared object'; then
-    echo "llama.cpp $profile entrypoint is not an ELF shared object: $library" >&2
-    exit 1
-  fi
+  case "$platform" in
+    windows-x86_64)
+      headers="$(objdump -p "$library" | tr -d '\r')"
+      if ! grep -q 'file format pei-x86-64' <<< "$headers" \
+        || ! grep -Eq '^[[:space:]]+DLL$' <<< "$headers"; then
+        echo "llama.cpp $profile entrypoint is not an x86-64 DLL: $library" >&2
+        exit 1
+      fi
+      ;;
+    macos-aarch64)
+      if ! file "$library" | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'; then
+        echo "llama.cpp $profile entrypoint is not an arm64 Mach-O dylib: $library" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      if ! file "$library" | grep -q 'ELF .* shared object'; then
+        echo "llama.cpp $profile entrypoint is not an ELF shared object: $library" >&2
+        exit 1
+      fi
+      ;;
+  esac
   exports="$(exported_names "$library")"
   if ! grep -qx 'kapsl_llama_cpp_backend_v1' <<< "$exports"; then
     echo "llama.cpp $profile entrypoint is missing kapsl_llama_cpp_backend_v1" >&2
@@ -342,7 +436,7 @@ package_profile() {
     echo "llama.cpp $profile entrypoint must not export kapsl_backend_v1 without a governed allocator" >&2
     exit 1
   fi
-  if [ "$platform" != windows-x86_64 ]; then
+  if [ "${platform%%-*}" = linux ]; then
     undefined_symbols="$(nm -D --undefined-only "$library")"
     if grep -q '__isoc23_' <<< "$undefined_symbols"; then
       echo "llama.cpp $profile entrypoint requires glibc C23 symbols outside the Linux release baseline." >&2
@@ -360,11 +454,11 @@ package_profile() {
   cp LICENSE "$root/licenses/KAPSL-LICENSE"
   cp NOTICE "$root/licenses/KAPSL-NOTICE"
   cp "$llama_license" "$root/licenses/LLAMA-CPP-LICENSE"
-  if [ "$platform" = windows-x86_64 ]; then
-    check_windows_dependencies "$library"
-  else
-    copy_runtime_dependencies "$library" "$root/lib" "$accelerator"
-  fi
+  case "$platform" in
+    windows-x86_64) check_windows_dependencies "$library" ;;
+    macos-aarch64) check_macos_library "$library" ;;
+    *) copy_runtime_dependencies "$library" "$root/lib" "$accelerator" ;;
+  esac
   gcc_runtime="$(find "$root/lib" -maxdepth 1 -type f \
     \( -name 'libgomp.so*' -o -name 'libatomic.so*' -o -name 'libquadmath.so*' \) \
     -print -quit)"
@@ -388,13 +482,24 @@ package_profile() {
     fi
     cp "$nvidia_license" "$root/licenses/NVIDIA-CONTAINER-LICENSE"
   fi
-  # Windows finds a DLL's dependencies beside it without an rpath.
-  if [ "$platform" != windows-x86_64 ]; then
+  # Windows finds a DLL's dependencies beside it without an rpath, and the
+  # macOS pack has no dependencies of its own.
+  if [ "${platform%%-*}" = linux ]; then
     while IFS= read -r -d '' elf; do
       if file "$elf" | grep -q 'ELF .* shared object'; then
         patchelf --set-rpath '$ORIGIN' "$elf"
       fi
     done < <(find "$root/lib" -maxdepth 1 -type f -print0 | sort -z)
+  fi
+  # arm64 macOS loads only signed code. The linker's ad-hoc signature does for
+  # an unsigned kapsl; the release kapsl runs with the hardened runtime and
+  # needs its own team's signature, which the hook applies to the staged copy
+  # before the manifest records its digest.
+  if [ "$platform" = macos-aarch64 ]; then
+    if [ -n "$signing_hook" ]; then
+      "$signing_hook" "$root/$entrypoint"
+    fi
+    codesign --verify --strict "$root/$entrypoint"
   fi
 
   adapter_abi_line=""
@@ -515,7 +620,13 @@ with template_path.open("w", encoding="utf-8", newline="\n") as stream:
     stream.write(json.dumps(template, indent=2, sort_keys=True) + "\n")
 PY
 
-  tar -C "$root" -czf "$archive" .
+  if [ "$platform" = macos-aarch64 ]; then
+    # macOS tar would add AppleDouble ._* members and extended attributes,
+    # which are not part of the signed file set.
+    COPYFILE_DISABLE=1 tar --no-xattrs -C "$root" -czf "$archive" .
+  else
+    tar -C "$root" -czf "$archive" .
+  fi
   # The record sha256sum writes, without needing sha256sum.
   "$python_bin" - "$archive" <<'PY'
 import hashlib

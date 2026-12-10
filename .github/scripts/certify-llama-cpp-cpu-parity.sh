@@ -22,9 +22,10 @@ host_arch="${RUNNER_ARCH:-$(uname -m)}"
 case "$host_os-$host_arch" in
   Linux-X64 | Linux-x86_64) platform=linux-x86_64 ;;
   Linux-ARM64 | Linux-aarch64) platform=linux-aarch64 ;;
+  macOS-ARM64 | Darwin-arm64) platform=macos-aarch64 ;;
   Windows-X64 | MINGW64_NT*-x86_64 | MSYS_NT*-x86_64) platform=windows-x86_64 ;;
   *)
-    echo "llama.cpp CPU parity runs on linux-x86_64, linux-aarch64 or windows-x86_64, not $host_os $host_arch." >&2
+    echo "llama.cpp CPU parity runs on linux-x86_64, linux-aarch64, macos-aarch64 or windows-x86_64, not $host_os $host_arch." >&2
     exit 1
     ;;
 esac

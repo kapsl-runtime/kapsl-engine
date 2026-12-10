@@ -60,8 +60,11 @@ require_literal "$packager" 'kapsl_backend_v1 for pooled GGUF tasks'
 require_literal "$loader" 'validate_llama_cpp_pooled_contract'
 require_literal "$packager" 'library_name="libkapsl_backend_llama_cpp.so"'
 require_literal "$packager" 'library_name="kapsl_backend_llama_cpp.dll"'
+require_literal "$packager" 'library_name="libkapsl_backend_llama_cpp.dylib"'
 require_literal "$packager" 'entrypoint="lib/$library_name"'
 require_literal "$packager" 'check_windows_dependencies "$library"'
+require_literal "$packager" 'check_macos_library "$library"'
+require_literal "$packager" 'The llama.cpp CPU pack links Metal'
 require_literal "$packager" 'The llama.cpp cuda12 pack is published only for linux-x86_64.'
 
 for workflow in \

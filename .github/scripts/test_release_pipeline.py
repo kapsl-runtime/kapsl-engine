@@ -410,14 +410,14 @@ class AssemblyTests(TestCase):
         self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64", "ort-cpu-windows-x86_64"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-linux-aarch64"])
+        self.add_parts(["llama-cpu-linux-aarch64", "llama-cpu-windows-x86_64"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-windows-x86_64"])
+        self.add_parts(["llama-cpu-macos-aarch64"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
         # The stable 14, plus archive, checksum and manifest for six ORT packs
-        # and two more llama.cpp CPU packs.
-        self.assertEqual(len(list(self.output.iterdir())), 38)
+        # and three more llama.cpp CPU packs.
+        self.assertEqual(len(list(self.output.iterdir())), 41)
         # A stable build imports the ORT packs, so built ones are refused there.
         self.assertEqual(build.assembled_components(True),
                          [item["component"] for item in build.components(True)])
@@ -497,10 +497,12 @@ class NativeCacheTests(TestCase):
         cargo.write_text(f"#!{sys.executable}\n" + '''import json, os, pathlib, sys
 target = pathlib.Path(sys.argv[sys.argv.index("--target-dir") + 1])
 (target / "release").mkdir(parents=True, exist_ok=True)
-(target / "release/libkapsl_backend_llama_cpp.so").write_bytes(b"fixture KAPSL_LLAMA_CPP_KV_MODE=native")
+for name in ("libkapsl_backend_llama_cpp.so", "libkapsl_backend_llama_cpp.dylib"):
+    (target / "release" / name).write_bytes(b"fixture KAPSL_LLAMA_CPP_KV_MODE=native")
 with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
     stream.write(json.dumps({"args": sys.argv[1:], "pic": os.environ.get("CMAKE_POSITION_INDEPENDENT_CODE"),
-                             "toolchain": os.environ.get("RUSTUP_TOOLCHAIN")}) + "\\n")
+                             "toolchain": os.environ.get("RUSTUP_TOOLCHAIN"),
+                             "macos": os.environ.get("MACOSX_DEPLOYMENT_TARGET")}) + "\\n")
 ''')
         cargo.chmod(0o755)
         scratch = root / "scratch"
@@ -593,10 +595,11 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
             result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cuda12"})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("cuda12 pack is published only for linux-x86_64", result.stderr)
-            # macOS waits for a llama.cpp build without Metal.
-            result = self.package(repo, values | {"RUNNER_OS": "macOS"})
+            # Only macOS packs are re-signed.
+            hook = values | {"KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK": "/bin/true"}
+            result = self.package(repo, hook)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("not macOS ARM64", result.stderr)
+            self.assertIn("applies to macOS packs only", result.stderr)
             self.assertFalse(log.exists())
             result = self.package(repo, values)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -614,6 +617,91 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(Path(str(archive) + ".sha256").read_text(),
                              f"{digest}  dist/{archive.name}\n")
+
+    MACOS_LIBRARY = "@rpath/libkapsl_backend_llama_cpp.dylib"
+
+    def macos_stubs(self, dependency="/usr/lib/libc++.1.dylib", minos="13.4", install_name=MACOS_LIBRARY):
+        """Stand-ins for the Mach-O tools, in their output formats; tar is the real one."""
+        return {
+            "file": "echo 'fixture: Mach-O 64-bit dynamically linked shared library arm64'",
+            "nm": "echo '0000000000001000 T _kapsl_llama_cpp_backend_v1'\n"
+                  "echo '0000000000002000 T _kapsl_backend_v1'",
+            "otool": f'''case "$1" in
+  -D) echo "$2:"; echo '{install_name}' ;;
+  -l) printf '      cmd LC_BUILD_VERSION\\n  cmdsize 32\\n platform 1\\n    minos {minos}\\n      sdk 15.2\\n' ;;
+  -L) echo "$2:"
+      printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' '{install_name}' \\
+        /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate \\
+        '{dependency}' /usr/lib/libSystem.B.dylib ;;
+esac''',
+            "codesign": 'echo "$@" >> "$CODESIGN_FIXTURE_LOG"',
+        }
+
+    def test_macos_packages_a_signed_cpu_pack_without_metal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, _, values, log, _ = self.fixture(root, self.SYS_LOCK, self.macos_stubs())
+            codesign_log = root / "codesign.log"
+            hook = root / "sign-hook"
+            # Stands in for the Developer ID signature, which changes the bytes.
+            hook.write_text('#!/bin/sh\nprintf signed >> "$1"\necho "$1" >> "$HOOK_FIXTURE_LOG"\n')
+            hook.chmod(0o755)
+            hook_log = root / "hook.log"
+            values |= {"RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64",
+                       "CODESIGN_FIXTURE_LOG": str(codesign_log), "HOOK_FIXTURE_LOG": str(hook_log),
+                       "MACOSX_DEPLOYMENT_TARGET": "15.0"}
+            result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cuda12"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cuda12 pack is published only for linux-x86_64", result.stderr)
+            self.assertFalse(log.exists())
+            result = self.package(repo, values | {"KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK": str(hook)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The build targets the release's macOS floor, whatever the caller had set.
+            self.assertEqual([json.loads(line)["macos"] for line in log.read_text().splitlines()], ["13.4"])
+            archive = repo / "dist/kapsl-backend-llama-cpp-cpu-0.2.7-macos-aarch64.tar.gz"
+            self.assertEqual(sorted(path.name for path in (repo / "dist").iterdir()),
+                             [archive.name, archive.name + ".manifest.json", archive.name + ".sha256"])
+            template = json.loads(Path(str(archive) + ".manifest.json").read_text())
+            self.assertEqual((template["platform"], template["architecture"], template["entrypoint"]),
+                             ("macos-aarch64", "aarch64", "lib/libkapsl_backend_llama_cpp.dylib"))
+            self.assertEqual(template["adapter_abi"], "kapsl-backend-v1")
+            with tarfile.open(archive, "r:gz") as bundle:
+                members = {member.name: member for member in bundle.getmembers()}
+                library = bundle.extractfile("./lib/libkapsl_backend_llama_cpp.dylib").read()
+            # No AppleDouble files or extended attributes beside the signed file set.
+            self.assertFalse([name for name in members if Path(name).name.startswith("._")])
+            self.assertFalse([name for name, member in members.items() if member.pax_headers])
+            self.assertEqual({name[2:] for name, member in members.items() if member.isfile()},
+                             set(template["files"]))
+            # The manifest records the library as the hook signed it.
+            self.assertEqual(library, b"fixture KAPSL_LLAMA_CPP_KV_MODE=nativesigned")
+            self.assertEqual(template["files"]["lib/libkapsl_backend_llama_cpp.dylib"],
+                             hashlib.sha256(library).hexdigest())
+            staged = hook_log.read_text().split()
+            self.assertEqual(len(staged), 1)
+            self.assertTrue(staged[0].endswith("/lib/libkapsl_backend_llama_cpp.dylib"))
+            self.assertEqual(codesign_log.read_text().split(), ["--verify", "--strict", staged[0]])
+
+    def test_macos_refuses_metal_foreign_libraries_a_newer_macos_and_a_build_path_name(self):
+        cases = (
+            ({"dependency": "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"},
+             "The llama.cpp CPU pack links Metal"),
+            ({"dependency": "/opt/homebrew/opt/libomp/lib/libomp.dylib"}, "which is not part of macOS"),
+            ({"minos": "14.0"}, "requires macOS 14.0; packs may require at most macOS 13.4"),
+            ({"install_name": "/Users/runner/work/target/release/deps/libkapsl_backend_llama_cpp.dylib"},
+             "expected @rpath/libkapsl_backend_llama_cpp.dylib"),
+        )
+        for stub_options, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo, _, values, _, _ = self.fixture(root, self.SYS_LOCK, self.macos_stubs(**stub_options))
+                values |= {"RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64",
+                           "CODESIGN_FIXTURE_LOG": str(root / "codesign.log")}
+                result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cpu"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((root / "codesign.log").exists())
+                self.assertFalse(list((repo / "dist").glob("*.tar.gz")))
 
     def test_a_checkout_that_does_not_lock_one_llama_cpp_fails_before_the_build(self):
         ambiguous = self.SYS_LOCK + '\n[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.147"\n'
@@ -797,7 +885,10 @@ class WorkflowTests(TestCase):
         llama = step(source, "Package the llama.cpp CPU pack")
         self.assertIn("if: matrix.llama", llama)
         self.assertIn("KAPSL_LLAMA_PACK_PROFILE: cpu", llama)
-        self.assertIn("run: .github/scripts/package-llama-cpp-backend-packs.sh", llama)
+        self.assertIn(".github/scripts/package-llama-cpp-backend-packs.sh", llama)
+        # The macOS pack is signed by the team that signs kapsl, as the ORT one is.
+        self.assertIn('KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"',
+                      llama)
         upload = step(source, "Upload the llama.cpp CPU pack")
         self.assertIn("name: build-cuda-llama-cpu-${{ matrix.platform }}-${{ github.sha }}", upload)
         self.assertIn("path: dist/kapsl-backend-llama-cpp-cpu-*", upload)
@@ -1033,6 +1124,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)", block)
         self.assertEqual(dict(rows), {"linux-x86_64": "ubuntu-22.04",
                                       "linux-aarch64": "ubuntu-22.04-arm",
+                                      "macos-aarch64": "macos-latest",
                                       "windows-x86_64": "windows-latest"})
         self.assertEqual(tuple(platform for platform, _ in rows if platform != "linux-x86_64"),
                          build.LLAMA_CPU_PLATFORMS)
@@ -1048,6 +1140,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
+        # macOS's own openssl is LibreSSL.
+        self.assertIn('echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"', block)
 
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]

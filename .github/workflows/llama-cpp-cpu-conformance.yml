@@ -39,8 +39,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      # Every platform with a llama.cpp CPU pack; macOS has none until the SDK
-      # builds llama.cpp there without Metal.
+      # Every platform with a llama.cpp CPU pack.
       matrix:
         include:
           - platform: linux-x86_64
@@ -48,6 +47,9 @@ jobs:
             timeout: 60
           - platform: linux-aarch64
             runner: ubuntu-22.04-arm
+            timeout: 90
+          - platform: macos-aarch64
+            runner: macos-latest
             timeout: 90
           - platform: windows-x86_64
             runner: windows-latest
@@ -86,6 +88,11 @@ jobs:
           printf '#!/bin/sh\nexec python "$@"\n' > "$shim_dir/python3"
           chmod +x "$shim_dir/python3"
           cygpath -w "$shim_dir" >> "$GITHUB_PATH"
+
+      # Signing the test index needs OpenSSL 3; macOS's own openssl is LibreSSL.
+      - name: Use OpenSSL 3
+        if: runner.os == 'macOS'
+        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
 
       - name: Resolve exact parity inputs
         id: parity-inputs
