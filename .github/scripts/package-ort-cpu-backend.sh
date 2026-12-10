@@ -38,6 +38,14 @@ integrations_dir="${KAPSL_ORT_INTEGRATIONS_DIR:-$repo_root/kapsl-integrations-or
 verifier="$repo_root/.github/scripts/verify-ort-integration-checkout.sh"
 build_script="$integrations_dir/integrations/ort/packaging/build_cpu_pack.sh"
 output_dir="${KAPSL_ORT_RELEASE_OUTPUT_DIR:-$repo_root/dist}"
+build_dir="${KAPSL_ORT_PACK_BUILD_DIR:-}"
+if [ "$platform" = windows-x86_64 ]; then
+  # Runner variables such as github.workspace are D:\... paths there.
+  output_dir="$(cygpath -u "$output_dir")"
+  if [ -n "$build_dir" ]; then
+    build_dir="$(cygpath -u "$build_dir")"
+  fi
+fi
 archive_name="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-${platform}.tar.gz"
 archive="$output_dir/$archive_name"
 
@@ -68,7 +76,7 @@ mkdir -p "$output_dir"
 # The index publisher alone holds the signing key.
 env -u KAPSL_BACKEND_SIGNING_KEY \
   KAPSL_ORT_PACK_OUTPUT_DIR="$output_dir" \
-  KAPSL_ORT_PACK_BUILD_DIR="${KAPSL_ORT_PACK_BUILD_DIR:-$temp_root/kapsl-ort-cpu-pack}" \
+  KAPSL_ORT_PACK_BUILD_DIR="${build_dir:-$temp_root/kapsl-ort-cpu-pack}" \
   KAPSL_VERSION="$KAPSL_VERSION" \
   "$build_script"
 "$verifier" "$integrations_dir" "$KAPSL_ORT_INTEGRATIONS_REF"

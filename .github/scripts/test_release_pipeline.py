@@ -886,7 +886,7 @@ class CpuSmokeWorkflowTests(TestCase):
         block = job(self.source, "ort-cpu-release-handoff")
         cache = block.split("      - name: Cache engine", 1)[1].split("      - name:", 1)[0]
         self.assertIn("uses: ./.github/actions/cache-rust-build", cache)
-        self.assertIn("ort-cpu-ubuntu22.04-${{ steps.release-inputs.outputs.integrations_ref }}", cache)
+        self.assertIn("ort-cpu-${{ matrix.cache }}-${{ steps.release-inputs.outputs.integrations_ref }}", cache)
         self.assertIn('save-pr-cache: "true"', cache)
         mappings = re.findall(r'^            ([\w-]+) -> (.+)$', cache, re.MULTILINE)
         targets = {root: (ROOT / root / target).resolve() for root, target in mappings}
@@ -903,6 +903,39 @@ class CpuSmokeWorkflowTests(TestCase):
         for path in WORKFLOWS.glob("*.yml"):
             if path.name != "ort-cpu-conformance.yml":
                 self.assertNotIn("save-pr-cache:", path.read_text(), path.name)
+
+    def test_pull_requests_smoke_the_pack_on_every_platform(self):
+        block = job(self.source, "ort-cpu-release-handoff")
+        pull_request, other = re.search(
+            r"fromJSON\(github\.event_name == 'pull_request' && '([^']+)' \|\| '([^']+)'\)", block
+        ).groups()
+        runners = {item["platform"]: item["runner"] for item in json.loads(pull_request)["include"]}
+        self.assertEqual(runners, {"linux-x86_64": "ubuntu-22.04", "linux-aarch64": "ubuntu-22.04-arm",
+                                   "macos-aarch64": "macos-latest", "windows-x86_64": "windows-latest"})
+        # Performance parity, for the stable gate and dispatches, stays on linux-x86_64,
+        # with the cache key it always had.
+        self.assertEqual(json.loads(other)["include"],
+                         [item for item in json.loads(pull_request)["include"]
+                          if item["platform"] == "linux-x86_64"])
+        self.assertEqual(json.loads(other)["include"][0]["cache"], "ubuntu22.04")
+        self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
+        # The harness's own tests run on Linux only; elsewhere the locked file is used.
+        self.assertIn("        if: runner.os == 'Linux'\n"
+                      "        uses: ./kapsl-integrations-ort/integrations/ort/conformance", block)
+        self.assertIn("steps.ort-parity-harness.outputs.harness_path || format('{0}/kapsl-integrations-ort/{1}', "
+                      "github.workspace, steps.release-inputs.outputs.conformance_path)", block)
+        certifier = (ROOT / ".github/scripts/certify-ort-cpu-parity.sh").read_text()
+        self.assertIn('--target "$platform-cpu"', certifier)
+        self.assertIn("ORT CPU performance parity is certified only on Linux x86_64.", certifier)
+        self.assertIn(r'r"\\.\pipe\kapsl-ort-cpu-conformance" if sys.platform == "win32"', certifier)
+        self.assertNotIn("sha256sum", certifier)
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
+        self.assertIn("--version 1.0.0 </dev/null", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
+        self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
+        self.assertNotIn('!= "OpenSSL 3"*', self.source)
 
     def test_modes_and_unconditional_evidence_remain_intact(self):
         self.assertIn("name: ORT CPU Smoke and Release Parity", self.source)

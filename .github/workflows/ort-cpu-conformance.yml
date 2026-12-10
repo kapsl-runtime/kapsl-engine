@@ -28,14 +28,53 @@ concurrency:
 
 jobs:
   ort-cpu-release-handoff:
-    name: ORT CPU ${{ github.event_name == 'pull_request' && 'correctness smoke (PR)' || 'performance parity' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    name: ORT CPU ${{ github.event_name == 'pull_request' && 'correctness smoke (PR)' || 'performance parity' }}${{ matrix.platform != 'linux-x86_64' && format(' ({0})', matrix.platform) || '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      # Pull requests smoke-test the signed pack on every platform that has one;
+      # performance parity is certified on linux-x86_64 only.
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"platform":"linux-x86_64","runner":"ubuntu-22.04","cache":"ubuntu22.04","timeout":45},{"platform":"linux-aarch64","runner":"ubuntu-22.04-arm","cache":"linux-aarch64","timeout":90},{"platform":"macos-aarch64","runner":"macos-latest","cache":"macos-aarch64","timeout":90},{"platform":"windows-x86_64","runner":"windows-latest","cache":"windows-x86_64","timeout":90}]}' || '{"include":[{"platform":"linux-x86_64","runner":"ubuntu-22.04","cache":"ubuntu22.04","timeout":45}]}') }}
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: "0"
     steps:
+      # The scripts run under Git Bash, and the integrations and model
+      # checkouts must match their commits byte for byte.
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
       - name: Checkout engine
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: matrix.platform != 'linux-x86_64'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # The workflow's steps and the pinned harness's action call python3,
+      # which Windows runners do not have.
+      - name: Provide python3 on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          shim_dir="$RUNNER_TEMP/python3-shim"
+          mkdir -p "$shim_dir"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$shim_dir/python3"
+          chmod +x "$shim_dir/python3"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
+
+      # Signing the test index needs OpenSSL 3; macOS's own openssl is LibreSSL.
+      - name: Use OpenSSL 3
+        if: runner.os == 'macOS'
+        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
 
       - name: Resolve and authorize conformance mode
         id: conformance-mode
@@ -139,8 +178,13 @@ jobs:
           ref: ${{ steps.release-inputs.outputs.integrations_ref }}
           path: kapsl-integrations-ort
 
+      # The action also runs the harness's own tests, which integrations CI
+      # runs on Linux only; on macOS one misses its 5 s readiness deadline.
+      # Elsewhere the certifier uses the locked harness file, whose digest it
+      # checks either way.
       - name: Resolve exact ORT parity harness
         id: ort-parity-harness
+        if: runner.os == 'Linux'
         uses: ./kapsl-integrations-ort/integrations/ort/conformance
 
       - name: Checkout exact ORT parity model source
@@ -155,6 +199,7 @@ jobs:
         run: .github/scripts/verify-ort-integration-checkout.sh kapsl-integrations-ort "$KAPSL_ORT_INTEGRATIONS_REF"
 
       - name: Install native build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils build-essential libssl-dev openssl pkg-config
@@ -172,7 +217,7 @@ jobs:
       - name: Cache engine and exact ORT adapter build dependencies
         uses: ./.github/actions/cache-rust-build
         with:
-          key: ort-cpu-ubuntu22.04-${{ steps.release-inputs.outputs.integrations_ref }}
+          key: ort-cpu-${{ matrix.cache }}-${{ steps.release-inputs.outputs.integrations_ref }}
           save-pr-cache: "true"
           # Keep targets outside the verified-clean integrations checkout. Only
           # compilation dependencies are cached, not packs, test keys or evidence.
@@ -189,9 +234,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # generate-backend-index.py signs with the openssl that Python finds.
+          openssl_version="$(python3 -c 'import subprocess; print(subprocess.check_output(["openssl", "version"], text=True).strip())')"
+          # `pkeyutl -sign -rawin` came in OpenSSL 3.0; Windows runners ship 4.x.
+          if [[ ! "$openssl_version" =~ ^OpenSSL\ ([0-9]+)\. ]] || (( BASH_REMATCH[1] < 3 )); then
+            echo "Signing the test index needs OpenSSL 3 or newer, found: $openssl_version" >&2
+            exit 1
+          fi
           key_file="$RUNNER_TEMP/ort-cpu-test-key.pem"
-          openssl genpkey -algorithm ED25519 -out "$key_file"
-          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          # Git Bash on Windows rewrites an argument or environment value that
+          # starts with / as a Windows path, so this test key never does.
+          public_key=/
+          while [[ "$public_key" == /* ]]; do
+            openssl genpkey -algorithm ED25519 -out "$key_file"
+            public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          done
           echo "KAPSL_ORT_PARITY_PUBLIC_KEY=$public_key" >> "$GITHUB_ENV"
           .github/scripts/generate-backend-index.py \
             --version "$KAPSL_VERSION" \
@@ -217,19 +274,26 @@ jobs:
       - name: Run signed ORT CPU pack conformance
         env:
           KAPSL_ORT_CONFORMANCE_MODE: ${{ steps.conformance-mode.outputs.mode }}
-          KAPSL_ORT_PARITY_HARNESS: ${{ steps.ort-parity-harness.outputs.harness_path }}
+          KAPSL_ORT_PARITY_HARNESS: ${{ steps.ort-parity-harness.outputs.harness_path || format('{0}/kapsl-integrations-ort/{1}', github.workspace, steps.release-inputs.outputs.conformance_path) }}
           KAPSL_ORT_PARITY_HARNESS_PATH: ${{ steps.release-inputs.outputs.conformance_path }}
           KAPSL_ORT_PARITY_HARNESS_SHA256: ${{ steps.release-inputs.outputs.conformance_entrypoint_sha256 }}
           KAPSL_ORT_PARITY_MODEL_REF: ${{ steps.release-inputs.outputs.model_ref }}
           KAPSL_ORT_PARITY_MODEL_PATH: ${{ steps.release-inputs.outputs.model_path }}
           KAPSL_ORT_PARITY_MODEL_SHA256: ${{ steps.release-inputs.outputs.model_sha256 }}
-        run: .github/scripts/certify-ort-cpu-parity.sh
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            # kapsl's Windows resources include a header from kapsl-cli.
+            INCLUDE="$(cygpath -w "$PWD/kapsl-runtime/crates/kapsl-cli")${INCLUDE:+;$INCLUDE}"
+            export INCLUDE
+          fi
+          .github/scripts/certify-ort-cpu-parity.sh
 
       - name: Upload ORT CPU conformance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ort-cpu-${{ steps.conformance-mode.outputs.mode }}-${{ github.run_id }}
+          name: ort-cpu-${{ steps.conformance-mode.outputs.mode }}${{ matrix.platform != 'linux-x86_64' && format('-{0}', matrix.platform) || '' }}-${{ github.run_id }}
           path: dist/ort-cpu-${{ steps.conformance-mode.outputs.mode }}
           if-no-files-found: ignore
           retention-days: 14
