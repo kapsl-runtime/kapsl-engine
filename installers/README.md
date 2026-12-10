@@ -7,13 +7,18 @@ commands remain stable.
 
 - `install.sh` and `install.ps1` contain the shared installer implementation.
 - `install-cuda.*` and `install-tensorrt.ps1` select stable accelerator builds.
+  Since 0.3.2 Windows runs on the CPU, so the `.ps1` accelerator wrappers only
+  forward to `install.ps1`, which says so; they stay for old links.
 - `install-beta*` selects the beta channel and its accelerator variants.
 
 Keep public filenames backward compatible. If a filename must change, retain
 the old published entry point as a forwarding wrapper for at least one release
 cycle.
 
-Run `.github/scripts/test-install-script.sh` after changing a shell installer.
+Run `.github/scripts/test-install-script.sh` after changing a shell installer,
+and `.github/scripts/test-install-ps1.ps1` (Windows) after changing
+`install.ps1`. The PowerShell test adds its install directories to the user's
+PATH, as `install.ps1` does, so CI runs it on a throwaway runner.
 
 `.github/scripts/verify-installer-assets.sh` lists every asset name these
 scripts request. Both release workflows run it before and after publishing,

@@ -21,10 +21,14 @@ Usage:
              [--version VERSION] [--install-dir DIR] [--base-url URL]
              [--prefetch-backends LIST]
 
+  llama.cpp and ONNX Runtime come from signed backend packs, which Kapsl
+  downloads and verifies on first use: CPU packs on every platform, plus CUDA
+  (llama-cpp, onnx) and TensorRT (onnx) packs on Linux x86_64. A TensorRT
+  install is the CUDA runtime with the TensorRT ONNX Runtime pack prefetched.
+
   --prefetch-backends takes a comma-separated list of vllm, sglang, llama-cpp
   and onnx, or all, or none. Listed backends are downloaded and verified now
-  instead of on first use. vllm and sglang need a CUDA or TensorRT install;
-  llama-cpp and onnx packs exist for Linux x86_64.
+  instead of on first use. vllm and sglang need a CUDA or TensorRT install.
 
 Examples:
   curl -fsSL https://downloads.kapsl.net/install.sh | sh
@@ -174,15 +178,11 @@ install_bundle() {
     INSTALLED_BUNDLE_DIR="$(dirname "$bundle_bin")"
 }
 
+# Releases before 0.3.2 carry ONNX Runtime in the runtime and add TensorRT
+# through a provider pack beside the binary. Only those releases publish one.
 install_provider_pack() {
     provider="$1"
     provider_version="$2"
-
-    if [ "$PLATFORM" != "linux-x86_64" ]; then
-        echo "The ${provider} provider pack is currently available only for Linux x86_64." >&2
-        exit 1
-    fi
-
     pack_file="kapsl-provider-${provider}${provider_version}-${VERSION}-${PLATFORM}.tar.gz"
     pack_url="${BASE_URL}/${RUNTIME_PATH}/v${VERSION}/${pack_file}"
     pack_tmp="${TMP_DIR}/${pack_file}"
@@ -296,15 +296,6 @@ if [ "$PACK_ACCELERATOR" = "cpu" ]; then
     PREFETCH_VLLM=""
     PREFETCH_SGLANG=""
 fi
-# Signed llama.cpp and ONNX Runtime packs are published for Linux x86_64 only.
-if [ "$PLATFORM" != "linux-x86_64" ]; then
-    if [ -z "$PREFETCH_ALL" ] && { [ -n "$PREFETCH_LLAMA_CPP" ] || [ -n "$PREFETCH_ONNX" ]; }; then
-        echo "Signed llama-cpp and onnx backend packs are published only for Linux x86_64, not ${PLATFORM}." >&2
-        exit 1
-    fi
-    PREFETCH_LLAMA_CPP=""
-    PREFETCH_ONNX=""
-fi
 
 case "$ACCELERATOR" in
     cuda | cuda12 | tensorrt | tensorrt10)
@@ -326,9 +317,9 @@ case "$ACCELERATOR" in
         BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}.tar.gz"
         ;;
     cuda | cuda12 | tensorrt | tensorrt10)
-        # One archive contains the CUDA-compiled GGUF runtime, the ONNX CUDA
-        # provider, and their user-space CUDA dependencies. Only the matching
-        # NVIDIA driver remains a host prerequisite.
+        # The CUDA build of Kapsl. Its llama.cpp and ONNX Runtime packs carry
+        # their own CUDA libraries, so only the NVIDIA driver is a host
+        # prerequisite.
         BUNDLE_FILE="${BIN_NAME}-${VERSION}-${PLATFORM}-cuda12.tar.gz"
         ;;
 esac
@@ -358,21 +349,20 @@ if ! install_bundle "$BUNDLE_FILE"; then
     mv "$tmp" "${INSTALL_DIR}/${BIN_NAME}"
 fi
 
-case "$ACCELERATOR" in
-    cuda | cuda12 | tensorrt | tensorrt10)
-        # Compatibility for pre-merged releases: new CUDA archives already
-        # contain this marker and need no second download.
-        if [ ! -f "${INSTALLED_BUNDLE_DIR}/kapsl-provider-cuda12.json" ]; then
-            echo "Installing legacy split ONNX CUDA provider pack..."
-            install_provider_pack "cuda" "12"
-        fi
-        ;;
-esac
-case "$ACCELERATOR" in
-    tensorrt | tensorrt10)
+# A CUDA archive from before 0.3.2 carries ONNX Runtime with its CUDA provider,
+# marked by kapsl-provider-cuda12.json. From 0.3.2 the archive holds only
+# kapsl, and a TensorRT install fetches the TensorRT ONNX Runtime pack.
+BUILT_IN_ENGINES=""
+if [ "$PACK_ACCELERATOR" != "cpu" ] && [ -f "${INSTALLED_BUNDLE_DIR}/kapsl-provider-cuda12.json" ]; then
+    BUILT_IN_ENGINES=1
+fi
+if [ "$PACK_ACCELERATOR" = "tensorrt" ]; then
+    if [ -n "$BUILT_IN_ENGINES" ]; then
         install_provider_pack "tensorrt" "10"
-        ;;
-esac
+    else
+        PREFETCH_ONNX=1
+    fi
+fi
 check_runtime_libs
 
 # Prefetch is explicit. Normal installations leave these packs, some of them
@@ -406,8 +396,12 @@ esac
 echo ""
 if [ "$ACCELERATOR" != "cpu" ]; then
     echo "Installed accelerator profile: ${ACCELERATOR}"
-    echo "GGUF models: CUDA compiled into this runtime build."
-    echo "ONNX models: CUDA execution provider installed."
+    if [ -n "$BUILT_IN_ENGINES" ]; then
+        echo "GGUF models: CUDA compiled into this runtime build."
+        echo "ONNX models: CUDA execution provider installed."
+    else
+        echo "GGUF and ONNX models: signed llama.cpp and ONNX Runtime CUDA packs, verified and installed on first use."
+    fi
     # A vLLM environment beside the binary comes from an earlier installer.
     if [ -n "$PREFETCHED_VLLM" ] || [ -x "${INSTALL_DIR}/backends/vllm/bin/python" ]; then
         echo "SafeTensors generation models: managed vLLM backend installed."

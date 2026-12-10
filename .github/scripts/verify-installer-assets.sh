@@ -58,9 +58,6 @@ installer_assets() {
       # install.ps1: the bundle, then the bare executable as its fallback.
       echo "kapsl-${version}-${platform}.zip"
       echo "kapsl-${version}-${platform}.exe"
-      # install.ps1 -Accelerator cuda and tensorrt.
-      echo "kapsl-provider-cuda12-${version}-${platform}.zip"
-      echo "kapsl-provider-tensorrt10-${version}-${platform}.zip"
       ;;
     *)
       echo "Unsupported installer platform: $platform" >&2
@@ -70,11 +67,12 @@ installer_assets() {
   if [ "$platform" = linux-x86_64 ]; then
     # install.sh --accelerator cuda and tensorrt.
     echo "kapsl-${version}-${platform}-cuda12.tar.gz"
-    echo "kapsl-provider-tensorrt10-${version}-${platform}.tar.gz"
-    # --prefetch-backends runs `kapsl backend install`, which downloads signed
-    # packs named by the backend index; verify-public-backend-release.sh
-    # checks those.
   fi
+  # --prefetch-backends, and --accelerator tensorrt, run `kapsl backend
+  # install`, which downloads signed packs named by the backend index;
+  # verify-public-backend-release.sh checks those. The provider packs that
+  # install.sh and install.ps1 still fetch for releases before 0.3.2 are not
+  # required of a new release.
 }
 
 assets=()

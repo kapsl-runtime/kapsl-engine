@@ -5,6 +5,7 @@ on:
     paths:
       - "installers/**"
       - ".github/scripts/test-install-script.sh"
+      - ".github/scripts/test-install-ps1.ps1"
       - ".github/scripts/package-portable-runtime.sh"
       - ".github/scripts/package-windows-portable-runtime.ps1"
       - ".github/scripts/verify-installer-assets.sh"
@@ -195,6 +196,24 @@ jobs:
           if failures:
               raise SystemExit(f"Public download verification failed for {len(failures)} object(s)")
           PY
+
+  install-ps1:
+    name: Test install.ps1
+    if: github.event_name != 'workflow_dispatch' || inputs.public_release_version == ''
+    # The fixture runtimes are Windows console programs, and install.ps1 edits
+    # the user's PATH, which only a throwaway runner should see.
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test the Windows installer against a fixture release
+        shell: pwsh
+        run: .github/scripts/test-install-ps1.ps1
 
   install-script:
     name: Test install.sh
