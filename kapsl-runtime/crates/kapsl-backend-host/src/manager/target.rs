@@ -80,6 +80,29 @@ impl BackendAccelerator {
     }
 }
 
+/// The accelerators signed llama.cpp and ONNX Runtime packs are published for
+/// on `platform`. Linux x86_64 has CPU, CUDA and TensorRT packs (llama.cpp
+/// serves a TensorRT target from its CUDA pack). The other release platforms
+/// have CPU packs only, and any other platform has none.
+pub(crate) fn published_pack_accelerators(platform: &str) -> &'static [BackendAccelerator] {
+    match platform {
+        "linux-x86_64" => &[
+            BackendAccelerator::Cpu,
+            BackendAccelerator::Cuda,
+            BackendAccelerator::TensorRt,
+        ],
+        "linux-aarch64" | "macos-aarch64" | "windows-x86_64" => &[BackendAccelerator::Cpu],
+        _ => &[],
+    }
+}
+
+/// Whether this host's packs can use its CUDA device. Off Linux x86_64 only
+/// CPU packs are published, whatever the hardware.
+pub(crate) fn host_has_cuda_packs(device_info: &DeviceInfo) -> bool {
+    device_info.has_cuda
+        && published_pack_accelerators(&current_platform()).contains(&BackendAccelerator::Cuda)
+}
+
 #[derive(Clone, Debug)]
 pub struct BackendTarget {
     pub(crate) platform: String,
@@ -90,6 +113,8 @@ pub struct BackendTarget {
 }
 
 impl BackendTarget {
+    /// This host as a pack target. Its accelerator is CUDA only where CUDA
+    /// packs are published: elsewhere the host's packs are the CPU ones.
     pub fn current(device_info: &DeviceInfo) -> Self {
         let cuda = device_info
             .devices
@@ -98,7 +123,7 @@ impl BackendTarget {
         Self {
             platform: current_platform(),
             architecture: std::env::consts::ARCH.to_string(),
-            accelerator: if device_info.has_cuda {
+            accelerator: if host_has_cuda_packs(device_info) {
                 BackendAccelerator::Cuda
             } else {
                 BackendAccelerator::Cpu
@@ -131,6 +156,14 @@ impl BackendTarget {
             .rsplit_once('-')
             .map(|(_, architecture)| architecture.to_string())
             .ok_or_else(|| format!("Invalid target platform `{platform}`"))?;
+        // A release platform without CUDA packs has no CUDA runtime family to
+        // prepare for. Unknown platforms are left to the pack checks.
+        let published = published_pack_accelerators(&platform);
+        if !published.is_empty() && !published.contains(&accelerator) {
+            return Err(format!(
+                "Invalid target `{requested}`: Kapsl on {platform} runs on the CPU only; use {platform}-cpu"
+            ));
+        }
         Ok(Self {
             platform,
             architecture,

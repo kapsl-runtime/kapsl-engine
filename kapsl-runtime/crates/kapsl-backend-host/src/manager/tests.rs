@@ -1,15 +1,15 @@
 use crate::manager::{
     current_platform, ensure_has_cuda, ensure_onnx_profile, host_install_target,
-    lexical_target_stays_inside, read_json_bounded, sha256_file, validate_payload_manifest,
-    version_at_least, BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode,
-    BackendIndex, BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
-    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
-    BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
-    LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
-    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
-    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
-    STANDARD_NATIVE_ADAPTER_ABI,
+    lexical_target_stays_inside, published_pack_accelerators, read_json_bounded, sha256_file,
+    validate_payload_manifest, version_at_least, BackendAccelerator,
+    BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex, BackendInstaller,
+    BackendManager, BackendMemoryBehavior, BackendMemoryManifest, BackendPackCapabilities,
+    BackendPackManifest, BackendPackRequirements, BackendPayloadManifest, BackendTarget,
+    EnsuredBackend, InstallableBackend, InstalledPackRecord, LlamaCppBackendPackProfile,
+    OnnxBackendPackProfile, PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME,
+    LLAMA_CPP_CPU_PACK_PROFILE, LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES,
+    ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE,
+    PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -901,15 +901,18 @@ fn install_refuses_a_platform_without_published_packs() {
     let (_root, manager, _, _) = fixture();
     for backend in [InstallableBackend::LlamaCpp, InstallableBackend::Onnx] {
         let target = BackendTarget {
-            platform: "macos-aarch64".to_string(),
-            architecture: "aarch64".to_string(),
+            platform: "freebsd-x86_64".to_string(),
+            architecture: "x86_64".to_string(),
             ..cpu_target()
         };
         let error = manager
             .install_backend(backend, target, false)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("not published for macos-aarch64"), "{error}");
+        assert!(
+            error.contains("not published for freebsd-x86_64"),
+            "{error}"
+        );
     }
 }
 
@@ -952,23 +955,48 @@ fn install_refuses_managed_servers_on_a_cpu_target() {
 
 #[test]
 fn install_for_this_host_says_no_cuda_device_was_found() {
+    let platform = current_platform();
+    let platform_has_cuda =
+        published_pack_accelerators(&platform).contains(&BackendAccelerator::Cuda);
+    let gpu = DeviceInfo {
+        has_cuda: true,
+        ..no_gpu_device_info()
+    };
     for backend in [InstallableBackend::Vllm, InstallableBackend::Sglang] {
         let error = host_install_target(backend, &no_gpu_device_info()).unwrap_err();
-        assert!(
-            error.contains("no CUDA device was found on this host"),
-            "{error}"
-        );
-        assert!(
-            error.contains(&format!("--target {}-cuda", current_platform())),
-            "{error}"
-        );
-        let gpu = DeviceInfo {
-            has_cuda: true,
-            ..no_gpu_device_info()
-        };
-        let target = host_install_target(backend, &gpu).unwrap();
-        assert_eq!(target.accelerator, BackendAccelerator::Cuda);
+        if platform_has_cuda {
+            assert!(
+                error.contains("no CUDA device was found on this host"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("--target {platform}-cuda")),
+                "{error}"
+            );
+            let target = host_install_target(backend, &gpu).unwrap();
+            assert_eq!(target.accelerator, BackendAccelerator::Cuda);
+        } else {
+            // A CPU-only platform names itself and a platform that has CUDA
+            // packs, whether or not it has a GPU.
+            for error in [error, host_install_target(backend, &gpu).unwrap_err()] {
+                assert!(
+                    error.contains(&format!(
+                        "Kapsl on {platform} serves models on the CPU only"
+                    )),
+                    "{error}"
+                );
+                assert!(error.contains("--target linux-x86_64-cuda"), "{error}");
+            }
+        }
     }
+    // Only Linux x86_64 has CUDA packs for ONNX.
+    let onnx = host_install_target(InstallableBackend::Onnx, &gpu).unwrap();
+    let expected = if platform_has_cuda {
+        BackendAccelerator::Cuda
+    } else {
+        BackendAccelerator::Cpu
+    };
+    assert_eq!(onnx.accelerator, expected);
     // ONNX and llama.cpp publish CPU packs, so a host without CUDA gets one.
     for backend in [InstallableBackend::Onnx, InstallableBackend::LlamaCpp] {
         let target = host_install_target(backend, &no_gpu_device_info()).unwrap();
@@ -1200,6 +1228,51 @@ fn parses_explicit_target_triples() {
 fn rejects_malformed_target_triples() {
     for bad in ["", "cuda", "-cuda", "linux-x86_64", "linux-x86_64-rocm"] {
         assert!(BackendTarget::from_triple(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn cpu_only_platforms_refuse_accelerator_targets() {
+    for requested in [
+        "macos-aarch64-cuda",
+        "windows-x86_64-cuda",
+        "windows-x86_64-tensorrt",
+        "linux-aarch64-cuda",
+    ] {
+        let error = BackendTarget::from_triple(requested).unwrap_err();
+        assert!(error.contains("runs on the CPU only"), "{error}");
+    }
+    for requested in [
+        "macos-aarch64-cpu",
+        "windows-x86_64-cpu",
+        "linux-aarch64-cpu",
+    ] {
+        let target = BackendTarget::from_triple(requested).unwrap();
+        assert_eq!(target.accelerator, BackendAccelerator::Cpu, "{requested}");
+    }
+}
+
+#[test]
+fn packs_are_published_per_platform_and_accelerator() {
+    use BackendAccelerator::{Cpu, Cuda, TensorRt};
+    assert_eq!(
+        published_pack_accelerators("linux-x86_64"),
+        &[Cpu, Cuda, TensorRt]
+    );
+    for platform in ["linux-aarch64", "macos-aarch64", "windows-x86_64"] {
+        assert_eq!(published_pack_accelerators(platform), &[Cpu], "{platform}");
+        assert!(crate::llama_cpp_lazy_packs_supported_for_platform(platform));
+        assert!(crate::onnx_lazy_packs_supported_for_platform(platform));
+    }
+    for platform in ["macos-x86_64", "freebsd-x86_64"] {
+        assert!(
+            published_pack_accelerators(platform).is_empty(),
+            "{platform}"
+        );
+        assert!(!crate::llama_cpp_lazy_packs_supported_for_platform(
+            platform
+        ));
+        assert!(!crate::onnx_lazy_packs_supported_for_platform(platform));
     }
 }
 

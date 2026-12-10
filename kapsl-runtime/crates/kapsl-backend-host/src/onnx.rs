@@ -153,8 +153,24 @@ pub(crate) fn onnx_pack_profile_for_manifest(
     manifest: &Manifest,
     device_info: &DeviceInfo,
 ) -> Result<Option<OnnxBackendPackProfile>, String> {
+    onnx_pack_profile_on_platform(manifest, device_info, &crate::current_platform())
+}
+
+/// [`onnx_pack_profile_for_manifest`] for a named platform. Where only the CPU
+/// pack is published (macOS, Windows, Linux arm64), it serves the model
+/// whatever accelerator the host has, provided the package allows the CPU.
+fn onnx_pack_profile_on_platform(
+    manifest: &Manifest,
+    device_info: &DeviceInfo,
+    platform: &str,
+) -> Result<Option<OnnxBackendPackProfile>, String> {
     if !EngineKind::resolve(manifest).uses_onnx_session() {
         return Ok(None);
+    }
+    if !crate::published_pack_accelerators(platform).contains(&BackendAccelerator::Cuda) {
+        return onnx_pack_profile_for_target(manifest, BackendAccelerator::Cpu).map_err(|error| {
+            format!("{error}; Kapsl serves ONNX models on {platform} with the CPU pack only")
+        });
     }
     let selection = select_mesh_devices(&manifest.hardware_requirements, device_info)?;
     profile_for_selected_provider(&selection.logical_provider, manifest).map(Some)
@@ -322,7 +338,7 @@ pub(crate) fn embedded_onnx_rollback_reason_for_this_build(
 }
 
 pub(crate) fn onnx_lazy_packs_supported_for_platform(platform: &str) -> bool {
-    platform == "linux-x86_64"
+    !crate::published_pack_accelerators(platform).is_empty()
 }
 
 pub(crate) fn lazy_onnx_packs_enabled() -> bool {
@@ -805,5 +821,69 @@ mod tests {
         assert!(sent_session_buckets(ONNX_CPU_PACK_PROFILE, Some(&unset)).is_null());
         // No tuning at all still reaches the CPU pack as "no tuning".
         assert!(onnx_adapter_options(ONNX_CPU_PACK_PROFILE, None)["onnx_tuning"].is_null());
+    }
+
+    fn host_with_cuda_and_metal() -> DeviceInfo {
+        let device = |id, backend| Device {
+            id,
+            name: "test accelerator".to_string(),
+            backend,
+            memory_mb: 16 * 1024,
+            compute_units: 1,
+            pci_bus_id: None,
+            partition_id: None,
+            driver_version: Some("580.1".to_string()),
+            cuda_version: Some("13.0".to_string()),
+            compute_capability: Some("8.0".to_string()),
+            utilization_gpu_pct: None,
+            temperature_c: None,
+            supports_fp16: true,
+            supports_int8: true,
+        };
+        DeviceInfo {
+            cpu_cores: 4,
+            total_memory: 8 * 1024 * 1024,
+            os_type: "test".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: true,
+            has_metal: true,
+            has_rocm: false,
+            has_directml: true,
+            devices: vec![
+                device(0, DeviceBackend::Cuda),
+                device(1, DeviceBackend::Metal),
+            ],
+        }
+    }
+
+    #[test]
+    fn cpu_only_platforms_serve_onnx_from_the_cpu_pack_whatever_the_gpu() {
+        let host = host_with_cuda_and_metal();
+        let profile = |manifest: &Manifest, platform| {
+            onnx_pack_profile_on_platform(manifest, &host, platform)
+        };
+        for platform in ["macos-aarch64", "windows-x86_64", "linux-aarch64"] {
+            for manifest in [
+                onnx_manifest(Some("cuda"), &["cpu"]),
+                onnx_manifest(Some("coreml"), &["cpu"]),
+                onnx_manifest(Some("directml"), &["cpu"]),
+                onnx_manifest(Some("cpu"), &[]),
+            ] {
+                assert_eq!(
+                    profile(&manifest, platform).unwrap(),
+                    Some(OnnxBackendPackProfile::Cpu),
+                    "{platform} {:?}",
+                    manifest.hardware_requirements.preferred_provider
+                );
+            }
+            // A package that does not allow the CPU cannot be served there.
+            let error = profile(&onnx_manifest(Some("coreml"), &[]), platform).unwrap_err();
+            assert!(error.contains("with the CPU pack only"), "{error}");
+        }
+        // Linux x86_64 keeps the CUDA pack for a CUDA host.
+        assert_eq!(
+            profile(&onnx_manifest(Some("cuda"), &["cpu"]), "linux-x86_64").unwrap(),
+            Some(OnnxBackendPackProfile::Cuda12)
+        );
     }
 }

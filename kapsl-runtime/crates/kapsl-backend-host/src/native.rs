@@ -126,6 +126,60 @@ fn parse_generic_native_packs_switch(value: &str) -> Result<bool, String> {
     }
 }
 
+/// Load the entry library of an installed pack.
+///
+/// A pack ships the libraries its entrypoint links to beside it. Linux and
+/// macOS packs find them through their own `$ORIGIN` and `@loader_path` search
+/// paths. Windows looks in the application directory and `PATH` instead, so
+/// the pack's own directory is added to the search for this load: a DLL the
+/// entrypoint imports is taken from the pack before the system directories,
+/// and never from `PATH` or the current directory.
+///
+/// # Safety
+///
+/// Loading runs the library's initialisers; `path` must be a verified pack.
+pub(crate) unsafe fn open_pack_library(
+    path: &Path,
+) -> Result<libloading::Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        let path = without_verbatim_prefix(path);
+        // SAFETY: the caller's contract.
+        unsafe {
+            Library::load_with_flags(
+                &path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map(Into::into)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the caller's contract.
+        unsafe { libloading::Library::new(path) }
+    }
+}
+
+/// `path` without the `\\?\` prefix `canonicalize` gives on Windows. The DLL
+/// search of `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` takes its directory from the
+/// plain form of the path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 unsafe fn copy_native_backend_api(
     pointer: *const KapslBackendApiV1,
 ) -> Result<KapslBackendApiV1, String> {
@@ -202,7 +256,7 @@ fn load_native_backend_pack(
 
     // SAFETY: the pack manager verified the signed archive and confined the
     // canonical path to its atomic installation root.
-    let library = unsafe { libloading::Library::new(&entrypoint) }.map_err(|error| {
+    let library = unsafe { open_pack_library(&entrypoint) }.map_err(|error| {
         format!(
             "load native backend entrypoint {}: {error}",
             entrypoint.display()

@@ -82,7 +82,7 @@ pub fn configure_llama_cpp_backend_packs(offline: bool) {
 }
 
 pub(crate) fn llama_cpp_lazy_packs_supported_for_platform(platform: &str) -> bool {
-    platform == "linux-x86_64"
+    !super::published_pack_accelerators(platform).is_empty()
 }
 
 /// Called at startup when this process can use none of the host's CUDA
@@ -154,7 +154,7 @@ pub(crate) fn llama_cpp_host_accelerator(device_info: &DeviceInfo) -> BackendAcc
     // the CPU pack even if a driver happens to be visible. CUDA release builds
     // retain the eager shared-KV path unless an operator explicitly forces the
     // lazy pack during rollout.
-    if cfg!(feature = "gpu-device-pool") && device_info.has_cuda {
+    if cfg!(feature = "gpu-device-pool") && super::host_has_cuda_packs(device_info) {
         BackendAccelerator::Cuda
     } else {
         BackendAccelerator::Cpu
@@ -450,7 +450,7 @@ fn activate_pack(
     }
     // SAFETY: the artifact was signature/checksum verified and its canonical
     // path is confined to the atomic installation root.
-    let library = unsafe { libloading::Library::new(&entrypoint) }.map_err(|error| {
+    let library = unsafe { crate::native::open_pack_library(&entrypoint) }.map_err(|error| {
         format!(
             "load llama.cpp pack entrypoint {}: {error}",
             entrypoint.display()

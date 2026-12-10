@@ -3,7 +3,8 @@
 //! target are the CPU ones too. No GPU: the inventories are hand-written.
 
 use crate::{
-    onnx_pack_profile_for_manifest, BackendAccelerator, BackendTarget, OnnxBackendPackProfile,
+    current_platform, onnx_pack_profile_for_manifest, published_pack_accelerators,
+    BackendAccelerator, BackendTarget, OnnxBackendPackProfile,
 };
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
 use kapsl_engine_core::runtime::resources::restrict_to_build;
@@ -71,16 +72,20 @@ fn onnx_manifest_without_a_provider() -> kapsl_core::Manifest {
 fn a_build_without_cuda_resolves_the_cpu_packs_on_a_gpu_machine() {
     let manifest = onnx_manifest_without_a_provider();
 
-    // The probe result as it is asks for the CUDA packs (issue #329).
+    // The probe result as it is asks for the CUDA packs (issue #329), where
+    // they are published.
     let probed = gpu_workstation();
+    let (profile, accelerator) =
+        if published_pack_accelerators(&current_platform()).contains(&BackendAccelerator::Cuda) {
+            (OnnxBackendPackProfile::Cuda12, BackendAccelerator::Cuda)
+        } else {
+            (OnnxBackendPackProfile::Cpu, BackendAccelerator::Cpu)
+        };
     assert_eq!(
         onnx_pack_profile_for_manifest(&manifest, &probed),
-        Ok(Some(OnnxBackendPackProfile::Cuda12))
+        Ok(Some(profile))
     );
-    assert_eq!(
-        BackendTarget::current(&probed).accelerator,
-        BackendAccelerator::Cuda
-    );
+    assert_eq!(BackendTarget::current(&probed).accelerator, accelerator);
 
     // Restricted to what the build can use, it asks for the CPU ones.
     let mut info = gpu_workstation();

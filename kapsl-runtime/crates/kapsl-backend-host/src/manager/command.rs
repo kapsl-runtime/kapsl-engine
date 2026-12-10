@@ -322,16 +322,29 @@ pub(crate) fn host_install_target(
         InstallableBackend::LlamaCpp => {
             host.accelerator = crate::llama_cpp_host_accelerator(device_info);
         }
-        // The caller named no CPU target, so say what the probe found: a GPU
-        // the host cannot see, as in a container started without one, looks
-        // the same.
+        // The caller named no CPU target, so say why this host has none: a
+        // platform without CUDA packs, or what the probe found. A GPU the host
+        // cannot see, as in a container started without one, looks the same
+        // as no GPU.
         InstallableBackend::Vllm | InstallableBackend::Sglang
             if host.accelerator == BackendAccelerator::Cpu =>
         {
+            let platform_has_cuda = crate::published_pack_accelerators(&host.platform)
+                .contains(&BackendAccelerator::Cuda);
+            let (reason, cuda_platform) = if platform_has_cuda {
+                (
+                    "no CUDA device was found on this host".to_string(),
+                    host.platform.as_str(),
+                )
+            } else {
+                (
+                    format!("Kapsl on {} serves models on the CPU only", host.platform),
+                    "linux-x86_64",
+                )
+            };
             return Err(format!(
-                "no CUDA device was found on this host, and {} runs on CUDA only; pass --target {}-cuda to prepare the pack for another host",
+                "{reason}, and {} runs on CUDA only; pass --target {cuda_platform}-cuda to prepare the pack for another host",
                 backend.name(),
-                host.platform
             ));
         }
         InstallableBackend::Onnx | InstallableBackend::Vllm | InstallableBackend::Sglang => {}
