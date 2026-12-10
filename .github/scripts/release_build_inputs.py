@@ -16,8 +16,11 @@ VLLM_INTEGRATION_LOCK = Path(".github/vllm-integration.lock")
 # job (outside the CUDA container matrix). Stable imports them instead.
 ORT_GPU_PROFILES = ("cuda12", "tensorrt10")
 # The platforms whose ONNX Runtime CPU pack a beta builds natively in the
-# ort-cpu-platforms job; linux-x86_64 is the ort-cpu matrix component.
+# cpu-packs job; linux-x86_64 is the ort-cpu matrix component.
 ORT_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
+# The platforms whose llama.cpp CPU pack the same job builds; linux-x86_64 is
+# the llama-cpu matrix component. macOS waits for a llama.cpp without Metal.
+LLAMA_CPU_PLATFORMS = ("linux-aarch64", "windows-x86_64")
 
 
 def flag(environ, name):
@@ -55,11 +58,12 @@ def components(stable, cache_only=False):
 
 
 def assembled_components(stable):
-    """Every build part the assembly expects: the matrix plus a beta's other ORT packs."""
+    """Every build part the assembly expects: the matrix plus a beta's other packs."""
     names = [item["component"] for item in components(stable)]
     if not stable:
         names += [f"ort-{profile}" for profile in ORT_GPU_PROFILES]
         names += [f"ort-cpu-{platform}" for platform in ORT_CPU_PLATFORMS]
+        names += [f"llama-cpu-{platform}" for platform in LLAMA_CPU_PLATFORMS]
     return names
 
 

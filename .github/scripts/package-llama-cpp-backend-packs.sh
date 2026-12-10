@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Build the llama.cpp packs for this runner's platform: cpu and cuda12 on
+# linux-x86_64, cpu on linux-aarch64 and windows-x86_64 (under Git Bash).
+# Packs are built natively on each platform; there is no cross-compilation.
 set -euo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -16,12 +19,35 @@ esac
 
 host_os="${RUNNER_OS:-$(uname -s)}"
 host_arch="${RUNNER_ARCH:-$(uname -m)}"
-if [ "$host_os" != "Linux" ] || { [ "$host_arch" != "X64" ] && [ "$host_arch" != "x86_64" ]; }; then
-  echo "llama.cpp native packs are currently published only for Linux x86_64." >&2
+case "$host_os-$host_arch" in
+  Linux-X64 | Linux-x86_64) platform=linux-x86_64; architecture=x86_64 ;;
+  Linux-ARM64 | Linux-aarch64) platform=linux-aarch64; architecture=aarch64 ;;
+  Windows-X64 | MINGW64_NT*-x86_64 | MSYS_NT*-x86_64) platform=windows-x86_64; architecture=x86_64 ;;
+  *)
+    # The SDK links llama.cpp with Metal on macOS, so a macOS CPU pack waits
+    # for a CPU-only build there.
+    echo "llama.cpp native packs are published for linux-x86_64, linux-aarch64 and windows-x86_64, not $host_os $host_arch." >&2
+    exit 1
+    ;;
+esac
+if [ "$selected_profile" = cuda12 ] && [ "$platform" != linux-x86_64 ]; then
+  echo "The llama.cpp cuda12 pack is published only for linux-x86_64." >&2
   exit 1
 fi
+python_bin="${KAPSL_PYTHON:-python3}"
+if [ "$platform" = windows-x86_64 ] && [ -z "${KAPSL_PYTHON:-}" ]; then
+  python_bin=python
+fi
+if [ "$platform" = windows-x86_64 ]; then
+  library_name="kapsl_backend_llama_cpp.dll"
+  required_commands=(cargo objdump "$python_bin" tar)
+else
+  library_name="libkapsl_backend_llama_cpp.so"
+  required_commands=(cargo file ldd nm patchelf "$python_bin" tar)
+fi
+entrypoint="lib/$library_name"
 
-for command_name in cargo file ldd nm patchelf python3 sha256sum tar; do
+for command_name in "${required_commands[@]}"; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "$command_name is required to package llama.cpp backend packs." >&2
     exit 1
@@ -104,6 +130,14 @@ resolve_pack_version() {
 }
 
 work_parent="${RUNNER_TEMP:-/tmp}"
+target_root="${KAPSL_LLAMA_TARGET_ROOT:-}"
+if [ "$platform" = windows-x86_64 ]; then
+  # The runner gives D:\... paths; Git Bash tools need /d/... ones.
+  work_parent="$(cygpath -u "$work_parent")"
+  if [ -n "$target_root" ]; then
+    target_root="$(cygpath -u "$target_root")"
+  fi
+fi
 work_root="$(mktemp -d "${work_parent%/}/kapsl-llama-packs.XXXXXX")"
 cleanup() {
   rm -rf "$work_root"
@@ -127,7 +161,7 @@ build_profile() {
 
   # A caller-owned target survives packaging cleanup and can be restored on
   # another runner. Keep CPU and CUDA/PIC feature builds in separate targets.
-  target_dir="${KAPSL_LLAMA_TARGET_ROOT:-$work_root/targets}/$profile"
+  target_dir="${target_root:-$work_root/targets}/$profile"
   # Build with the toolchain reviewed for the pinned integrations commit.
   toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
     "$integrations_dir/rust-toolchain.toml" | head -n 1)"
@@ -152,7 +186,46 @@ build_profile() {
   # stop explicitly instead of packaging a stale library from a cached target.
   CMAKE_POSITION_INDEPENDENT_CODE=ON RUSTUP_TOOLCHAIN="$toolchain" \
     cargo "${cargo_args[@]}" || exit 1
-  printf '%s\n' "$target_dir/release/libkapsl_backend_llama_cpp.so"
+  printf '%s\n' "$target_dir/release/$library_name"
+}
+
+# The names a library exports: defined dynamic text symbols on Linux, the PE
+# export table on Windows.
+exported_names() {
+  if [ "$platform" = windows-x86_64 ]; then
+    objdump -p "$1" | tr -d '\r' | awk '
+      /\[Ordinal\/Name Pointer\] Table/ { table = 1; next }
+      table && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
+      table && NF == 0 { table = 0 }
+    '
+  else
+    nm -D --defined-only "$1" | awk '$2 == "T" { print $3 }'
+  fi
+}
+
+# A Windows pack may depend only on Windows itself and on the Visual C++
+# runtime, which Kapsl needs too. Anything else would have to ship in the pack.
+check_windows_dependencies() {
+  library="$1"
+  dependencies="$(objdump -p "$library" | tr -d '\r' | sed -n 's/^[[:space:]]*DLL Name: //p')"
+  if [ -z "$dependencies" ]; then
+    echo "Cannot read the DLL imports of $library" >&2
+    exit 1
+  fi
+  while IFS= read -r dep; do
+    case "$(printf '%s' "$dep" | tr '[:upper:]' '[:lower:]')" in
+      api-ms-win-*.dll | advapi32.dll | bcrypt.dll | bcryptprimitives.dll | \
+        kernel32.dll | ntdll.dll | ole32.dll | oleaut32.dll | shell32.dll | \
+        user32.dll | userenv.dll | ws2_32.dll | ucrtbase.dll)
+        ;;
+      msvcp140.dll | msvcp140_*.dll | vcruntime140.dll | vcruntime140_1.dll | vcomp140.dll)
+        ;;
+      *)
+        echo "llama.cpp pack depends on $dep, which is neither part of Windows nor the Visual C++ runtime." >&2
+        exit 1
+        ;;
+    esac
+  done <<< "$dependencies"
 }
 
 copy_runtime_dependencies() {
@@ -236,23 +309,27 @@ package_profile() {
     echo "Built llama.cpp $profile dependencies for the trusted release cache."
     return
   fi
-  if ! file "$library" | grep -q 'ELF .* shared object'; then
+  if [ "$platform" = windows-x86_64 ]; then
+    headers="$(objdump -p "$library" | tr -d '\r')"
+    if ! grep -q 'file format pei-x86-64' <<< "$headers" \
+      || ! grep -Eq '^[[:space:]]+DLL$' <<< "$headers"; then
+      echo "llama.cpp $profile entrypoint is not an x86-64 DLL: $library" >&2
+      exit 1
+    fi
+  elif ! file "$library" | grep -q 'ELF .* shared object'; then
     echo "llama.cpp $profile entrypoint is not an ELF shared object: $library" >&2
     exit 1
   fi
-  dynamic_symbols="$(nm -D "$library")"
-  case "$dynamic_symbols" in
-    *kapsl_llama_cpp_backend_v1*) ;;
-    *)
-      echo "llama.cpp $profile entrypoint is missing kapsl_llama_cpp_backend_v1" >&2
-      exit 1
-      ;;
-  esac
+  exports="$(exported_names "$library")"
+  if ! grep -qx 'kapsl_llama_cpp_backend_v1' <<< "$exports"; then
+    echo "llama.cpp $profile entrypoint is missing kapsl_llama_cpp_backend_v1" >&2
+    exit 1
+  fi
   # The CPU pack also serves pooled GGUF tasks (embed, rerank, classify)
   # through the backend-neutral table, and its signed manifest declares that
   # adapter contract. Accelerator packs must not export the table: the
   # standard ABI requires the governed device allocator there.
-  if printf '%s\n' "$dynamic_symbols" | grep -Eq ' T kapsl_backend_v1$'; then
+  if grep -qx 'kapsl_backend_v1' <<< "$exports"; then
     has_pooled_table=true
   else
     has_pooled_table=false
@@ -265,24 +342,29 @@ package_profile() {
     echo "llama.cpp $profile entrypoint must not export kapsl_backend_v1 without a governed allocator" >&2
     exit 1
   fi
-  case "$dynamic_symbols" in
-    *" U __isoc23_"*)
+  if [ "$platform" != windows-x86_64 ]; then
+    undefined_symbols="$(nm -D --undefined-only "$library")"
+    if grep -q '__isoc23_' <<< "$undefined_symbols"; then
       echo "llama.cpp $profile entrypoint requires glibc C23 symbols outside the Linux release baseline." >&2
-      nm -D --undefined-only "$library" | grep '__isoc23_' >&2 || true
+      grep '__isoc23_' <<< "$undefined_symbols" >&2 || true
       exit 1
-      ;;
-  esac
+    fi
+  fi
   if ! grep -aFq "KAPSL_LLAMA_CPP_KV_MODE=$kv_mode" "$library"; then
     echo "llama.cpp $profile binary marker does not match signed KV mode $kv_mode" >&2
     exit 1
   fi
 
-  cp "$library" "$root/lib/libkapsl_backend_llama_cpp.so"
+  cp "$library" "$root/$entrypoint"
   cp "$header" "$root/include/"
   cp LICENSE "$root/licenses/KAPSL-LICENSE"
   cp NOTICE "$root/licenses/KAPSL-NOTICE"
   cp "$llama_license" "$root/licenses/LLAMA-CPP-LICENSE"
-  copy_runtime_dependencies "$library" "$root/lib" "$accelerator"
+  if [ "$platform" = windows-x86_64 ]; then
+    check_windows_dependencies "$library"
+  else
+    copy_runtime_dependencies "$library" "$root/lib" "$accelerator"
+  fi
   gcc_runtime="$(find "$root/lib" -maxdepth 1 -type f \
     \( -name 'libgomp.so*' -o -name 'libatomic.so*' -o -name 'libquadmath.so*' \) \
     -print -quit)"
@@ -306,11 +388,14 @@ package_profile() {
     fi
     cp "$nvidia_license" "$root/licenses/NVIDIA-CONTAINER-LICENSE"
   fi
-  while IFS= read -r -d '' elf; do
-    if file "$elf" | grep -q 'ELF .* shared object'; then
-      patchelf --set-rpath '$ORIGIN' "$elf"
-    fi
-  done < <(find "$root/lib" -maxdepth 1 -type f -print0 | sort -z)
+  # Windows finds a DLL's dependencies beside it without an rpath.
+  if [ "$platform" != windows-x86_64 ]; then
+    while IFS= read -r -d '' elf; do
+      if file "$elf" | grep -q 'ELF .* shared object'; then
+        patchelf --set-rpath '$ORIGIN' "$elf"
+      fi
+    done < <(find "$root/lib" -maxdepth 1 -type f -print0 | sort -z)
+  fi
 
   adapter_abi_line=""
   if [ "$accelerator" = cpu ]; then
@@ -324,17 +409,17 @@ package_profile() {
   "pack_version": "$pack_version",
   "runtime_abi": 1,
 ${adapter_abi_line}
-  "platform": "linux-x86_64",
+  "platform": "$platform",
   "execution_mode": "native",
   "kv_mode": "$kv_mode",
-  "entrypoint": "lib/libkapsl_backend_llama_cpp.so"
+  "entrypoint": "$entrypoint"
 }
 EOF
 
-  archive="dist/kapsl-backend-llama-cpp-${profile}-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+  archive="dist/kapsl-backend-llama-cpp-${profile}-${KAPSL_VERSION}-${platform}.tar.gz"
   template="${archive}.manifest.json"
-  python3 - "$root" "$template" "$profile" "$accelerator" "$KAPSL_VERSION" "$kv_mode" \
-    "$pack_version" <<'PY'
+  "$python_bin" - "$root" "$template" "$profile" "$accelerator" "$KAPSL_VERSION" "$kv_mode" \
+    "$pack_version" "$platform" "$architecture" "$entrypoint" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -347,6 +432,9 @@ accelerator = sys.argv[4]
 version = sys.argv[5]
 kv_mode = sys.argv[6]
 pack_version = sys.argv[7]
+platform = sys.argv[8]
+architecture = sys.argv[9]
+entrypoint = sys.argv[10]
 
 files = {}
 installed_bytes = 0
@@ -366,12 +454,12 @@ template = {
     "pack_version": pack_version,
     "runtime_abi": 1,
     "compatible_kapsl": f"={version}",
-    "platform": "linux-x86_64",
-    "architecture": "x86_64",
+    "platform": platform,
+    "architecture": architecture,
     "accelerator_profile": accelerator,
     "execution_mode": "native",
     "kv_mode": kv_mode,
-    "entrypoint": "lib/libkapsl_backend_llama_cpp.so",
+    "entrypoint": entrypoint,
     "installed_bytes": max(installed_bytes, 1),
     "memory": {
         "host_bytes": 67108864,
@@ -422,17 +510,30 @@ if accelerator == "cpu":
             },
         }
     )
-template_path.write_text(json.dumps(template, indent=2, sort_keys=True) + "\n")
+# LF line endings on every platform, so a template is the same bytes everywhere.
+with template_path.open("w", encoding="utf-8", newline="\n") as stream:
+    stream.write(json.dumps(template, indent=2, sort_keys=True) + "\n")
 PY
 
   tar -C "$root" -czf "$archive" .
-  sha256sum "$archive" > "${archive}.sha256"
+  # The record sha256sum writes, without needing sha256sum.
+  "$python_bin" - "$archive" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+archive = sys.argv[1]
+digest = hashlib.sha256(pathlib.Path(archive).read_bytes()).hexdigest()
+with open(archive + ".sha256", "w", encoding="utf-8", newline="\n") as stream:
+    stream.write(f"{digest}  {archive}\n")
+PY
   echo "Packaged $archive"
 }
 
 if [ "$selected_profile" = all ] || [ "$selected_profile" = cpu ]; then
   package_profile cpu cpu cpu "${KAPSL_LLAMA_CPU_LIBRARY:-}" native
 fi
-if [ "$selected_profile" = all ] || [ "$selected_profile" = cuda12 ]; then
+if [ "$selected_profile" = cuda12 ] \
+  || { [ "$selected_profile" = all ] && [ "$platform" = linux-x86_64 ]; }; then
   package_profile cuda12 cuda cuda12-shared-pool "${KAPSL_LLAMA_CUDA_LIBRARY:-}" shared_pool
 fi

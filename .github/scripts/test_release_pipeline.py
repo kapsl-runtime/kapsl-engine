@@ -401,19 +401,23 @@ class AssemblyTests(TestCase):
         self.assertEqual(len(list(self.output.iterdir())), 14)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
-    def test_a_beta_also_needs_its_ort_cpu_and_gpu_packs(self):
+    def test_a_beta_also_needs_its_ort_and_other_platform_cpu_packs(self):
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
         self.add_parts(["ort-cpu", "ort-cuda12", "ort-tensorrt10"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64"])
+        self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64", "ort-cpu-windows-x86_64"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu-windows-x86_64"])
+        self.add_parts(["llama-cpu-linux-aarch64"])
+        with self.assertRaisesRegex(ValueError, "component set"):
+            build.assemble(self.root, self.output, self.version, self.commit, False)
+        self.add_parts(["llama-cpu-windows-x86_64"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 14, plus archive, checksum and manifest for six ORT packs.
-        self.assertEqual(len(list(self.output.iterdir())), 32)
+        # The stable 14, plus archive, checksum and manifest for six ORT packs
+        # and two more llama.cpp CPU packs.
+        self.assertEqual(len(list(self.output.iterdir())), 38)
         # A stable build imports the ORT packs, so built ones are refused there.
         self.assertEqual(build.assembled_components(True),
                          [item["component"] for item in build.components(True)])
@@ -455,7 +459,7 @@ class AssemblyTests(TestCase):
 
 
 class NativeCacheTests(TestCase):
-    PACKAGER = ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+    PACKAGER = ".github/scripts/package-llama-cpp-backend-packs.sh"
     SYS_LOCK = ('version = 4\n\n[[package]]\nname = "kapsl-llama-cpp-2"\nversion = "0.1.146-kapsl.3"\n\n'
                 '[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.146-kapsl.2"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
@@ -575,6 +579,41 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
             self.assertRegex(expected, r"^[A-Za-z0-9._+-]+$")
         packager = (ROOT / self.PACKAGER).read_text()
         self.assertNotRegex(packager, r'"pack_version":\s*"llama\.cpp-')
+
+    def test_arm64_linux_packages_only_the_cpu_pack(self):
+        stubs = {
+            "file": "echo 'fixture: ELF 64-bit LSB shared object, ARM aarch64'",
+            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
+                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "ldd": "", "patchelf": "",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            repo, _, values, log, _ = self.fixture(Path(directory), self.SYS_LOCK, stubs)
+            values |= {"RUNNER_ARCH": "ARM64"}
+            result = self.package(repo, values | {"KAPSL_LLAMA_PACK_PROFILE": "cuda12"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cuda12 pack is published only for linux-x86_64", result.stderr)
+            # macOS waits for a llama.cpp build without Metal.
+            result = self.package(repo, values | {"RUNNER_OS": "macOS"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not macOS ARM64", result.stderr)
+            self.assertFalse(log.exists())
+            result = self.package(repo, values)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archive = repo / "dist/kapsl-backend-llama-cpp-cpu-0.2.7-linux-aarch64.tar.gz"
+            self.assertEqual(sorted(path.name for path in (repo / "dist").iterdir()),
+                             [archive.name, archive.name + ".manifest.json", archive.name + ".sha256"])
+            self.assertEqual(len(log.read_text().splitlines()), 1)
+            template = json.loads(Path(str(archive) + ".manifest.json").read_text())
+            self.assertEqual((template["platform"], template["architecture"]),
+                             ("linux-aarch64", "aarch64"))
+            self.assertEqual(template["entrypoint"], "lib/libkapsl_backend_llama_cpp.so")
+            with tarfile.open(archive, "r:gz") as bundle:
+                payload = json.loads(bundle.extractfile("./backend-pack.json").read())
+            self.assertEqual(payload["platform"], "linux-aarch64")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            self.assertEqual(Path(str(archive) + ".sha256").read_text(),
+                             f"{digest}  dist/{archive.name}\n")
 
     def test_a_checkout_that_does_not_lock_one_llama_cpp_fails_before_the_build(self):
         ambiguous = self.SYS_LOCK + '\n[[package]]\nname = "kapsl-llama-cpp-sys-2"\nversion = "0.1.147"\n'
@@ -700,7 +739,7 @@ class WorkflowTests(TestCase):
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
-        self.assertIn("needs: [prepare, components, ort-gpu, ort-cpu-platforms]", assemble_job)
+        self.assertIn("needs: [prepare, components, ort-gpu, cpu-packs]", assemble_job)
         self.assertIn("pattern: build-cuda-*-${{ github.sha }}", assemble_job)
         self.assertIn("merge-multiple: false", assemble_job)
         self.assertIn("name: runtime-cuda-linux-x86_64", assemble_job)
@@ -730,27 +769,39 @@ class WorkflowTests(TestCase):
         condition = " ".join(job(source, "assemble").split("runs-on:")[0].split())
         self.assertIn("needs.components.result == 'success'", condition)
         self.assertIn("((needs.ort-gpu.result == 'success' "
-                      "&& needs.ort-cpu-platforms.result == 'success') "
+                      "&& needs.cpu-packs.result == 'success') "
                       "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped' "
-                      "&& needs.ort-cpu-platforms.result == 'skipped'))", condition)
+                      "&& needs.cpu-packs.result == 'skipped'))", condition)
         self.assertIn("if: inputs.stable_release",
                       step(source, "Import immutable signed ORT backend packs"))
         self.assertNotIn("collect-linux-tensorrt-runtime", source)
 
-    def test_betas_build_each_platforms_ort_cpu_pack_natively(self):
+    def test_betas_build_each_platforms_cpu_packs_natively(self):
         source = workflow("build-linux-accelerators")
-        block = job(source, "ort-cpu-platforms")
+        block = job(source, "cpu-packs")
         self.assertIn("needs: prepare", block)
         self.assertIn("if: '!inputs.cache_only && !inputs.stable_release'", block)
         self.assertNotIn("container:", block)
-        runners = dict(re.findall(r"- platform: (\S+)\n\s+runner: (\S+)", block))
+        rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)\n\s+llama: (true|false)", block)
+        runners = {platform: runner for platform, runner, _ in rows}
         self.assertEqual(tuple(runners), build.ORT_CPU_PLATFORMS)
+        self.assertEqual(tuple(platform for platform, _, llama in rows if llama == "true"),
+                         build.LLAMA_CPU_PLATFORMS)
         # The arm64 pack promises glibc 2.35, like the x86_64 one.
         self.assertEqual(runners["linux-aarch64"], "ubuntu-22.04-arm")
         self.assertEqual(runners["windows-x86_64"], "windows-latest")
         self.assertEqual(runners["macos-aarch64"], "macos-latest")
         self.assertIn("name: build-cuda-ort-cpu-${{ matrix.platform }}-${{ github.sha }}", block)
+        self.assertIn("path: dist/kapsl-backend-onnx-cpu-*", block)
         self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
+        llama = step(source, "Package the llama.cpp CPU pack")
+        self.assertIn("if: matrix.llama", llama)
+        self.assertIn("KAPSL_LLAMA_PACK_PROFILE: cpu", llama)
+        self.assertIn("run: .github/scripts/package-llama-cpp-backend-packs.sh", llama)
+        upload = step(source, "Upload the llama.cpp CPU pack")
+        self.assertIn("name: build-cuda-llama-cpu-${{ matrix.platform }}-${{ github.sha }}", upload)
+        self.assertIn("path: dist/kapsl-backend-llama-cpp-cpu-*", upload)
+        self.assertIn("verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama", block)
         # Set before the checkouts, or Git Bash and the clean-tree checks break.
         self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
         package = step(source, "Package the ONNX Runtime CPU pack")
@@ -977,6 +1028,27 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.source = workflow("llama-cpp-cpu-conformance")
         self.lock = json.loads((ROOT / ".github/llama-cpp-cpu-parity.lock.json").read_text())
 
+    def test_the_smoke_runs_on_every_platform_with_a_llama_cpp_cpu_pack(self):
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)", block)
+        self.assertEqual(dict(rows), {"linux-x86_64": "ubuntu-22.04",
+                                      "linux-aarch64": "ubuntu-22.04-arm",
+                                      "windows-x86_64": "windows-latest"})
+        self.assertEqual(tuple(platform for platform, _ in rows if platform != "linux-x86_64"),
+                         build.LLAMA_CPU_PLATFORMS)
+        self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
+        certifier = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
+        self.assertIn('--target "$platform-cpu"', certifier)
+        self.assertIn(r"socket='\\.\pipe\kapsl-llama-cpu-'", certifier)
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
+        self.assertIn("--version 1.0.0 </dev/null", certifier)
+        self.assertNotIn("sha256sum", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
+        self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
+        self.assertNotIn('!= "OpenSSL 3"*', self.source)
+
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
         block = re.split(r"\n  [a-z_]+:\n", block, maxsplit=1)[0]
@@ -997,7 +1069,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
                 ".github/scripts/certify-llama-cpp-cpu-parity.sh",
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
-                ".github/scripts/package-linux-llama-cpp-backend-packs.sh",
+                ".github/scripts/package-llama-cpp-backend-packs.sh",
             ):
                 with self.subTest(event=event, path=path):
                     self.assertTrue(matches(path))
@@ -1046,7 +1118,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertLess(self.source.index("Verify pinned parity model"),
                         self.source.index("Run installed versus bundled llama.cpp CPU pack parity"))
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()
-        self.assertIn('sha256sum "$KAPSL_LLAMA_PARITY_MODEL"', certify)
+        self.assertIn('parity_model="$(native_path "$KAPSL_LLAMA_PARITY_MODEL")"', certify)
+        self.assertIn('actual_model_sha256="$(sha256_of "$parity_model")"', certify)
 
     def test_both_routes_run_offline_and_are_proven_by_their_logs(self):
         certify = (ROOT / ".github/scripts/certify-llama-cpp-cpu-parity.sh").read_text()

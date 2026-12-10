@@ -91,7 +91,7 @@ fn pooled_manifest(model_type: &str, task: &str) -> Manifest {
     manifest
 }
 
-/// The CPU pack manifest as `package-linux-llama-cpp-backend-packs.sh`
+/// The CPU pack manifest as `package-llama-cpp-backend-packs.sh`
 /// signs it: legacy generation fields plus the pooled adapter contract.
 fn pooled_cpu_backend_pack() -> BackendPackManifest {
     let mut pack = cpu_backend_pack();

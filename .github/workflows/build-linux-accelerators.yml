@@ -153,7 +153,7 @@ jobs:
           KAPSL_LLAMA_TARGET_ROOT: ${{ github.workspace }}/kapsl-runtime/target-llama
           KAPSL_LLAMA_BUILD_ONLY: ${{ inputs.cache_only }}
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Resolve certified vLLM integrations commit
         if: matrix.component == 'vllm'
@@ -322,25 +322,30 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  # The ONNX Runtime CPU packs of a beta for the platforms other than
-  # linux-x86_64 (built by the ort-cpu component), each built natively on its
-  # own runner. Like ort-gpu, a stable build does not run this job.
-  ort-cpu-platforms:
-    name: Build ONNX Runtime CPU pack (${{ matrix.platform }})
+  # The CPU packs of a beta for the platforms other than linux-x86_64 (built
+  # by the ort-cpu and llama-cpu components), each built natively on its own
+  # runner: ONNX Runtime everywhere, llama.cpp where `llama` is true (the SDK
+  # links llama.cpp with Metal on macOS). Like ort-gpu, a stable build does
+  # not run this job.
+  cpu-packs:
+    name: Build CPU backend packs (${{ matrix.platform }})
     needs: prepare
     if: '!inputs.cache_only && !inputs.stable_release'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-aarch64
             runner: ubuntu-22.04-arm
+            llama: true
           - platform: macos-aarch64
             runner: macos-latest
+            llama: false
           - platform: windows-x86_64
             runner: windows-latest
+            llama: true
     defaults:
       run:
         shell: bash
@@ -411,11 +416,65 @@ jobs:
           fi
           .github/scripts/package-ort-cpu-backend.sh
 
-      - name: Upload independently retryable build component
+      - name: Upload the ONNX Runtime CPU pack
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-cuda-ort-cpu-${{ matrix.platform }}-${{ github.sha }}
-          path: dist/*
+          path: dist/kapsl-backend-onnx-cpu-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+      - name: Install llama.cpp build tools
+        if: matrix.llama && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang cmake file libclang-dev patchelf
+
+      - name: Resolve certified llama.cpp integrations commit
+        if: matrix.llama
+        id: llama-integrations
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/llama-cpp-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_LLAMA_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified llama.cpp adapter
+        if: matrix.llama
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.llama-integrations.outputs.ref }}
+          path: kapsl-integrations-llama
+
+      - name: Verify certified llama.cpp integrations checkout
+        if: matrix.llama
+        run: .github/scripts/verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama "$KAPSL_LLAMA_INTEGRATIONS_REF"
+
+      - name: Install certified llama.cpp packaging toolchain
+        if: matrix.llama
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-llama/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Package the llama.cpp CPU pack
+        if: matrix.llama
+        env:
+          KAPSL_LLAMA_PACK_PROFILE: cpu
+          CMAKE_POSITION_INDEPENDENT_CODE: "ON"
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
+
+      - name: Upload the llama.cpp CPU pack
+        if: matrix.llama
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-llama-cpu-${{ matrix.platform }}-${{ github.sha }}
+          path: dist/kapsl-backend-llama-cpp-cpu-*
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -423,17 +482,17 @@ jobs:
 
   assemble:
     name: Assemble and sign the CUDA release candidate
-    needs: [prepare, components, ort-gpu, ort-cpu-platforms]
-    # ort-gpu and ort-cpu-platforms run for betas only, so a stable build goes
-    # on without them.
+    needs: [prepare, components, ort-gpu, cpu-packs]
+    # ort-gpu and cpu-packs run for betas only, so a stable build goes on
+    # without them.
     if: >-
       !cancelled() && !inputs.cache_only
       && needs.components.result == 'success'
       && ((needs.ort-gpu.result == 'success'
-      && needs.ort-cpu-platforms.result == 'success')
+      && needs.cpu-packs.result == 'success')
       || (inputs.stable_release
       && needs.ort-gpu.result == 'skipped'
-      && needs.ort-cpu-platforms.result == 'skipped'))
+      && needs.cpu-packs.result == 'skipped'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:

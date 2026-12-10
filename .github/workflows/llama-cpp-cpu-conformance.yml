@@ -12,7 +12,7 @@ on:
       - ".github/scripts/certify-llama-cpp-cpu-parity.sh"
       - ".github/scripts/llama_cpp_cpu_parity.py"
       - ".github/scripts/generate-backend-index.py"
-      - ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
+      - ".github/scripts/package-llama-cpp-backend-packs.sh"
       - ".github/llama-cpp-integration.lock"
       - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
       - "rust-toolchain.toml"
@@ -34,14 +34,58 @@ jobs:
   # limit, so this non-required smoke saves no build or model cache and does
   # not evict the required CI caches.
   llama-cpp-cpu-smoke:
-    name: llama.cpp CPU correctness smoke
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    name: llama.cpp CPU correctness smoke${{ matrix.platform != 'linux-x86_64' && format(' ({0})', matrix.platform) || '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      # Every platform with a llama.cpp CPU pack; macOS has none until the SDK
+      # builds llama.cpp there without Metal.
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            timeout: 60
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+            timeout: 90
+          - platform: windows-x86_64
+            runner: windows-latest
+            timeout: 120
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: "0"
     steps:
+      # The scripts run under Git Bash, and the integrations checkout must
+      # match its commit byte for byte.
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
       - name: Checkout engine
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: matrix.platform != 'linux-x86_64'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # The workflow's steps and the index publisher call python3, which
+      # Windows runners do not have.
+      - name: Provide python3 on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          shim_dir="$RUNNER_TEMP/python3-shim"
+          mkdir -p "$shim_dir"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$shim_dir/python3"
+          chmod +x "$shim_dir/python3"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
 
       - name: Resolve exact parity inputs
         id: parity-inputs
@@ -90,9 +134,10 @@ jobs:
           PY
 
       - name: Install native build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils build-essential cmake file libssl-dev openssl patchelf pkg-config
+          sudo apt-get install -y --no-install-recommends binutils build-essential clang cmake file libclang-dev libssl-dev openssl patchelf pkg-config
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
@@ -150,16 +195,21 @@ jobs:
         run: |
           set -euo pipefail
           model="$RUNNER_TEMP/kapsl-parity-model/$MODEL_PATH"
-          actual_bytes="$(stat -c %s "$model")"
-          if [ "$actual_bytes" != "$MODEL_BYTES" ]; then
-            echo "Parity model is $actual_bytes bytes, expected $MODEL_BYTES" >&2
-            exit 1
-          fi
-          actual_sha256="$(sha256sum "$model" | awk '{ print $1 }')"
-          if [ "$actual_sha256" != "$MODEL_SHA256" ]; then
-            echo "Parity model digest is $actual_sha256, expected $MODEL_SHA256" >&2
-            exit 1
-          fi
+          # Python, not stat and sha256sum: on Windows the runner's D:\ path
+          # makes sha256sum escape its output.
+          python3 - "$model" "$MODEL_BYTES" "$MODEL_SHA256" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          model, size, digest = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+          actual_size = model.stat().st_size
+          if actual_size != size:
+              raise SystemExit(f"Parity model is {actual_size} bytes, expected {size}")
+          actual_digest = hashlib.sha256(model.read_bytes()).hexdigest()
+          if actual_digest != digest:
+              raise SystemExit(f"Parity model digest is {actual_digest}, expected {digest}")
+          PY
           echo "KAPSL_LLAMA_PARITY_MODEL=$model" >> "$GITHUB_ENV"
           echo "KAPSL_LLAMA_PARITY_MODEL_SHA256=$MODEL_SHA256" >> "$GITHUB_ENV"
 
@@ -168,15 +218,27 @@ jobs:
           KAPSL_LLAMA_PACK_PROFILE: cpu
           KAPSL_LLAMA_TARGET_ROOT: ${{ github.workspace }}/kapsl-runtime/target-llama
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Sign the pack into a test backend index
         shell: bash
         run: |
           set -euo pipefail
+          # generate-backend-index.py signs with the openssl that Python finds.
+          openssl_version="$(python3 -c 'import subprocess; print(subprocess.check_output(["openssl", "version"], text=True).strip())')"
+          # `pkeyutl -sign -rawin` came in OpenSSL 3.0; Windows runners ship 4.x.
+          if [[ ! "$openssl_version" =~ ^OpenSSL\ ([0-9]+)\. ]] || (( BASH_REMATCH[1] < 3 )); then
+            echo "Signing the test index needs OpenSSL 3 or newer, found: $openssl_version" >&2
+            exit 1
+          fi
           key_file="$RUNNER_TEMP/llama-cpu-test-key.pem"
-          openssl genpkey -algorithm ED25519 -out "$key_file"
-          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          # Git Bash on Windows rewrites an argument or environment value that
+          # starts with / as a Windows path, so this test key never does.
+          public_key=/
+          while [[ "$public_key" == /* ]]; do
+            openssl genpkey -algorithm ED25519 -out "$key_file"
+            public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          done
           echo "KAPSL_LLAMA_PARITY_PUBLIC_KEY=$public_key" >> "$GITHUB_ENV"
           .github/scripts/generate-backend-index.py \
             --version "$KAPSL_VERSION" \
@@ -200,13 +262,20 @@ jobs:
           PY
 
       - name: Run installed versus bundled llama.cpp CPU pack parity
-        run: .github/scripts/certify-llama-cpp-cpu-parity.sh
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            # kapsl's Windows resources include a header from kapsl-cli.
+            INCLUDE="$(cygpath -w "$PWD/kapsl-runtime/crates/kapsl-cli")${INCLUDE:+;$INCLUDE}"
+            export INCLUDE
+          fi
+          .github/scripts/certify-llama-cpp-cpu-parity.sh
 
       - name: Upload llama.cpp CPU parity evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: llama-cpp-cpu-smoke-${{ github.run_id }}
+          name: llama-cpp-cpu-smoke${{ matrix.platform != 'linux-x86_64' && format('-{0}', matrix.platform) || '' }}-${{ github.run_id }}
           path: dist/llama-cpp-cpu-smoke
           if-no-files-found: ignore
           retention-days: 14
