@@ -1565,20 +1565,14 @@ jobs:
           cuda_bundle="$ORT_BRIDGE_WORK_DIR/ort-bridge-cuda12.kapsl-bundle"
           tensorrt_bundle="$ORT_BRIDGE_WORK_DIR/ort-bridge-tensorrt10.kapsl-bundle"
           bundle_cache="$ORT_BRIDGE_WORK_DIR/bundle-build-backends"
-          KAPSL_GENERIC_NATIVE_PACKS=1 \
           KAPSL_LAZY_BACKENDS=1 \
-          KAPSL_LAZY_ONNX_PACKS=1 \
-          KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
           KAPSL_BACKEND_INDEX_PATH="$CANDIDATE_ARTIFACTS_DIR/backend-index.json" \
           KAPSL_BACKEND_CACHE_DIR="$bundle_cache" \
             "$CANDIDATE_RUNTIME_BINARY" bundle "$cuda_aimod" "$LLAMA_PACKAGE" \
               --target linux-x86_64-cuda \
               --backend-artifacts-dir "$CANDIDATE_ARTIFACTS_DIR" \
               --output "$cuda_bundle"
-          KAPSL_GENERIC_NATIVE_PACKS=1 \
           KAPSL_LAZY_BACKENDS=1 \
-          KAPSL_LAZY_ONNX_PACKS=1 \
-          KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
           KAPSL_BACKEND_INDEX_PATH="$CANDIDATE_ARTIFACTS_DIR/backend-index.json" \
           KAPSL_BACKEND_CACHE_DIR="$bundle_cache" \
             "$CANDIDATE_RUNTIME_BINARY" bundle "$tensorrt_aimod" "$LLAMA_PACKAGE" \
@@ -1622,7 +1616,6 @@ jobs:
           KAPSL_GPU_TEST_BINARY="$CANDIDATE_RUNTIME_BINARY" \
           KAPSL_GPU_TEST_BUNDLE="$ORT_CUDA_BUNDLE" \
           KAPSL_GPU_TEST_ORT_REQUEST="$ORT_QUALIFICATION_REQUEST" \
-          KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
           KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
           KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
           KAPSL_GPU_TEST_ORT_PACK_VERSION="$ORT_PACK_VERSION" \
@@ -1647,7 +1640,6 @@ jobs:
           KAPSL_GPU_TEST_BUNDLE="$ORT_TENSORRT_BUNDLE" \
           KAPSL_GPU_TEST_ORT_REQUEST="$ORT_QUALIFICATION_REQUEST" \
           KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE="$ORT_BRIDGE_EVIDENCE_DIR/cuda12/onnx-inference-initial.json" \
-          KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
           KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
           KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10 \
           KAPSL_GPU_TEST_ORT_PACK_VERSION="$ORT_PACK_VERSION" \

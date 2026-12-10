@@ -96,6 +96,21 @@ pub(crate) fn published_pack_accelerators(platform: &str) -> &'static [BackendAc
     }
 }
 
+/// Whether signed llama.cpp and ONNX Runtime packs exist for `platform`. Kapsl
+/// serves GGUF and ONNX models only from them.
+pub(crate) fn packs_published_for(platform: &str) -> bool {
+    !published_pack_accelerators(platform).is_empty()
+}
+
+/// Why a GGUF or ONNX model cannot be served on `platform`, which has no
+/// signed packs.
+pub(crate) fn packs_unpublished(manifest: &kapsl_core::Manifest, platform: &str) -> String {
+    format!(
+        "model `{}` needs a signed backend pack, and none is published for {platform}",
+        manifest.project_name
+    )
+}
+
 /// Whether this host's packs can use its CUDA device. Off Linux x86_64 only
 /// CPU packs are published, whatever the hardware.
 pub(crate) fn host_has_cuda_packs(device_info: &DeviceInfo) -> bool {

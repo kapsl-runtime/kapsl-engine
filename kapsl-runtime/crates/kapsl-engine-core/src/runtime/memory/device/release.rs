@@ -218,8 +218,7 @@ impl DeviceMemoryManager {
     }
 
     /// Drop an idle backing allocation after the final admitted consumer has
-    /// torn down. Backend clients must retire their registrations before the
-    /// backing allocation and its accounting can be released.
+    /// torn down.
     pub(super) fn try_reclaim_pool(&self, device_id: usize) {
         let Some(authority) = self.devices.get(&device_id) else {
             return;
@@ -239,18 +238,6 @@ impl DeviceMemoryManager {
         };
         if pool.free_bytes() != pool.capacity_bytes() {
             return;
-        }
-        match pool.clients.retire() {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                log::warn!(
-                    "[device-memory] cannot reclaim idle CUDA pool on device {}: {}",
-                    device_id,
-                    error
-                );
-                return;
-            }
         }
         {
             let mut pools = self.pools.lock().unwrap();

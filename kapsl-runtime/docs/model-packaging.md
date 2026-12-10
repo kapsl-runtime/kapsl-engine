@@ -83,7 +83,7 @@ kapsl build ./model.safetensors \
 | Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
 | omitted | any | Built-in backend factory |
-| omitted or `auto` | ONNX | ONNX Runtime: the signed `onnx/*` pack on Linux x86_64, the built-in ONNX Runtime elsewhere. The package's preferred and fallback providers and `KAPSL_PROVIDER_POLICY` choose CPU, CUDA or TensorRT |
+| omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx/*` pack. The package's preferred and fallback providers and `KAPSL_PROVIDER_POLICY` choose CPU, CUDA or TensorRT |
 | `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
 | `vllm` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM; other contracts are rejected |
 | `sglang` | CUDA, explicit SafeTensors / causal-lm / generate | Managed SGLang from the signed `sglang/cu130` pack (or `KAPSL_SGLANG_PYTHON`); other contracts are rejected. Never chosen by `auto` |

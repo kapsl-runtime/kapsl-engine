@@ -13,8 +13,6 @@ use crate::runtime::memory::{
 };
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::{MemoryOwner, MemoryPlan};
-#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-use crate::runtime::memory::{PoolClientCleanup, PoolClientLease};
 use kapsl_hal::device::DeviceInfo;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -486,28 +484,6 @@ impl MemoryAuthority {
         self.cuda
             .as_ref()
             .and_then(|manager| manager.pool(device_id))
-    }
-
-    #[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-    pub(crate) fn uses_cuda_environment_allocator(&self, device_id: usize) -> bool {
-        self.cuda
-            .as_ref()
-            .is_some_and(|manager| manager.has_pool(device_id))
-    }
-
-    #[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-    pub(crate) fn acquire_cuda_pool_client(
-        &self,
-        device_id: usize,
-        client: &'static str,
-        register: impl FnOnce(
-            &Arc<kapsl_hal::gpu_arena::GpuDevicePool>,
-        ) -> Result<PoolClientCleanup, String>,
-    ) -> Result<Option<PoolClientLease>, String> {
-        match self.cuda.as_ref() {
-            Some(manager) => manager.acquire_pool_client(device_id, client, register),
-            None => Ok(None),
-        }
     }
 
     #[cfg(feature = "gpu-device-pool")]

@@ -34,8 +34,6 @@ on:
       - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
       - ".github/scripts/test-verify-llama-cpp-integration-checkout.sh"
       - ".github/llama-cpp-integration.lock"
-      - ".github/scripts/benchmark-llama-cpp-backend-pack.py"
-      - ".github/scripts/certify-llama-cpp-backend-pack-performance.sh"
       - ".github/llama-cpp-cpu-parity.lock.json"
       - ".github/scripts/certify-llama-cpp-cpu-parity.sh"
       - ".github/scripts/llama_cpp_cpu_parity.py"
@@ -242,7 +240,6 @@ jobs:
           bash -n .github/scripts/test-llama-cpp-backend-release-contract.sh
           bash -n .github/scripts/verify-llama-cpp-integration-checkout.sh
           bash -n .github/scripts/test-verify-llama-cpp-integration-checkout.sh
-          bash -n .github/scripts/certify-llama-cpp-backend-pack-performance.sh
           bash -n .github/scripts/bootstrap-vllm-backend.sh
           bash -n .github/scripts/package-linux-vllm-backend.sh
           bash -n .github/scripts/test-bootstrap-vllm-backend.sh
@@ -262,7 +259,6 @@ jobs:
           python3 -m py_compile .github/scripts/generate-backend-index.py
           python3 -m py_compile .github/scripts/import-signed-backend-release.py
           python3 -m py_compile .github/scripts/test_import_signed_backend_release.py
-          python3 -m py_compile .github/scripts/benchmark-llama-cpp-backend-pack.py
           python3 -m py_compile .github/scripts/verify-managed-vllm-connector-wheel.py
           python3 -m py_compile .github/scripts/verify-managed-sglang-adapter-wheel.py
           python3 -m py_compile .github/scripts/managed_sglang_gpu_conformance.py
@@ -282,10 +278,6 @@ jobs:
           python3 -m py_compile .github/scripts/test_github_jit_runner.py
           python3 -m py_compile .github/scripts/validate_model_package_backend.py
           python3 -m py_compile .github/scripts/test_validate_model_package_backend.py
-
-      - name: Test llama.cpp performance threshold math
-        if: ${{ !cancelled() }}
-        run: .github/scripts/benchmark-llama-cpp-backend-pack.py self-test
 
       - name: Test merged accelerator selection and compatibility
         if: ${{ !cancelled() }}

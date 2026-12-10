@@ -322,8 +322,8 @@ impl GpuDevicePool {
         })
     }
 
-    /// Called with the manager's sole compatibility lease, after admissions and
-    /// backend clients retire. Snapshot readers and other leases make it wait.
+    /// Called with the manager's sole compatibility lease, after admissions
+    /// retire. Snapshot readers and other leases make it wait.
     pub fn retire_arena(&self, lease: &GpuRegionLease) -> Result<bool, String> {
         self.validate(lease)?;
         if lease.record.storage.kind() != GpuRegionKind::Arena {

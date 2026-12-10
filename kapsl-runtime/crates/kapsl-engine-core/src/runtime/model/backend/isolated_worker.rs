@@ -5,7 +5,7 @@ use crate::runtime::memory::{
     MemoryAdmissionFailure, MemoryDomain, MemoryLease, MemoryOwner, ModelPriorityLease,
 };
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::backend::create_runtime_backend_for_device_with_pool;
+use crate::runtime::model::backend::create_runtime_backend_for_device;
 use crate::runtime::model::backend::estimated_model_memory;
 use crate::runtime::model::load_plan::{
     onnx_arena_claims_held, onnx_arena_workspace_per_session_bytes,
@@ -156,17 +156,15 @@ pub(in crate::runtime::model) fn planned_gguf_report_for_worker(
         allocations: Vec::new(),
     };
     for (provider, device_id) in targets {
-        let planned = create_runtime_backend_for_device_with_pool(
+        let planned = create_runtime_backend_for_device(
             manifest,
             onnx_route,
-            provider,
             device_id,
             device_info,
             tuning,
             resources,
             model_id,
             replica_id,
-            crate::runtime::serving::isolated_worker_gpu_pool_allowed(),
         )
         .and_then(|backend| {
             backend

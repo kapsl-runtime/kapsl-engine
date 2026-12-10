@@ -18,18 +18,3 @@ pub struct OnnxRuntimeTuning {
     /// `peak_concurrency_hint` sessions, each with a thread pool of its own.
     pub intra_op_threads: Option<usize>,
 }
-
-#[cfg(feature = "embedded-backends")]
-impl From<&OnnxRuntimeTuning> for kapsl_backends::OnnxRuntimeTuning {
-    fn from(tuning: &OnnxRuntimeTuning) -> Self {
-        Self {
-            memory_pattern: tuning.memory_pattern,
-            disable_cpu_mem_arena: tuning.disable_cpu_mem_arena,
-            session_buckets: tuning.session_buckets,
-            bucket_dim_granularity: tuning.bucket_dim_granularity,
-            bucket_max_dims: tuning.bucket_max_dims,
-            peak_concurrency_hint: tuning.peak_concurrency_hint,
-            intra_op_threads: tuning.intra_op_threads,
-        }
-    }
-}

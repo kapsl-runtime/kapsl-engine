@@ -46,9 +46,7 @@ require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu"
 require_literal "$manager" 'pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";'
 require_literal "$manager" 'pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";'
 require_literal "$activator" 'TensorRT may only be selected when the .aimod explicitly declares it'
-require_literal "$activator" '!generic_native_backend_packs_enabled()?'
-require_literal "$activator" 'embedded_onnx_rollback_reason_for_this_build(manifest)?'
-require_literal "$activator" 'if BUILD_CARRIES_EMBEDDED_BACKENDS {'
+require_literal "$activator" 'return Err(crate::packs_unpublished(manifest, &platform));'
 require_literal "$activator" 'onnx_backend_pack_requirements('
 require_literal "$activator" 'manager.load_index()'
 require_literal "$activator" '.select_compatible_pack(&index, &requirements, &target)'
@@ -56,13 +54,10 @@ require_literal "$activator" 'selection.manifest.adapter_abi.as_deref()'
 require_literal "$activator" 'STANDARD_NATIVE_ADAPTER_ABI'
 require_literal "$activator" '.ensure_pack(&selection.manifest)'
 require_literal "$activator" 'activate_native_backend_pack(&selection.manifest, &installed)?;'
-require_literal "$runtime_backend" 'LLMBackend::with_device(provider.to_owned(), device_id as i32)'
-require_literal "$runtime_backend" 'OnnxBackendRoute::SignedPack { identity, reason }'
-require_literal "$runtime_backend" 'OnnxBackendRoute::EmbeddedRollback { reason }'
+require_literal "$runtime_backend" 'let OnnxBackendRoute { identity, reason } = onnx_route.ok_or_else('
 require_literal "$runtime_backend" '.create_onnx_engine('
 require_literal "$activator" 'pub(crate) fn create_onnx_pack_engine('
 require_literal "$activator" 'create_native_backend_pack_engine('
-require_literal "$native_host" 'pub(crate) const GENERIC_NATIVE_PACKS_ENV: &str = "KAPSL_GENERIC_NATIVE_PACKS";'
 require_literal "$native_host" 'KAPSL_BACKEND_ENTRYPOINT_SYMBOL'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR'
@@ -127,7 +122,9 @@ require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle_create" 'manager.verify_pack_archive(pack, &candidate)?;'
 require_literal "$manager_command" 'let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;'
 require_literal "$parity_certifier" '--target linux-x86_64-cpu'
-require_literal "$parity_certifier" 'KAPSL_GENERIC_NATIVE_PACKS=1'
+require_literal "$parity_certifier" '"KAPSL_GENERIC_NATIVE_PACKS": "0",'
+require_literal "$parity_certifier" '"KAPSL_GENERIC_NATIVE_PACKS": "1",'
+require_literal "$parity_certifier" '"KAPSL_LAZY_BACKENDS": "0",'
 require_literal "$parity_certifier" 'PYTHONDONTWRITEBYTECODE=1'
 require_literal "$parity_certifier" 'KAPSL_ORT_PARITY_HARNESS_PATH'
 require_literal "$parity_certifier" '"warmup_requests": 40'
@@ -135,20 +132,17 @@ require_literal "$parity_certifier" '"requests_per_payload": 1000'
 require_literal "$parity_certifier" 'certification_status=0'
 require_literal "$parity_certifier" 'rm -f "$evidence_dir/kapsl.sock"'
 require_literal "$parity_certifier" 'exit "$certification_status"'
-require_literal "$parity_certifier" 'Using embedded ORT rollback for model `ort-cpu-parity`'
+require_literal "$parity_certifier" 'Activated signed native backend pack onnx/cpu'
 require_literal "$parity_certifier" 'Selected signed native backend route onnx/cpu'
 require_literal "$parity_certifier" 'Activating signed backend route onnx/cpu'
-require_literal "$parity_certifier" 'Activating embedded ORT rollback route'
-require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK'
+require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PACK_VERSION'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE'
 require_literal "$gpu_pool_certifier" 'onnx:$onnx_model_id:0:'
 require_literal "$gpu_pool_certifier" 'gguf:$gguf_model_id:0:'
-require_literal "$gpu_pool_certifier" 'Using embedded ORT rollback'
-require_literal "$gpu_pack_workflow" 'KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK: "1"'
-require_literal "$gpu_pack_workflow" 'KAPSL_GENERIC_NATIVE_PACKS: "1"'
+require_literal "$gpu_pack_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE: ${{ inputs.ort_profile }}'
 require_literal "$gpu_entry_workflow" 'candidate_artifact:'
 require_literal "$gpu_entry_workflow" 'candidate_artifact: ${{ needs.authorize-stable-release.outputs.candidate_artifact }}'
 require_literal "$gpu_entry_workflow" 'KAPSL_GPU_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}'
@@ -219,17 +213,10 @@ if grep -Fq 'package_profile cpu ' "$packager"; then
   exit 1
 fi
 
-python3 - "$runtime_backend" <<'PY'
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-generic = source.index("OnnxBackendRoute::SignedPack { identity, reason }")
-rollback = source.index("OnnxBackendRoute::EmbeddedRollback { reason }")
-embedded = source.index("if engine_kind.is_onnx_generate()")
-if generic >= embedded or rollback >= embedded:
-    raise SystemExit("the immutable ONNX route decision must precede every embedded ORT constructor")
-PY
+if grep -Eq 'EmbeddedRollback|LLMBackend|kapsl_backends' "$runtime_backend"; then
+  echo "$runtime_backend must build ONNX models only from signed packs" >&2
+  exit 1
+fi
 
 if grep -Fq 'LD_LIBRARY_PATH' "$packager"; then
   echo "$packager must not modify LD_LIBRARY_PATH" >&2
@@ -284,7 +271,7 @@ require_literal "$parity_certifier" '"readiness_poll_seconds": 0.005'
 require_literal "$parity_certifier" '"max_startup_ratio": 1.5'
 require_literal "$installer_workflow" '.github/scripts/test-package-linux-ort-accelerator-backends.sh'
 require_literal "$installer_workflow" '.github/scripts/test_import_signed_backend_release.py'
-if grep -Fq 'Certify embedded versus packaged ORT CPU parity' "$installer_workflow"; then
+if grep -Fq 'Run signed ORT CPU pack conformance' "$installer_workflow"; then
   echo "$installer_workflow must not run ORT performance conformance." >&2
   exit 1
 fi

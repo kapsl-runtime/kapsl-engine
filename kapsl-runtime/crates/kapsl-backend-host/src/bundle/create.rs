@@ -9,11 +9,9 @@ use crate::bundle::{
     BUNDLE_SCHEMA_VERSION,
 };
 use crate::{
-    embedded_onnx_rollback_reason, generic_native_backend_packs_enabled_for,
-    llama_cpp_lazy_packs_supported_for_platform, llama_cpp_pack_profile_for_target,
-    onnx_backend_pack_requirements, onnx_lazy_packs_supported_for_platform,
-    onnx_pack_profile_for_target, sha256_file, BackendAccelerator, BackendManager,
-    BackendPackManifest, GENERIC_NATIVE_PACKS_ENV,
+    llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
+    onnx_pack_profile_for_target, packs_published_for, packs_unpublished, sha256_file,
+    BackendAccelerator, BackendManager, BackendPackManifest,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -62,7 +60,7 @@ pub(super) fn create_bundle(
 
     let (target, target_manifest) = resolve_bundle_target(args.target.as_deref(), detected)?;
     let (index, index_bytes, index_signature) = manager.verified_index_material()?;
-    let signed_onnx_route = generic_native_backend_packs_enabled_for(&target.platform)?;
+    let packs_published = packs_published_for(&target.platform);
 
     let scratch = tempfile::tempdir_in(output_parent)?;
     let mut models = Vec::with_capacity(args.model.len());
@@ -108,29 +106,21 @@ pub(super) fn create_bundle(
             )?;
             required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
         }
-        if kapsl_core::EngineKind::resolve(&manifest).uses_onnx_session() {
-            if signed_onnx_route {
-                if !onnx_lazy_packs_supported_for_platform(&target.platform) {
-                    return Err(format!(
-                        "model `{}` requires a signed native backend pack, but target {} does not support packaged ONNX adapters; set {}=0 only for an explicit embedded ORT rollback",
-                        manifest.project_name, target.platform, GENERIC_NATIVE_PACKS_ENV
-                    )
-                    .into());
-                }
-                if let Some(profile) = onnx_pack_profile_for_target(&manifest, target.accelerator)?
-                {
-                    let pack_target = target_for_onnx_profile(&target, profile);
-                    let requirements = onnx_backend_pack_requirements(&manifest, profile)?;
-                    let selection =
-                        manager.select_compatible_pack(&index, &requirements, &pack_target)?;
-                    let pack = selection.manifest;
-                    required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-                }
-            } else {
-                embedded_onnx_rollback_reason(&manifest)?;
+        let kind = kapsl_core::EngineKind::resolve(&manifest);
+        if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
+            return Err(packs_unpublished(&manifest, &target.platform).into());
+        }
+        if kind.uses_onnx_session() {
+            if let Some(profile) = onnx_pack_profile_for_target(&manifest, target.accelerator)? {
+                let pack_target = target_for_onnx_profile(&target, profile);
+                let requirements = onnx_backend_pack_requirements(&manifest, profile)?;
+                let selection =
+                    manager.select_compatible_pack(&index, &requirements, &pack_target)?;
+                let pack = selection.manifest;
+                required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
             }
         }
-        if llama_cpp_lazy_packs_supported_for_platform(&target.platform) {
+        if packs_published {
             if let Some(profile) = llama_cpp_pack_profile_for_target(&manifest, target.accelerator)
             {
                 let pack_target = target_for_llama_profile(&target, profile);

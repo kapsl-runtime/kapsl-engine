@@ -62,6 +62,5 @@ selected provider, signed descriptor, pack version, pack root, or entrypoint.
 
 These tests start after the signed-installation boundary and use a local test
 library, not a signed pack. They say nothing about ONNX Runtime providers,
-platforms, outputs, or performance; the ORT CPU pack has its own parity check
-(`.github/scripts/certify-ort-cpu-parity.sh`, including a 1.5x median startup
-limit).
+platforms, outputs, or performance; the ORT CPU pack has its own conformance
+check (`.github/scripts/certify-ort-cpu-parity.sh`).

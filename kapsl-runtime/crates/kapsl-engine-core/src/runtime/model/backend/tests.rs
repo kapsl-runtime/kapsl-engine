@@ -1,9 +1,6 @@
 use kapsl_hal::device::DeviceInfo;
 
 mod isolated_worker;
-// The parent plans a GGUF without a pack on the built-in llama.cpp.
-#[cfg(all(feature = "gpu-device-pool", feature = "embedded-backends"))]
-mod real_gguf;
 mod tracked;
 
 const MIB: usize = 1024 * 1024;

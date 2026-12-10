@@ -2,14 +2,14 @@
 """Greedy chat-completion parity between two running Kapsl servers.
 
 `run` sends the same fixed prompts to one server, unary and streamed, and
-records what came back. `compare` checks that the embedded llama.cpp route and
-the signed llama-cpp/cpu pack produced the same text.
+records what came back. `compare` checks that two runs of the signed
+llama-cpp/cpu pack, one activated from the installed packs and one from an
+offline bundle, produced the same text.
 
-Both routes construct the same `kapsl_llm::GgufBackend` from the same locked
-crates; the pack only adds the C ABI boundary. Greedy decoding on the same
-host must therefore match token for token, so any difference is a defect in
-the pack boundary (request translation, sampling parameters, streaming or
-stop handling), not numerical noise.
+Both runs load the same pack and model in fresh processes on the same host,
+so greedy decoding must match token for token; any difference is a defect in
+pack activation or the pack boundary (request translation, sampling
+parameters, streaming or stop handling), not numerical noise.
 
 Standard library only, so the check runs on a bare runner.
 """
@@ -112,7 +112,9 @@ def check_run(results: dict) -> list[str]:
 
 
 def compare_results(reference: dict, candidate: dict) -> list[str]:
-    """Differences between the embedded reference and the pack candidate."""
+    """Differences between the reference run and the candidate run."""
+    reference_label = reference.get("label", "reference")
+    candidate_label = candidate.get("label", "candidate")
     mismatches = []
     reference_cases = {case["name"]: case for case in reference["cases"]}
     candidate_cases = {case["name"]: case for case in candidate["cases"]}
@@ -124,13 +126,14 @@ def compare_results(reference: dict, candidate: dict) -> list[str]:
             for field in ("content", "finish_reason"):
                 if expected[mode][field] != actual[mode][field]:
                     mismatches.append(
-                        f"{name} ({mode} {field}): embedded {expected[mode][field]!r}, "
-                        f"pack {actual[mode][field]!r}"
+                        f"{name} ({mode} {field}): {reference_label} {expected[mode][field]!r}, "
+                        f"{candidate_label} {actual[mode][field]!r}"
                     )
         if expected["unary"]["completion_tokens"] != actual["unary"]["completion_tokens"]:
             mismatches.append(
-                f"{name} (completion_tokens): embedded {expected['unary']['completion_tokens']}, "
-                f"pack {actual['unary']['completion_tokens']}"
+                f"{name} (completion_tokens): {reference_label} "
+                f"{expected['unary']['completion_tokens']}, "
+                f"{candidate_label} {actual['unary']['completion_tokens']}"
             )
     return mismatches
 
@@ -211,7 +214,10 @@ def compare(arguments: argparse.Namespace) -> int:
               "cases": len(reference["cases"]), "mismatches": mismatches}
     pathlib.Path(arguments.output).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     if mismatches:
-        print("FAIL: the llama-cpp/cpu pack diverged from embedded llama.cpp:", file=sys.stderr)
+        print(
+            f"FAIL: the {candidate['label']} run diverged from the {reference['label']} run:",
+            file=sys.stderr,
+        )
         for mismatch in mismatches:
             print(f"  - {mismatch}", file=sys.stderr)
         return 1

@@ -3,8 +3,7 @@
 
 use crate::{
     backend_packs_are_offline, create_llama_cpp_pack_engine, create_onnx_pack_engine,
-    ensure_llama_cpp_backend_pack, ensure_onnx_backend_pack, generic_native_backend_packs_enabled,
-    lazy_llama_cpp_packs_enabled, lazy_onnx_packs_enabled, onnx_pack_profile_for_manifest,
+    ensure_llama_cpp_backend_pack, ensure_onnx_backend_pack, onnx_pack_profile_for_manifest,
     OnnxBackendPackProfile,
 };
 use kapsl_core::loader::Manifest;
@@ -36,17 +35,11 @@ impl BackendPacks for SignedBackendPacks {
         backend_packs_are_offline()
     }
 
-    fn llama_cpp_packs_enabled(&self) -> bool {
-        lazy_llama_cpp_packs_enabled()
-    }
-
     fn onnx_uses_accelerator_pack(&self, manifest: &Manifest, device_info: &DeviceInfo) -> bool {
-        generic_native_backend_packs_enabled().unwrap_or(false)
-            && lazy_onnx_packs_enabled()
-            && matches!(
-                onnx_pack_profile_for_manifest(manifest, device_info),
-                Ok(Some(profile)) if profile != OnnxBackendPackProfile::Cpu
-            )
+        matches!(
+            onnx_pack_profile_for_manifest(manifest, device_info),
+            Ok(Some(profile)) if profile != OnnxBackendPackProfile::Cpu
+        )
     }
 
     fn ensure_llama_cpp_pack(

@@ -37,9 +37,16 @@ pub use packs::*;
 pub use provider_packs::*;
 pub use selection::*;
 
-/// The switch above the per-backend lazy-pack switches: off stops every lazy
-/// pack route.
+/// `KAPSL_LAZY_BACKENDS` (default on) lets a model load install the signed
+/// pack it needs. Off, a load uses only packs already installed, as when Kapsl
+/// is offline. `kapsl backend install` and `kapsl backend ensure` ignore it.
 pub(crate) const LAZY_BACKENDS_ENV: &str = "KAPSL_LAZY_BACKENDS";
+
+/// Whether a model load may use only packs already installed: Kapsl is
+/// offline, or `KAPSL_LAZY_BACKENDS` turns installs at load time off.
+pub(crate) fn installed_packs_only(offline: bool) -> bool {
+    offline || !kapsl_engine_core::runtime::config::env_switch(LAZY_BACKENDS_ENV, true)
+}
 
 /// `DeviceInfo::total_memory` is reported in KiB, while pack manifests and
 /// memory-governance snapshots use bytes.

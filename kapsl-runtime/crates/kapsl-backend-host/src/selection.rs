@@ -262,18 +262,13 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         memory.status = MemoryAdmissionStatus::Unknown;
         memory.reason = "CUDA was enabled by --cuda, but this host exposes no GPU capacity; final memory admission must run on the target host".to_string();
     }
-    let uses_onnx = EngineKind::resolve(&manifest).uses_onnx_session();
-    let signed_onnx_route = crate::generic_native_backend_packs_enabled()?;
-    if uses_onnx && signed_onnx_route && !crate::lazy_onnx_packs_enabled() {
-        return Err(format!(
-            "model `{}` requires a signed native backend pack, but ONNX pack installation is disabled or unsupported on {}; set {}=0 only for an explicit embedded ORT rollback",
-            manifest.project_name,
-            crate::current_platform(),
-            crate::GENERIC_NATIVE_PACKS_ENV
-        )
-        .into());
+    let kind = EngineKind::resolve(&manifest);
+    let uses_onnx = kind.uses_onnx_session();
+    let platform = crate::current_platform();
+    if (uses_onnx || kind.is_gguf()) && !crate::packs_published_for(&platform) {
+        return Err(crate::packs_unpublished(&manifest, &platform).into());
     }
-    let onnx_profile = if uses_onnx && signed_onnx_route {
+    let onnx_profile = if uses_onnx {
         match args.cuda {
             Some(true) => crate::onnx_pack_profile_for_target(&manifest, BackendAccelerator::Cuda)?,
             Some(false) => crate::onnx_pack_profile_for_target(&manifest, BackendAccelerator::Cpu)?,
@@ -282,18 +277,10 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
     } else {
         None
     };
-    let llama_profile = if crate::lazy_llama_cpp_packs_enabled() {
-        match args.cuda {
-            Some(true) => {
-                crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cuda)
-            }
-            Some(false) => {
-                crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cpu)
-            }
-            None => crate::llama_cpp_pack_profile_for_manifest(&manifest, &planned_device_info),
-        }
-    } else {
-        None
+    let llama_profile = match args.cuda {
+        Some(true) => crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cuda),
+        Some(false) => crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cpu),
+        None => crate::llama_cpp_pack_profile_for_manifest(&manifest, &planned_device_info),
     };
     let mut selection_reason = decision.reason.to_string();
     let (selected_backend, installed, download_required, download_bytes, execution_mode, profile) =
@@ -390,16 +377,6 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
                 plan.execution_mode,
                 Some(plan.profile),
             )
-        } else if uses_onnx && !signed_onnx_route {
-            selection_reason = crate::embedded_onnx_rollback_reason_for_this_build(&manifest)?;
-            (
-                "embedded_ort".to_string(),
-                true,
-                false,
-                0,
-                "native".to_string(),
-                None,
-            )
         } else {
             (
                 decision.selected.as_str().to_string(),
@@ -433,11 +410,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         "cuda_source": cuda_source,
         "reason": selection_reason,
         "serving_reason": decision.reason,
-        "onnx_route": if uses_onnx {
-            if signed_onnx_route { "signed_pack" } else { "embedded_rollback" }
-        } else {
-            "not_applicable"
-        },
+        "onnx_route": if uses_onnx { "signed_pack" } else { "not_applicable" },
     });
     println!(
         "{}",

@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Signed onnx/cpu pack conformance.
+#
+# Kapsl serves ONNX models only through signed ONNX Runtime packs. This script
+# installs the locally packaged, test-signed pack from an offline bundle, then
+# has the pinned integrations harness start the model again and again through
+# two pack routes: the baseline with installed packs only
+# (KAPSL_LAZY_BACKENDS=0), the candidate with the default activation. Both
+# must activate the pack and return identical tensors; the performance mode
+# also compares their throughput, latency, memory and startup.
 set -euo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -124,22 +133,20 @@ bundle_path="$work_root/ort-cpu-parity.kapsl-bundle"
 KAPSL_BACKEND_CACHE_DIR="$work_root/bundle-builder-backends" \
 KAPSL_BACKEND_INDEX_PATH="$index_path" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-KAPSL_LAZY_ONNX_PACKS=1 \
   "$engine_binary" bundle "$model_package" \
     --output "$bundle_path" \
     --target linux-x86_64-cpu \
     --backend-artifacts-dir "$artifacts_dir"
 
-candidate_backend_cache="$work_root/candidate-backends"
-candidate_bundle_cache="$work_root/candidate-bundles"
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
-KAPSL_BUNDLE_CACHE_DIR="$candidate_bundle_cache" \
+# `backend ensure` installs the bundle's pack and caches its signed index, so
+# both routes find everything they need without a network.
+backend_cache="$work_root/backends"
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
+KAPSL_BUNDLE_CACHE_DIR="$work_root/ensure-bundles" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-KAPSL_GENERIC_NATIVE_PACKS=1 \
-KAPSL_LAZY_ONNX_PACKS=1 \
   "$engine_binary" backend ensure "$bundle_path" --offline \
     >"$work_root/backend-ensure.log" 2>&1
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
   "$engine_binary" backend list --json >"$work_root/backend-list.json"
 
@@ -158,7 +165,6 @@ if len(matches) != 1:
     raise SystemExit("offline bundle did not install exactly one valid onnx/cpu pack")
 PY
 
-baseline_backend_cache="$work_root/baseline-backends"
 shared_model_cache="$work_root/model-cache"
 config_path="$work_root/ort-cpu-parity.json"
 python3 - \
@@ -170,8 +176,7 @@ python3 - \
   "$engine_ref" \
   "$KAPSL_ORT_INTEGRATIONS_REF" \
   "$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-  "$baseline_backend_cache" \
-  "$candidate_backend_cache" \
+  "$backend_cache" \
   "$shared_model_cache" \
   "$conformance_mode" <<'PY'
 import json
@@ -187,8 +192,7 @@ import sys
     engine_ref,
     integrations_ref,
     public_key,
-    baseline_backend_cache,
-    candidate_backend_cache,
+    backend_cache,
     shared_model_cache,
     conformance_mode,
 ) = sys.argv[1:]
@@ -277,10 +281,16 @@ command = [
     "--offline",
 ]
 common_env = {
+    "KAPSL_BACKEND_CACHE_DIR": backend_cache,
     "KAPSL_BACKEND_PUBLIC_KEYS": public_key,
     "KAPSL_MODEL_CACHE_DIR": shared_model_cache,
     "RUST_LOG": "warn,kapsl=debug,kapsl_backends=info",
 }
+pack_markers = [
+    "Activated signed native backend pack onnx/cpu",
+    "Selected signed native backend route onnx/cpu",
+    "Activating signed backend route onnx/cpu",
+]
 config = {
     "schema_version": 1,
     "suite_id": f"ort-cpu-forward-{conformance_mode}",
@@ -306,10 +316,11 @@ config = {
     "workload": workload,
     "gates": gates,
     "sequence": sequence,
+    # The pinned harness tells its variants apart by KAPSL_GENERIC_NATIVE_PACKS
+    # (0 for the baseline, 1 for the candidate). Kapsl no longer reads it.
     "allowed_variant_env_differences": [
-        "KAPSL_BACKEND_CACHE_DIR",
         "KAPSL_GENERIC_NATIVE_PACKS",
-        "KAPSL_LAZY_ONNX_PACKS",
+        "KAPSL_LAZY_BACKENDS",
     ],
     "baseline": {
         "base_url": "http://127.0.0.1:19095",
@@ -317,19 +328,11 @@ config = {
         "cwd": repo_root,
         "env": {
             **common_env,
-            "KAPSL_BACKEND_CACHE_DIR": baseline_backend_cache,
             "KAPSL_GENERIC_NATIVE_PACKS": "0",
-            "KAPSL_LAZY_ONNX_PACKS": "0",
+            "KAPSL_LAZY_BACKENDS": "0",
         },
-        "required_log_markers": [
-            "Using embedded ORT rollback for model `ort-cpu-parity`",
-            "Activating embedded ORT rollback route for model `ort-cpu-parity`",
-        ],
-        "forbidden_log_markers": [
-            "Activated signed native backend pack onnx/cpu",
-            "Selected signed native backend route onnx/cpu",
-            "Activating signed backend route onnx/cpu",
-        ],
+        "required_log_markers": pack_markers,
+        "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
     "candidate": {
         "base_url": "http://127.0.0.1:19095",
@@ -337,19 +340,11 @@ config = {
         "cwd": repo_root,
         "env": {
             **common_env,
-            "KAPSL_BACKEND_CACHE_DIR": candidate_backend_cache,
             "KAPSL_GENERIC_NATIVE_PACKS": "1",
-            "KAPSL_LAZY_ONNX_PACKS": "1",
+            "KAPSL_LAZY_BACKENDS": "1",
         },
-        "required_log_markers": [
-            "Activated signed native backend pack onnx/cpu",
-            "Selected signed native backend route onnx/cpu",
-            "Activating signed backend route onnx/cpu",
-        ],
-        "forbidden_log_markers": [
-            "Using embedded ORT rollback",
-            "Activating embedded ORT rollback route",
-        ],
+        "required_log_markers": pack_markers,
+        "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
 }
 pathlib.Path(config_path).write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -393,12 +388,12 @@ except (OSError, json.JSONDecodeError) as error:
 if report.get("suite_id") != "ort-cpu-forward-smoke":
     failures.append("conformance report is not the PR correctness-smoke suite")
 if not report.get("process_identity", {}).get("verified", False):
-    failures.append("baseline and packaged routes did not use one owned process identity")
+    failures.append("baseline and candidate routes did not use one owned process identity")
 correctness = report.get("correctness", {})
 if not correctness or any(
     not result.get("passed", False) for result in correctness.values()
 ):
-    failures.append("embedded and packaged ORT outputs were not equivalent")
+    failures.append("installed-only and default pack routes returned different outputs")
 captures = report.get("captures", {})
 if captures.get("baseline_sessions") != 2 or captures.get("candidate_sessions") != 2:
     failures.append("smoke did not complete the balanced load/unload lifecycle")

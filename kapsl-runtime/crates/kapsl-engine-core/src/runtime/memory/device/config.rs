@@ -77,25 +77,25 @@ pub(super) fn resolve_device_pool_mode(
         configured_mode
             .as_ref()
             .map(|(name, value)| (name.as_str(), value.as_str())),
-        cfg!(feature = "gguf-cuda-shared-kv"),
     )
 }
 
+/// The configured pool mode. Without a mode or a byte count it is implicit
+/// automatic sizing, which creates a pool only on a device whose startup
+/// models need one.
 pub(super) fn resolve_device_pool_mode_values(
     pooling_disabled: bool,
     bytes: Option<usize>,
     configured_mode: Option<(&str, &str)>,
-    implicit_auto_enabled: bool,
 ) -> Result<DevicePoolMode, String> {
     if pooling_disabled {
         return Ok(DevicePoolMode::Off);
     }
     let Some((resolved_name, raw_mode)) = configured_mode else {
-        return Ok(match bytes {
-            Some(capacity) => DevicePoolMode::Fixed(capacity),
-            None if implicit_auto_enabled => DevicePoolMode::Auto { explicit: false },
-            None => DevicePoolMode::Off,
-        });
+        return Ok(bytes.map_or(
+            DevicePoolMode::Auto { explicit: false },
+            DevicePoolMode::Fixed,
+        ));
     };
 
     match raw_mode.trim().to_ascii_lowercase().as_str() {

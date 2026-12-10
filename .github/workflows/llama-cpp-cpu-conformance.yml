@@ -199,7 +199,7 @@ jobs:
               raise SystemExit("signed index does not contain exactly one native-KV llama-cpp/cpu pack")
           PY
 
-      - name: Run embedded versus pack llama.cpp CPU parity
+      - name: Run installed versus bundled llama.cpp CPU pack parity
         run: .github/scripts/certify-llama-cpp-cpu-parity.sh
 
       - name: Upload llama.cpp CPU parity evidence

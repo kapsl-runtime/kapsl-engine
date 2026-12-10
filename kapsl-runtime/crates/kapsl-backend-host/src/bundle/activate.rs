@@ -11,11 +11,10 @@ use crate::bundle::{
     BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
 };
 use crate::{
-    embedded_onnx_rollback_reason, generic_native_backend_packs_enabled,
-    llama_cpp_lazy_packs_supported_for_platform, llama_cpp_pack_profile_for_target,
-    onnx_backend_pack_requirements, onnx_lazy_packs_supported_for_platform,
-    onnx_pack_profile_for_target, process_path_lock, safe_extract_tar_gz, sha256_file,
-    unique_nonce, BackendAccelerator, BackendIndex, BackendManager, GENERIC_NATIVE_PACKS_ENV,
+    llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
+    onnx_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
+    safe_extract_tar_gz, sha256_file, unique_nonce, BackendAccelerator, BackendIndex,
+    BackendManager,
 };
 use fs2::FileExt;
 use kapsl_engine_core::runtime::model::{
@@ -148,7 +147,6 @@ fn validate_extracted_bundle(
     device_info: &DeviceInfo,
     manager: &BackendManager,
 ) -> Result<Vec<PathBuf>, DynError> {
-    let signed_onnx_route = generic_native_backend_packs_enabled()?;
     let manifest = read_bundle_manifest_file(&root.join(BUNDLE_MANIFEST_NAME))?;
     validate_bundle_manifest_shape(&manifest)?;
     if manifest.runtime_version != runtime_release_version() {
@@ -160,6 +158,7 @@ fn validate_extracted_bundle(
         .into());
     }
     let target = target_for_bundle_host(&manifest.target, device_info)?;
+    let packs_published = packs_published_for(&target.platform);
 
     let index_path = root.join(BUNDLE_INDEX_PATH);
     let signature_path = root.join(BUNDLE_INDEX_SIGNATURE_PATH);
@@ -242,30 +241,23 @@ fn validate_extracted_bundle(
                 MANAGED_SGLANG_PACK_PROFILE.to_string(),
             ));
         }
-        if kapsl_core::EngineKind::resolve(&embedded_manifest).uses_onnx_session() {
-            if signed_onnx_route {
-                if !onnx_lazy_packs_supported_for_platform(&target.platform) {
-                    return Err(format!(
-                        "model `{}` requires a signed native backend pack, but target {} does not support packaged ONNX adapters; set {}=0 only for an explicit embedded ORT rollback",
-                        embedded_manifest.project_name, target.platform, GENERIC_NATIVE_PACKS_ENV
-                    )
-                    .into());
-                }
-                if let Some(profile) =
-                    onnx_pack_profile_for_target(&embedded_manifest, target.accelerator)?
-                {
-                    let pack_target = target_for_onnx_profile(&target, profile);
-                    let requirements = onnx_backend_pack_requirements(&embedded_manifest, profile)?;
-                    let selection =
-                        manager.select_compatible_pack(&index, &requirements, &pack_target)?;
-                    required_backend_ids
-                        .insert((selection.manifest.backend, selection.manifest.profile));
-                }
-            } else {
-                embedded_onnx_rollback_reason(&embedded_manifest)?;
+        let kind = kapsl_core::EngineKind::resolve(&embedded_manifest);
+        if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
+            return Err(packs_unpublished(&embedded_manifest, &target.platform).into());
+        }
+        if kind.uses_onnx_session() {
+            if let Some(profile) =
+                onnx_pack_profile_for_target(&embedded_manifest, target.accelerator)?
+            {
+                let pack_target = target_for_onnx_profile(&target, profile);
+                let requirements = onnx_backend_pack_requirements(&embedded_manifest, profile)?;
+                let selection =
+                    manager.select_compatible_pack(&index, &requirements, &pack_target)?;
+                required_backend_ids
+                    .insert((selection.manifest.backend, selection.manifest.profile));
             }
         }
-        if llama_cpp_lazy_packs_supported_for_platform(&target.platform) {
+        if packs_published {
             if let Some(profile) =
                 llama_cpp_pack_profile_for_target(&embedded_manifest, target.accelerator)
             {

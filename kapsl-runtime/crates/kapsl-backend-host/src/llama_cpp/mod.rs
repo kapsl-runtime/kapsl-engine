@@ -1,9 +1,8 @@
 //! Signed lazy activation and C-ABI loading for native llama.cpp packs.
 //!
-//! The certified eager CUDA shared-KV backend remains available as the
-//! rollback path. Lazy CPU packs are enabled on Linux x86_64 by default; a
-//! native-KV CUDA pack requires an explicit policy acknowledgement until a
-//! pack advertises the shared-pool callback capability.
+//! Kapsl serves every GGUF model from these packs. A native-KV CUDA pack
+//! requires an explicit policy acknowledgement until a pack advertises the
+//! shared-pool callback capability.
 
 mod engine;
 mod ffi;
@@ -19,7 +18,7 @@ use super::{
 };
 use super::{
     BackendAccelerator, BackendManager, BackendPackManifest, BackendTarget,
-    LlamaCppBackendPackProfile, LAZY_BACKENDS_ENV,
+    LlamaCppBackendPackProfile,
 };
 use kapsl_backend_abi::*;
 use kapsl_core::{EngineKind, Manifest};
@@ -27,20 +26,17 @@ use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::config::env_switch;
 use kapsl_engine_core::runtime::memory::{ElasticKvPolicy, MemoryDomain, MemorySnapshot};
 use kapsl_engine_core::runtime::model::{NativeBackendPackIdentity, ResolvedServingBackend};
-use kapsl_engine_core::runtime::resources::{RuntimeResources, BUILD_CARRIES_LLAMA_CPP};
+use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_hal::device::DeviceInfo;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const LAZY_LLAMA_PACKS_ENV: &str = "KAPSL_LAZY_LLAMA_CPP_PACKS";
 const ALLOW_NATIVE_KV_ENV: &str = "KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV";
 const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
 const MINIMUM_LLAMA_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
-/// Set at startup when this process can use none of the host's CUDA devices.
-static NO_USABLE_CUDA_DEVICE: AtomicBool = AtomicBool::new(false);
 
 struct ActiveLlamaPack {
     identity: (String, String, String),
@@ -81,44 +77,6 @@ pub fn configure_llama_cpp_backend_packs(offline: bool) {
     }
 }
 
-pub(crate) fn llama_cpp_lazy_packs_supported_for_platform(platform: &str) -> bool {
-    !super::published_pack_accelerators(platform).is_empty()
-}
-
-/// Called at startup when this process can use none of the host's CUDA
-/// devices (for example `CUDA_VISIBLE_DEVICES=""`). The llama.cpp compiled into
-/// a CUDA build places every GGUF model on a CUDA device, so GGUF models then
-/// load through the signed llama.cpp CPU pack instead, as on a portable build.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub fn serve_gguf_without_cuda() {
-    NO_USABLE_CUDA_DEVICE.store(true, Ordering::Release);
-}
-
-pub fn lazy_llama_cpp_packs_enabled() -> bool {
-    if !env_switch(LAZY_BACKENDS_ENV, true) {
-        return false;
-    }
-    env_switch(
-        LAZY_LLAMA_PACKS_ENV,
-        lazy_llama_cpp_packs_by_default(
-            llama_cpp_lazy_packs_supported_for_platform(&super::current_platform()),
-            BUILD_CARRIES_LLAMA_CPP,
-            NO_USABLE_CUDA_DEVICE.load(Ordering::Acquire),
-        ),
-    )
-}
-
-/// Default for `KAPSL_LAZY_LLAMA_CPP_PACKS`: on where the signed packs exist,
-/// unless the build carries its own llama.cpp and this process can use it.
-/// The compiled-in llama.cpp of a CUDA build needs a usable CUDA device.
-fn lazy_llama_cpp_packs_by_default(
-    platform_supported: bool,
-    eager_backend_compiled: bool,
-    no_usable_cuda_device: bool,
-) -> bool {
-    platform_supported && (!eager_backend_compiled || no_usable_cuda_device)
-}
-
 pub(crate) fn llama_cpp_pack_profile_for_target(
     manifest: &Manifest,
     accelerator: BackendAccelerator,
@@ -151,9 +109,7 @@ pub(crate) fn llama_cpp_pack_profile_for_manifest(
 /// The accelerator a GGUF load on this host picks its llama.cpp pack for.
 pub(crate) fn llama_cpp_host_accelerator(device_info: &DeviceInfo) -> BackendAccelerator {
     // A portable core has no CUDA allocation authority and therefore selects
-    // the CPU pack even if a driver happens to be visible. CUDA release builds
-    // retain the eager shared-KV path unless an operator explicitly forces the
-    // lazy pack during rollout.
+    // the CPU pack even if a driver happens to be visible.
     if cfg!(feature = "gpu-device-pool") && super::host_has_cuda_packs(device_info) {
         BackendAccelerator::Cuda
     } else {
@@ -180,14 +136,17 @@ pub(crate) fn ensure_llama_cpp_backend_pack(
     device_info: &DeviceInfo,
     memory_snapshot: Option<&MemorySnapshot>,
 ) -> Result<bool, String> {
-    if !EngineKind::resolve(manifest).is_gguf() || !lazy_llama_cpp_packs_enabled() {
+    if !EngineKind::resolve(manifest).is_gguf()
+        || !super::packs_published_for(&super::current_platform())
+    {
         return Ok(false);
     }
     let Some(profile) = llama_cpp_pack_profile_for_manifest(manifest, device_info) else {
         return Ok(false);
     };
-    let manager = BackendManager::from_env(OFFLINE.load(Ordering::Acquire))
-        .map_err(|error| error.to_string())?;
+    let manager =
+        BackendManager::from_env(crate::installed_packs_only(OFFLINE.load(Ordering::Acquire)))
+            .map_err(|error| error.to_string())?;
     let target = target_for_profile(profile, device_info);
     let plan = manager
         .plan_llama_cpp(profile, &target)
@@ -582,7 +541,7 @@ pub(crate) fn create_llama_cpp_pack_engine(
     replica_id: u32,
 ) -> Result<Option<Box<dyn Engine>>, String> {
     let kind = EngineKind::resolve(manifest);
-    if !kind.is_gguf() || !lazy_llama_cpp_packs_enabled() {
+    if !kind.is_gguf() || !super::packs_published_for(&super::current_platform()) {
         return Ok(None);
     }
     let live_resize =

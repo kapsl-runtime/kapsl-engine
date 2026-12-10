@@ -7,6 +7,10 @@
 #   Either KAPSL_GPU_TEST_BUNDLE plus KAPSL_BUNDLE_CACHE_DIR, or both:
 #     KAPSL_GPU_TEST_ORT_MODEL   ONNX or AIMOD model path
 #     KAPSL_GPU_TEST_GGUF_MODEL  uniform-KV causal GGUF or AIMOD model path
+#   KAPSL_GPU_TEST_ORT_PROFILE       expected signed ORT pack profile (cuda12/tensorrt10)
+#   KAPSL_GPU_TEST_ORT_PACK_VERSION  expected immutable ORT pack version
+#   KAPSL_BACKEND_PUBLIC_KEYS and KAPSL_BACKEND_CACHE_DIR, plus without a
+#   bundle KAPSL_BACKEND_INDEX_PATH or KAPSL_BACKEND_INDEX_URL
 #
 # Useful optional inputs:
 #   KAPSL_GPU_TEST_BUNDLE            verified offline bundle containing ORT then GGUF
@@ -18,9 +22,6 @@
 #   KAPSL_GPU_TEST_EXCLUSIVE_GPU    opt in to host-PID attribution on an idle dedicated GPU
 #   KAPSL_GPU_TEST_FRAGMENTATION_TOLERANCE allowed ratio increase (default: 0.01)
 #   KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK require signed lazy-pack markers
-#   KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK require the generic signed ORT route
-#   KAPSL_GPU_TEST_ORT_PROFILE       expected signed profile (cuda12/tensorrt10)
-#   KAPSL_GPU_TEST_ORT_PACK_VERSION  expected immutable ORT pack version
 #   KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE require pack activation without network access
 #   KAPSL_GPU_TEST_OUTPUT_DIR        retained logs and snapshots
 #
@@ -61,10 +62,9 @@ The GPU run fails unless all of these are observed in one process:
   * each owner disappears on unload and live/free state recovers on reload
   * stable pool capacity and external-memory accounting across both reloads
   * no process-isolation or native-KV fallback marker
+  * the exact signed ORT pack profile/version is selected and activated
   * when KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK=1, exactly one lazy pack
     download plus the signed ABI and core-owned shared-pool markers
-  * when KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1, the exact signed ORT pack
-    profile/version is selected and activated, with no embedded rollback
 
 Without KAPSL_GPU_INTEGRATION=1 the script exits successfully with SKIP.
 EOF
@@ -121,50 +121,38 @@ assert_runtime_markers() {
   local log_file="$1"
   local minimum_shared_kv="$2"
   local minimum_signed_ort="${3:-1}"
-  local allocated registered
+  local allocated profile version profile_label
 
   allocated="$(count_log_marker "$log_file" "GPU device pool allocated:")"
-  registered="$(count_log_marker "$log_file" "Registered runtime GPU device pool with ORT for device")"
   if [[ "$allocated" != "1" ]]; then
     echo "Expected exactly one GPU backing allocation, observed $allocated" >&2
     return 1
   fi
-  if is_true "${KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK:-0}"; then
-    local profile version profile_label
-    profile="${KAPSL_GPU_TEST_ORT_PROFILE:-}"
-    version="${KAPSL_GPU_TEST_ORT_PACK_VERSION:-}"
-    case "$profile" in
-      cuda12) profile_label="CUDA 12" ;;
-      tensorrt10) profile_label="TensorRT 10" ;;
-      *)
-        echo "KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10 for signed ORT certification" >&2
-        return 1
-        ;;
-    esac
-    if [[ -z "$version" ]]; then
-      echo "KAPSL_GPU_TEST_ORT_PACK_VERSION is required for signed ORT certification" >&2
+  # ONNX models run only on signed ORT packs.
+  profile="${KAPSL_GPU_TEST_ORT_PROFILE:-}"
+  version="${KAPSL_GPU_TEST_ORT_PACK_VERSION:-}"
+  case "$profile" in
+    cuda12) profile_label="CUDA 12" ;;
+    tensorrt10) profile_label="TensorRT 10" ;;
+    *)
+      echo "KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10" >&2
       return 1
-    fi
-    if [[ "$registered" != "0" ]]; then
-      echo "Signed ORT route unexpectedly used embedded ORT pool registration" >&2
-      return 1
-    fi
-    require_log_marker "$log_file" \
-      "Activated signed native backend pack onnx/$profile version $version" 1 || return 1
-    require_log_marker "$log_file" \
-      "Selected signed native backend route onnx/$profile version $version" 1 || return 1
-    require_log_marker "$log_file" \
-      "Activating signed backend route onnx/$profile version $version" "$minimum_signed_ort" || return 1
-    require_log_marker "$log_file" \
-      "initializing ORT $version $profile_label" "$minimum_signed_ort" || return 1
-    reject_log_marker "$log_file" "Using embedded ORT rollback" || return 1
-    reject_log_marker "$log_file" "Activating embedded ORT rollback route" || return 1
-    if is_true "${KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE:-0}"; then
-      reject_log_marker "$log_file" "Downloading Kapsl backend" || return 1
-    fi
-  elif [[ "$registered" != "1" ]]; then
-    echo "Expected exactly one embedded ORT pool registration, observed $registered" >&2
+      ;;
+  esac
+  if [[ -z "$version" ]]; then
+    echo "KAPSL_GPU_TEST_ORT_PACK_VERSION is required" >&2
     return 1
+  fi
+  require_log_marker "$log_file" \
+    "Activated signed native backend pack onnx/$profile version $version" 1 || return 1
+  require_log_marker "$log_file" \
+    "Selected signed native backend route onnx/$profile version $version" 1 || return 1
+  require_log_marker "$log_file" \
+    "Activating signed backend route onnx/$profile version $version" "$minimum_signed_ort" || return 1
+  require_log_marker "$log_file" \
+    "initializing ORT $version $profile_label" "$minimum_signed_ort" || return 1
+  if is_true "${KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE:-0}"; then
+    reject_log_marker "$log_file" "Downloading Kapsl backend" || return 1
   fi
 
   require_log_marker "$log_file" "kv_path=shared-kv" "$minimum_shared_kv" || return 1
@@ -490,14 +478,24 @@ run_self_test() {
   local fixture
   fixture="$(mktemp -d)"
 
+  local KAPSL_GPU_TEST_ORT_PROFILE=cuda12 KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0
   printf '%s\n' \
     'GPU device pool allocated: 4096 MiB' \
-    'Registered runtime GPU device pool with ORT for device 0: 4096 MiB' \
-    'ONNX session (device 0) using shared Kapsl GPU pool allocator' \
+    'Activated signed native backend pack onnx/cuda12 version 0.2.0 from /tmp/pack' \
+    'Selected signed native backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
+    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
+    'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
     '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
     '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
     >"$fixture/good.log"
   assert_runtime_markers "$fixture/good.log" 2
+  if KAPSL_GPU_TEST_ORT_PROFILE= assert_runtime_markers "$fixture/good.log" 2 >/dev/null 2>&1; then
+    die "self-test accepted a run without an expected signed ORT profile"
+  fi
+  if KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10 \
+    assert_runtime_markers "$fixture/good.log" 2 >/dev/null 2>&1; then
+    die "self-test accepted the wrong signed ORT profile"
+  fi
 
   cp "$fixture/good.log" "$fixture/fallback.log"
   printf '%s\n' '[gguf] kv_path=native shared-KV disabled' >>"$fixture/fallback.log"
@@ -510,49 +508,19 @@ run_self_test() {
     die "self-test accepted a second GPU backing allocation"
   fi
 
-  printf '%s\n' \
-    'GPU device pool allocated: 4096 MiB' \
-    'Activated signed native backend pack onnx/cuda12 version 0.2.0 from /tmp/pack' \
-    'Selected signed native backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
-    '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
-    '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
-    >"$fixture/signed-ort.log"
-  KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
-    KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
-    KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0 \
-    assert_runtime_markers "$fixture/signed-ort.log" 2
-  if KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
-    KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
-    KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0 \
-    assert_runtime_markers "$fixture/signed-ort.log" 2 2 >/dev/null 2>&1; then
+  if assert_runtime_markers "$fixture/good.log" 2 2 >/dev/null 2>&1; then
     die "self-test accepted one signed ORT activation as proof of reload"
   fi
+  cp "$fixture/good.log" "$fixture/signed-ort.log"
   printf '%s\n' \
     'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
     'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
     >>"$fixture/signed-ort.log"
-  KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
-    KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
-    KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0 \
-    assert_runtime_markers "$fixture/signed-ort.log" 2 2
-  cp "$fixture/signed-ort.log" "$fixture/signed-ort-rollback.log"
-  printf '%s\n' 'Activating embedded ORT rollback route for model `ort-gpu`' \
-    >>"$fixture/signed-ort-rollback.log"
-  if KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
-    KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
-    KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0 \
-    assert_runtime_markers "$fixture/signed-ort-rollback.log" 2 2 >/dev/null 2>&1; then
-    die "self-test accepted embedded ORT rollback during signed-pack certification"
-  fi
+  assert_runtime_markers "$fixture/signed-ort.log" 2 2
   cp "$fixture/signed-ort.log" "$fixture/signed-ort-download.log"
   printf '%s\n' 'Downloading Kapsl backend onnx/cuda12 (123 bytes)...' \
     >>"$fixture/signed-ort-download.log"
-  if KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
-    KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
-    KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
-    KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0 \
+  if KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
     assert_runtime_markers "$fixture/signed-ort-download.log" 2 2 >/dev/null 2>&1; then
     die "self-test accepted a backend download during offline-bundle certification"
   fi
@@ -1163,26 +1131,25 @@ main() {
     die "KAPSL_GPU_TEST_BUNDLE is required for offline-bundle certification"
   fi
 
-  if is_true "${KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK:-0}"; then
-    case "${KAPSL_GPU_TEST_ORT_PROFILE:-}" in
-      cuda12|tensorrt10) ;;
-      *) die "KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10" ;;
-    esac
-    [[ -n "${KAPSL_GPU_TEST_ORT_PACK_VERSION:-}" ]] \
-      || die "KAPSL_GPU_TEST_ORT_PACK_VERSION is required"
-    [[ -n "${KAPSL_BACKEND_PUBLIC_KEYS:-}" ]] \
-      || die "KAPSL_BACKEND_PUBLIC_KEYS is required for signed ORT certification"
-    [[ -n "${KAPSL_BACKEND_CACHE_DIR:-}" ]] \
-      || die "KAPSL_BACKEND_CACHE_DIR is required for signed ORT certification"
-    if [[ -z "$bundle" && -z "${KAPSL_BACKEND_INDEX_PATH:-}" && -z "${KAPSL_BACKEND_INDEX_URL:-}" ]]; then
-      die "KAPSL_BACKEND_INDEX_PATH or KAPSL_BACKEND_INDEX_URL is required for signed ORT certification"
-    fi
-    if [[ -z "$bundle" && -n "${KAPSL_BACKEND_INDEX_PATH:-}" ]]; then
-      [[ -s "$KAPSL_BACKEND_INDEX_PATH" ]] \
-        || die "signed backend index is missing or empty: $KAPSL_BACKEND_INDEX_PATH"
-      [[ -s "${KAPSL_BACKEND_INDEX_PATH}.sig" ]] \
-        || die "signed backend index signature is missing or empty: ${KAPSL_BACKEND_INDEX_PATH}.sig"
-    fi
+  # ONNX models run only on signed ORT packs.
+  case "${KAPSL_GPU_TEST_ORT_PROFILE:-}" in
+    cuda12|tensorrt10) ;;
+    *) die "KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10" ;;
+  esac
+  [[ -n "${KAPSL_GPU_TEST_ORT_PACK_VERSION:-}" ]] \
+    || die "KAPSL_GPU_TEST_ORT_PACK_VERSION is required"
+  [[ -n "${KAPSL_BACKEND_PUBLIC_KEYS:-}" ]] \
+    || die "KAPSL_BACKEND_PUBLIC_KEYS is required for signed ORT certification"
+  [[ -n "${KAPSL_BACKEND_CACHE_DIR:-}" ]] \
+    || die "KAPSL_BACKEND_CACHE_DIR is required for signed ORT certification"
+  if [[ -z "$bundle" && -z "${KAPSL_BACKEND_INDEX_PATH:-}" && -z "${KAPSL_BACKEND_INDEX_URL:-}" ]]; then
+    die "KAPSL_BACKEND_INDEX_PATH or KAPSL_BACKEND_INDEX_URL is required for signed ORT certification"
+  fi
+  if [[ -z "$bundle" && -n "${KAPSL_BACKEND_INDEX_PATH:-}" ]]; then
+    [[ -s "$KAPSL_BACKEND_INDEX_PATH" ]] \
+      || die "signed backend index is missing or empty: $KAPSL_BACKEND_INDEX_PATH"
+    [[ -s "${KAPSL_BACKEND_INDEX_PATH}.sig" ]] \
+      || die "signed backend index signature is missing or empty: ${KAPSL_BACKEND_INDEX_PATH}.sig"
   fi
 
   if is_true "${KAPSL_GPU_DEVICE_POOL_DISABLED:-0}"; then
@@ -1289,16 +1256,9 @@ main() {
       "KAPSL_GPU_DEVICE_POOL_BYTES_0="
     )
   fi
-  if is_true "${KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK:-0}"; then
-    env_args+=(
-      "KAPSL_GENERIC_NATIVE_PACKS=1"
-      "KAPSL_LAZY_ONNX_PACKS=1"
-    )
-  fi
   if [[ -n "$bundle" ]]; then
     env_args+=(
       "KAPSL_LAZY_BACKENDS=1"
-      "KAPSL_LAZY_LLAMA_CPP_PACKS=1"
       "KAPSL_BUNDLE_CACHE_DIR=$KAPSL_BUNDLE_CACHE_DIR"
     )
   fi
