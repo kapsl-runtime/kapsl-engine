@@ -274,7 +274,7 @@ jobs:
 
       - name: Build kapsl
         if: runner.os != 'Windows'
-        run: cargo build --manifest-path kapsl-runtime/Cargo.toml -p kapsl --release
+        run: cargo build --manifest-path kapsl-runtime/Cargo.toml -p kapsl --release --locked
 
       - name: Build kapsl (Windows)
         if: runner.os == 'Windows'
@@ -283,7 +283,7 @@ jobs:
           RUSTFLAGS: -C debuginfo=0 -C link-arg=/DEBUG:NONE
           CARGO_INCREMENTAL: "0"
           INCLUDE: ${{ github.workspace }}/kapsl-runtime/crates/kapsl-cli;$env:INCLUDE
-        run: cargo build --manifest-path kapsl-runtime/Cargo.toml -p kapsl --release
+        run: cargo build --manifest-path kapsl-runtime/Cargo.toml -p kapsl --release --locked
 
       - name: Package Debian installer (.deb)
         if: runner.os == 'Linux'

@@ -19,8 +19,8 @@ ORT_GPU_PROFILES = ("cuda12", "tensorrt10")
 # cpu-packs job; linux-x86_64 is the ort-cpu matrix component.
 ORT_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
 # The platforms whose llama.cpp CPU pack the same job builds; linux-x86_64 is
-# the llama-cpu matrix component. macOS waits for a llama.cpp without Metal.
-LLAMA_CPU_PLATFORMS = ("linux-aarch64", "windows-x86_64")
+# the llama-cpu matrix component.
+LLAMA_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
 
 
 def flag(environ, name):
