@@ -1,4 +1,4 @@
-name: Build Linux accelerator artifacts (host only)
+name: Build the CUDA runtime and backend packs (host only)
 
 on:
   workflow_call:
@@ -23,6 +23,13 @@ on:
       KAPSL_BACKEND_PUBLIC_KEYS:
         required: true
       KAPSL_BACKEND_SIGNING_KEY_B64:
+        required: false
+      # Re-sign the macOS packs' dylibs with the Developer ID that signs kapsl.
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
         required: false
 
 permissions:
@@ -239,7 +246,7 @@ jobs:
 
       - name: Package certified ORT CPU adapter
         if: matrix.component == 'ort-cpu'
-        run: .github/scripts/package-linux-ort-cpu-backend.sh
+        run: .github/scripts/package-ort-cpu-backend.sh
 
       - name: Upload independently retryable build component
         if: '!inputs.cache_only'
@@ -315,15 +322,118 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  # The ONNX Runtime CPU packs of a beta for the platforms other than
+  # linux-x86_64 (built by the ort-cpu component), each built natively on its
+  # own runner. Like ort-gpu, a stable build does not run this job.
+  ort-cpu-platforms:
+    name: Build ONNX Runtime CPU pack (${{ matrix.platform }})
+    needs: prepare
+    if: '!inputs.cache_only && !inputs.stable_release'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - platform: macos-aarch64
+            runner: macos-latest
+          - platform: windows-x86_64
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      KAPSL_VERSION: ${{ needs.prepare.outputs.version }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      # The packaging scripts run under Git Bash, and the integrations
+      # checkout must match its commit byte for byte.
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install rustup if the runner image has none
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Resolve certified ORT integrations commit
+        id: ort-integrations
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/ort-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_ORT_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified ORT adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.ort-integrations.outputs.ref }}
+          path: kapsl-integrations-ort
+
+      - name: Install certified ORT packaging toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-ort/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      # kapsl is signed with the hardened runtime, which loads only libraries
+      # signed by the same team.
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        uses: ./.github/actions/import-apple-signing
+        with:
+          certificate: ${{ env.APPLE_CERTIFICATE }}
+          password: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
+
+      - name: Package the ONNX Runtime CPU pack
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ] \
+            && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            export KAPSL_ORT_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"
+          fi
+          .github/scripts/package-ort-cpu-backend.sh
+
+      - name: Upload independently retryable build component
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-ort-cpu-${{ matrix.platform }}-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
   assemble:
     name: Assemble and sign the CUDA release candidate
-    needs: [prepare, components, ort-gpu]
-    # ort-gpu runs for betas only, so a stable build goes on without it.
+    needs: [prepare, components, ort-gpu, ort-cpu-platforms]
+    # ort-gpu and ort-cpu-platforms run for betas only, so a stable build goes
+    # on without them.
     if: >-
       !cancelled() && !inputs.cache_only
       && needs.components.result == 'success'
-      && (needs.ort-gpu.result == 'success'
-      || (inputs.stable_release && needs.ort-gpu.result == 'skipped'))
+      && ((needs.ort-gpu.result == 'success'
+      && needs.ort-cpu-platforms.result == 'success')
+      || (inputs.stable_release
+      && needs.ort-gpu.result == 'skipped'
+      && needs.ort-cpu-platforms.result == 'skipped'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:

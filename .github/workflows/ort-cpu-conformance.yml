@@ -11,7 +11,7 @@ on:
       - ".github/licenses/ONNX-RUNTIME-LICENSE"
       - ".github/scripts/certify-ort-cpu-parity.sh"
       - ".github/scripts/generate-backend-index.py"
-      - ".github/scripts/package-linux-ort-cpu-backend.sh"
+      - ".github/scripts/package-ort-cpu-backend.sh"
       - ".github/scripts/verify-ort-integration-checkout.sh"
       - "rust-toolchain.toml"
       - ".cargo/**"
@@ -183,7 +183,7 @@ jobs:
       - name: Build and validate release handoff
         env:
           KAPSL_ORT_PACK_BUILD_DIR: ${{ github.workspace }}/kapsl-runtime/target-ort-cpu
-        run: .github/scripts/package-linux-ort-cpu-backend.sh
+        run: .github/scripts/package-ort-cpu-backend.sh
 
       - name: Validate handoff through the signed index publisher
         shell: bash

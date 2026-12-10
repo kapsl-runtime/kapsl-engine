@@ -231,11 +231,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-22.04 (not ubuntu-latest) so the linux-x86_64 binary links
-        # against glibc 2.35 instead of 24.04's 2.39 — ubuntu-latest moved to
-        # 24.04 and the resulting binary refused to run on 22.04 and other
-        # still-supported distros with older glibc.
-        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+        # ubuntu-22.04 (not ubuntu-latest) so the Linux binaries link against
+        # glibc 2.35 instead of 24.04's 2.39 — ubuntu-latest moved to 24.04
+        # and the resulting binary refused to run on 22.04 and other
+        # still-supported distros with older glibc. The arm64 backend packs
+        # promise glibc 2.35 too.
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest, windows-latest]
 
     steps:
       - name: Checkout
@@ -309,16 +310,10 @@ jobs:
 
       - name: Import Apple signing certificate
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
-          KEYCHAIN_PASSWORD="$(openssl rand -base64 16)"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        uses: ./.github/actions/import-apple-signing
+        with:
+          certificate: ${{ env.APPLE_CERTIFICATE }}
+          password: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
 
       - name: Package macOS installer (.pkg)
         if: runner.os == 'macOS'
@@ -421,7 +416,7 @@ jobs:
           if-no-files-found: error
 
   build-cuda-runtime:
-    name: Build CUDA runtime (linux-x86_64)
+    name: Build CUDA runtime and backend packs
     needs: [prepare-version, stable-release-infrastructure-preflight]
     if: >-
       !cancelled() && needs.prepare-version.result == 'success' &&
@@ -435,6 +430,9 @@ jobs:
     secrets:
       KAPSL_BACKEND_PUBLIC_KEYS: ${{ secrets.KAPSL_BACKEND_PUBLIC_KEYS }} ${{ vars.KAPSL_ORT_BACKEND_PUBLIC_KEY }}
       KAPSL_BACKEND_SIGNING_KEY_B64: ${{ secrets.KAPSL_BACKEND_SIGNING_KEY_B64 }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   upload-release-assets:
     if: >-

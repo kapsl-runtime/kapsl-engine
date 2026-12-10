@@ -15,6 +15,9 @@ VLLM_INTEGRATION_LOCK = Path(".github/vllm-integration.lock")
 # The ONNX Runtime GPU packs a beta builds in the workflow's host-only ort-gpu
 # job (outside the CUDA container matrix). Stable imports them instead.
 ORT_GPU_PROFILES = ("cuda12", "tensorrt10")
+# The platforms whose ONNX Runtime CPU pack a beta builds natively in the
+# ort-cpu-platforms job; linux-x86_64 is the ort-cpu matrix component.
+ORT_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
 
 
 def flag(environ, name):
@@ -52,10 +55,11 @@ def components(stable, cache_only=False):
 
 
 def assembled_components(stable):
-    """Every build part the assembly expects: the matrix plus a beta's ORT GPU packs."""
+    """Every build part the assembly expects: the matrix plus a beta's other ORT packs."""
     names = [item["component"] for item in components(stable)]
     if not stable:
         names += [f"ort-{profile}" for profile in ORT_GPU_PROFILES]
+        names += [f"ort-cpu-{platform}" for platform in ORT_CPU_PLATFORMS]
     return names
 
 

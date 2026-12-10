@@ -404,12 +404,16 @@ class AssemblyTests(TestCase):
     def test_a_beta_also_needs_its_ort_cpu_and_gpu_packs(self):
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu", "ort-cuda12"])
+        self.add_parts(["ort-cpu", "ort-cuda12", "ort-tensorrt10"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-tensorrt10"])
+        self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64"])
+        with self.assertRaisesRegex(ValueError, "component set"):
+            build.assemble(self.root, self.output, self.version, self.commit, False)
+        self.add_parts(["ort-cpu-windows-x86_64"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.assertEqual(len(list(self.output.iterdir())), 23)
+        # The stable 14, plus archive, checksum and manifest for six ORT packs.
+        self.assertEqual(len(list(self.output.iterdir())), 32)
         # A stable build imports the ORT packs, so built ones are refused there.
         self.assertEqual(build.assembled_components(True),
                          [item["component"] for item in build.components(True)])
@@ -696,7 +700,7 @@ class WorkflowTests(TestCase):
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
-        self.assertIn("needs: [prepare, components, ort-gpu]", assemble_job)
+        self.assertIn("needs: [prepare, components, ort-gpu, ort-cpu-platforms]", assemble_job)
         self.assertIn("pattern: build-cuda-*-${{ github.sha }}", assemble_job)
         self.assertIn("merge-multiple: false", assemble_job)
         self.assertIn("name: runtime-cuda-linux-x86_64", assemble_job)
@@ -725,11 +729,45 @@ class WorkflowTests(TestCase):
         self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
         condition = " ".join(job(source, "assemble").split("runs-on:")[0].split())
         self.assertIn("needs.components.result == 'success'", condition)
-        self.assertIn("(needs.ort-gpu.result == 'success' || (inputs.stable_release "
-                      "&& needs.ort-gpu.result == 'skipped'))", condition)
+        self.assertIn("((needs.ort-gpu.result == 'success' "
+                      "&& needs.ort-cpu-platforms.result == 'success') "
+                      "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped' "
+                      "&& needs.ort-cpu-platforms.result == 'skipped'))", condition)
         self.assertIn("if: inputs.stable_release",
                       step(source, "Import immutable signed ORT backend packs"))
         self.assertNotIn("collect-linux-tensorrt-runtime", source)
+
+    def test_betas_build_each_platforms_ort_cpu_pack_natively(self):
+        source = workflow("build-linux-accelerators")
+        block = job(source, "ort-cpu-platforms")
+        self.assertIn("needs: prepare", block)
+        self.assertIn("if: '!inputs.cache_only && !inputs.stable_release'", block)
+        self.assertNotIn("container:", block)
+        runners = dict(re.findall(r"- platform: (\S+)\n\s+runner: (\S+)", block))
+        self.assertEqual(tuple(runners), build.ORT_CPU_PLATFORMS)
+        # The arm64 pack promises glibc 2.35, like the x86_64 one.
+        self.assertEqual(runners["linux-aarch64"], "ubuntu-22.04-arm")
+        self.assertEqual(runners["windows-x86_64"], "windows-latest")
+        self.assertEqual(runners["macos-aarch64"], "macos-latest")
+        self.assertIn("name: build-cuda-ort-cpu-${{ matrix.platform }}-${{ github.sha }}", block)
+        self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
+        # Set before the checkouts, or Git Bash and the clean-tree checks break.
+        self.assertLess(block.index("core.autocrlf false"), block.index("uses: actions/checkout"))
+        package = step(source, "Package the ONNX Runtime CPU pack")
+        self.assertIn(".github/scripts/package-ort-cpu-backend.sh", package)
+        self.assertIn('KAPSL_ORT_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"',
+                      package)
+        self.assertIn("uses: ./.github/actions/import-apple-signing", block)
+        header = source.split("\njobs:", 1)[0]
+        for secret in ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_TEAM_ID"):
+            with self.subTest(secret=secret):
+                self.assertRegex(header, rf"\n      {secret}:\n        required: false\n")
+                for caller in ("release-runtime-installers", "beta-runtime-installers"):
+                    self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}",
+                                  job(workflow(caller), "build-cuda-runtime"))
+        beta = workflow("beta-runtime-installers")
+        self.assertIn("ubuntu-22.04-arm", job(beta, "build-runtime-installers"))
+        self.assertEqual(beta.count("--platform linux-aarch64"), 2)
 
     def test_reusable_build_callers_grant_the_requested_permissions(self):
         # GitHub rejects the whole workflow before jobs start if a reusable
@@ -800,7 +838,7 @@ class CpuSmokeWorkflowTests(TestCase):
             ".github/licenses/ONNX-RUNTIME-LICENSE",
             ".github/scripts/certify-ort-cpu-parity.sh",
             ".github/scripts/generate-backend-index.py",
-            ".github/scripts/package-linux-ort-cpu-backend.sh",
+            ".github/scripts/package-ort-cpu-backend.sh",
             ".github/scripts/verify-ort-integration-checkout.sh",
         ):
             with self.subTest(path=path):
@@ -818,7 +856,7 @@ class CpuSmokeWorkflowTests(TestCase):
             ".github/scripts/validate_stable_gpu_release.py",
             ".github/scripts/test-generate-backend-index.sh",
             ".github/scripts/test-onnx-backend-release-contract.sh",
-            ".github/scripts/test-package-linux-ort-cpu-backend.sh",
+            ".github/scripts/test-package-ort-cpu-backend.sh",
             ".github/scripts/test-verify-ort-integration-checkout.sh",
             ".github/scripts/test_release_pipeline.py", "docs/architecture.md",
         ):
@@ -831,7 +869,7 @@ class CpuSmokeWorkflowTests(TestCase):
         for path in (
             ".github/scripts/test-generate-backend-index.sh",
             ".github/scripts/test-onnx-backend-release-contract.sh",
-            ".github/scripts/test-package-linux-ort-cpu-backend.sh",
+            ".github/scripts/test-package-ort-cpu-backend.sh",
             ".github/scripts/test-verify-ort-integration-checkout.sh",
             ".github/scripts/validate_stable_gpu_release.py",
             ".github/workflows/ort-cpu-conformance.yml",
@@ -1012,7 +1050,7 @@ class GithubPathFilterTests(TestCase):
 class InstallerAssetTests(TestCase):
     """Every channel packages, and checks, the assets its installers request."""
 
-    PLATFORMS = {"ubuntu-22.04": "linux-x86_64", "ubuntu-24.04-arm": "linux-aarch64",
+    PLATFORMS = {"ubuntu-22.04": "linux-x86_64", "ubuntu-22.04-arm": "linux-aarch64",
                  "macos-latest": "macos-aarch64", "windows-latest": "windows-x86_64"}
     CHANNELS = (("release-runtime-installers", "upload-r2"),
                 ("beta-runtime-installers", "publish-beta-release"))

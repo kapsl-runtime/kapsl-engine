@@ -85,10 +85,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-22.04 (not ubuntu-latest) so the linux-x86_64 binary links
+        # ubuntu-22.04 (not ubuntu-latest) so the Linux binaries link
         # against glibc 2.35 instead of 24.04's 2.39 — see
         # release-runtime-installers.yml for the full explanation.
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest, windows-latest]
 
     steps:
       - name: Checkout
@@ -162,16 +162,10 @@ jobs:
 
       - name: Import Apple signing certificate
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
-          KEYCHAIN_PASSWORD="$(openssl rand -base64 16)"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        uses: ./.github/actions/import-apple-signing
+        with:
+          certificate: ${{ env.APPLE_CERTIFICATE }}
+          password: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
 
       - name: Package macOS installer (.pkg)
         if: runner.os == 'macOS'
@@ -276,7 +270,7 @@ jobs:
           retention-days: 1
 
   build-cuda-runtime:
-    name: Build CUDA runtime (linux-x86_64)
+    name: Build CUDA runtime and backend packs
     needs: prepare-version
     # The reusable build must be allowed to read its same-run artifacts.
     # Keep this grant scoped to the caller, not every beta/publication job.
@@ -291,6 +285,9 @@ jobs:
     secrets:
       KAPSL_BACKEND_PUBLIC_KEYS: ${{ secrets.KAPSL_BACKEND_PUBLIC_KEYS }}
       KAPSL_BACKEND_SIGNING_KEY_B64: ${{ secrets.KAPSL_BACKEND_SIGNING_KEY_B64 }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   publish-beta-release:
     needs: [prepare-version, build-runtime-installers, build-cuda-runtime]
@@ -344,6 +341,7 @@ jobs:
           .github/scripts/verify-installer-assets.sh \
             --version "${{ needs.prepare-version.outputs.version }}" \
             --platform linux-x86_64 \
+            --platform linux-aarch64 \
             --platform macos-aarch64 \
             --platform windows-x86_64 \
             --assets-dir release-assets
@@ -447,6 +445,7 @@ jobs:
           .github/scripts/verify-installer-assets.sh \
             --version "${{ needs.prepare-version.outputs.version }}" \
             --platform linux-x86_64 \
+            --platform linux-aarch64 \
             --platform macos-aarch64 \
             --platform windows-x86_64 \
             --public-root "$public_root"
