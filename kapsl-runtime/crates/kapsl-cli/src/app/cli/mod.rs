@@ -55,8 +55,6 @@ pub(crate) enum KapslCommand {
     Login(LoginCommandArgs),
     /// Manage extensions in a running Kapsl Engine
     Extension(ExtensionCommandArgs),
-    /// Install optional hardware acceleration support
-    Provider(ProviderCommandArgs),
     /// Hot-load a model into an already-running runtime (no restart required)
     AddModel(AddModelCommandArgs),
     /// List models loaded in a running Kapsl Engine

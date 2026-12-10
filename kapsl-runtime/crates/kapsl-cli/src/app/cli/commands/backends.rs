@@ -1,4 +1,4 @@
-//! Backend-pack and provider-pack command options.
+//! Backend-pack command options.
 
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use clap::{Subcommand, ValueEnum};
 use super::ServingBackendArg;
 use kapsl_backend_host::{
     BackendEnsureRequest, BackendInstallRequest, BackendPlanRequest, BackendPruneRequest,
-    InstallableBackend, ProviderInstallRequest, ProviderPackage,
+    InstallableBackend,
 };
 
 #[derive(clap::Args, Debug)]
@@ -165,62 +165,6 @@ impl From<BackendPruneCommandArgs> for BackendPruneRequest {
     fn from(args: BackendPruneCommandArgs) -> Self {
         Self {
             old_versions: args.old_versions,
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub(crate) struct ProviderCommandArgs {
-    #[command(subcommand)]
-    pub(crate) command: ProviderSubcommand,
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum ProviderSubcommand {
-    /// Download and install a provider pack matching this Kapsl release
-    Install(ProviderInstallCommandArgs),
-}
-
-#[derive(clap::Args, Debug)]
-pub(crate) struct ProviderInstallCommandArgs {
-    /// Accelerator runtime to install
-    #[arg(value_enum)]
-    pub(crate) provider: ProviderPackageArg,
-
-    /// Reinstall the pack even when a complete matching pack is present
-    #[arg(long)]
-    pub(crate) force: bool,
-
-    /// Override the destination directory containing kapsl.exe
-    #[arg(long, value_name = "DIR", hide = true)]
-    pub(crate) install_dir: Option<PathBuf>,
-}
-
-impl From<ProviderInstallCommandArgs> for ProviderInstallRequest {
-    fn from(args: ProviderInstallCommandArgs) -> Self {
-        Self {
-            provider: args.provider.into(),
-            force: args.force,
-            install_dir: args.install_dir,
-        }
-    }
-}
-
-/// The values `kapsl provider install` accepts: the command-line form of the
-/// pack host's `ProviderPackage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ProviderPackageArg {
-    #[value(name = "cuda12", alias = "cuda")]
-    Cuda12,
-    #[value(name = "tensorrt10", alias = "tensorrt")]
-    TensorRt10,
-}
-
-impl From<ProviderPackageArg> for ProviderPackage {
-    fn from(value: ProviderPackageArg) -> Self {
-        match value {
-            ProviderPackageArg::Cuda12 => Self::Cuda12,
-            ProviderPackageArg::TensorRt10 => Self::TensorRt10,
         }
     }
 }

@@ -12,8 +12,8 @@ format first ([Model Packaging](model-packaging.md)).
 
 | Backend | Hardware | Used for |
 |---------|----------|----------|
-| ONNX Runtime | CPU everywhere; NVIDIA CUDA and TensorRT 10 through signed packs (Linux x86_64) or `kapsl provider install` (Windows); CoreML, DirectML, ROCm, or OpenVINO where the ONNX Runtime build provides them | ONNX models |
-| llama.cpp | CPU or NVIDIA GPU | GGUF generation and pooled tasks (embed, rerank, classify) |
+| ONNX Runtime (signed pack) | CPU everywhere; NVIDIA CUDA and TensorRT 10 on Linux x86_64 | ONNX models |
+| llama.cpp (signed pack) | CPU everywhere; NVIDIA CUDA on Linux x86_64 | GGUF generation and pooled tasks (embed, rerank, classify) |
 | Managed vLLM | NVIDIA GPU, Linux | SafeTensors causal-LM generation |
 | Managed SGLang | NVIDIA GPU, Linux | The same, only when the package asks for `sglang` |
 | Native | NVIDIA GPU, builds with the `native` feature | SafeTensors |

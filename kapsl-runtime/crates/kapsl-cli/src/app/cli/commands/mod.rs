@@ -22,9 +22,7 @@ mod serving_backend;
 mod test_support;
 mod try_model;
 
-pub(crate) use backend_client::{
-    execute_backend_command, execute_bundle_command, execute_provider_command,
-};
+pub(crate) use backend_client::{execute_backend_command, execute_bundle_command};
 pub(crate) use backends::*;
 pub(crate) use chat::{execute_chat_command, ChatCommandArgs};
 pub(crate) use extension_client::*;

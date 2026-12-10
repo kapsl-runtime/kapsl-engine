@@ -2,10 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::{
-    Cli, InstallableBackendArg, KapslCommand, ProviderCommandArgs, ProviderInstallCommandArgs,
-    ProviderPackageArg, ProviderSubcommand, ServingBackendArg,
-};
+use super::{Cli, InstallableBackendArg, KapslCommand, ServingBackendArg};
 
 #[test]
 fn run_accepts_positional_and_backward_compatible_model_paths() {
@@ -266,33 +263,6 @@ fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
         };
         assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
     }
-}
-
-#[test]
-fn provider_install_command_uses_friendly_names() {
-    let cli = Cli::try_parse_from(["kapsl", "provider", "install", "cuda12"])
-        .expect("parse CUDA provider install");
-    assert!(matches!(
-        cli.command,
-        Some(KapslCommand::Provider(ProviderCommandArgs {
-            command: ProviderSubcommand::Install(ProviderInstallCommandArgs {
-                provider: ProviderPackageArg::Cuda12,
-                ..
-            })
-        }))
-    ));
-
-    let cli = Cli::try_parse_from(["kapsl", "provider", "install", "tensorrt"])
-        .expect("parse TensorRT provider alias");
-    assert!(matches!(
-        cli.command,
-        Some(KapslCommand::Provider(ProviderCommandArgs {
-            command: ProviderSubcommand::Install(ProviderInstallCommandArgs {
-                provider: ProviderPackageArg::TensorRt10,
-                ..
-            })
-        }))
-    ));
 }
 
 #[test]

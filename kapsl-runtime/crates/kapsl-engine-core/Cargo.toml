@@ -30,9 +30,6 @@ gpu-device-pool = [
     "kapsl-hal/nvml",
 ]
 
-[build-dependencies]
-cc = "1"
-
 [dependencies]
 kapsl-core = "=0.4.0"
 kapsl-hal = "=0.3.4"

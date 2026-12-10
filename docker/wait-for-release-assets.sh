@@ -30,8 +30,6 @@ assets="
 kapsl-${KAPSL_VERSION}-linux-x86_64.tar.gz
 kapsl-${KAPSL_VERSION}-linux-aarch64.tar.gz
 kapsl-${KAPSL_VERSION}-linux-x86_64-cuda12.tar.gz
-kapsl-provider-cuda12-${KAPSL_VERSION}-linux-x86_64.tar.gz
-kapsl-provider-tensorrt10-${KAPSL_VERSION}-linux-x86_64.tar.gz
 "
 
 attempt=1
@@ -79,7 +77,7 @@ while [ "${attempt}" -le "${max_attempts}" ]; do
         done
 
         if [ -z "${missing_assets}" ]; then
-            echo "All runtime and provider release assets are available for ${KAPSL_VERSION}."
+            echo "All runtime release assets are available for ${KAPSL_VERSION}."
             exit 0
         fi
 
