@@ -6,7 +6,7 @@ as a striped CUDA VMM pool and resizes it while the server runs, as it does
 for managed vLLM. The default is still the opaque tier, where SGLang allocates
 its own pool and takes a capacity lease per request. The pieces:
 
-- engine, crate `kapsl-managed-servers`: `src/sglang.rs` (the SGLang
+- engine, crate `kapsl-managed-host`: `src/sglang.rs` (the SGLang
   driver), `src/server.rs` (shared launch, readiness and supervision),
   `src/kv_sizing.rs` (resize targets);
 - the striped pool descriptor: KV ABI 1.6 (`kapsl-kv-abi`);

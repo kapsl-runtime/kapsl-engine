@@ -550,7 +550,7 @@ every device before vLLM starts: 24 MiB per decoder layer (`num_hidden_layers`
 in `config.json` or its `text_config`), at least 512 MiB, or 2 GiB when the
 layer count is unknown. The charge appears as the `model-session` class of
 `kapsl_memory_authority_bytes`. After startup Kapsl logs vLLM's reported figure
-at `info` (`RUST_LOG=warn,kapsl_managed_servers=info`) and warns
+at `info` (`RUST_LOG=warn,kapsl_managed_host=info`) and warns
 when vLLM used more.
 
 The deprecated top-level `gpu_memory_utilization` and

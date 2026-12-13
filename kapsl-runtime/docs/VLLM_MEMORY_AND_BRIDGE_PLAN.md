@@ -4,7 +4,7 @@ Status: built. Managed vLLM sizes its KV cache exactly from a pre-start
 memory grant, publishes a replica to routing only once its KV binding is
 active, and relays OpenAI requests to vLLM as bytes. Live resize is built as
 an opt-in profile. The code is in
-the crate `kapsl-managed-servers` (the vLLM lifecycle, planner and bridge)
+the crate `kapsl-managed-host` (the vLLM lifecycle, planner and bridge)
 and `kapsl-engine-core/src/runtime/kv/control/` (grants, registration,
 resize). Package
 settings, variables, defaults and the pinned versions are in
@@ -190,7 +190,7 @@ its participant but is not free on the device.
 - Managed vLLM still runs its own lifecycle loop
   (`start_managed_vllm_supervisor`) rather than the shared
   `ManagedServerDriver` that managed SGLang uses
-  (`kapsl-managed-servers/src/server.rs`).
+  (`kapsl-managed-host/src/server.rs`).
 - The connector refuses vLLM sleep mode for shared-pool launches, because the
   Kapsl-owned allocation must stay exported. Sleep would give an idle model a
   fast way back without a reload (see

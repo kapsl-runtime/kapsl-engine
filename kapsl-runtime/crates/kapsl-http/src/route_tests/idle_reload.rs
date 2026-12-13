@@ -19,7 +19,7 @@ use kapsl_engine_core::runtime::resources::{
 };
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_engine_core::DynError;
-use kapsl_managed_servers::managed_vllm_planner_load_error_for_tests;
+use kapsl_managed_host::managed_vllm_planner_load_error_for_tests;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};

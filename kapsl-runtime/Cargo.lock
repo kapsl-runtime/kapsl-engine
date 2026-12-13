@@ -2199,7 +2199,7 @@ dependencies = [
  "kapsl-grpc",
  "kapsl-hal",
  "kapsl-http",
- "kapsl-managed-servers",
+ "kapsl-managed-host",
  "kapsl-mcp",
  "kapsl-monitor",
  "kapsl-packaging",
@@ -2420,7 +2420,7 @@ dependencies = [
  "kapsl-engine-core",
  "kapsl-hal",
  "kapsl-llm",
- "kapsl-managed-servers",
+ "kapsl-managed-host",
  "kapsl-monitor",
  "kapsl-rag",
  "kapsl-rag-sdk",
@@ -2496,7 +2496,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kapsl-managed-servers"
+name = "kapsl-managed-host"
 version = "0.1.0"
 dependencies = [
  "async-trait",

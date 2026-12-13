@@ -50,7 +50,7 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 - `kapsl-runtime/`: main Rust workspace for the runtime binary
 - `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
 - `kapsl-runtime/crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving) that the executable is built on
-- `kapsl-runtime/crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
+- `kapsl-runtime/crates/kapsl-managed-host/`: the managed backends: the host of managed backend packs, and vLLM and SGLang run as supervised child servers
 - `kapsl-runtime/crates/kapsl-backend-host/`: the host of signed backend packs: pack management, the native pack host, the llama.cpp and ONNX pack routes, and offline bundles
 - `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard
 - `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter

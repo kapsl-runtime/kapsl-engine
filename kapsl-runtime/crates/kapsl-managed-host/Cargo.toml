@@ -1,9 +1,9 @@
 [package]
-name = "kapsl-managed-servers"
+name = "kapsl-managed-host"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "The managed server backends of kapsl-engine: vLLM and SGLang run as supervised child servers, with their launch planning, KV pool supervision and HTTP bridge"
+description = "The managed backends of kapsl-engine: the host of managed backend packs, whose adapters speak kapsl-managed-v1, and vLLM and SGLang run as supervised child servers, with their launch planning, KV pool supervision and HTTP bridge"
 license = "Apache-2.0"
 publish = false
 
