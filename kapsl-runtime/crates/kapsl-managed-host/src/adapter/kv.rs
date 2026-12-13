@@ -12,7 +12,7 @@ use kapsl_engine_core::runtime::kv::{
     ExternalKvCoordinator, ManagedKvReadinessFence, ProvisionalKvLauncher,
     ProvisionalKvLauncherPermit,
 };
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, MemoryDomain};
+use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvLiveResize, MemoryDomain};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -43,13 +43,35 @@ impl KvLink {
     /// What an adapter is told at initialize: the part of a KV participant's
     /// configuration that the engine owns, under the KV ABI's field names.
     /// The backend adds the rest when it registers.
-    pub(crate) fn connection(&self, participant_base: &str, target_concurrency: usize) -> Value {
-        json!({
+    ///
+    /// `live_resize` is there when the package turns elastic KV on. The
+    /// backend then registers a pool the engine can resize, with room for
+    /// `maximum_concurrency` requests when the package names it. The
+    /// thresholds are the engine's to act on.
+    pub(crate) fn connection(
+        &self,
+        participant_base: &str,
+        target_concurrency: usize,
+        live_resize: Option<&KvLiveResize>,
+    ) -> Value {
+        let mut connection = json!({
             "kapsl_control_endpoint": self.control_endpoint,
             "kapsl_participant_id": participant_base,
             "lease_ttl_ms": self.lease_ttl_ms,
             "target_concurrency": target_concurrency,
-        })
+        });
+        if let Some(live_resize) = live_resize {
+            let mut elastic = json!({
+                "grow_utilization_percent": live_resize.grow_utilization_percent,
+                "shrink_utilization_percent": live_resize.shrink_utilization_percent,
+                "shrink_idle_seconds": live_resize.shrink_idle.as_secs(),
+            });
+            if let Some(maximum) = live_resize.maximum_concurrency {
+                elastic["maximum_concurrency"] = json!(maximum);
+            }
+            connection["live_resize"] = elastic;
+        }
+        connection
     }
 
     /// Every managed backend of an engine shares one coordinator.

@@ -3,6 +3,7 @@
 
 use super::engine::ManagedPackEngine;
 use super::kv::{participant_base, KvLink};
+use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
@@ -345,9 +346,13 @@ impl PackHost for ManagedPackHost {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
-                kv_connection: kv
-                    .as_ref()
-                    .map(|kv| kv.connection(&participant_base, replica.target_concurrency)),
+                kv_connection: kv.as_ref().map(|kv| {
+                    kv.connection(
+                        &participant_base,
+                        replica.target_concurrency,
+                        replica.kv.live_resize.as_ref(),
+                    )
+                }),
             },
             model_id,
             replica_id,
@@ -356,6 +361,12 @@ impl PackHost for ManagedPackHost {
             kv,
             kv_launcher: Mutex::new(kv_launcher),
             kv_fence,
+            resize_policy: replica
+                .kv
+                .live_resize
+                .as_ref()
+                .map(ResizePolicy::from)
+                .unwrap_or_default(),
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);

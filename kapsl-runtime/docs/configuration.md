@@ -382,12 +382,17 @@ sequences use:
 ```yaml
 metadata:
   serving:
-    llama_cpp:
+    kv:
       live_resize:
         shrink_idle_seconds: 60     # default 60, at most 3600
 ```
 
-`live_resize: true` uses the default. In this mode:
+`live_resize: true` uses the default. `metadata.serving.kv` holds the
+settings of Kapsl's own KV memory, so the key does not name a backend.
+`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
+still read in this release, with a warning; a package that sets both is
+refused. Managed vLLM and SGLang read the keys of their own sections,
+described below. In this mode:
 
 - Kapsl reserves address space for the model's largest KV (every slot at its
   full context) and maps GPU memory behind it as sequences grow: what the

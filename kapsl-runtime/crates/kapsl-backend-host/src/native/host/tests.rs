@@ -193,6 +193,7 @@ fn the_host_builds_engines_for_native_packs_on_one_device() {
                 PackReplicaRequest {
                     pack,
                     settings: &settings,
+                    kv: Default::default(),
                     manifest: &package,
                     model_path: Path::new("fake.onnx"),
                     model_id: 9,

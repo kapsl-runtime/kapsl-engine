@@ -9,6 +9,7 @@ use kapsl_engine_api::{
     KvBackendCapabilities, MemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireRequest,
     RequestMemoryAdmission, RequestMetadata, TensorDtype,
 };
+use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing};
 use kapsl_engine_core::runtime::model::{
     InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
 };
@@ -150,6 +151,8 @@ struct Fixture {
     host: Arc<ManagedPackHost>,
     resources: Arc<RuntimeResources>,
     metrics: KapslMetrics,
+    /// The engine's KV settings of the packages the fixture loads.
+    kv_serving: std::sync::Mutex<KvServing>,
 }
 
 impl Fixture {
@@ -235,6 +238,7 @@ impl Fixture {
             host,
             resources,
             metrics: KapslMetrics::new(&Arc::new(prometheus::Registry::new())),
+            kv_serving: std::sync::Mutex::default(),
         }
     }
 
@@ -269,6 +273,7 @@ impl Fixture {
             PackReplicaRequest {
                 pack: &self.pack,
                 settings: &settings,
+                kv: *self.kv_serving.lock().unwrap(),
                 manifest: &package,
                 model_path: Path::new("model.onnx"),
                 model_id,
@@ -1028,6 +1033,49 @@ async fn stopping_a_replica_ends_the_replacement_of_its_adapter() {
     assert!(engine.actual_memory().allocations.is_empty());
     let log = fixture.adapter_log();
     assert!(!log.contains("start 2"), "{log}");
+}
+
+#[tokio::test]
+async fn a_backend_is_told_of_elastic_kv_when_the_package_turns_it_on() {
+    let fixture = Fixture::with_kv(true, quick());
+    fixture.host.install_kv(kv_coordinator()).unwrap();
+    *fixture.kv_serving.lock().unwrap() = KvServing {
+        live_resize: Some(KvLiveResize {
+            maximum_concurrency: Some(8),
+            grow_utilization_percent: 70,
+            shrink_utilization_percent: 10,
+            shrink_idle: Duration::from_secs(15),
+        }),
+    };
+    let mut engine = fixture.serving(json!({})).await;
+    assert_eq!(
+        received_by(&*engine)["kv_connection"]["live_resize"],
+        json!({
+            "maximum_concurrency": 8,
+            "grow_utilization_percent": 70,
+            "shrink_utilization_percent": 10,
+            "shrink_idle_seconds": 15
+        })
+    );
+    engine.unload();
+    // The replica's name is free for another once its engine is gone.
+    drop(engine);
+
+    // The size of the pool's range is the backend's to choose when the
+    // package names none.
+    *fixture.kv_serving.lock().unwrap() = KvServing {
+        live_resize: Some(KvLiveResize::default()),
+    };
+    let mut engine = fixture.serving(json!({})).await;
+    assert_eq!(
+        received_by(&*engine)["kv_connection"]["live_resize"],
+        json!({
+            "grow_utilization_percent": 80,
+            "shrink_utilization_percent": 25,
+            "shrink_idle_seconds": 60
+        })
+    );
+    engine.unload();
 }
 
 #[tokio::test]

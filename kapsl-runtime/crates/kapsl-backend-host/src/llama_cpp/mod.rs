@@ -24,7 +24,9 @@ use kapsl_backend_abi::*;
 use kapsl_core::{EngineKind, Manifest};
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::config::env_switch;
-use kapsl_engine_core::runtime::memory::{ElasticKvPolicy, MemoryDomain, MemorySnapshot};
+use kapsl_engine_core::runtime::memory::{
+    ElasticKvPolicy, ElasticKvSource, MemoryDomain, MemorySnapshot,
+};
 use kapsl_engine_core::runtime::model::{NativeBackendPackIdentity, ResolvedServingBackend};
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_hal::device::DeviceInfo;
@@ -544,8 +546,14 @@ pub(crate) fn create_llama_cpp_pack_engine(
     if !kind.is_gguf() || !super::packs_published_for(&super::current_platform()) {
         return Ok(None);
     }
-    let live_resize =
-        ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str())?;
+    let live_resize = ElasticKvPolicy::read(manifest, ResolvedServingBackend::LlamaCpp.as_str())?;
+    if matches!(live_resize, Some((_, ElasticKvSource::BackendSection))) {
+        log::warn!(
+            "model `{}` turns elastic KV on with metadata.serving.llama_cpp.live_resize, as 0.3.2 packages do; a later release stops reading it, use metadata.serving.kv.live_resize",
+            manifest.project_name
+        );
+    }
+    let live_resize = live_resize.map(|(policy, _)| policy);
     let profile = llama_cpp_pack_profile_for_manifest(manifest, device_info)
         .ok_or_else(|| "resolve llama.cpp pack profile".to_string())?;
     let pack = active_pack(profile).ok_or_else(|| {
@@ -557,7 +565,7 @@ pub(crate) fn create_llama_cpp_pack_engine(
     if kind.is_gguf_pooled() {
         if live_resize.is_some() {
             log::warn!(
-                "metadata.serving.llama_cpp.live_resize is set for model `{}`, but it applies to text generation only; ignored",
+                "elastic KV (live_resize) is set for model `{}`, but it applies to text generation only; ignored",
                 manifest.project_name
             );
         }

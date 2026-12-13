@@ -32,6 +32,7 @@ mod gpu_regions;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
 mod gpu_shared_pool;
 pub(crate) mod host;
+mod kv_serving;
 mod lease;
 mod plan;
 mod priority;
@@ -49,13 +50,14 @@ pub use domain::*;
 pub(crate) use elastic_kv::ElasticKvRoom;
 pub use elastic_kv::{
     ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
-    ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
+    ElasticKvRequest, ElasticKvSource, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
 };
 pub use error::*;
 pub(crate) use gpu_region_metrics::GpuRegionMetrics;
 pub(crate) use gpu_regions::GpuRegionSnapshot;
 #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
 pub(crate) use gpu_shared_pool::GpuSharedPoolProvisioner;
+pub use kv_serving::*;
 pub use lease::*;
 pub use plan::*;
 pub(crate) use priority::*;

@@ -11,7 +11,7 @@
 //! and the catalog makes the chosen pack ready.
 
 use crate::runtime::kv::ExternalKvCoordinator;
-use crate::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+use crate::runtime::memory::{KvGrowthDemand, KvServing, KvTrimCandidate, MemoryOwner};
 use crate::runtime::model::{InstalledPack, PackSettings};
 use crate::runtime::resources::RuntimeResources;
 use kapsl_core::loader::Manifest;
@@ -29,6 +29,9 @@ pub struct PackReplicaRequest<'a> {
     /// The pack's settings for this model. The host hands them to the pack
     /// and does not interpret them.
     pub settings: &'a PackSettings,
+    /// What the engine does with its KV memory for this model. A host of
+    /// packs that take their KV memory from the engine acts on it.
+    pub kv: KvServing,
     pub manifest: &'a Manifest,
     pub model_path: &'a Path,
     pub model_id: u32,
