@@ -25,13 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use tar::Builder;
 
-fn sign_index(key: &SigningKey, bytes: &[u8]) -> String {
+pub(in crate::manager) fn sign_index(key: &SigningKey, bytes: &[u8]) -> String {
     let mut message = b"kapsl-backend-index-v1\0".to_vec();
     message.extend_from_slice(bytes);
     format!("ed25519:{}", BASE64.encode(key.sign(&message).to_bytes()))
 }
 
-fn sign_artifact(key: &SigningKey, digest: &str) -> String {
+pub(in crate::manager) fn sign_artifact(key: &SigningKey, digest: &str) -> String {
     let message = format!("kapsl-backend-artifact-v1\0sha256:{digest}");
     format!(
         "ed25519:{}",

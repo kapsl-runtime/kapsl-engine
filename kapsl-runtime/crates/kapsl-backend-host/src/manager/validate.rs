@@ -4,7 +4,7 @@
 use crate::manager::{
     decode_signature, BackendExecutionMode, BackendInstaller, BackendManager, BackendManagerError,
     BackendPackManifest, BackendTarget, ManagerResult, BACKEND_PACK_SCHEMA_VERSION,
-    BACKEND_RUNTIME_ABI, STANDARD_NATIVE_ADAPTER_ABI,
+    BACKEND_RUNTIME_ABI, MANAGED_ADAPTER_ABI, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use kapsl_engine_core::runtime::model::{numeric_version_components, PackHostNeeds};
 use semver::{Version, VersionReq};
@@ -103,7 +103,16 @@ impl BackendManager {
                 pack.runtime_abi, BACKEND_RUNTIME_ABI
             )));
         }
-        if let Some(adapter_abi) = pack.adapter_abi.as_deref() {
+        if pack.execution_mode == BackendExecutionMode::Managed {
+            // A managed pack is a backend contract v1 pack. The pack catalog
+            // checks the rest of the contract when it reads the entry.
+            if pack.adapter_abi.as_deref() != Some(MANAGED_ADAPTER_ABI) {
+                return Err(BackendManagerError::new(format!(
+                    "managed backend pack {}/{} must declare adapter_abi `{MANAGED_ADAPTER_ABI}`",
+                    pack.backend, pack.profile
+                )));
+            }
+        } else if let Some(adapter_abi) = pack.adapter_abi.as_deref() {
             if pack.execution_mode != BackendExecutionMode::Native {
                 return Err(BackendManagerError::new(
                     "only native backend packs may declare adapter_abi",
@@ -220,6 +229,8 @@ impl BackendManager {
                     "unsupported backend KV mode `{kv_mode}` for llama-cpp"
                 )));
             }
+            // Any backend contract v1 pack may say how its KV memory is provided.
+            (_, Some("native" | "shared_pool")) if pack.adapter_abi.is_some() => {}
             (backend, Some(kv_mode)) => {
                 return Err(BackendManagerError::new(format!(
                     "backend {backend} cannot declare KV mode `{kv_mode}`"

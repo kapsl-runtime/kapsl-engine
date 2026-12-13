@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 mod cache;
+mod catalog;
 mod checksums;
 mod command;
 mod extract;
@@ -24,6 +25,7 @@ mod validate;
 
 pub use cache::BackendCacheEntry;
 pub(crate) use cache::*;
+pub use catalog::SignedPackCatalog;
 pub use command::*;
 pub(crate) use extract::*;
 pub(crate) use files::*;
@@ -40,6 +42,7 @@ pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";
 pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";
 pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";
 pub(crate) const STANDARD_NATIVE_ADAPTER_ABI: &str = "kapsl-backend-v1";
+pub(crate) const MANAGED_ADAPTER_ABI: &str = "kapsl-managed-v1";
 pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";
 pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str = "cuda12";
 

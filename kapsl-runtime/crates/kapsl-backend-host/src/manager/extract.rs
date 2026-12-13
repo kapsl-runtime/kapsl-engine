@@ -1,7 +1,5 @@
 //! Unpacking a pack archive safely and checking the extracted tree.
 
-#[cfg(unix)]
-use crate::manager::BackendExecutionMode;
 use crate::manager::{
     BackendManagerError, BackendPackManifest, BackendPayloadManifest, ManagerResult,
     MAX_ARCHIVE_ENTRIES, PAYLOAD_MANIFEST_NAME,
@@ -207,7 +205,7 @@ pub(super) fn entrypoint_is_usable(root: &Path, pack: &BackendPackManifest) -> M
         return Ok(false);
     }
     #[cfg(unix)]
-    if pack.execution_mode == BackendExecutionMode::External {
+    if pack.execution_mode.starts_a_process() {
         use std::os::unix::fs::PermissionsExt;
         if fs::metadata(path)?.permissions().mode() & 0o111 == 0 {
             return Ok(false);

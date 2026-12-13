@@ -8,11 +8,13 @@
 //! Nothing here knows a backend by name. A backend id is compared only with
 //! the ids and aliases that pack manifests declare.
 
+mod catalog;
 mod request;
 mod selector;
 mod settings;
 mod target;
 
+pub use catalog::*;
 pub use request::{backend_request_for, package_backend_request, BackendRequest, BackendSource};
 pub(in crate::runtime::model) use request::{
     normalize_backend_id, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY, SERVING_METADATA_KEY,
