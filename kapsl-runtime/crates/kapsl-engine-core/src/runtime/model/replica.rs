@@ -7,6 +7,7 @@ use crate::runtime::model::backend::{
     reserve_isolated_worker_memory,
 };
 use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
+use crate::runtime::model::pack_replica::load_pack_replica;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 use crate::runtime::resources::RuntimeResources;
 use crate::runtime::serving::RemoteEngine;
@@ -63,8 +64,8 @@ pub(super) struct LoadedReplica {
     pub(super) model_info: ModelInfo,
 }
 
-/// Turn one immutable load plan into a fully loaded scheduler replica, the way
-/// the plan's serving backend loads one.
+/// Turn one immutable load plan into a fully loaded scheduler replica: on the
+/// plan's backend pack, or else the way its serving backend loads one.
 pub(super) async fn load_replica(
     plan: ModelLoadPlan,
     role: ReplicaLoadRole,
@@ -73,6 +74,9 @@ pub(super) async fn load_replica(
     shared_metrics: &kapsl_monitor::metrics::KapslMetrics,
 ) -> Result<LoadedReplica, DynError> {
     log_package_plan(&plan);
+    if plan.pack.is_some() {
+        return load_pack_replica(plan, role, device_info, resources, shared_metrics).await;
+    }
     serving_backend_strategy(plan.serving_backend.selected)
         .load_replica(plan, role, device_info, resources, shared_metrics)
         .await
@@ -425,11 +429,19 @@ fn log_package_plan(plan: &ModelLoadPlan) {
     log::info!("  Project: {}", plan.loader.manifest.project_name);
     log::info!("  Framework: {}", plan.loader.manifest.framework);
     log::info!("  Version: {}", plan.loader.manifest.version);
-    log::info!(
-        "  Serving backend: {} ({})",
-        plan.serving_backend.selected.as_str(),
-        plan.serving_backend.reason
-    );
+    match &plan.pack {
+        Some(route) => log::info!(
+            "  Backend pack: {} version {} ({})",
+            route.pack_name(),
+            route.pack().pack_version,
+            route.decision.reason
+        ),
+        None => log::info!(
+            "  Serving backend: {} ({})",
+            plan.serving_backend.selected.as_str(),
+            plan.serving_backend.reason
+        ),
+    }
     log::info!(
         "  Queue overflow policy: {}",
         plan.queue_overflow_policy.as_str()
@@ -462,6 +474,7 @@ mod tests {
                 selected: ResolvedServingBackend::Builtin,
                 reason: "test",
             },
+            pack: None,
             batch_size: 1,
             scheduler_queue_size: 1,
             scheduler_max_micro_batch: 1,

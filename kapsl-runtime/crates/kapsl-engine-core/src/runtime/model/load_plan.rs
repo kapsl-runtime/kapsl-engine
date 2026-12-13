@@ -10,13 +10,15 @@ use crate::runtime::config::{
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::model::serving_policy::legacy_route_keeps;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::BackendPacks;
 use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::{
-    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
-    ServingBackendDecision, ServingBackendPolicy,
+    backend_request_for, inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
+    validate_model_contract, validate_runtime_serving_backend, BackendRequest, PackRoute,
+    PackRouting, ResolvedServingBackend, ServingBackendDecision, ServingBackendPolicy,
+    ServingBackendSource,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -25,6 +27,7 @@ use crate::DynError;
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_hal::device::DeviceInfo;
+use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,6 +110,9 @@ pub struct ModelLoadPlanner {
     device_info: Arc<DeviceInfo>,
     defaults: ModelLoadDefaults,
     tuning_provider: Arc<dyn BackendTuningProvider>,
+    /// The backend packs loads may be routed to. Without them every load
+    /// stays on the routes of the serving policy.
+    packs: Option<PackRouting>,
 }
 
 impl ModelLoadPlanner {
@@ -119,7 +125,15 @@ impl ModelLoadPlanner {
             device_info,
             defaults,
             tuning_provider,
+            packs: None,
         }
+    }
+
+    /// Route the loads that no route of the serving policy keeps to the
+    /// backend packs of `packs`.
+    pub fn with_pack_routing(mut self, packs: PackRouting) -> Self {
+        self.packs = Some(packs);
+        self
     }
 
     /// Returns the immutable hardware snapshot shared by every load plan.
@@ -150,6 +164,7 @@ impl ModelLoadPlanner {
             &self.defaults,
             options.unwrap_or(&self.defaults.options),
             self.tuning_provider.as_ref(),
+            self.packs.as_ref(),
         )
     }
 }
@@ -164,7 +179,12 @@ pub struct ModelLoadPlan {
     pub(super) absolute_path: PathBuf,
     pub(super) loader: PackageLoader,
     pub(super) model_file_path: PathBuf,
+    /// The route of the serving policy that serves the load. Nothing reads
+    /// it for a load a backend pack serves.
     pub(super) serving_backend: ServingBackendDecision,
+    /// The backend pack that serves the load, for a load no route of the
+    /// serving policy keeps.
+    pub(super) pack: Option<PackRoute>,
     pub(super) batch_size: usize,
     pub(super) scheduler_queue_size: usize,
     pub(super) scheduler_max_micro_batch: usize,
@@ -199,9 +219,30 @@ impl ModelLoadPlan {
         &self.loader.manifest
     }
 
+    /// The backend pack that serves this load, when one does.
+    pub fn pack_route(&self) -> Option<&PackRoute> {
+        self.pack.as_ref()
+    }
+
+    /// Whether the load is on a managed backend pack that takes its KV
+    /// memory from the engine, so the runtime has to run a KV control plane
+    /// for it.
+    pub fn uses_managed_pack_kv(&self) -> bool {
+        self.pack.as_ref().is_some_and(|route| {
+            let pack = route.pack();
+            pack.execution_mode == ExecutionMode::Managed && pack.capabilities.kv_participation
+        })
+    }
+
     /// Whether placement runs this model on the CPU provider. A managed
-    /// server never does: it sizes its own threads.
+    /// server never does: it sizes its own threads. Neither does a managed
+    /// pack, and a native pack does when it is built for the CPU.
     pub(crate) fn selects_cpu_provider(&self, device_info: &DeviceInfo) -> bool {
+        if let Some(route) = &self.pack {
+            let pack = route.pack();
+            return pack.execution_mode == ExecutionMode::Native
+                && pack.accelerator_profile == AcceleratorProfile::Cpu;
+        }
         !self.uses_managed_vllm()
             && !self.uses_managed_sglang()
             && select_mesh_devices(&self.loader.manifest.hardware_requirements, device_info)
@@ -219,6 +260,7 @@ pub(super) fn build_model_load_plan(
     defaults: &ModelLoadDefaults,
     options: &ModelLoadOptions,
     tuning_provider: &dyn BackendTuningProvider,
+    packs: Option<&PackRouting>,
 ) -> Result<ModelLoadPlan, Box<dyn std::error::Error + Send + Sync>> {
     let absolute_path = model_path.canonicalize().map_err(|error| {
         format!(
@@ -234,31 +276,9 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    validate_model_contract(&policy_manifest).map_err(|error| {
-        format!(
-            "Model contract rejected model {} replica {}: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    let preflight_serving_backend = resolve_serving_backend(
-        &policy_manifest,
-        options.serving_backend,
-        device_info.has_cuda,
-    )
-    .map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {}: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    validate_runtime_serving_backend(&policy_manifest, preflight_serving_backend).map_err(
-        |error| {
-            format!(
-                "Serving backend policy rejected model {} replica {}: {}",
-                base_model_id, replica_id, error
-            )
-        },
-    )?;
+    let replica = format!("model {base_model_id} replica {replica_id}");
+    let preflight_backend =
+        resolve_load_backend(&policy_manifest, options, device_info, packs, &replica)?;
     let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
@@ -269,38 +289,33 @@ pub(super) fn build_model_load_plan(
         device_info,
         kapsl_llm::cuda_ordinal::installed().as_deref(),
     )?;
-    // Default placement: one visible GPU by available room, not a replica on each.
-    pin_default_cuda_device(
-        &mut loader.manifest.hardware_requirements,
-        device_info,
-        kapsl_llm::cuda_ordinal::installed().as_deref(),
-        base_model_id,
-    );
+    // Default placement: one visible GPU by available room, not a replica on
+    // each. A pack built for the CPU takes no GPU.
+    if !preflight_backend.runs_on_cpu_pack() {
+        pin_default_cuda_device(
+            &mut loader.manifest.hardware_requirements,
+            device_info,
+            kapsl_llm::cuda_ordinal::installed().as_deref(),
+            base_model_id,
+        );
+    }
     let model_file_path = loader.get_model_path();
-    validate_model_contract(&loader.manifest).map_err(|error| {
-        format!(
-            "Model contract rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    let serving_backend = resolve_serving_backend(
+    let LoadBackend {
+        serving_backend,
+        pack,
+    } = resolve_load_backend(
         &loader.manifest,
-        options.serving_backend,
-        device_info.has_cuda,
-    )
-    .map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    validate_runtime_serving_backend(&loader.manifest, serving_backend).map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    if serving_backend != preflight_serving_backend {
+        options,
+        device_info,
+        packs,
+        &format!("{replica} after package load"),
+    )?;
+    let same_pack = match (&pack, &preflight_backend.pack) {
+        (Some(pack), Some(preflight)) => pack.same_pack_and_settings(preflight),
+        (None, None) => true,
+        _ => false,
+    };
+    if serving_backend != preflight_backend.serving_backend || !same_pack {
         return Err(format!(
             "Serving backend policy for model {} replica {} changed while the package was loading; refusing a time-of-check/time-of-use mismatch",
             base_model_id, replica_id
@@ -348,7 +363,12 @@ pub(super) fn build_model_load_plan(
         Some(model_file_path.as_path()),
     );
     let engine_kind = EngineKind::resolve(&loader.manifest);
-    let backend_tuning = tuning_provider.resolve(base_model_id, engine_kind);
+    // The tuning is for the backends of the serving policy. A pack takes its
+    // settings from the package.
+    let backend_tuning = match pack {
+        Some(_) => BackendLoadTuning::None,
+        None => tuning_provider.resolve(base_model_id, engine_kind),
+    };
 
     Ok(ModelLoadPlan {
         base_model_id,
@@ -357,6 +377,7 @@ pub(super) fn build_model_load_plan(
         absolute_path,
         model_file_path,
         serving_backend,
+        pack,
         batch_size: defaults.batch_size,
         scheduler_queue_size: defaults.scheduler_queue_size,
         scheduler_max_micro_batch,
@@ -373,6 +394,76 @@ pub(super) fn build_model_load_plan(
         isolate_process: resolve_isolate_process(&loader.manifest),
         isolate_strict: resolve_isolate_process_strict(&loader.manifest),
         loader,
+    })
+}
+
+/// What serves one load.
+struct LoadBackend {
+    serving_backend: ServingBackendDecision,
+    pack: Option<PackRoute>,
+}
+
+impl LoadBackend {
+    fn runs_on_cpu_pack(&self) -> bool {
+        self.pack
+            .as_ref()
+            .is_some_and(|route| route.pack().accelerator_profile == AcceleratorProfile::Cpu)
+    }
+}
+
+/// Decide what serves the model of `manifest`: a backend pack, for a load
+/// that no route of the serving policy keeps, or else one of those routes.
+/// `replica` names the load in the refusal.
+fn resolve_load_backend(
+    manifest: &Manifest,
+    options: &ModelLoadOptions,
+    device_info: &DeviceInfo,
+    packs: Option<&PackRouting>,
+    replica: &str,
+) -> Result<LoadBackend, String> {
+    let contract_rejected = |error: String| format!("Model contract rejected {replica}: {error}");
+    let policy_rejected =
+        |error: String| format!("Serving backend policy rejected {replica}: {error}");
+
+    if let Some(packs) = packs.filter(|_| !legacy_route_keeps(manifest, options.serving_backend)) {
+        // Only a requested `auto` reaches a pack: every backend a load
+        // request can name today is one of the serving policy.
+        let load_request = options.serving_backend.map(|_| BackendRequest::Auto);
+        match packs.route(manifest, load_request.as_ref()) {
+            Ok(route) => {
+                return Ok(LoadBackend {
+                    serving_backend: ServingBackendDecision {
+                        requested: None,
+                        source: ServingBackendSource::Package,
+                        selected: ResolvedServingBackend::Builtin,
+                        reason: "served by a backend pack",
+                    },
+                    pack: Some(route),
+                });
+            }
+            Err(error) => {
+                // A load that names no backend, for a model no pack is made
+                // for, may be for a file the serving policy refuses with a
+                // better explanation: a PyTorch weight file, a model file
+                // without an extension.
+                let names_a_backend = backend_request_for(manifest, load_request.as_ref())
+                    .is_ok_and(|(request, _)| request.pack_id().is_some());
+                if !names_a_backend && !packs.serves(manifest) {
+                    validate_model_contract(manifest).map_err(contract_rejected)?;
+                }
+                return Err(format!("Backend selection rejected {replica}: {error}"));
+            }
+        }
+    }
+
+    validate_model_contract(manifest).map_err(contract_rejected)?;
+    let serving_backend =
+        resolve_serving_backend(manifest, options.serving_backend, device_info.has_cuda)
+            .map_err(policy_rejected)?;
+    validate_runtime_serving_backend(manifest, serving_backend).map_err(policy_rejected)?;
+    Ok(LoadBackend {
+        serving_backend,
+        pack: None,
     })
 }
 
@@ -411,6 +502,10 @@ pub fn device_memory_bootstrap_plan<'a>(
 ) -> Result<DeviceMemoryBootstrapPlan, String> {
     let mut bootstrap = DeviceMemoryBootstrapPlan::default();
     for plan in plans {
+        // A backend pack takes nothing from the device pool.
+        if plan.pack.is_some() {
+            continue;
+        }
         let selection =
             select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
         let cuda_device_ids: Vec<_> = selection
