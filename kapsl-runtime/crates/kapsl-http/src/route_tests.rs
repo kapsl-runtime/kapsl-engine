@@ -4,7 +4,7 @@ use kapsl_auth::{ApiAuthState, ApiAuthStoreFile, ApiRoleTokenConfig, AuthService
 use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, EngineModelInfo,
-    InferenceRequest, TensorDtype,
+    InferenceRequest, OpenAiWireRequest, OpenAiWireResponse, OpenAiWireResponseHead, TensorDtype,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::resources::{
@@ -359,6 +359,95 @@ fn test_openai_routes_with_model() -> warp::filters::BoxedFilter<(warp::reply::R
         PathBuf::from("/tmp/test-model.aimod"),
         Arc::new(pool),
         vec![],
+    );
+    build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
+        models: models.clone(),
+        inference: test_inference_service(models),
+    })
+}
+
+/// An engine that answers an OpenAI request it is relayed with the request's
+/// own body, and a prompt with the text `translated`.
+struct OpenAiWireEchoEngine {
+    openai_wire: bool,
+}
+
+#[async_trait::async_trait]
+impl Engine for OpenAiWireEchoEngine {
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn infer(&self, _request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        BinaryTensorPacket::new(vec![1, 10], TensorDtype::Utf8, b"translated".to_vec())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> kapsl_engine_api::EngineStream {
+        let result = self.infer(request);
+        Box::pin(futures::stream::once(async move { result }))
+    }
+
+    fn supports_openai_wire(&self) -> bool {
+        self.openai_wire
+    }
+
+    async fn infer_openai_wire(
+        &self,
+        request: &OpenAiWireRequest,
+    ) -> Result<OpenAiWireResponse, EngineError> {
+        Ok(OpenAiWireResponse {
+            head: OpenAiWireResponseHead::new(200, Vec::new())?,
+            body: request.body.clone(),
+        })
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// The OpenAI routes over the CPU model `wire-model`, whose engine takes
+/// OpenAI requests as they come when `openai_wire` says so.
+fn test_openai_routes_with_wire_engine(
+    openai_wire: bool,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+    const MODEL_ID: u32 = 11;
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register(ModelInfo::new(
+        MODEL_ID,
+        "wire-model".to_string(),
+        "1".to_string(),
+        "kapsl-fake".to_string(),
+        "cpu".to_string(),
+        "all".to_string(),
+        "/tmp/wire-model.aimod".to_string(),
+    ));
+    let models = ModelManager::new(registry);
+    let engine: EngineHandle = Arc::new(OpenAiWireEchoEngine { openai_wire });
+    let scheduler = Arc::new(Scheduler::new(
+        vec![engine.clone()],
+        1,
+        1,
+        8,
+        true,
+        1,
+        0,
+        None,
+    ));
+    let pool = ReplicaPool::new();
+    pool.add_replica(0, scheduler);
+    models.install_loaded(
+        MODEL_ID,
+        PathBuf::from("/tmp/wire-model.aimod"),
+        Arc::new(pool),
+        vec![engine],
     );
     build_openai_routes(OpenAiRoutesConfig {
         auth: open_auth(),

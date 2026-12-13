@@ -1,5 +1,6 @@
 //! Autoscaler task wiring around the model runtime facade.
 
+use crate::runtime::model::pack_replica::pack_replica_limit;
 use crate::runtime::model::serving_backend::serving_backend_strategy_for_device;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::{CpuThreadBudget, CPU_THREADS_PER_REPLICA_ENV, GGUF_THREADS_ENV};
@@ -30,6 +31,9 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
         let mut single_replica_notified = std::collections::HashSet::new();
         // CPU models already told once that the thread budget holds them back.
         let mut cpu_capped_notified = std::collections::HashSet::new();
+        // Models already told once that their backend pack runs no more
+        // replicas.
+        let mut pack_capped_notified = std::collections::HashSet::new();
 
         loop {
             interval.tick().await;
@@ -194,7 +198,25 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                             GGUF_THREADS_ENV,
                         );
                     }
-                    let capped_target = cpu_target;
+                    // A backend pack may run only so many replicas of a model.
+                    let pack_limit = models_for_scaler
+                        .serving_pack(base_model_id)
+                        .and_then(|pack| pack_replica_limit(&pack));
+                    let capped_target = match pack_limit {
+                        Some(limit) if limit < cpu_target => {
+                            if pack_capped_notified.insert(base_model_id) {
+                                log::warn!(
+                                    "Auto-scaler: model {} stays at {} replica(s) (policy wanted {}): its backend pack runs at most {} of a model",
+                                    base_model_id,
+                                    limit.max(current_replicas),
+                                    cpu_target,
+                                    limit,
+                                );
+                            }
+                            limit
+                        }
+                        _ => cpu_target,
+                    };
 
                     if capped_target <= current_replicas {
                         continue;

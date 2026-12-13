@@ -231,8 +231,8 @@ async fn handle_chat_completion(
         );
     }
 
-    // A managed server speaks the OpenAI protocol itself, so its requests are
-    // relayed rather than rendered into a prompt.
+    // The vLLM and SGLang servers speak the OpenAI protocol themselves, so
+    // their requests are relayed rather than rendered into a prompt.
     let managed_server = models
         .registry()
         .get(resolved.id)
@@ -263,7 +263,15 @@ async fn handle_chat_completion(
         });
     let scoped_session_id = caller.scope_session_id(client_session_id.as_deref());
 
-    if is_managed_server && managed_vllm_mode == ManagedVllmOpenAiMode::Wire {
+    // So are the requests of any other model whose engines take OpenAI
+    // requests as they come: a managed backend pack declares that in its
+    // manifest. Only the two servers have the translated bridge modes.
+    let relay_wire = if is_managed_server {
+        managed_vllm_mode == ManagedVllmOpenAiMode::Wire
+    } else {
+        models.speaks_openai_wire(resolved.id)
+    };
+    if relay_wire {
         if let Some(object) = normalized_body.as_object_mut() {
             object.insert(
                 "model".to_string(),

@@ -139,6 +139,10 @@ notes above and the limitations below apply to the other backends.
 translated path, which still sends the messages rather than a flattened
 prompt. See [Managed vLLM](../kapsl-runtime/docs/configuration.md#managed-vllm).
 
+A model on a managed backend pack whose manifest declares `openai_wire` is
+relayed the same way, whatever `KAPSL_VLLM_BRIDGE_MODE` says: the pack's
+adapter receives the Chat Completions body and answers it.
+
 ## Responses
 
 `POST /v1/responses` accepts a text `input` string or a text-only message

@@ -20,6 +20,7 @@ use kapsl_core::EngineKind;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use kapsl_scheduler::Scheduler;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 /// Where one replica of a pack runs.
@@ -150,6 +151,14 @@ pub(super) async fn load_pack_replica(
         swap_handles,
         model_info: model_info_for_plan(&plan, role, placement.provider),
     })
+}
+
+/// The most replicas of one model `pack` runs (`limits.replicas` in its
+/// manifest). `None` when the pack sets no limit.
+pub(super) fn pack_replica_limit(pack: &PackManifest) -> Option<u32> {
+    pack.limits
+        .and_then(|limits| limits.replicas)
+        .map(NonZeroU32::get)
 }
 
 /// Choose the devices of one replica from what its pack is built for.

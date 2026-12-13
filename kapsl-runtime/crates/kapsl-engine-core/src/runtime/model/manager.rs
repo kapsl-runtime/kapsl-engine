@@ -5,6 +5,7 @@ use crate::runtime::model::activity::{ModelActivity, ModelActivityGuard};
 use crate::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_core::ModelRegistry;
 use kapsl_engine_api::EngineHandle;
+use kapsl_pack_manifest::PackManifest;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -21,6 +22,9 @@ pub(crate) struct ModelEntry {
     path: Option<PathBuf>,
     pool: Option<Arc<ReplicaPool<Scheduler>>>,
     swap_handles: Vec<EngineHandle>,
+    /// The signed manifest of the backend pack that serves the load, for a
+    /// model on a pack chosen from the pack manifests. Gone with the load.
+    serving_pack: Option<Arc<PackManifest>>,
     lifecycle: Arc<AsyncMutex<()>>,
     /// Request activity of the installed load; present exactly when `pool` is.
     activity: Option<Arc<ModelActivity>>,
@@ -50,6 +54,7 @@ impl ModelEntry {
             path: None,
             pool: None,
             swap_handles: Vec::new(),
+            serving_pack: None,
             lifecycle: Arc::new(AsyncMutex::new(())),
             activity: None,
             load_options: None,
@@ -475,6 +480,42 @@ impl ModelManager {
             .map(|entry| entry.swap_handles.clone())
     }
 
+    /// Whether the engines of `model_id` take OpenAI API requests as they
+    /// come and translate them for their backend themselves
+    /// (`Engine::supports_openai_wire`): a managed backend pack declares it
+    /// in its manifest. `false` for a model that is not loaded.
+    pub fn speaks_openai_wire(&self, model_id: u32) -> bool {
+        self.entries.read().get(&model_id).is_some_and(|entry| {
+            !entry.swap_handles.is_empty()
+                && entry
+                    .swap_handles
+                    .iter()
+                    .all(|engine| engine.supports_openai_wire())
+        })
+    }
+
+    /// Record what serves the load of `model_id` that was just made: the
+    /// signed manifest of its backend pack, or `None` for a load on one of
+    /// the serving policy's routes.
+    pub(crate) fn set_serving_pack(&self, model_id: u32, pack: Option<Arc<PackManifest>>) {
+        self.entries
+            .write()
+            .entry(model_id)
+            .or_insert_with(ModelEntry::empty)
+            .serving_pack = pack;
+    }
+
+    /// The signed manifest of the backend pack that serves `model_id`.
+    /// `None` for a model that is not loaded, and for one on a route of the
+    /// serving policy.
+    pub fn serving_pack(&self, model_id: u32) -> Option<Arc<PackManifest>> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .filter(|entry| entry.pool.is_some())
+            .and_then(|entry| entry.serving_pack.clone())
+    }
+
     /// Resample every live backend's retained cross-domain footprint. The
     /// runtime memory wrapper reconciles the returned report into its elastic
     /// lease before this call returns.
@@ -521,6 +562,7 @@ impl ModelManager {
         }
         entry.pool = None;
         entry.swap_handles.clear();
+        entry.serving_pack = None;
         entry.activity = None;
         entry.idle_unloaded = stopped_for_idle.then_some(IdleUnloaded { reload_on_request });
     }
