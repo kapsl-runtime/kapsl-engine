@@ -6,6 +6,7 @@
 
 use crate::app::cli::Args;
 use crate::app::config::onnx_session::build_onnx_session_config_profile;
+use kapsl_backend_host::SignedPackCatalog;
 use kapsl_engine_core::runtime::model::load_plan::{
     BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
@@ -17,6 +18,8 @@ use std::sync::Arc;
 pub(crate) struct ModelLoadingConfig {
     defaults: ModelLoadDefaults,
     tuning_provider: Arc<dyn BackendTuningProvider>,
+    /// `--offline`: loads use only the backend packs that are installed.
+    offline: bool,
 }
 
 impl ModelLoadingConfig {
@@ -31,14 +34,27 @@ impl ModelLoadingConfig {
                     .with_serving_backend(args.serving_backend.map(Into::into)),
             },
             tuning_provider: Arc::new(build_onnx_session_config_profile(args)?),
+            offline: args.offline,
         })
     }
 
+    /// A planner that routes the loads no serving-policy route keeps to the
+    /// backend packs of this release's signed index.
     pub(crate) fn planner(&self, device_info: Arc<DeviceInfo>) -> ModelLoadPlanner {
-        ModelLoadPlanner::new(
+        let packs = SignedPackCatalog::routing(&device_info, self.offline);
+        let planner = ModelLoadPlanner::new(
             device_info,
             self.defaults.clone(),
             self.tuning_provider.clone(),
-        )
+        );
+        match packs {
+            Ok(packs) => planner.with_pack_routing(packs),
+            Err(error) => {
+                log::warn!(
+                    "Model loads cannot choose among the backend packs of the signed index: {error}"
+                );
+                planner
+            }
+        }
     }
 }
