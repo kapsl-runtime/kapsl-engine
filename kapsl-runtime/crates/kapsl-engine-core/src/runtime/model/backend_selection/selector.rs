@@ -1,10 +1,14 @@
 //! Choosing the backend pack of one load from the pack manifests alone.
 
-use super::{compare_pack_versions, BackendRequest, BackendSource, BackendTarget, PackHostNeeds};
+use super::{
+    compare_pack_versions, BackendAccelerator, BackendRequest, BackendSource, BackendTarget,
+    PackHostNeeds,
+};
 use kapsl_core::ModelContract;
-use kapsl_pack_manifest::{ExecutionMode, PackManifest};
+use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use semver::{Version, VersionReq};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// The pack chosen for one load.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +91,11 @@ impl BackendSelector {
     /// they match the target accelerator, then by pack version. Packs that
     /// stay level, and equally ranked packs of different backends, are
     /// refused as ambiguous: the engine does not guess.
+    ///
+    /// A pack built for the CPU needs no accelerator, so it also runs on a
+    /// host that has one. There it serves only a backend that has no pack
+    /// for an accelerator for this model: where a backend has one, a load
+    /// must not land on the CPU because that pack does not fit the host.
     pub fn select<'a>(
         &self,
         packs: impl IntoIterator<Item = &'a PackManifest>,
@@ -114,12 +123,38 @@ impl BackendSelector {
             None => packs,
         };
 
+        let checked: Vec<(&PackManifest, Option<Rejection>)> = named
+            .into_iter()
+            .map(|pack| (pack, self.rejection(pack, contract)))
+            .collect();
+        // The backends that have a pack for an accelerator for this model,
+        // whether or not that pack runs here.
+        let accelerated: HashSet<&str> = checked
+            .iter()
+            .filter(|(pack, rejection)| {
+                !built_for_cpu(pack) && !matches!(rejection, Some(Rejection::Model(_)))
+            })
+            .map(|(pack, _)| pack.backend.as_str())
+            .collect();
         let mut compatible = Vec::new();
         let mut rejected = Vec::new();
-        for pack in named {
-            match self.rejection(pack, contract) {
-                None => compatible.push(pack),
+        for (pack, rejection) in checked {
+            match rejection {
                 Some(rejection) => rejected.push((pack, rejection)),
+                None if self.on_accelerator()
+                    && built_for_cpu(pack)
+                    && accelerated.contains(pack.backend.as_str()) =>
+                {
+                    rejected.push((
+                        pack,
+                        Rejection::Host(format!(
+                            "is built for the CPU, and a load on a {} host does not fall back \
+                             to the CPU of a backend that has packs for an accelerator",
+                            self.target.accelerator.as_str()
+                        )),
+                    ));
+                }
+                None => compatible.push(pack),
             }
         }
         compatible.sort_by(|left, right| self.rank(left, right));
@@ -210,7 +245,20 @@ impl BackendSelector {
             minimum_cuda: pack.minimum_cuda.as_deref(),
             minimum_driver: pack.minimum_driver.as_deref(),
         };
-        if let Err(reason) = self.target.check_pack(&needs) {
+        // A pack built for the CPU is checked against the host without its
+        // accelerator: it needs none.
+        let fits_host = if built_for_cpu(pack) && self.on_accelerator() {
+            BackendTarget {
+                accelerator: BackendAccelerator::Cpu,
+                cuda_version: None,
+                driver_version: None,
+                ..self.target.clone()
+            }
+            .check_pack(&needs)
+        } else {
+            self.target.check_pack(&needs)
+        };
+        if let Err(reason) = fits_host {
             return Some(Rejection::Host(reason));
         }
         match VersionReq::parse(&pack.compatible_kapsl) {
@@ -226,6 +274,11 @@ impl BackendSelector {
             }
             Ok(_) => None,
         }
+    }
+
+    /// Whether the target has an accelerator.
+    fn on_accelerator(&self) -> bool {
+        self.target.accelerator != BackendAccelerator::Cpu
     }
 
     /// Whether `pack` is built for exactly the target's accelerator. A CUDA
@@ -261,6 +314,10 @@ impl BackendSelector {
 
 fn identity(pack: &PackManifest) -> String {
     format!("{}/{}", pack.backend, pack.profile)
+}
+
+fn built_for_cpu(pack: &PackManifest) -> bool {
+    pack.accelerator_profile == AcceleratorProfile::Cpu
 }
 
 /// How a message names the request.
