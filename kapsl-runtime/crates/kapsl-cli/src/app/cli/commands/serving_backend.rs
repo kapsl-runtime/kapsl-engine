@@ -1,52 +1,57 @@
-//! `--serving-backend`, shared by the commands that choose the engine that
-//! serves a model: `kapsl build` stores it in the package, while `kapsl run`,
-//! `kapsl add-model` and `kapsl backend ensure`/`plan` ask for it at load time
-//! in place of the package's own.
+//! `--serving-backend` and `--pack-setting`, shared by the commands that
+//! choose the backend that serves a model: `kapsl build` stores the backend
+//! in the package, while `kapsl run`, `kapsl add-model` and
+//! `kapsl backend ensure`/`plan` ask for it at load time in place of the
+//! package's own.
 
-use clap::ValueEnum;
+use kapsl_engine_core::runtime::model::{BackendRequest, ServingBackendPolicy};
 
-use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+/// The value `--serving-backend` takes: `auto`, or a backend by the id or an
+/// alias of its pack.
+pub(crate) type ServingBackendArg = BackendRequest;
 
-/// The values `--serving-backend` accepts. The backend's own
-/// `ServingBackendPolicy` carries no command-line types; this is its
-/// command-line form, with the same names and aliases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ServingBackendArg {
-    Auto,
-    #[value(name = "llama_cpp", alias = "llama-cpp", alias = "llama.cpp")]
-    LlamaCpp,
-    Vllm,
-    Sglang,
-}
-
-impl From<ServingBackendArg> for ServingBackendPolicy {
-    fn from(value: ServingBackendArg) -> Self {
-        match value {
-            ServingBackendArg::Auto => Self::Auto,
-            ServingBackendArg::LlamaCpp => Self::LlamaCpp,
-            ServingBackendArg::Vllm => Self::Vllm,
-            ServingBackendArg::Sglang => Self::Sglang,
-        }
-    }
+/// Read one `--serving-backend` value. A backend of the serving policy is
+/// kept under the policy's own name whichever alias was typed, so the
+/// package metadata and the start API carry one spelling of it.
+pub(crate) fn parse_serving_backend(value: &str) -> Result<ServingBackendArg, String> {
+    let request = BackendRequest::parse(value)?;
+    Ok(ServingBackendPolicy::of_request(&request).map_or(request, Into::into))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The names the command line accepts are the names the runtime's start
-    /// API and the package metadata use, so `add-model` and an isolated
-    /// worker can pass a policy on as its `as_str()`.
+    /// The serving policy's backends reach the runtime's start API and the
+    /// package metadata as the policy names them, so `add-model` and an
+    /// isolated worker can pass one on as text.
     #[test]
-    fn each_value_is_named_as_the_runtime_names_it() {
-        for arg in ServingBackendArg::value_variants() {
-            let policy = ServingBackendPolicy::from(*arg);
-            let name = arg.to_possible_value().expect("a visible value");
-            assert_eq!(name.get_name(), policy.as_str());
-            assert_eq!(
-                ServingBackendArg::from_str(policy.as_str(), false),
-                Ok(*arg)
-            );
+    fn a_policy_backend_is_named_as_the_runtime_names_it() {
+        for policy in [
+            ServingBackendPolicy::Auto,
+            ServingBackendPolicy::LlamaCpp,
+            ServingBackendPolicy::Vllm,
+            ServingBackendPolicy::Sglang,
+        ] {
+            let request = parse_serving_backend(policy.as_str()).expect("a policy name");
+            assert_eq!(request.as_str(), policy.as_str());
+            assert_eq!(ServingBackendPolicy::of_request(&request), Some(policy));
+        }
+        for alias in ["llama-cpp", "llama.cpp", "LLAMA_CPP"] {
+            let request = parse_serving_backend(alias).expect("an alias");
+            assert_eq!(request.as_str(), "llama_cpp", "{alias}");
+        }
+    }
+
+    #[test]
+    fn any_other_backend_is_named_by_its_pack_id() {
+        assert_eq!(parse_serving_backend("auto"), Ok(BackendRequest::Auto));
+        assert_eq!(
+            parse_serving_backend("Fake-Native"),
+            Ok(BackendRequest::Pack("fake-native".to_string()))
+        );
+        for value in ["", "not a backend!", "-leading"] {
+            assert!(parse_serving_backend(value).is_err(), "{value:?}");
         }
     }
 }

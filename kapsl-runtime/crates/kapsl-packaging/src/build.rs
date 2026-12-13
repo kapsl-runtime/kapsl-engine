@@ -181,7 +181,7 @@ pub fn create_kapsl_package(
 
         let metadata = match apply_serving_backend_override(
             request.metadata.clone(),
-            request.serving_backend,
+            request.serving_backend.as_ref(),
         )? {
             Some(metadata) => Some(
                 serde_yaml::to_value(metadata)

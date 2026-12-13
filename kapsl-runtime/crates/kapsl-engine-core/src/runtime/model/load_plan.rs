@@ -15,9 +15,9 @@ use crate::runtime::model::BackendPacks;
 use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, PackRoute, PackRouteRefusal,
-    PackRouting, ResolvedServingBackend, ServingBackendDecision, ServingBackendPolicy,
-    ServingBackendSource,
+    validate_model_contract, validate_runtime_serving_backend, BackendRequest, PackRoute,
+    PackRouteRefusal, PackRouting, ResolvedServingBackend, ServingBackendDecision,
+    ServingBackendPolicy, ServingBackendSource, SettingOverride,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -56,9 +56,13 @@ pub struct ModelLoadDefaults {
 pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
-    /// The serving backend this load asks for, replacing the package's
-    /// `metadata.serving.backend`. `None` lets the package decide.
-    pub(crate) serving_backend: Option<ServingBackendPolicy>,
+    /// The backend this load asks for, replacing the package's
+    /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
+    /// `None` lets the package decide.
+    pub(crate) serving_backend: Option<BackendRequest>,
+    /// The operator's settings for the backend pack that serves this load,
+    /// on top of the ones the package holds for it.
+    pub(crate) pack_settings: Vec<SettingOverride>,
 }
 
 impl ModelLoadOptions {
@@ -67,12 +71,21 @@ impl ModelLoadOptions {
             topology: topology.into(),
             tp_degree,
             serving_backend: None,
+            pack_settings: Vec::new(),
         }
     }
 
     /// Ask for `backend` instead of the package's own serving backend.
-    pub fn with_serving_backend(mut self, backend: Option<ServingBackendPolicy>) -> Self {
+    pub fn with_serving_backend(mut self, backend: Option<BackendRequest>) -> Self {
         self.serving_backend = backend;
+        self
+    }
+
+    /// Override settings of the backend pack that serves the load. Only a
+    /// load served by a backend pack chosen from the pack manifests takes
+    /// them; any other load is refused.
+    pub fn with_pack_settings(mut self, settings: Vec<SettingOverride>) -> Self {
+        self.pack_settings = settings;
         self
     }
 }
@@ -424,8 +437,9 @@ fn resolve_load_backend(
     let policy_rejected =
         |error: String| format!("Serving backend policy rejected {replica}: {error}");
 
+    let requested = options.serving_backend.as_ref();
     if let Some(routed) =
-        packs.and_then(|packs| packs.route_load(manifest, options.serving_backend))
+        packs.and_then(|packs| packs.route_load(manifest, requested, &options.pack_settings))
     {
         return match routed {
             Ok(route) => Ok(LoadBackend {
@@ -444,10 +458,26 @@ fn resolve_load_backend(
         };
     }
 
+    // What is left is a load for one of the serving policy's routes.
+    let requested = match requested {
+        Some(request) => Some(ServingBackendPolicy::of_request(request).ok_or_else(|| {
+            policy_rejected(format!(
+                "the requested serving backend `{request}` is served by a backend pack, and \
+                 this engine has no pack index to choose one from"
+            ))
+        })?),
+        None => None,
+    };
+    if let Some(setting) = options.pack_settings.first() {
+        return Err(format!(
+            "Pack settings rejected {replica}: `{}` was given as a pack setting, but this load \
+             is not served by a backend pack that takes settings",
+            setting.key
+        ));
+    }
     validate_model_contract(manifest).map_err(contract_rejected)?;
-    let serving_backend =
-        resolve_serving_backend(manifest, options.serving_backend, device_info.has_cuda)
-            .map_err(policy_rejected)?;
+    let serving_backend = resolve_serving_backend(manifest, requested, device_info.has_cuda)
+        .map_err(policy_rejected)?;
     validate_runtime_serving_backend(manifest, serving_backend).map_err(policy_rejected)?;
     Ok(LoadBackend {
         serving_backend,

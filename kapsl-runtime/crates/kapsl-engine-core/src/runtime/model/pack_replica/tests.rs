@@ -9,8 +9,8 @@ use crate::runtime::model::load_plan::{
 };
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
-    BackendSelector, BackendTarget, InstalledPack, NoBackendPacks, PackCatalog, PackRouting,
-    PackSelection, ResolvedServingBackend, ServingBackendPolicy,
+    BackendRequest, BackendSelector, BackendTarget, InstalledPack, NoBackendPacks, PackCatalog,
+    PackRouting, PackSelection, ResolvedServingBackend, ServingBackendPolicy,
 };
 use crate::runtime::resources::PackHost;
 use futures::stream;
@@ -443,11 +443,49 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
     // A requested `auto` undoes the package's choice. Two level packs serve
     // the model, and the engine does not guess.
     let auto = ModelLoadOptions::new("data-parallel", 1)
-        .with_serving_backend(Some(ServingBackendPolicy::Auto));
+        .with_serving_backend(Some(ServingBackendPolicy::Auto.into()));
     let error = refusal(&planner, &model, Some(&auto));
     assert!(
         error.starts_with(
             "Backend selection rejected model 7 replica 0: backend selection is ambiguous"
+        ),
+        "{error}"
+    );
+
+    // A load request names any backend by its pack id, and the operator's
+    // settings go on top of the ones the package holds for that pack.
+    let named = ModelLoadOptions::new("data-parallel", 1)
+        .with_serving_backend(Some(BackendRequest::parse("fake-managed").unwrap()))
+        .with_pack_settings(vec![
+            "stream_chunks=2".parse().unwrap(),
+            "chunk_delay_ms=null".parse().unwrap(),
+        ]);
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, Some(&named))
+        .unwrap();
+    let route = plan.pack_route().unwrap();
+    assert_eq!(route.pack_name(), "fake-managed/cpu");
+    assert_eq!(
+        Value::Object(route.settings.as_object().clone()),
+        json!({ "stream_chunks": 2 })
+    );
+    assert!(
+        route
+            .decision
+            .reason
+            .starts_with("the load request names backend `fake-managed`"),
+        "{}",
+        route.decision.reason
+    );
+
+    // A backend no pack has is refused with the backends there are.
+    let nobody = ModelLoadOptions::new("data-parallel", 1)
+        .with_serving_backend(Some(BackendRequest::parse("nobody").unwrap()));
+    let error = refusal(&planner, &model, Some(&nobody));
+    assert!(
+        error.starts_with(
+            "Backend selection rejected model 7 replica 0: the load request names backend \
+             `nobody`, but no backend pack has that id or alias"
         ),
         "{error}"
     );
@@ -476,7 +514,7 @@ fn the_models_of_the_serving_policy_stay_on_its_routes_whatever_packs_exist() {
 
     // A requested backend of the serving policy stays there too.
     let llama_cpp = ModelLoadOptions::new("data-parallel", 1)
-        .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp));
+        .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp.into()));
     let plan = planner
         .prepare(MODEL_ID, MODEL_ID, 0, &raw, Some(&llama_cpp))
         .unwrap();
@@ -484,6 +522,28 @@ fn the_models_of_the_serving_policy_stay_on_its_routes_whatever_packs_exist() {
     assert_eq!(
         plan.serving_backend.selected,
         ResolvedServingBackend::LlamaCpp
+    );
+
+    // Pack settings are for a backend pack: a load on one of the serving
+    // policy's routes refuses them instead of dropping them.
+    let with_setting = ModelLoadOptions::new("data-parallel", 1)
+        .with_pack_settings(vec!["threads=2".parse().unwrap()]);
+    let error = refusal(&planner, &raw, Some(&with_setting));
+    assert_eq!(
+        error,
+        "Pack settings rejected model 7 replica 0: `threads` was given as a pack setting, but \
+         this load is not served by a backend pack that takes settings"
+    );
+
+    // Without a pack index, a request for another backend cannot be met.
+    let other = ModelLoadOptions::new("data-parallel", 1)
+        .with_serving_backend(Some(BackendRequest::parse("fake-native").unwrap()));
+    let error = refusal(&self::planner(&device_info, None), &raw, Some(&other));
+    assert_eq!(
+        error,
+        "Serving backend policy rejected model 7 replica 0: the requested serving backend \
+         `fake-native` is served by a backend pack, and this engine has no pack index to choose \
+         one from"
     );
 
     // So does a model that names one of them, in a format they do not have.

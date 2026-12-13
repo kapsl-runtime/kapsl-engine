@@ -15,7 +15,7 @@ use crate::context::prompts::{
 };
 use crate::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::runtime::model::{apply_serving_backend_override, ServingBackendPolicy};
+use kapsl_engine_core::runtime::model::{apply_serving_backend_override, BackendRequest};
 use kapsl_terminal::{run_with_loading, Ansi};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub struct ContextPackageRequest<'a> {
     pub framework_override: Option<&'a str>,
     pub version_override: Option<&'a str>,
     pub metadata_override: Option<&'a serde_json::Value>,
-    pub serving_backend_override: Option<ServingBackendPolicy>,
+    pub serving_backend_override: Option<&'a BackendRequest>,
     pub axes: AxisOverrides<'a>,
     pub interactive_metadata_setup: bool,
 }

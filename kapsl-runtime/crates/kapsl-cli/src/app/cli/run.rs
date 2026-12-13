@@ -138,13 +138,21 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     pub(crate) tp_degree: usize,
 
-    /// Engine to serve the models given here with, in place of the
-    /// package's metadata.serving.backend: auto, llama_cpp, vllm, or sglang.
-    /// It must suit the model (vllm and sglang need a safetensors causal-lm
-    /// package and a CUDA build). Models added later with `kapsl add-model`
-    /// or POST /api/models/start take their own.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    /// Backend to serve the models given here with, in place of the
+    /// package's metadata.serving.backend: auto, llama_cpp, vllm, sglang, or
+    /// another backend by pack id. It must suit the model (vllm and sglang
+    /// need a safetensors causal-lm package and a CUDA build). Models added
+    /// later with `kapsl add-model` or POST /api/models/start take their own.
+    #[arg(long, value_name = "BACKEND", value_parser = super::parse_serving_backend)]
     pub(crate) serving_backend: Option<super::ServingBackendArg>,
+
+    /// Set one setting of the backend pack that serves the models given
+    /// here, on top of the package's metadata.serving.<backend id>. A JSON
+    /// value keeps its type, anything else is text, and null removes the
+    /// setting. Repeat for more settings. Only a model served by a backend
+    /// pack chosen from the pack manifests takes them.
+    #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
+    pub(crate) pack_setting: Vec<kapsl_engine_core::runtime::model::SettingOverride>,
 
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the

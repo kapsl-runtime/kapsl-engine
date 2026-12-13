@@ -1,8 +1,8 @@
 //! Commands that manage models through a running runtime's HTTP API.
 
 use super::runtime_client::RuntimeConnectionArgs;
-use super::ServingBackendArg;
-use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+use super::{parse_serving_backend, ServingBackendArg};
+use kapsl_engine_core::runtime::model::SettingOverride;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
@@ -39,11 +39,20 @@ pub(crate) struct AddModelCommandArgs {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) idle_unload_seconds: Option<u64>,
 
-    /// Engine to serve the new model(s) with, in place of the package's
-    /// metadata.serving.backend: auto, llama_cpp, vllm, or sglang. vllm and
-    /// sglang also need the runtime to have started with such a model.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    /// Backend to serve the new model(s) with, in place of the package's
+    /// metadata.serving.backend: auto, llama_cpp, vllm, sglang, or another
+    /// backend by pack id. vllm and sglang also need the runtime to have
+    /// started with such a model.
+    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
+
+    /// Set one setting of the backend pack that serves the new model(s), on
+    /// top of the package's metadata.serving.<backend id>. A JSON value keeps
+    /// its type, anything else is text, and null removes the setting. Repeat
+    /// for more settings. Only a model served by a backend pack chosen from
+    /// the pack manifests takes them.
+    #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
+    pub(crate) pack_setting: Vec<SettingOverride>,
 }
 
 impl AddModelCommandArgs {
@@ -57,8 +66,18 @@ impl AddModelCommandArgs {
         if let Some(seconds) = self.idle_unload_seconds {
             payload["idle_unload_seconds"] = seconds.into();
         }
-        if let Some(backend) = self.serving_backend {
-            payload["serving_backend"] = ServingBackendPolicy::from(backend).as_str().into();
+        if let Some(backend) = &self.serving_backend {
+            payload["serving_backend"] = backend.as_str().into();
+        }
+        if !self.pack_setting.is_empty() {
+            // A key given twice keeps its last value, as the runtime applies
+            // the settings of `kapsl run` in order.
+            payload["pack_settings"] = self
+                .pack_setting
+                .iter()
+                .map(|setting| (setting.key.clone(), setting.value.clone()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
         }
         payload
     }

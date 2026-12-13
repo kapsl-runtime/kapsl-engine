@@ -28,7 +28,9 @@ use crate::{
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use kapsl_engine_core::runtime::model::{apply_serving_backend_override, ServingBackendPolicy};
+use kapsl_engine_core::runtime::model::{
+    apply_serving_backend_override, BackendRequest, ServingBackendPolicy,
+};
 use std::sync::Barrier;
 
 fn sign_index(key: &SigningKey, bytes: &[u8]) -> String {
@@ -315,7 +317,8 @@ fn write_model_package(
         .unwrap()
         .as_secs()
         .to_string();
-    let metadata = apply_serving_backend_override(None, serving_backend)
+    let requested = serving_backend.map(BackendRequest::from);
+    let metadata = apply_serving_backend_override(None, requested.as_ref())
         .unwrap()
         .map(|metadata| serde_yaml::to_value(metadata).unwrap());
     let manifest = kapsl_core::Manifest {

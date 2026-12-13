@@ -6,7 +6,7 @@ use crate::{
 };
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy,
+    inspect_serving_manifest, manifest_serving_backend, BackendRequest, ServingBackendPolicy,
 };
 use std::fs;
 use std::io::Cursor;
@@ -193,8 +193,9 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let metadata_path = context_dir.join("metadata.json");
     fs::write(&metadata_path, existing_metadata).expect("metadata file");
 
+    let llama_cpp = BackendRequest::from(ServingBackendPolicy::LlamaCpp);
     let response = create_kapsl_package_from_context(ContextPackageRequest {
-        serving_backend_override: Some(ServingBackendPolicy::LlamaCpp),
+        serving_backend_override: Some(&llama_cpp),
         axes: AxisOverrides {
             format: Some("gguf"),
             model_type: Some("causal-lm"),
