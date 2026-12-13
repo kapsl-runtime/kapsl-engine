@@ -1,6 +1,7 @@
 //! The settings one load hands to its backend pack.
 
 use super::request::{serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY};
+use jsonschema::paths::{Location, LocationSegment};
 use kapsl_core::loader::Manifest;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{Map, Value};
@@ -40,8 +41,9 @@ impl FromStr for SettingOverride {
 /// declares under `metadata.serving.<backend id>`, with the operator's
 /// overrides on top.
 ///
-/// The engine does not interpret them. The pack checks them against its
-/// `settings_schema` when it loads the model.
+/// The engine does not interpret them. It refuses the ones the pack's
+/// `settings_schema` does not accept before a backend is started, and the
+/// pack checks them again when it loads the model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackSettings(Map<String, Value>);
 
@@ -51,7 +53,8 @@ impl PackSettings {
     ///
     /// The package's section is named by the pack's backend id or by one of
     /// its aliases. Sections under two names of the same backend are
-    /// refused.
+    /// refused, and so are settings the pack's `settings_schema` does not
+    /// accept.
     pub fn for_pack(
         manifest: &Manifest,
         pack: &PackManifest,
@@ -65,6 +68,7 @@ impl PackSettings {
                 settings.insert(key.clone(), value.clone());
             }
         }
+        check(pack, &settings)?;
         Ok(Self(settings))
     }
 
@@ -83,6 +87,68 @@ impl PackSettings {
     pub fn into_object(self) -> Map<String, Value> {
         self.0
     }
+}
+
+/// How many of a schema's complaints one refusal names.
+const NAMED_PROBLEMS: usize = 4;
+
+/// Refuse `settings` that the `settings_schema` of `pack` does not accept.
+///
+/// The schema is read as JSON Schema draft 2020-12, as the backend contract
+/// says. It may point only inside itself: a reference to a URL or to a file
+/// is not followed, and such a schema is refused. A pack without a schema
+/// is not checked here.
+fn check(pack: &PackManifest, settings: &Map<String, Value>) -> Result<(), String> {
+    let Some(schema) = &pack.settings_schema else {
+        return Ok(());
+    };
+    let pack_name = format!("{}/{}", pack.backend, pack.profile);
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&Value::Object(schema.clone()))
+        .map_err(|error| {
+            format!("the settings schema of backend pack `{pack_name}` cannot be used: {error}")
+        })?;
+    let settings = Value::Object(settings.clone());
+    let mut problems = validator.iter_errors(&settings).map(|error| {
+        let setting = setting_name(error.instance_path());
+        if setting.is_empty() {
+            error.to_string()
+        } else {
+            format!("`{setting}`: {error}")
+        }
+    });
+    let named: Vec<String> = problems.by_ref().take(NAMED_PROBLEMS).collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let more = match problems.count() {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    Err(format!(
+        "the settings for backend `{}` are not valid for pack `{pack_name}`: {}{more}",
+        pack.backend,
+        named.join("; ")
+    ))
+}
+
+/// The setting at `path`, as a package or an operator writes it: `a.b[0]`.
+/// Empty for the settings as a whole.
+fn setting_name(path: &Location) -> String {
+    let mut name = String::new();
+    for segment in path.segments() {
+        match segment {
+            LocationSegment::Property(key) => {
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(&key);
+            }
+            LocationSegment::Index(index) => name.push_str(&format!("[{index}]")),
+        }
+    }
+    name
 }
 
 /// The settings object the package declares for `pack`. Empty when it

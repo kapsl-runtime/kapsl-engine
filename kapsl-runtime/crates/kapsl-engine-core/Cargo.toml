@@ -65,6 +65,10 @@ dirs = "6.0.0"
 cudarc = { version = "0.12", optional = true }
 libc = "0.2"
 semver = "1.0"
+# Checks pack settings against a pack's `settings_schema`. Default features
+# off: a schema may point only inside itself, so nothing is fetched over
+# the network or read from disk for it.
+jsonschema = { version = "0.66", default-features = false }
 tempfile = "3.10"
 
 [dev-dependencies]
