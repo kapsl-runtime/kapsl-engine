@@ -235,6 +235,10 @@ impl RuntimeResources {
     }
 
     /// Install the host of one execution mode's packs.
+    ///
+    /// Install hosts before the KV control plane and the reclaim task start:
+    /// they hand the coordinator and the growth-demand channel to the hosts
+    /// that are installed then.
     pub fn install_pack_host(&self, host: Arc<dyn PackHost>) -> Result<(), String> {
         let mode = host.execution_mode();
         let mut current = self.pack_hosts.write();
@@ -265,12 +269,16 @@ impl RuntimeResources {
         self.pack_hosts.read().clone()
     }
 
-    /// The ledger owner each managed replica's KV pool is charged to, as
-    /// `(model ID, replica ID, owner)`, across every managed deployment.
+    /// The ledger owner each out-of-process replica's KV pool is charged to,
+    /// as `(model ID, replica ID, owner)`, across every managed deployment
+    /// and pack host.
     pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
         let mut owners = Vec::new();
         for deployment in self.managed_servers() {
             owners.extend(deployment.external_kv_owners());
+        }
+        for host in self.pack_hosts() {
+            owners.extend(host.external_kv_owners());
         }
         owners
     }
@@ -303,6 +311,9 @@ impl RuntimeResources {
     pub fn refresh_managed_vllm_metrics(&self) {
         for deployment in self.managed_servers() {
             deployment.refresh_kv_gauges();
+        }
+        for host in self.pack_hosts() {
+            host.refresh_kv_gauges();
         }
     }
 }

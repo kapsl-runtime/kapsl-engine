@@ -358,6 +358,9 @@ impl PreparedServerRuntime {
         for deployment in resources.managed_servers() {
             deployment.install_kv_growth_demand(kv_growth_sender.clone());
         }
+        for host in resources.pack_hosts() {
+            host.install_kv_growth_demand(kv_growth_sender.clone());
+        }
         resources
             .elastic_kv()
             .install_growth_demand(kv_growth_sender.clone());

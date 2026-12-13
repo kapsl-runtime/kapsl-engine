@@ -105,6 +105,7 @@ pub fn reclaim_models(
         .typical_load_duration()
         .unwrap_or(DEFAULT_RELOAD_ESTIMATE);
     let managed_servers = resources.managed_servers();
+    let pack_hosts = resources.pack_hosts();
     let mut result = Vec::new();
     for (model_id, pool) in models.pools() {
         // Weights come from loaded engines; a model without one has nothing
@@ -119,6 +120,9 @@ pub fn reclaim_models(
         let mut trims = Vec::new();
         for deployment in &managed_servers {
             trims.extend(deployment.kv_trim_candidates(model_id));
+        }
+        for host in &pack_hosts {
+            trims.extend(host.kv_trim_candidates(model_id));
         }
         trims.extend(resources.elastic_kv().trim_candidates(model_id, now));
         let replicas = models
@@ -299,17 +303,26 @@ async fn run_step(
                 .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
                 .map(Some);
             }
-            // Otherwise the trim goes to the deployment whose replica
-            // registered the participant.
-            let deployment = resources
+            // Otherwise the trim goes to the deployment or the pack host
+            // whose replica registered the participant.
+            if let Some(deployment) = resources
                 .managed_servers()
                 .into_iter()
                 .find(|deployment| deployment.has_kv_participant(participant_id))
+            {
+                return deployment
+                    .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
+                    .await
+                    .map(Some);
+            }
+            let host = resources
+                .pack_hosts()
+                .into_iter()
+                .find(|host| host.has_kv_participant(participant_id))
                 .ok_or_else(|| {
                     format!("no live managed replica holds KV participant '{participant_id}'")
                 })?;
-            deployment
-                .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
+            host.trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
                 .await
                 .map(Some)
         }
@@ -852,6 +865,87 @@ mod tests {
         assert!(unknown.unwrap_err().contains("elastic-kv:gone"));
         // SAFETY: the test backing maps nothing.
         unsafe { pool.release_after_fence() }.unwrap();
+    }
+
+    /// The KV pool of a replica a pack host runs is offered to the planner,
+    /// and a trim step for it goes back to that host.
+    #[tokio::test]
+    async fn a_pack_hosts_kv_pool_is_offered_and_trimmed_through_the_host() {
+        use crate::runtime::memory::{KvTrimCandidate, MemoryOwner, ReleaseLevel};
+        use crate::runtime::model::NoBackendPacks;
+        use crate::runtime::resources::ScriptedPackHost;
+        use kapsl_core::{ModelInfo, ModelRegistry};
+        use kapsl_hal::device::DeviceInfo;
+        use kapsl_scheduler::{ReplicaPool, Scheduler};
+
+        let resources = RuntimeResources::new(
+            &DeviceInfo {
+                cpu_cores: 1,
+                // In KiB: 16 GiB.
+                total_memory: 16 * 1024 * 1024,
+                os_type: "test".to_string(),
+                os_release: "test".to_string(),
+                has_cuda: false,
+                has_metal: false,
+                has_rocm: false,
+                has_directml: false,
+                devices: Vec::new(),
+            },
+            NoBackendPacks::shared(),
+        )
+        .unwrap();
+        let candidate = KvTrimCandidate {
+            participant_id: "adapter:7:0".to_string(),
+            current_block_count: 64,
+            target_block_count: 16,
+            alignment_blocks: 4,
+            grew_ago: None,
+            bytes: vec![(MemoryDomain::Cuda { device_id: 0 }, 3 * GIB)],
+        };
+        let host = Arc::new(ScriptedPackHost {
+            trim_candidates: vec![(7, 0, candidate.clone()), (8, 0, candidate.clone())],
+            ..ScriptedPackHost::default()
+        });
+        resources.install_pack_host(host.clone()).unwrap();
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "safetensors".to_string(),
+            "example".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+        let models = ModelManager::new(registry);
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
+        models.install_loaded(7, "/tmp/model.aimod".into(), pool, Vec::new());
+        let _priority = resources.priority().register(MemoryOwner::new(7, 0), 1);
+
+        let seen = reclaim_models(
+            &models,
+            &resources,
+            &resources.memory().snapshot(),
+            Instant::now(),
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].model_id, 7);
+        assert_eq!(seen[0].replicas[0].kv_trim, Some(candidate.clone()));
+
+        let step = ReclaimStep {
+            model_id: 7,
+            priority_weight: 1,
+            level: ReleaseLevel::Kv,
+            action: ReclaimAction::TrimKv {
+                replica_id: 0,
+                participant_id: candidate.participant_id.clone(),
+                target_block_count: 32,
+            },
+            bytes: candidate.bytes.clone(),
+        };
+        assert_eq!(run_step(&step, &models, &resources).await, Ok(Some(32)));
+        assert_eq!(host.calls(), ["trim adapter:7:0 to 32"]);
     }
 
     #[test]

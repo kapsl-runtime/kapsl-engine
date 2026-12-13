@@ -124,6 +124,82 @@ pub trait PackHost: Send + Sync {
     }
 }
 
+/// A host of managed packs for tests: it answers from the values it was
+/// given and records what the runtime asked of it.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ScriptedPackHost {
+    pub(crate) kv_owners: Vec<(u32, u32, MemoryOwner)>,
+    /// `(model ID, replica ID, candidate)`.
+    pub(crate) trim_candidates: Vec<(u32, u32, KvTrimCandidate)>,
+    /// When set, stopping a model fails with this message.
+    pub(crate) shutdown_error: std::sync::Mutex<Option<String>>,
+    pub(crate) calls: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+impl ScriptedPackHost {
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl PackHost for ScriptedPackHost {
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Managed
+    }
+
+    fn create_engine(
+        self: Arc<Self>,
+        _resources: &RuntimeResources,
+        _replica: PackReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        Err("the scripted host builds no engine".to_string())
+    }
+
+    fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        self.kv_owners.clone()
+    }
+
+    fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        self.trim_candidates
+            .iter()
+            .filter(|(model, _, _)| *model == model_id)
+            .map(|(_, replica_id, candidate)| (*replica_id, candidate.clone()))
+            .collect()
+    }
+
+    fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.trim_candidates
+            .iter()
+            .any(|(_, _, candidate)| candidate.participant_id == participant_id)
+    }
+
+    async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        _timeout: Duration,
+    ) -> Result<u64, String> {
+        self.record(format!("trim {participant_id} to {target_block_count}"));
+        Ok(target_block_count)
+    }
+
+    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
+        if let Some(error) = self.shutdown_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        self.record(format!("stop model {model_id}"));
+        Ok(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +260,19 @@ mod tests {
         assert_eq!(modes, [ExecutionMode::Native, ExecutionMode::Managed]);
         let managed = resources.pack_host(ExecutionMode::Managed).unwrap();
         assert_eq!(managed.execution_mode(), ExecutionMode::Managed);
+    }
+
+    #[test]
+    fn the_runtime_counts_the_kv_owners_of_its_pack_hosts() {
+        let resources = resources();
+        assert!(resources.external_kv_owners().is_empty());
+        let owner = MemoryOwner::external_kv(3).unwrap();
+        let host = ScriptedPackHost {
+            kv_owners: vec![(7, 0, owner)],
+            ..ScriptedPackHost::default()
+        };
+        resources.install_pack_host(Arc::new(host)).unwrap();
+        assert_eq!(resources.external_kv_owners(), [(7, 0, owner)]);
     }
 
     #[tokio::test]

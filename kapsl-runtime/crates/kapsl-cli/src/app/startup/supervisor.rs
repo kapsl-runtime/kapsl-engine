@@ -165,6 +165,16 @@ fn shutdown_managed_backends(resources: &RuntimeResources) -> Result<(), DynErro
             Err(error) => failures.push(format!("{}: {error}", deployment.name())),
         }
     }
+    for host in resources.pack_hosts().into_iter().rev() {
+        let mode = host.execution_mode().as_str();
+        match host.shutdown_all() {
+            Ok(stopped) if stopped > 0 => {
+                log::info!("Stopped {stopped} {mode} pack runtime(s) during core shutdown")
+            }
+            Ok(_) => {}
+            Err(error) => failures.push(format!("{mode} packs: {error}")),
+        }
+    }
     if failures.is_empty() {
         Ok(())
     } else {

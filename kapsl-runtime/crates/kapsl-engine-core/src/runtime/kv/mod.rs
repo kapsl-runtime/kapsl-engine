@@ -89,6 +89,9 @@ impl KvControlConfig {
         for deployment in resources.managed_servers() {
             deployment.install_coordinator(coordinator.clone())?;
         }
+        for host in resources.pack_hosts() {
+            host.install_kv(coordinator.clone())?;
+        }
         let control_server = KvControlServer::bind(socket_path, coordinator).await?;
         log::info!(
             "KV participant control: unix://{} (maximum lease TTL={}ms)",

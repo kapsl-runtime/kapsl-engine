@@ -48,6 +48,21 @@ pub(crate) fn stop_model_and_replicas(
             }
         }
     }
+    // The same fence for replicas a pack host runs outside this process.
+    for host in resources.pack_hosts() {
+        let mode = host.execution_mode().as_str();
+        match host.shutdown_model(base_model_id) {
+            Ok(count) if count > 0 => {
+                log::info!("Stopped {count} {mode} pack runtime(s) for model {base_model_id}")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "{mode} pack teardown for model {base_model_id} did not complete: {error}"
+                ));
+            }
+        }
+    }
 
     for replica in &replicas {
         if let Err(error) = models
@@ -207,6 +222,47 @@ mod tests {
             models.model_path(7),
             Some(PathBuf::from("/tmp/model.aimod"))
         );
+    }
+
+    /// A replica a pack host runs outside the process is fenced before the
+    /// model's handles go: a host that cannot prove its replicas are gone
+    /// keeps the model as it is.
+    #[tokio::test]
+    async fn a_pack_host_fences_its_replicas_before_a_model_stops() {
+        use crate::runtime::resources::ScriptedPackHost;
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "safetensors".to_string(),
+            "example".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+        let models = ModelManager::new(registry.clone());
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
+        models.install_loaded(7, PathBuf::from("/tmp/model.aimod"), pool, Vec::new());
+        let resources = RuntimeResources::new(&test_device_info(), NoBackendPacks::shared())
+            .expect("runtime resources");
+        let host = Arc::new(ScriptedPackHost::default());
+        resources.install_pack_host(host.clone()).unwrap();
+        let _lifecycle_guard = models.lock_lifecycle(7).await;
+
+        *host.shutdown_error.lock().unwrap() = Some("the adapter is still running".to_string());
+        assert_eq!(
+            stop_model_and_replicas(7, &models, &resources).unwrap_err(),
+            "managed pack teardown for model 7 did not complete: the adapter is still running"
+        );
+        assert!(models.contains_pool(7));
+        assert_eq!(registry.count_active_replicas(7), 1);
+
+        *host.shutdown_error.lock().unwrap() = None;
+        stop_model_and_replicas(7, &models, &resources).unwrap();
+        assert_eq!(host.calls(), ["stop model 7"]);
+        assert!(!models.contains_pool(7));
+        assert_eq!(registry.count_active_replicas(7), 0);
     }
 
     /// Load a model that holds `bytes` of host memory at priority `weight`.
