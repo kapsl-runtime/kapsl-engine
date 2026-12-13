@@ -1117,6 +1117,101 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
     assert!(!fixture.host.has_kv_participant(BASE));
 }
 
+/// Whether the supervisor of the fixture's one replica has seen the KV
+/// participant of its backend.
+fn kv_participant_seen(fixture: &Fixture) -> bool {
+    fixture.host.live_replicas()[0]
+        .state
+        .lock()
+        .kv_gate
+        .is_some_and(|gate| gate.registered)
+}
+
+#[tokio::test]
+async fn a_replica_serves_only_while_its_backend_holds_its_kv_memory() {
+    const BASE: &str = "kapsl-demo-7-2";
+    // Slow to replace an adapter: the test gives the participant back first.
+    let patient = Supervision {
+        health_failures: u8::MAX,
+        ..quick()
+    };
+    let fixture = Fixture::with_kv(true, patient);
+    let coordinator = kv_coordinator();
+    fixture.host.install_kv(Arc::clone(&coordinator)).unwrap();
+    let engine = fixture.serving(json!({})).await;
+
+    // A backend that registered nothing serves, and so does one whose
+    // participant has no shared pool to activate.
+    engine.infer(&tensor(&[1])).unwrap();
+    coordinator.register(&kv_registration(BASE)).unwrap();
+    wait_until("the supervisor saw the participant", || {
+        kv_participant_seen(&fixture)
+    });
+    engine.infer(&tensor(&[1])).unwrap();
+
+    // The control plane takes the participant away. From that moment the
+    // replica is given no request, although its adapter is healthy.
+    coordinator
+        .retire_participants_after_backend_exit(BASE)
+        .unwrap();
+    let refused = engine.infer(&tensor(&[1])).unwrap_err().to_string();
+    assert!(refused.contains("is given no requests"), "{refused}");
+    wait_until("the supervisor found the participant gone", || {
+        health_error(&*engine).contains("no longer registered")
+    });
+    assert!(engine.infer(&tensor(&[1])).is_err());
+
+    // The backend registers again, and the replica serves again on the
+    // adapter it had.
+    coordinator.register(&kv_registration(BASE)).unwrap();
+    wait_until("the replica serves again", || {
+        engine.infer(&tensor(&[1])).is_ok() && engine.health_check().is_ok()
+    });
+    assert_eq!(start_of(&*engine), 1);
+
+    // A pool the backend runs itself is not one the engine can trim.
+    assert!(fixture.host.kv_trim_candidates(MODEL).is_empty());
+    let refused = fixture
+        .host
+        .trim_kv(BASE, 1, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("did not certify live pool resizing"),
+        "{refused}"
+    );
+
+    // A backend that stays without its participant is replaced, like one
+    // that keeps failing its health checks. The new backend starts clean.
+    let fixture = Fixture::with_kv(true, quick());
+    let coordinator = kv_coordinator();
+    fixture.host.install_kv(Arc::clone(&coordinator)).unwrap();
+    let engine = fixture.serving(json!({})).await;
+    coordinator.register(&kv_registration(BASE)).unwrap();
+    wait_until("the supervisor saw the participant", || {
+        kv_participant_seen(&fixture)
+    });
+    coordinator
+        .retire_participants_after_backend_exit(BASE)
+        .unwrap();
+    wait_until("the adapter was replaced and serves", || {
+        engine.health_check().is_ok() && start_of(&*engine) == 2
+    });
+    engine.infer(&tensor(&[1])).unwrap();
+
+    // A host without a KV control plane has no pool to trim.
+    let fixture = Fixture::new();
+    assert!(fixture.host.kv_trim_candidates(MODEL).is_empty());
+    assert_eq!(
+        fixture
+            .host
+            .trim_kv(BASE, 1, Duration::from_secs(1))
+            .await
+            .unwrap_err(),
+        "the host of managed packs has no KV coordinator installed"
+    );
+}
+
 #[tokio::test]
 async fn a_backend_asks_for_kv_memory_ahead_of_its_registration() {
     use kapsl_kv_abi::{KvContractError, KvProvisionalGrantRequest};
