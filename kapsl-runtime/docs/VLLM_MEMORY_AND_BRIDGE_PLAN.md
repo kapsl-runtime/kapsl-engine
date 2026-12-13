@@ -54,7 +54,11 @@ output throughput and 19.6% higher median time to first token.
    profile, geometry digest, authority generation and an expiry. Reason:
    concurrent model loads and replica starts would otherwise all plan against
    the same headroom, and only the authority arbitrates with llama.cpp, ONNX
-   and every other consumer.
+   and every other consumer. The backend of a managed pack runs outside the
+   engine and asks for the same grant over the KV control socket
+   (`reserve_provisional`, KV ABI 1.7). The socket serves it only to a backend
+   the managed pack host announced, under the pack's names and on the
+   replica's devices (`runtime/kv/control/provisional_launcher.rs`).
 5. **Launch.** `launch.rs` passes the grant as `--kv-cache-memory-bytes` and
    the token in `kv_connector_extra_config`. It also passes
    `--gpu-memory-utilization 0.000000001`

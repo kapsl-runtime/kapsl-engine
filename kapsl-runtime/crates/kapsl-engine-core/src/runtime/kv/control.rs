@@ -26,6 +26,7 @@ mod managed_resize;
 mod managed_shared;
 mod protocol;
 mod provisional;
+mod provisional_launcher;
 mod readiness_fence;
 mod records;
 mod registration;
@@ -35,6 +36,7 @@ mod shared_pool_resize;
 pub use coordinator::*;
 use protocol::*;
 pub use provisional::*;
+pub use provisional_launcher::*;
 pub use readiness_fence::*;
 use records::*;
 #[cfg(any(test, all(feature = "gpu-device-pool", target_os = "linux")))]

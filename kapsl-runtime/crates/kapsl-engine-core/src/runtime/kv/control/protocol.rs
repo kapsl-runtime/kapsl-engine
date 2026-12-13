@@ -12,9 +12,9 @@ use crate::runtime::memory::{
 use kapsl_kv_abi::{
     KvCacheOwnership, KvCommitRequest, KvContractError, KvFeature, KvGroupLease, KvIntegrationTier,
     KvLease, KvMemoryDomain, KvMetadataMode, KvParticipantRegistration, KvPoolResizeStage,
-    KvRegistrationReceipt, KvReleaseCompletion, KvReserveRequest, KvResizeAckRequest,
-    KvResizeActor, KvResizePollRequest, KvResizePollResult, KvSharedPoolAttachment,
-    KvSharedPoolDetachRequest,
+    KvProvisionalGrant, KvProvisionalGrantRequest, KvRegistrationReceipt, KvReleaseCompletion,
+    KvReserveRequest, KvResizeAckRequest, KvResizeActor, KvResizePollRequest, KvResizePollResult,
+    KvSharedPoolAttachment, KvSharedPoolDetachRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -799,6 +799,28 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
         };
         result.validate()?;
         Ok(result)
+    }
+
+    fn reserve_provisional(
+        &self,
+        request: &KvProvisionalGrantRequest,
+    ) -> Result<KvProvisionalGrant, KvContractError> {
+        self.reserve_announced_provisional_grant(request)
+    }
+
+    fn cancel_provisional(&self, participant_base: &str) -> Result<(), KvContractError> {
+        self.cancel_announced_provisional_grants(participant_base)
+    }
+
+    fn live_resize_alignment(
+        &self,
+        memory_domains: &BTreeSet<KvMemoryDomain>,
+        bytes_per_block: u64,
+    ) -> Result<u64, KvContractError> {
+        self.shared_pool_provisioner
+            .as_ref()
+            .ok_or_else(|| KvContractError::unsupported("live_resize_alignment"))?
+            .live_resize_alignment_blocks(memory_domains, bytes_per_block)
     }
 
     fn ack_resize(
