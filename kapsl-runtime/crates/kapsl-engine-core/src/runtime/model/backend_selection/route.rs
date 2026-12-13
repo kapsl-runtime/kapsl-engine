@@ -4,10 +4,36 @@ use super::{
     backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
     PackCatalog, PackSettings,
 };
+use crate::runtime::model::serving_policy::{
+    serving_policy_keeps, validate_model_contract, ServingBackendPolicy,
+};
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::PackManifest;
+use std::fmt;
 use std::sync::Arc;
+
+/// Why a load that no route of the serving policy keeps got no backend pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PackRouteRefusal {
+    /// The package is not a model the engine serves at all: the load names
+    /// no backend, no pack is made for the model, and the model contract
+    /// refuses it (a PyTorch weight file, a model file without an
+    /// extension). The text is the contract's.
+    Contract(String),
+    /// No pack could be chosen for the model. The text is the selector's.
+    Selection(String),
+}
+
+impl fmt::Display for PackRouteRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Contract(reason) | Self::Selection(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for PackRouteRefusal {}
 
 /// The backend packs a load planner may route loads to, and how it chooses
 /// among them.
@@ -29,6 +55,40 @@ impl PackRouting {
         self.catalog
             .candidates()
             .is_ok_and(|candidates| self.selector.any_pack_serves(&candidates, &contract))
+    }
+
+    /// Route the load of `manifest` to a backend pack, when no route of the
+    /// serving policy keeps it. `None` for a load the policy keeps: it is
+    /// planned and loaded there.
+    ///
+    /// `requested` is the policy the load request names. Only a requested
+    /// `auto` reaches a pack: every backend a load request can name today
+    /// is one of the serving policy.
+    pub fn route_load(
+        &self,
+        manifest: &Manifest,
+        requested: Option<ServingBackendPolicy>,
+    ) -> Option<Result<PackRoute, PackRouteRefusal>> {
+        if serving_policy_keeps(manifest, requested) {
+            return None;
+        }
+        let load_request = requested.map(|_| BackendRequest::Auto);
+        Some(
+            self.route(manifest, load_request.as_ref())
+                .map_err(|error| {
+                    // A load that names no backend, for a model no pack is made
+                    // for, may be for a file the model contract refuses with a
+                    // better explanation.
+                    let names_a_backend = backend_request_for(manifest, load_request.as_ref())
+                        .is_ok_and(|(request, _)| request.pack_id().is_some());
+                    if !names_a_backend && !self.serves(manifest) {
+                        if let Err(contract) = validate_model_contract(manifest) {
+                            return PackRouteRefusal::Contract(contract);
+                        }
+                    }
+                    PackRouteRefusal::Selection(error)
+                }),
+        )
     }
 
     /// Choose the pack that serves the model of `manifest`, and read the

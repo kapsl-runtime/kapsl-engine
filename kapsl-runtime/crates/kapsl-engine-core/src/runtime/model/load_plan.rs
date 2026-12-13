@@ -10,13 +10,12 @@ use crate::runtime::config::{
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
-use crate::runtime::model::serving_policy::legacy_route_keeps;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::BackendPacks;
 use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::{
-    backend_request_for, inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, BackendRequest, PackRoute,
+    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
+    validate_model_contract, validate_runtime_serving_backend, PackRoute, PackRouteRefusal,
     PackRouting, ResolvedServingBackend, ServingBackendDecision, ServingBackendPolicy,
     ServingBackendSource,
 };
@@ -425,35 +424,24 @@ fn resolve_load_backend(
     let policy_rejected =
         |error: String| format!("Serving backend policy rejected {replica}: {error}");
 
-    if let Some(packs) = packs.filter(|_| !legacy_route_keeps(manifest, options.serving_backend)) {
-        // Only a requested `auto` reaches a pack: every backend a load
-        // request can name today is one of the serving policy.
-        let load_request = options.serving_backend.map(|_| BackendRequest::Auto);
-        match packs.route(manifest, load_request.as_ref()) {
-            Ok(route) => {
-                return Ok(LoadBackend {
-                    serving_backend: ServingBackendDecision {
-                        requested: None,
-                        source: ServingBackendSource::Package,
-                        selected: ResolvedServingBackend::Builtin,
-                        reason: "served by a backend pack",
-                    },
-                    pack: Some(route),
-                });
+    if let Some(routed) =
+        packs.and_then(|packs| packs.route_load(manifest, options.serving_backend))
+    {
+        return match routed {
+            Ok(route) => Ok(LoadBackend {
+                serving_backend: ServingBackendDecision {
+                    requested: None,
+                    source: ServingBackendSource::Package,
+                    selected: ResolvedServingBackend::Builtin,
+                    reason: "served by a backend pack",
+                },
+                pack: Some(route),
+            }),
+            Err(PackRouteRefusal::Contract(error)) => Err(contract_rejected(error)),
+            Err(PackRouteRefusal::Selection(error)) => {
+                Err(format!("Backend selection rejected {replica}: {error}"))
             }
-            Err(error) => {
-                // A load that names no backend, for a model no pack is made
-                // for, may be for a file the serving policy refuses with a
-                // better explanation: a PyTorch weight file, a model file
-                // without an extension.
-                let names_a_backend = backend_request_for(manifest, load_request.as_ref())
-                    .is_ok_and(|(request, _)| request.pack_id().is_some());
-                if !names_a_backend && !packs.serves(manifest) {
-                    validate_model_contract(manifest).map_err(contract_rejected)?;
-                }
-                return Err(format!("Backend selection rejected {replica}: {error}"));
-            }
-        }
+        };
     }
 
     validate_model_contract(manifest).map_err(contract_rejected)?;

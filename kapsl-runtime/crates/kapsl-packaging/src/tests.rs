@@ -63,6 +63,45 @@ fn test_file_build_rejects_pytorch_weights_before_creating_package() {
 }
 
 #[test]
+fn test_file_build_packages_a_model_for_a_backend_pack() {
+    let temp_dir = TempDirGuard::new("kapsl-build-pack-format").expect("temp dir");
+    let model_path = temp_dir.path().join("model.json");
+    let output_path = temp_dir.path().join("model.aimod");
+    fs::write(&model_path, b"{\"kapsl_fake_model\": 1}").expect("model file");
+    let request = PackageKapslRequest {
+        format: Some("kapsl-fake".to_string()),
+        model_type: Some("fake-echo".to_string()),
+        task: Some("generate".to_string()),
+        metadata: Some(serde_json::json!({
+            "serving": { "backend": "fake-native", "fake-native": { "stream_chunks": 2 } }
+        })),
+        ..file_build_request(&model_path, &output_path)
+    };
+
+    // The engine names no backend for this format: the package only has to
+    // state its contract, and a backend pack is chosen where it is loaded.
+    let response = create_kapsl_package(&request, false).expect("package for a backend pack");
+    assert_eq!(response.framework, "kapsl-fake");
+    let manifest = inspect_serving_manifest(&output_path).expect("packaged manifest");
+    assert_eq!(manifest.format.as_deref(), Some("kapsl-fake"));
+    assert_eq!(manifest.model_type.as_deref(), Some("fake-echo"));
+    assert_eq!(manifest.task.as_deref(), Some("generate"));
+    let metadata = manifest.metadata.expect("package metadata");
+    assert_eq!(metadata["serving"]["backend"].as_str(), Some("fake-native"));
+
+    // An axis that no pack manifest could list is refused before a package
+    // is written.
+    let refused = temp_dir.path().join("refused.aimod");
+    let request = PackageKapslRequest {
+        format: Some("Not A Format".to_string()),
+        ..file_build_request(&model_path, &refused)
+    };
+    let error = create_kapsl_package(&request, false).expect_err("invalid format");
+    assert!(error.contains("is not a contract value"), "{error}");
+    assert!(!refused.exists(), "invalid package must not be created");
+}
+
+#[test]
 fn test_context_auto_discovery_reports_unsupported_weights() {
     let temp_dir = TempDirGuard::new("kapsl-build-context-reject-pt").expect("temp dir");
     fs::write(temp_dir.path().join("model.pt"), b"dummy model").expect("model file");
@@ -375,5 +414,20 @@ fn test_resolve_axis_triple_fills_defaults_and_legacy_framework() {
     assert_eq!(
         resolve_axis_triple("gguf", AxisOverrides::default()).0,
         "gguf"
+    );
+
+    // A format only a backend pack serves is its own legacy framework, so a
+    // reader from before the split does not take it for an ONNX model.
+    assert_eq!(
+        resolve_axis_triple(
+            "onnx",
+            ax(Some("kapsl-fake"), Some("fake-echo"), Some("generate"))
+        ),
+        (
+            "kapsl-fake".into(),
+            "fake-echo".into(),
+            "generate".into(),
+            "kapsl-fake".into()
+        )
     );
 }
