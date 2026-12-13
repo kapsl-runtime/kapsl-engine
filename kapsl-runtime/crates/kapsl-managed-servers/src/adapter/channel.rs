@@ -3,12 +3,18 @@
 //! Commands go to the adapter on its standard input and answers come back on
 //! its standard output, one JSON frame per line. Many commands can be pending
 //! at once: an answer repeats the id of its command, and a reader thread
-//! hands each answer to the caller that waits for it.
+//! hands each answer to the caller that waits for it. A writer thread sends
+//! the commands, so no caller ever waits on the adapter's pipe.
 //!
 //! The channel trusts nothing it reads. An answer for another owner, for a
 //! command that is not pending or of the wrong kind, and a stream that skips
 //! a sequence number, all close the channel: every pending and every later
 //! command fails. Whoever supervises the adapter process then replaces it.
+//!
+//! A command can carry a [`Hold`]: what the engine keeps for the request
+//! while the adapter works on it, such as its admitted memory. The channel
+//! drops the hold when the adapter has answered the command completely, or
+//! when the channel closes, and not when the caller stops waiting.
 
 use kapsl_managed_abi::{
     read_frame, write_frame, AdapterMessage, Command, Envelope, Failure, InstanceIdentity, Method,
@@ -19,10 +25,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 
 /// Why a command did not get its answer.
 #[derive(Clone, Debug)]
@@ -74,19 +81,45 @@ pub(crate) enum StreamEvent {
     End(Option<ChannelError>),
 }
 
+type Answer = Result<Response, ChannelError>;
+
+/// What a command keeps until the adapter has answered it completely.
+pub(crate) type Hold = Box<dyn Send>;
+
+/// Where the answer to a command goes.
+enum Reply {
+    Blocking(SyncSender<Answer>),
+    Async(oneshot::Sender<Answer>),
+}
+
+impl Reply {
+    /// A caller that stopped waiting has dropped its end: the answer is
+    /// dropped with it.
+    fn send(self, answer: Answer) {
+        match self {
+            Self::Blocking(reply) => {
+                let _ = reply.try_send(answer);
+            }
+            Self::Async(reply) => {
+                let _ = reply.send(answer);
+            }
+        }
+    }
+}
+
 /// A command the adapter has not answered completely.
 enum Pending {
     Call {
         command: Command,
-        reply: SyncSender<Result<Response, ChannelError>>,
+        reply: Reply,
+        hold: Option<Hold>,
     },
     Stream {
         command: Command,
         progress: StreamProgress,
         events: UnboundedSender<StreamEvent>,
+        hold: Option<Hold>,
     },
-    /// The caller stopped waiting. The answer is read and dropped.
-    Abandoned,
 }
 
 #[derive(Default)]
@@ -110,13 +143,13 @@ impl Shared {
         }
         let id = message.id;
         let mut state = self.state.lock();
-        match state.pending.get_mut(&id) {
-            None => Err(format!(
-                "the adapter answered command {id}, which is not pending"
-            )),
-            Some(Pending::Abandoned) => {
-                state.pending.remove(&id);
-                Ok(())
+        // A command that is answered completely leaves the table here. Its
+        // hold is dropped after the lock is released.
+        let answered = match state.pending.get_mut(&id) {
+            None => {
+                return Err(format!(
+                    "the adapter answered command {id}, which is not pending"
+                ))
             }
             Some(Pending::Call { command, .. }) => {
                 message.body.validate_for(command).map_err(|reason| {
@@ -125,20 +158,13 @@ impl Shared {
                         wire_name(&command.method())
                     )
                 })?;
-                if let Some(Pending::Call { reply, .. }) = state.pending.remove(&id) {
-                    let answer = match message.body {
-                        Response::Error { error } => Err(ChannelError::Failed(error)),
-                        response => Ok(response),
-                    };
-                    // The caller holds the only receiver and takes one value.
-                    let _ = reply.try_send(answer);
-                }
-                Ok(())
+                state.pending.remove(&id)
             }
             Some(Pending::Stream {
                 command,
                 progress,
                 events,
+                ..
             }) => {
                 progress
                     .accept(command, &message.body)
@@ -155,13 +181,30 @@ impl Shared {
                 };
                 // A consumer that went away still has its stream checked to
                 // the end; its events are dropped.
-                let _ = events.send(event);
-                if progress.finished() {
-                    state.pending.remove(&id);
+                if !progress.finished() {
+                    let _ = events.send(event);
+                    return Ok(());
                 }
-                Ok(())
+                let ended = state.pending.remove(&id);
+                drop(state);
+                if let Some(Pending::Stream { events, hold, .. }) = ended {
+                    drop(hold);
+                    let _ = events.send(event);
+                }
+                return Ok(());
             }
+        };
+        drop(state);
+        // The hold goes first: a caller that has its answer finds what the
+        // request held already released.
+        if let Some(Pending::Call { reply, hold, .. }) = answered {
+            drop(hold);
+            reply.send(match message.body {
+                Response::Error { error } => Err(ChannelError::Failed(error)),
+                response => Ok(response),
+            });
         }
+        Ok(())
     }
 
     /// Close the channel and fail every pending command. The first reason
@@ -175,13 +218,14 @@ impl Shared {
         for entry in pending.into_values() {
             let closed = ChannelError::Closed(reason.clone());
             match entry {
-                Pending::Call { reply, .. } => {
-                    let _ = reply.try_send(Err(closed));
+                Pending::Call { reply, hold, .. } => {
+                    drop(hold);
+                    reply.send(Err(closed));
                 }
-                Pending::Stream { events, .. } => {
+                Pending::Stream { events, hold, .. } => {
+                    drop(hold);
                     let _ = events.send(StreamEvent::End(Some(closed)));
                 }
-                Pending::Abandoned => {}
             }
         }
     }
@@ -205,10 +249,50 @@ fn read_answers(shared: &Shared, reader: impl Read) {
     // broken pipe instead of filling a pipe nobody reads.
 }
 
+fn write_commands(shared: &Shared, frames: Receiver<Vec<u8>>, mut writer: impl Write) {
+    for frame in frames {
+        if let Err(error) = writer.write_all(&frame).and_then(|()| writer.flush()) {
+            shared.close(format!("writing to the adapter failed: {error}"));
+            return;
+        }
+    }
+    // The channel was dropped. Returning drops the writer, which closes the
+    // adapter's input: the adapter's signal that the engine is done with it.
+}
+
+/// A command that was sent and whose one answer a thread can wait for.
+pub(crate) struct Call<'a> {
+    channel: &'a ManagedChannel,
+    method: Method,
+    answer: Receiver<Answer>,
+}
+
+impl Call<'_> {
+    /// Wait up to `timeout` for the answer. `None` means it has not come
+    /// yet; the caller may wait again.
+    pub(crate) fn wait(&self, timeout: Duration) -> Option<Answer> {
+        match self.answer.recv_timeout(timeout) {
+            Ok(answer) => Some(answer),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err(self.channel.closed())),
+        }
+    }
+
+    /// The error of a caller that stops waiting after `deadline`. The
+    /// adapter may still work on the command; its late answer is read and
+    /// dropped.
+    pub(crate) fn timed_out(&self, deadline: Duration) -> ChannelError {
+        ChannelError::TimedOut {
+            method: self.method,
+            deadline,
+        }
+    }
+}
+
 /// The connection to one adapter process.
 pub(crate) struct ManagedChannel {
     shared: Arc<Shared>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    frames: Sender<Vec<u8>>,
     next_id: AtomicU64,
 }
 
@@ -230,11 +314,16 @@ impl ManagedChannel {
         });
         let reader_shared = Arc::clone(&shared);
         std::thread::Builder::new()
-            .name(name)
+            .name(format!("{name}-out"))
             .spawn(move || read_answers(&reader_shared, answers))?;
+        let (frames, queued) = channel();
+        let writer_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name(format!("{name}-in"))
+            .spawn(move || write_commands(&writer_shared, queued, commands))?;
         Ok(Self {
             shared,
-            writer: Mutex::new(Box::new(commands)),
+            frames,
             next_id: AtomicU64::new(1),
         })
     }
@@ -248,7 +337,27 @@ impl ManagedChannel {
         self.shared.state.lock().closed.clone()
     }
 
-    /// Send a command and wait for its one answer.
+    /// Send a command that has one answer and return without waiting for it.
+    pub(crate) fn begin(
+        &self,
+        command: Command,
+        hold: Option<Hold>,
+    ) -> Result<Call<'_>, ChannelError> {
+        let method = single_answer(&command)?;
+        let (reply, answer) = sync_channel(1);
+        self.send(command, |command| Pending::Call {
+            command,
+            reply: Reply::Blocking(reply),
+            hold,
+        })?;
+        Ok(Call {
+            channel: self,
+            method,
+            answer,
+        })
+    }
+
+    /// Send a command and wait for its one answer. Blocks the thread.
     ///
     /// After [`ChannelError::TimedOut`] the adapter may still run the
     /// command; its late answer is read and dropped.
@@ -257,29 +366,30 @@ impl ManagedChannel {
         command: Command,
         deadline: Duration,
     ) -> Result<Response, ChannelError> {
-        if matches!(command, Command::InferStream { .. }) {
-            return Err(ChannelError::Invalid(
-                "a stream has many answers; open it with `stream`".to_string(),
-            ));
-        }
-        let method = command.method();
-        let (reply, answer) = sync_channel(1);
-        let id = self.send(command, |command| Pending::Call { command, reply })?;
-        match answer.recv_timeout(deadline) {
-            Ok(answer) => answer,
-            Err(RecvTimeoutError::Timeout) => {
-                let mut state = self.shared.state.lock();
-                if let Some(entry) = state.pending.get_mut(&id) {
-                    *entry = Pending::Abandoned;
-                    return Err(ChannelError::TimedOut { method, deadline });
-                }
-                drop(state);
-                // The answer arrived between the deadline and the lock.
-                answer
-                    .try_recv()
-                    .unwrap_or(Err(ChannelError::TimedOut { method, deadline }))
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(self.closed()),
+        let call = self.begin(command, None)?;
+        call.wait(deadline)
+            .unwrap_or_else(|| Err(call.timed_out(deadline)))
+    }
+
+    /// Send a command and wait for its one answer without blocking the
+    /// thread. Dropping the future stops the wait, not the command.
+    pub(crate) async fn call_async(
+        &self,
+        command: Command,
+        deadline: Duration,
+        hold: Option<Hold>,
+    ) -> Result<Response, ChannelError> {
+        let method = single_answer(&command)?;
+        let (reply, answer) = oneshot::channel();
+        self.send(command, |command| Pending::Call {
+            command,
+            reply: Reply::Async(reply),
+            hold,
+        })?;
+        match tokio::time::timeout(deadline, answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(self.closed()),
+            Err(_) => Err(ChannelError::TimedOut { method, deadline }),
         }
     }
 
@@ -291,6 +401,7 @@ impl ManagedChannel {
     pub(crate) fn stream(
         &self,
         command: Command,
+        hold: Option<Hold>,
     ) -> Result<UnboundedReceiver<StreamEvent>, ChannelError> {
         if !matches!(command, Command::InferStream { .. }) {
             return Err(ChannelError::Invalid(
@@ -302,6 +413,7 @@ impl ManagedChannel {
             command,
             progress: StreamProgress::default(),
             events,
+            hold,
         })?;
         Ok(receiver)
     }
@@ -313,8 +425,8 @@ impl ManagedChannel {
         )
     }
 
-    /// Write one command. It is registered as pending before its bytes go
-    /// out, because the answer can come at once.
+    /// Queue one command for the writer. It is registered as pending first,
+    /// because the answer can come at once.
     fn send(
         &self,
         command: Command,
@@ -333,16 +445,25 @@ impl ManagedChannel {
             }
             state.pending.insert(id, pending(message.body));
         }
-        let mut writer = self.writer.lock();
-        let written = writer.write_all(&frame).and_then(|()| writer.flush());
-        drop(writer);
-        if let Err(error) = written {
+        if self.frames.send(frame).is_err() {
+            // The writer stops only after a write failed, and it closed the
+            // channel then.
             self.shared
-                .close(format!("writing to the adapter failed: {error}"));
+                .close("the adapter's input is closed".to_string());
             return Err(self.closed());
         }
         Ok(id)
     }
+}
+
+/// The method of a command with one answer. A stream has many.
+fn single_answer(command: &Command) -> Result<Method, ChannelError> {
+    if matches!(command, Command::InferStream { .. }) {
+        return Err(ChannelError::Invalid(
+            "a stream has many answers; open it with `stream`".to_string(),
+        ));
+    }
+    Ok(command.method())
 }
 
 #[cfg(test)]

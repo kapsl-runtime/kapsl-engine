@@ -6,6 +6,7 @@ use kapsl_engine_api::{
 };
 use kapsl_managed_abi::{Admission, ErrorCode, HostMessage, Input, Request};
 use std::io::{PipeReader, PipeWriter};
+use std::sync::atomic::AtomicBool;
 
 const WAIT: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(50);
@@ -85,6 +86,18 @@ fn chunk(request_id: u64, sequence: u64) -> Response {
         sequence,
         output: Output::Tensor(tensor(sequence as u8)),
     }
+}
+
+/// A hold that says when the channel dropped it.
+fn hold() -> (Option<Hold>, Arc<AtomicBool>) {
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    (Some(Box::new(Flag(Arc::clone(&released)))), released)
 }
 
 fn closed_reason(result: Result<Response, ChannelError>) -> String {
@@ -173,7 +186,7 @@ fn a_command_the_protocol_does_not_allow_is_not_sent() {
         Err(ChannelError::Invalid(_))
     ));
     assert!(matches!(
-        channel.stream(Command::Health),
+        channel.stream(Command::Health, None),
         Err(ChannelError::Invalid(_))
     ));
     assert_eq!(channel.closed_reason(), None);
@@ -275,7 +288,7 @@ fn every_pending_command_fails_when_the_adapter_goes_away() {
     std::thread::scope(|scope| {
         let health = scope.spawn(|| channel.call(Command::Health, WAIT));
         adapter.next();
-        let mut events = channel.stream(stream_command(5)).unwrap();
+        let mut events = channel.stream(stream_command(5), None).unwrap();
         adapter.next();
         drop(adapter);
 
@@ -294,7 +307,7 @@ fn every_pending_command_fails_when_the_adapter_goes_away() {
         Some("the adapter closed its output")
     );
     assert!(matches!(
-        channel.stream(stream_command(6)),
+        channel.stream(stream_command(6), None),
         Err(ChannelError::Closed(_))
     ));
 }
@@ -302,7 +315,7 @@ fn every_pending_command_fails_when_the_adapter_goes_away() {
 #[test]
 fn a_stream_delivers_its_chunks_in_order_while_other_commands_are_answered() {
     let (channel, mut adapter) = connected();
-    let mut events = channel.stream(stream_command(5)).unwrap();
+    let mut events = channel.stream(stream_command(5), None).unwrap();
     let stream = adapter.next();
     assert!(matches!(stream.body, Command::InferStream { .. }));
     adapter.answer(stream.id, chunk(5, 0));
@@ -348,7 +361,7 @@ fn a_stream_ends_with_the_failure_the_adapter_reports() {
     };
 
     // After a chunk the failure comes in the terminal event.
-    let mut events = channel.stream(stream_command(5)).unwrap();
+    let mut events = channel.stream(stream_command(5), None).unwrap();
     let stream = adapter.next();
     adapter.answer(stream.id, chunk(5, 0));
     adapter.answer(
@@ -369,7 +382,7 @@ fn a_stream_ends_with_the_failure_the_adapter_reports() {
     ));
 
     // Before any chunk it may be a plain error.
-    let mut events = channel.stream(stream_command(6)).unwrap();
+    let mut events = channel.stream(stream_command(6), None).unwrap();
     let stream = adapter.next();
     adapter.answer(
         stream.id,
@@ -387,7 +400,7 @@ fn a_stream_ends_with_the_failure_the_adapter_reports() {
 #[test]
 fn a_stream_that_skips_a_chunk_closes_the_channel() {
     let (channel, mut adapter) = connected();
-    let mut events = channel.stream(stream_command(5)).unwrap();
+    let mut events = channel.stream(stream_command(5), None).unwrap();
     let stream = adapter.next();
     adapter.answer(stream.id, chunk(5, 0));
     adapter.answer(stream.id, chunk(5, 2));
@@ -408,7 +421,7 @@ fn a_stream_that_skips_a_chunk_closes_the_channel() {
 #[test]
 fn a_stream_nobody_reads_is_still_followed_to_its_end() {
     let (channel, mut adapter) = connected();
-    drop(channel.stream(stream_command(5)).unwrap());
+    drop(channel.stream(stream_command(5), None).unwrap());
     let stream = adapter.next();
     adapter.answer(stream.id, chunk(5, 0));
     adapter.answer(
@@ -425,5 +438,115 @@ fn a_stream_nobody_reads_is_still_followed_to_its_end() {
         adapter.answer(command.id, healthy());
         assert!(health.join().unwrap().is_ok());
     });
+    assert_eq!(channel.closed_reason(), None);
+}
+
+#[test]
+fn a_request_keeps_its_hold_until_the_adapter_has_answered_it() {
+    let (channel, mut adapter) = connected();
+
+    // A caller that stops waiting does not release it.
+    let (kept, released) = hold();
+    let call = channel.begin(Command::Health, kept).unwrap();
+    assert!(call.wait(SHORT).is_none());
+    drop(call);
+    let late = adapter.next();
+    assert!(!released.load(Ordering::SeqCst));
+    adapter.answer(late.id, healthy());
+    // A second command is answered after the first, so the first is done.
+    std::thread::scope(|scope| {
+        let health = scope.spawn(|| channel.call(Command::Health, WAIT));
+        let command = adapter.next();
+        adapter.answer(command.id, healthy());
+        assert!(health.join().unwrap().is_ok());
+    });
+    assert!(released.load(Ordering::SeqCst));
+
+    // A stream holds it to its end event, whoever reads the stream.
+    let (kept, released) = hold();
+    drop(channel.stream(stream_command(5), kept).unwrap());
+    let stream = adapter.next();
+    adapter.answer(stream.id, chunk(5, 0));
+    let mut events = channel.stream(stream_command(6), None).unwrap();
+    let other = adapter.next();
+    adapter.answer(other.id, chunk(6, 0));
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(StreamEvent::Chunk(_))
+    ));
+    assert!(!released.load(Ordering::SeqCst));
+    adapter.answer(
+        stream.id,
+        Response::StreamEnd {
+            request_id: 5,
+            next_sequence: 1,
+            error: None,
+        },
+    );
+    adapter.answer(other.id, chunk(6, 1));
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(StreamEvent::Chunk(_))
+    ));
+    assert!(released.load(Ordering::SeqCst));
+
+    // A closed channel releases what is left.
+    let (kept, released) = hold();
+    let call = channel.begin(Command::Health, kept).unwrap();
+    adapter.next();
+    assert!(!released.load(Ordering::SeqCst));
+    drop(adapter);
+    assert_eq!(
+        closed_reason(call.wait(WAIT).unwrap()),
+        "the adapter closed its output"
+    );
+    assert!(released.load(Ordering::SeqCst));
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(StreamEvent::End(Some(ChannelError::Closed(_))))
+    ));
+}
+
+#[tokio::test]
+async fn a_command_can_be_awaited() {
+    let (channel, mut adapter) = connected();
+    // Answers the first command, never the second, and refuses the third.
+    let peer = std::thread::spawn(move || {
+        let first = adapter.next();
+        adapter.answer(first.id, healthy());
+        let _unanswered = adapter.next();
+        let third = adapter.next();
+        adapter.answer(
+            third.id,
+            Response::Error {
+                error: Failure {
+                    code: ErrorCode::NotReady,
+                    message: "no model is loaded".to_string(),
+                },
+            },
+        );
+        adapter
+    });
+
+    assert!(matches!(
+        channel.call_async(Command::Health, WAIT, None).await,
+        Ok(Response::Health { healthy: true, .. })
+    ));
+    assert!(matches!(
+        channel.call_async(Command::Metrics, SHORT, None).await,
+        Err(ChannelError::TimedOut {
+            method: Method::Metrics,
+            ..
+        })
+    ));
+    assert!(matches!(
+        channel.call_async(Command::Unload, WAIT, None).await,
+        Err(ChannelError::Failed(failure)) if failure.code == ErrorCode::NotReady
+    ));
+    assert!(matches!(
+        channel.call_async(stream_command(5), WAIT, None).await,
+        Err(ChannelError::Invalid(_))
+    ));
+    let _adapter = peer.join().unwrap();
     assert_eq!(channel.closed_reason(), None);
 }

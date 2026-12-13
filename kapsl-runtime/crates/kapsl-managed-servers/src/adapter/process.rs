@@ -107,6 +107,7 @@ impl AdapterProcess {
     }
 
     /// The adapter's process id, which is also the id of its process group.
+    #[cfg(all(test, unix))]
     pub(crate) fn id(&self) -> u32 {
         self.id
     }
