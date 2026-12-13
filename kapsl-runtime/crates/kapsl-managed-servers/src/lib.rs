@@ -41,7 +41,7 @@ pub use self::sglang::{
     certified_managed_sglang_source, prepare_managed_sglang, validate_managed_sglang_launch_policy,
     CertifiedManagedSglangSource,
 };
-pub use adapter::ManagedPackHost;
+pub use adapter::{ManagedPackHost, PreparedManagedPackHost};
 pub use deployment::*;
 pub(crate) use engine::*;
 pub use environment::*;

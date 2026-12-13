@@ -1,6 +1,7 @@
 //! How the adapter of one replica is started: the first time, and again
 //! after it failed.
 
+use super::kv::KvLink;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
@@ -22,6 +23,10 @@ pub(crate) struct Launch {
     /// Counts the host's adapter starts, so that no two processes share an
     /// instance id.
     pub(crate) starts: Arc<AtomicU64>,
+    /// The name the KV participants of the replica's backend register under.
+    pub(crate) participant_base: String,
+    /// The engine's KV control plane, when the host is connected to one.
+    pub(crate) kv: Option<Arc<KvLink>>,
 }
 
 impl Launch {
@@ -29,6 +34,22 @@ impl Launch {
     /// replica 0`.
     pub(crate) fn label(&self) -> &str {
         &self.spec.label
+    }
+
+    /// Retire the KV participants the replica's backend registered. Only
+    /// when the processes of that backend are proven gone.
+    pub(crate) fn retire_kv(&self) -> Result<(), String> {
+        let Some(kv) = &self.kv else {
+            return Ok(());
+        };
+        let retired = kv.retire(&self.participant_base)?;
+        if retired > 0 {
+            log::info!(
+                "retired {retired} KV participant(s) of {} after its adapter was stopped",
+                self.label()
+            );
+        }
+        Ok(())
     }
 
     /// Start the adapter, check it against the signed manifest and

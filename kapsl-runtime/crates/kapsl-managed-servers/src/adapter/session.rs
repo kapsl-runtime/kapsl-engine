@@ -6,7 +6,10 @@
 
 use super::channel::{ChannelError, ManagedChannel};
 use super::process::{AdapterProcess, AdapterProcessSpec};
-use kapsl_engine_api::{BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, MemoryReport};
+use kapsl_engine_api::{
+    BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology,
+    MemoryReport,
+};
 use kapsl_managed_abi::{
     Admission, Command, Descriptor, ErrorCode, Initialize, InstanceIdentity, Request, Response,
 };
@@ -237,6 +240,28 @@ impl AdapterSession {
             Response::BatchingPolicy { policy } => BatchingPolicy::try_from(policy)
                 .map_err(|reason| EngineError::backend(format!("{}: {reason}", self.label))),
             _ => Err(self.wrong_answer()),
+        }
+    }
+
+    /// How the backend takes part in the engine's KV memory. Only for a
+    /// pack that declares it does.
+    pub(crate) fn kv_capabilities(&self) -> Result<KvBackendCapabilities, EngineError> {
+        match self.ask(Command::KvCapabilities, CONTROL_DEADLINE)? {
+            Response::KvCapabilities { capabilities } => Ok(capabilities),
+            _ => Err(self.wrong_answer()),
+        }
+    }
+
+    /// The loaded model's cache groups. `None` from a backend that keeps
+    /// the layout of its cache to itself.
+    pub(crate) fn kv_topology(&self) -> Result<Option<KvTopology>, EngineError> {
+        match blocking(|| self.channel.call(Command::KvTopology, CONTROL_DEADLINE)) {
+            Ok(Response::KvTopology { topology }) => Ok(Some(topology)),
+            Ok(_) => Err(self.wrong_answer()),
+            Err(ChannelError::Failed(failure)) if failure.code == ErrorCode::Unsupported => {
+                Ok(None)
+            }
+            Err(error) => Err(self.engine_error(error)),
         }
     }
 

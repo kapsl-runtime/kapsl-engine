@@ -2,11 +2,14 @@
 //! and gives the runtime an engine that talks to it.
 
 use super::engine::ManagedPackEngine;
+use super::kv::{participant_base, KvLink};
 use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use kapsl_engine_api::Engine;
+use kapsl_engine_core::runtime::kv::ExternalKvCoordinator;
+use kapsl_engine_core::runtime::memory::MemoryOwner;
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
@@ -28,31 +31,94 @@ pub struct ManagedPackHost {
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
     supervision: Supervision,
+    /// The engine's KV control plane, for a host that is connected to one.
+    kv: Option<Arc<KvLink>>,
+}
+
+/// A host, and the KV control socket it tells its adapters about. The
+/// runtime has to serve the KV control plane there.
+pub struct PreparedManagedPackHost {
+    pub host: Arc<ManagedPackHost>,
+    pub control_socket: PathBuf,
 }
 
 impl ManagedPackHost {
     /// A host whose adapters run below `state_dir`, the engine's state
     /// directory, or below the system's temporary directory without one.
+    ///
+    /// The backends of this host take no KV memory from the engine: their
+    /// adapters are not told of a KV control plane.
     pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
-        Self::with_supervision(state_dir, Supervision::default())
+        Self::build(state_dir, None, Supervision::default()).map(|prepared| prepared.host)
     }
 
-    pub(crate) fn with_supervision(
+    /// A host whose backends can take their KV memory from the engine.
+    ///
+    /// `requested_control_socket` is the operator's socket, or none: then
+    /// the host chooses one in its own directory. Leases of KV memory last
+    /// `lease_ttl_ms` unless they are renewed.
+    pub fn prepare(
         state_dir: Option<&Path>,
+        requested_control_socket: Option<&Path>,
+        lease_ttl_ms: u64,
+    ) -> Result<PreparedManagedPackHost, String> {
+        Self::build(
+            state_dir,
+            Some((requested_control_socket, lease_ttl_ms)),
+            Supervision::default(),
+        )
+    }
+
+    /// `kv` is the requested control socket and the lease time of a host
+    /// that is connected to the KV control plane.
+    pub(crate) fn build(
+        state_dir: Option<&Path>,
+        kv: Option<(Option<&Path>, u64)>,
         supervision: Supervision,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<PreparedManagedPackHost, String> {
         let process = std::process::id();
         let runtime_root = match state_dir {
             Some(state_dir) => state_dir.join("managed-packs").join(process.to_string()),
             None => std::env::temp_dir().join(format!("kapsl-managed-packs-{process}")),
         };
         private_directory(&runtime_root)?;
-        Ok(Arc::new(Self {
+        let control_socket = match kv {
+            Some((Some(requested), _)) => requested.to_path_buf(),
+            _ => runtime_root.join("kv-control.sock"),
+        };
+        let kv = match kv {
+            Some((_, lease_ttl_ms)) => Some(Arc::new(KvLink::new(&control_socket, lease_ttl_ms)?)),
+            None => None,
+        };
+        let host = Arc::new(Self {
             runtime_root,
             replicas: Mutex::new(HashMap::new()),
             starts: Arc::default(),
             supervision,
-        }))
+            kv,
+        });
+        Ok(PreparedManagedPackHost {
+            host,
+            control_socket,
+        })
+    }
+
+    /// The replicas the host runs, of every model.
+    fn live_replicas(&self) -> Vec<Arc<ManagedReplica>> {
+        self.replicas
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .filter(|replica| !replica.is_stopped())
+            .collect()
+    }
+
+    /// The replicas whose backends may register with the KV control plane.
+    fn kv_replicas(&self) -> Vec<Arc<ManagedReplica>> {
+        let mut replicas = self.live_replicas();
+        replicas.retain(|replica| replica.takes_kv());
+        replicas
     }
 
     fn register(&self, replica: &Arc<ManagedReplica>) {
@@ -144,6 +210,13 @@ impl PackHost for ManagedPackHost {
         })?;
 
         let (model_id, replica_id) = (replica.model_id, replica.replica_id);
+        let participant_base = participant_base(replica.manifest, model_id, replica_id);
+        // Only a pack that declares it takes part in the engine's KV memory
+        // is told of the KV control plane. The protocol refuses it to others.
+        let kv = self
+            .kv
+            .clone()
+            .filter(|_| manifest.capabilities.kv_participation);
         let directory = self
             .runtime_root
             .join(format!("model-{model_id}-replica-{replica_id}"));
@@ -171,15 +244,50 @@ impl PackHost for ManagedPackHost {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
-                kv_connection: None,
+                kv_connection: kv
+                    .as_ref()
+                    .map(|kv| kv.connection(&participant_base, replica.target_concurrency)),
             },
             model_id,
             replica_id,
             starts: Arc::clone(&self.starts),
+            participant_base,
+            kv,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);
         Ok(Box::new(ManagedPackEngine::new(replica)))
+    }
+
+    /// The coordinator the backends of this host register their KV pools
+    /// with. A host that is not connected to the KV control plane has no use
+    /// for it.
+    fn install_kv(&self, coordinator: Arc<ExternalKvCoordinator>) -> Result<(), String> {
+        match &self.kv {
+            Some(kv) => kv.install(coordinator),
+            None => Ok(()),
+        }
+    }
+
+    fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
+        let Some(coordinator) = self.kv.as_ref().and_then(|kv| kv.coordinator()) else {
+            return Vec::new();
+        };
+        self.kv_replicas()
+            .into_iter()
+            .filter_map(|replica| {
+                let owner = coordinator
+                    .managed_participant_owner(replica.participant_base())
+                    .ok()??;
+                Some((replica.model_id(), replica.replica_id(), owner))
+            })
+            .collect()
+    }
+
+    fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.kv_replicas()
+            .iter()
+            .any(|replica| replica.participant_base() == participant_id)
     }
 
     /// Stop the adapters of a model's replicas at the lifecycle boundary,
@@ -208,7 +316,8 @@ impl PackHost for ManagedPackHost {
             .or_default()
             .extend(replicas.iter().map(Arc::downgrade));
         Err(format!(
-            "the adapter process group of {} could not be proven gone",
+            "{} could not be stopped completely: a process of its adapter may be alive, or its \
+             KV participants are not retired",
             still_running.join(", ")
         ))
     }

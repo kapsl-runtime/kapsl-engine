@@ -15,8 +15,9 @@ use crate::DEFAULT_REQUEST_TIMEOUT;
 use futures::{stream, Stream, StreamExt};
 use kapsl_engine_api::{
     BatchingMode, BatchingPolicy, BinaryTensorPacket, CancellationToken, Engine, EngineError,
-    EngineMetrics, EngineModelInfo, EngineStream, InferenceRequest, MemoryReport, OpenAiWireFormat,
-    OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse, RequestMemoryAdmission,
+    EngineMetrics, EngineModelInfo, EngineStream, InferenceRequest, KvBackendCapabilities,
+    KvTopology, MemoryReport, OpenAiWireFormat, OpenAiWireRequest, OpenAiWireResponse,
+    OpenAiWireStreamResponse, RequestMemoryAdmission,
 };
 use kapsl_managed_abi::{Command, Input, Output, Request, Response};
 use parking_lot::Mutex;
@@ -607,6 +608,19 @@ impl Engine for ManagedPackEngine {
 
     fn actual_memory(&self) -> MemoryReport {
         self.replica().actual_memory()
+    }
+
+    fn kv_capabilities(&self) -> KvBackendCapabilities {
+        let state = self.replica().state.lock();
+        match &state.kv {
+            Some((capabilities, _)) => capabilities.clone(),
+            None => KvBackendCapabilities::unmanaged(),
+        }
+    }
+
+    fn kv_topology(&self) -> Option<KvTopology> {
+        let state = self.replica().state.lock();
+        state.kv.as_ref().and_then(|(_, topology)| topology.clone())
     }
 
     fn planned_request_memory(&self, request: &InferenceRequest) -> MemoryReport {
