@@ -26,6 +26,7 @@ mod activity;
 mod autoscaler;
 mod backend;
 mod backend_packs;
+mod backend_selection;
 mod idle_reload;
 mod idle_unload;
 mod lifecycle;
@@ -46,6 +47,7 @@ pub use autoscaler::*;
 #[cfg(any(test, feature = "test-util"))]
 pub use backend::BackendLoadFailure;
 pub use backend_packs::*;
+pub use backend_selection::*;
 pub use idle_reload::*;
 pub use idle_unload::*;
 pub(crate) use lifecycle::*;

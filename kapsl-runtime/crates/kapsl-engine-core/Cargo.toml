@@ -62,6 +62,7 @@ rand = "0.8"
 dirs = "6.0.0"
 cudarc = { version = "0.12", optional = true }
 libc = "0.2"
+semver = "1.0"
 tempfile = "3.10"
 
 [dev-dependencies]

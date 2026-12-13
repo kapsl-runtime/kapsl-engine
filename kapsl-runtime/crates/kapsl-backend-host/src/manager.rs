@@ -30,7 +30,6 @@ pub(crate) use files::*;
 // `index` and `validate` hold only helpers for the modules of this directory.
 use index::*;
 pub(crate) use manifest::*;
-pub(crate) use select::*;
 pub use target::*;
 use validate::*;
 
@@ -165,14 +164,6 @@ impl BackendManager {
             .join(&pack.backend)
             .join(&pack.profile))
     }
-}
-
-pub(crate) fn current_platform() -> String {
-    format!(
-        "{}-{}",
-        std::env::consts::OS,
-        normalize_architecture(std::env::consts::ARCH)
-    )
 }
 
 #[cfg(test)]
