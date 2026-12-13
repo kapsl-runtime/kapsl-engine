@@ -20,7 +20,7 @@ gpu-device-pool = [
 
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
-kapsl-core = "=0.4.0"
+kapsl-core = "=0.4.1"
 kapsl-hal = "=0.3.4"
 kapsl-engine-api = "0.3.0"
 # Only `cuda_ordinal`, which needs neither llama.cpp nor ONNX Runtime.

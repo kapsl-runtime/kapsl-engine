@@ -5,6 +5,9 @@
 //! of it installs or loads a backend.
 
 use crate::runtime::model::model_path::looks_like_model_file_path;
+use crate::runtime::model::{
+    normalize_backend_id, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY, SERVING_METADATA_KEY,
+};
 use crate::runtime::resources::{no_cuda_reason, BUILD_USES_CUDA};
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
@@ -14,9 +17,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 
-const SERVING_METADATA_KEY: &str = "serving";
-const BACKEND_METADATA_KEY: &str = "backend";
-const BACKEND_PACK_METADATA_KEY: &str = "backend_pack";
 const BACKEND_PLAN_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Deployment-time serving policy embedded in `metadata.serving.backend`.
@@ -236,26 +236,10 @@ pub fn manifest_backend_pack_pin(manifest: &Manifest) -> Result<Option<String>, 
     let value = value.as_str().ok_or_else(|| {
         "metadata.serving.backend_pack must be a signed backend ID string or `auto`".to_string()
     })?;
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized == "auto" {
-        return Ok(None);
-    }
-    if normalized.is_empty()
-        || normalized.len() > 128
-        || !normalized
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| match byte {
-                b'a'..=b'z' | b'0'..=b'9' => true,
-                b'-' | b'_' | b'.' => index > 0,
-                _ => false,
-            })
-    {
-        return Err(format!(
-            "metadata.serving.backend_pack `{value}` is not a valid backend ID"
-        ));
-    }
-    Ok(Some(normalized))
+    let normalized = normalize_backend_id(value).ok_or_else(|| {
+        format!("metadata.serving.backend_pack `{value}` is not a valid backend ID")
+    })?;
+    Ok((normalized != "auto").then_some(normalized))
 }
 
 fn is_vllm_model_contract(manifest: &Manifest) -> bool {

@@ -8,7 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-kapsl-core = "=0.4.0"
+kapsl-core = "=0.4.1"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-terminal = { path = "../kapsl-terminal" }
