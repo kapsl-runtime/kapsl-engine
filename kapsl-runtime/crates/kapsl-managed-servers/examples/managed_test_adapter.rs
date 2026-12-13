@@ -5,7 +5,9 @@
 //! sends one chunk per input byte, an OpenAI request is echoed. It describes
 //! itself with the `descriptor.json` next to the path it was started by, so
 //! a test decides what the pack claims, and takes its behavior from the
-//! settings it is initialized with.
+//! settings it is initialized with. It counts its starts in the directory it
+//! runs in, so a test can give the first start of a replica other settings
+//! than the starts after it.
 
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineMetrics, EngineModelInfo, MemoryAllocationClass, MemoryDomain,
@@ -41,6 +43,38 @@ struct Settings {
     unhealthy: Option<String>,
     /// Makes the process exit, without an answer, when asked to infer.
     exit_on_infer: bool,
+    /// Makes `cancel` succeed without stopping anything.
+    ignore_cancel: bool,
+}
+
+/// The settings of this start: the pack's settings, with those under
+/// `first_start` or `later_starts` on top.
+fn settings_of_start(
+    mut options: serde_json::Map<String, serde_json::Value>,
+    start: u64,
+) -> Result<Settings, String> {
+    let mut only = |key: &str| match options.remove(key) {
+        None => Ok(serde_json::Map::new()),
+        Some(serde_json::Value::Object(settings)) => Ok(settings),
+        Some(_) => Err(format!("`{key}` holds settings")),
+    };
+    let (first, later) = (only("first_start")?, only("later_starts")?);
+    options.extend(if start == 1 { first } else { later });
+    serde_json::from_value(serde_json::Value::Object(options)).map_err(|error| error.to_string())
+}
+
+/// Count this start in the directory the adapter runs in, which a replica
+/// keeps for all its starts.
+fn count_start() -> u64 {
+    let counted = std::fs::read_to_string("starts")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let start = counted + 1;
+    if let Err(error) = std::fs::write("starts", start.to_string()) {
+        eprintln!("managed test adapter: cannot count its start: {error}");
+    }
+    start
 }
 
 #[derive(Default)]
@@ -119,6 +153,8 @@ fn check_grant(requests: &[&Request], admission: &Admission) -> Result<(), Failu
 
 struct Adapter {
     descriptor: Descriptor,
+    /// The first start of the replica is start 1.
+    start: u64,
     state: Arc<Mutex<State>>,
 }
 
@@ -197,19 +233,17 @@ impl Adapter {
                 let outcome = if state.initialized.is_some() {
                     Err(failure(ErrorCode::NotReady, "already initialized"))
                 } else {
-                    serde_json::from_value::<Settings>(serde_json::Value::Object(
-                        config.options.clone().into_iter().collect(),
-                    ))
-                    .map_err(|error| {
-                        failure(
-                            ErrorCode::InvalidArgument,
-                            format!("this pack does not have that setting: {error}"),
-                        )
-                    })
-                    .map(|settings| {
-                        state.initialized = Some((settings, config));
-                        Response::Ack
-                    })
+                    settings_of_start(config.options.clone().into_iter().collect(), self.start)
+                        .map_err(|error| {
+                            failure(
+                                ErrorCode::InvalidArgument,
+                                format!("this pack does not have that setting: {error}"),
+                            )
+                        })
+                        .map(|settings| {
+                            state.initialized = Some((settings, config));
+                            Response::Ack
+                        })
                 };
                 drop(state);
                 out.reply(id, outcome);
@@ -368,12 +402,14 @@ impl Adapter {
                 });
             }
             Command::Cancel { request_ids } => {
-                let outcome = self.settings().map(|_| {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .cancelled
-                        .extend(request_ids.iter().copied());
+                let outcome = self.settings().map(|settings| {
+                    if !settings.ignore_cancel {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .cancelled
+                            .extend(request_ids.iter().copied());
+                    }
                     Response::Cancelled { request_ids }
                 });
                 out.reply(id, outcome);
@@ -430,6 +466,7 @@ impl Adapter {
                                     "manifest": config.manifest,
                                     "kv_connection": config.kv_connection,
                                     "working_directory": std::env::current_dir().ok(),
+                                    "start": self.start,
                                 })
                                 .to_string(),
                             ),
@@ -503,12 +540,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let start = count_start();
     eprintln!(
-        "managed test adapter: started as {}/{}",
+        "managed test adapter: started as {}/{}, start {start}",
         descriptor.backend, descriptor.profile
     );
     let adapter = Adapter {
         descriptor,
+        start,
         state: Arc::default(),
     };
     let stdout = Arc::new(Mutex::new(io::stdout()));

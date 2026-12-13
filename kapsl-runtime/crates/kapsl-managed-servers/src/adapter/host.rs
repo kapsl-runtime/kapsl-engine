@@ -1,35 +1,46 @@
 //! The host of managed backend packs: it starts the adapter of each replica
 //! and gives the runtime an engine that talks to it.
 
-use super::engine::{ManagedPackEngine, ManagedReplica};
+use super::engine::ManagedPackEngine;
+use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
-use super::session::AdapterSession;
+use super::replica::ManagedReplica;
+use super::supervisor::Supervision;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
-use kapsl_managed_abi::{DeviceAssignment, Initialize, InstanceIdentity};
+use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 
 /// Runs every managed pack of this engine: one adapter process per replica.
 ///
 /// The host knows no backend. What it starts, with which devices and
-/// settings, comes from the pack's signed manifest and from the runtime.
+/// settings, comes from the pack's signed manifest and from the runtime. An
+/// adapter that fails while its model serves is stopped and started again.
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
     replicas: Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>,
     /// Counts adapter starts, so that no two processes share an instance id.
-    starts: AtomicU64,
+    starts: Arc<AtomicU64>,
+    supervision: Supervision,
 }
 
 impl ManagedPackHost {
     /// A host whose adapters run below `state_dir`, the engine's state
     /// directory, or below the system's temporary directory without one.
     pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
+        Self::with_supervision(state_dir, Supervision::default())
+    }
+
+    pub(crate) fn with_supervision(
+        state_dir: Option<&Path>,
+        supervision: Supervision,
+    ) -> Result<Arc<Self>, String> {
         let process = std::process::id();
         let runtime_root = match state_dir {
             Some(state_dir) => state_dir.join("managed-packs").join(process.to_string()),
@@ -39,7 +50,8 @@ impl ManagedPackHost {
         Ok(Arc::new(Self {
             runtime_root,
             replicas: Mutex::new(HashMap::new()),
-            starts: AtomicU64::new(0),
+            starts: Arc::default(),
+            supervision,
         }))
     }
 
@@ -144,35 +156,28 @@ impl PackHost for ManagedPackHost {
             label: format!("{pack} model {model_id} replica {replica_id}"),
             stop_grace: STOP_GRACE,
         };
-        let owner = InstanceIdentity {
-            instance_id: format!(
-                "kapsl-{}-{model_id}-{replica_id}-{}",
-                std::process::id(),
-                self.starts.fetch_add(1, Ordering::Relaxed)
-            ),
+        let launch = Launch {
+            spec,
+            manifest: manifest.clone(),
+            initialize: Initialize {
+                backend: manifest.backend.clone(),
+                profile: manifest.profile.clone(),
+                pack_version: manifest.pack_version.clone(),
+                devices,
+                manifest: model_manifest,
+                options: replica
+                    .settings
+                    .as_object()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                kv_connection: None,
+            },
             model_id,
             replica_id,
+            starts: Arc::clone(&self.starts),
         };
-        let session = AdapterSession::start(&spec, owner, manifest)?;
-        let initialized = session.initialize(Initialize {
-            backend: manifest.backend.clone(),
-            profile: manifest.profile.clone(),
-            pack_version: manifest.pack_version.clone(),
-            devices,
-            manifest: model_manifest,
-            options: replica
-                .settings
-                .as_object()
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            kv_connection: None,
-        });
-        if let Err(error) = initialized {
-            session.stop();
-            return Err(error);
-        }
-        let replica = ManagedReplica::new(session, model_id);
+        let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);
         Ok(Box::new(ManagedPackEngine::new(replica)))
     }
