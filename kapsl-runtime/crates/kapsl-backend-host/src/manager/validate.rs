@@ -2,11 +2,11 @@
 //! values, paths, digests and cache names.
 
 use crate::manager::{
-    accelerator_matches, decode_signature, normalize_architecture, numeric_version_components,
-    version_at_least, BackendExecutionMode, BackendInstaller, BackendManager, BackendManagerError,
+    decode_signature, BackendExecutionMode, BackendInstaller, BackendManager, BackendManagerError,
     BackendPackManifest, BackendTarget, ManagerResult, BACKEND_PACK_SCHEMA_VERSION,
     BACKEND_RUNTIME_ABI, STANDARD_NATIVE_ADAPTER_ABI,
 };
+use kapsl_engine_core::runtime::model::{numeric_version_components, PackHostNeeds};
 use semver::{Version, VersionReq};
 use std::collections::HashSet;
 use std::path::{Component, Path};
@@ -302,47 +302,15 @@ impl BackendManager {
             }
         }
         if let Some(target) = target {
-            if pack.platform != target.platform {
-                return Err(BackendManagerError::new(format!(
-                    "platform {} does not match {}",
-                    pack.platform, target.platform
-                )));
-            }
-            if normalize_architecture(&pack.architecture)
-                != normalize_architecture(&target.architecture)
-            {
-                return Err(BackendManagerError::new(format!(
-                    "architecture {} does not match {}",
-                    pack.architecture, target.architecture
-                )));
-            }
-            if !accelerator_matches(&pack.accelerator_profile, target.accelerator) {
-                return Err(BackendManagerError::new(format!(
-                    "accelerator profile {} does not match {}",
-                    pack.accelerator_profile,
-                    target.accelerator.as_str()
-                )));
-            }
-            if let Some(minimum) = pack.minimum_cuda.as_deref() {
-                let actual = target.cuda_version.as_deref().ok_or_else(|| {
-                    BackendManagerError::new(format!("CUDA {minimum} or newer is required"))
-                })?;
-                if !version_at_least(actual, minimum) {
-                    return Err(BackendManagerError::new(format!(
-                        "CUDA {minimum} or newer is required; detected {actual}"
-                    )));
-                }
-            }
-            if let Some(minimum) = pack.minimum_driver.as_deref() {
-                let actual = target.driver_version.as_deref().ok_or_else(|| {
-                    BackendManagerError::new(format!("driver {minimum} or newer is required"))
-                })?;
-                if !version_at_least(actual, minimum) {
-                    return Err(BackendManagerError::new(format!(
-                        "driver {minimum} or newer is required; detected {actual}"
-                    )));
-                }
-            }
+            target
+                .check_pack(&PackHostNeeds {
+                    platform: &pack.platform,
+                    architecture: &pack.architecture,
+                    accelerator_profile: &pack.accelerator_profile,
+                    minimum_cuda: pack.minimum_cuda.as_deref(),
+                    minimum_driver: pack.minimum_driver.as_deref(),
+                })
+                .map_err(BackendManagerError::new)?;
         }
         Ok(())
     }

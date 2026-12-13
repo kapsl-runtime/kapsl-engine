@@ -2,10 +2,11 @@
 //! family and the ranking between compatible packs.
 
 use crate::manager::{
-    signed_contract_contains, BackendAccelerator, BackendExecutionMode, BackendIndex,
-    BackendManager, BackendManagerError, BackendPackManifest, BackendPackRequirements,
-    BackendPackSelection, BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
+    signed_contract_contains, BackendExecutionMode, BackendIndex, BackendManager,
+    BackendManagerError, BackendPackManifest, BackendPackRequirements, BackendPackSelection,
+    BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
 };
+use kapsl_engine_core::runtime::model::compare_pack_versions;
 use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use serde::Serialize;
 
@@ -20,62 +21,6 @@ pub(crate) struct BackendPackPlan {
     pub(crate) execution_mode: String,
     #[serde(skip_serializing)]
     pub(crate) manifest: BackendPackManifest,
-}
-
-pub(super) fn accelerator_matches(profile: &str, target: BackendAccelerator) -> bool {
-    match profile.trim().to_ascii_lowercase().as_str() {
-        "cpu" => target == BackendAccelerator::Cpu,
-        "cuda" => matches!(
-            target,
-            BackendAccelerator::Cuda | BackendAccelerator::TensorRt
-        ),
-        "tensorrt" => target == BackendAccelerator::TensorRt,
-        _ => false,
-    }
-}
-
-pub(super) fn normalize_architecture(value: &str) -> &str {
-    match value {
-        "amd64" => "x86_64",
-        "arm64" => "aarch64",
-        other => other,
-    }
-}
-
-fn compare_pack_versions(left: &str, right: &str) -> std::cmp::Ordering {
-    match (semver::Version::parse(left), semver::Version::parse(right)) {
-        (Ok(left), Ok(right)) => left.cmp(&right),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
-        (Err(_), Err(_)) => {
-            let left_numeric = numeric_version_components(left);
-            let right_numeric = numeric_version_components(right);
-            left_numeric
-                .cmp(&right_numeric)
-                .then_with(|| left.cmp(right))
-        }
-    }
-}
-
-pub(super) fn version_at_least(actual: &str, minimum: &str) -> bool {
-    let mut actual = numeric_version_components(actual);
-    let mut minimum = numeric_version_components(minimum);
-    if actual.is_empty() || minimum.is_empty() {
-        return false;
-    }
-    let length = actual.len().max(minimum.len());
-    actual.resize(length, 0);
-    minimum.resize(length, 0);
-    actual >= minimum
-}
-
-pub(super) fn numeric_version_components(value: &str) -> Vec<u64> {
-    value
-        .split(|character: char| !character.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .take(4)
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
 }
 
 impl BackendManager {

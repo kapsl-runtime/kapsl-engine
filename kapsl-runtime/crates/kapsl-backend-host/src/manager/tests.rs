@@ -1,15 +1,15 @@
 use crate::manager::{
     current_platform, ensure_has_cuda, ensure_onnx_profile, host_install_target,
     lexical_target_stays_inside, published_pack_accelerators, read_json_bounded, sha256_file,
-    validate_payload_manifest, version_at_least, BackendAccelerator,
-    BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex, BackendInstaller,
-    BackendManager, BackendMemoryBehavior, BackendMemoryManifest, BackendPackCapabilities,
-    BackendPackManifest, BackendPackRequirements, BackendPayloadManifest, BackendTarget,
-    EnsuredBackend, InstallableBackend, InstalledPackRecord, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile, PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME,
-    LLAMA_CPP_CPU_PACK_PROFILE, LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES,
-    ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE,
-    PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
+    validate_payload_manifest, BackendAccelerator, BackendAcceleratorRequirements,
+    BackendExecutionMode, BackendIndex, BackendInstaller, BackendManager, BackendMemoryBehavior,
+    BackendMemoryManifest, BackendPackCapabilities, BackendPackManifest, BackendPackRequirements,
+    BackendPayloadManifest, BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
+    LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
+    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
+    LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
+    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
+    STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -1155,12 +1155,6 @@ fn escaping_symlink_is_rejected() {
     ));
 }
 
-#[test]
-fn numeric_versions_compare_without_lexical_errors() {
-    assert!(version_at_least("13.0", "12.6"));
-    assert!(version_at_least("580.10.2", "580.9"));
-    assert!(!version_at_least("12.1", "12.10"));
-}
 fn no_gpu_device_info() -> DeviceInfo {
     DeviceInfo {
         cpu_cores: 1,
@@ -1192,54 +1186,6 @@ fn cuda_preferring_onnx_manifest() -> kapsl_core::Manifest {
             ..kapsl_core::HardwareRequirements::default()
         },
         cron_jobs: Vec::new(),
-    }
-}
-
-#[test]
-fn parses_explicit_target_triples() {
-    let cuda = BackendTarget::from_triple("linux-x86_64-cuda").unwrap();
-    assert_eq!(cuda.platform, "linux-x86_64");
-    assert_eq!(cuda.architecture, "x86_64");
-    assert_eq!(cuda.accelerator, BackendAccelerator::Cuda);
-    // Synthetic targets satisfy any minimum; packs declare the real floor.
-    assert_eq!(cuda.cuda_version.as_deref(), Some("999.0"));
-    assert_eq!(cuda.driver_version.as_deref(), Some("9999.0"));
-
-    let cpu = BackendTarget::from_triple("linux-aarch64-cpu").unwrap();
-    assert_eq!(cpu.platform, "linux-aarch64");
-    assert_eq!(cpu.accelerator, BackendAccelerator::Cpu);
-    assert_eq!(cpu.cuda_version, None);
-    assert_eq!(cpu.driver_version, None);
-
-    let trt = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
-    assert_eq!(trt.accelerator, BackendAccelerator::TensorRt);
-}
-
-#[test]
-fn rejects_malformed_target_triples() {
-    for bad in ["", "cuda", "-cuda", "linux-x86_64", "linux-x86_64-rocm"] {
-        assert!(BackendTarget::from_triple(bad).is_err(), "{bad:?}");
-    }
-}
-
-#[test]
-fn cpu_only_platforms_refuse_accelerator_targets() {
-    for requested in [
-        "macos-aarch64-cuda",
-        "windows-x86_64-cuda",
-        "windows-x86_64-tensorrt",
-        "linux-aarch64-cuda",
-    ] {
-        let error = BackendTarget::from_triple(requested).unwrap_err();
-        assert!(error.contains("runs on the CPU only"), "{error}");
-    }
-    for requested in [
-        "macos-aarch64-cpu",
-        "windows-x86_64-cpu",
-        "linux-aarch64-cpu",
-    ] {
-        let target = BackendTarget::from_triple(requested).unwrap();
-        assert_eq!(target.accelerator, BackendAccelerator::Cpu, "{requested}");
     }
 }
 
