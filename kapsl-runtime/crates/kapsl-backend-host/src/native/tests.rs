@@ -2,7 +2,7 @@ use crate::native::{
     copy_native_backend_api, copy_output_tensor, describe_backend, native_bridge_runtime,
     native_stream_chunk, pack_capabilities_from_abi, status_engine_error,
     validate_native_backend_api, validate_native_backend_descriptor, without_verbatim_prefix,
-    KapslBackendApiPrefixV1, NativeCancelTarget, NativeCancellationWatches,
+    KapslBackendApiPrefixV1, NativeCancelTarget, NativeCancellationWatches, NativePackManifest,
     NativeStreamCallbackContext, NativeStreamDropGuard, RequestBridge,
 };
 use crate::{BackendExecutionMode, BackendPackManifest};
@@ -171,14 +171,14 @@ fn complete_api(capabilities: u64) -> KapslBackendApiV1 {
     }
 }
 
-pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> BackendPackManifest {
+pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> NativePackManifest {
     let profile = match accelerator_profile {
         "cpu" => crate::ONNX_CPU_PACK_PROFILE,
         "cuda" => crate::ONNX_CUDA12_PACK_PROFILE,
         "tensorrt" => crate::ONNX_TENSORRT10_PACK_PROFILE,
         other => other,
     };
-    BackendPackManifest {
+    NativePackManifest::from(&BackendPackManifest {
         schema_version: 1,
         backend: "onnx".to_string(),
         profile: profile.to_string(),
@@ -227,7 +227,7 @@ pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> Bac
         files: Default::default(),
         licenses: Vec::new(),
         priority: 0,
-    }
+    })
 }
 
 const OVER_LONG: &str = "Backend error: LLM execution error: Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";

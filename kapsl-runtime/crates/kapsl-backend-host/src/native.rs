@@ -12,7 +12,7 @@ use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::model::NativeBackendPackIdentity;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 mod allocator;
 mod bridge;
@@ -20,15 +20,18 @@ mod calls;
 mod cancel;
 mod engine;
 mod ffi;
+mod host;
 mod instance;
 mod stream;
 
-// Only `ffi` holds an item used outside this module. The other re-exports
-// let the files of this directory reach each other's items.
+// Only `ffi` and `host` hold items used outside this module. The other
+// re-exports let the files of this directory reach each other's items.
 use bridge::*;
 use cancel::*;
 use engine::*;
 pub use ffi::*;
+pub use host::NativePackHost;
+pub(crate) use host::NativePackManifest;
 use instance::*;
 use stream::*;
 
@@ -47,7 +50,7 @@ struct KapslBackendApiPrefixV1 {
 }
 
 struct ActiveNativePack {
-    manifest: BackendPackManifest,
+    manifest: NativePackManifest,
     api: KapslBackendApiV1,
     descriptor: serde_json::Value,
     root: PathBuf,
@@ -63,11 +66,6 @@ pub(crate) fn native_pack_identity(manifest: &BackendPackManifest) -> NativeBack
         profile: manifest.profile.clone(),
         pack_version: manifest.pack_version.clone(),
     }
-}
-
-fn active_native_packs() -> &'static Mutex<Vec<Arc<ActiveNativePack>>> {
-    static ACTIVE: OnceLock<Mutex<Vec<Arc<ActiveNativePack>>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Load the entry library of an installed pack.
@@ -144,6 +142,8 @@ unsafe fn copy_native_backend_api(
     Ok(unsafe { pointer.read() })
 }
 
+/// Load the pack a backend-specific route selected, on the host those routes
+/// share.
 pub(crate) fn activate_native_backend_pack(
     manifest: &BackendPackManifest,
     root: &Path,
@@ -156,30 +156,13 @@ pub(crate) fn activate_native_backend_pack(
             manifest.execution_mode.as_str()
         ));
     }
-    let identity = (
-        manifest.backend.as_str(),
-        manifest.profile.as_str(),
-        manifest.pack_version.as_str(),
-    );
-    let mut active = active_native_packs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if active.iter().any(|pack| {
-        (
-            pack.manifest.backend.as_str(),
-            pack.manifest.profile.as_str(),
-            pack.manifest.pack_version.as_str(),
-        ) == identity
-    }) {
-        return Ok(());
-    }
-
-    active.push(load_native_backend_pack(manifest, root)?);
-    Ok(())
+    NativePackHost::shared()
+        .activate(&NativePackManifest::from(manifest), root)
+        .map(drop)
 }
 
 fn load_native_backend_pack(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     root: &Path,
 ) -> Result<Arc<ActiveNativePack>, String> {
     let root = root
@@ -235,7 +218,7 @@ fn load_native_backend_pack(
 }
 
 fn validate_native_backend_api(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     api: &KapslBackendApiV1,
 ) -> Result<(), String> {
     if !api.is_compatible() {
@@ -297,7 +280,7 @@ fn pack_capabilities_from_abi(capabilities: u64) -> super::BackendPackCapabiliti
 }
 
 fn validate_native_backend_descriptor(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     api: &KapslBackendApiV1,
     descriptor: &serde_json::Value,
 ) -> Result<(), String> {
@@ -416,20 +399,7 @@ fn describe_backend(api: &KapslBackendApiV1) -> Result<serde_json::Value, String
     Ok(descriptor)
 }
 
-fn active_native_pack(identity: &NativeBackendPackIdentity) -> Option<Arc<ActiveNativePack>> {
-    active_native_packs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .rev()
-        .find(|pack| {
-            pack.manifest.backend == identity.backend
-                && pack.manifest.profile == identity.profile
-                && pack.manifest.pack_version == identity.pack_version
-        })
-        .cloned()
-}
-
+/// The engine of a replica on the pack a backend-specific route activated.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_native_backend_pack_engine(
     identity: &NativeBackendPackIdentity,
@@ -440,12 +410,35 @@ pub(crate) fn create_native_backend_pack_engine(
     replica_id: u32,
     adapter_options: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Box<dyn Engine>, String> {
-    let pack = active_native_pack(identity).ok_or_else(|| {
-        format!(
-            "selected signed native backend pack {}/{} version {} is not active",
-            identity.backend, identity.profile, identity.pack_version
-        )
-    })?;
+    let pack = NativePackHost::shared()
+        .active_pack(identity)
+        .ok_or_else(|| {
+            format!(
+                "selected signed native backend pack {}/{} version {} is not active",
+                identity.backend, identity.profile, identity.pack_version
+            )
+        })?;
+    native_pack_engine(
+        pack,
+        manifest,
+        resources,
+        device_id,
+        model_id,
+        replica_id,
+        adapter_options,
+    )
+}
+
+/// The engine of one replica on a loaded pack.
+fn native_pack_engine(
+    pack: Arc<ActiveNativePack>,
+    manifest: &Manifest,
+    resources: &RuntimeResources,
+    device_id: usize,
+    model_id: u32,
+    replica_id: u32,
+    adapter_options: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Box<dyn Engine>, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
     // weaken the pack's exact initialization contract.

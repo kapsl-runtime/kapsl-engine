@@ -53,3 +53,6 @@ libloading = "0.8"
 # The host's tests use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 kapsl-native-test-adapter = { path = "../../tests/native-adapter" }
+# A replica request carries the metrics of its engine.
+kapsl-monitor = "0.3.1"
+prometheus = "0.14"
