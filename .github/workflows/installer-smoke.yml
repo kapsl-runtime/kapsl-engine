@@ -37,6 +37,9 @@ on:
       - ".github/scripts/certify-llama-cpp-cpu-parity.sh"
       - ".github/scripts/llama_cpp_cpu_parity.py"
       - ".github/scripts/test_llama_cpp_cpu_parity.py"
+      - ".github/backend-contract-integration.lock"
+      - ".github/scripts/certify-backend-neutrality.sh"
+      - ".github/scripts/backend_neutrality.py"
       - ".github/workflows/llama-cpp-cpu-conformance.yml"
       - ".github/scripts/test-gpu-device-pool-integration.sh"
       - ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml"
@@ -255,6 +258,7 @@ jobs:
           bash -n .github/scripts/test-llama-cpp-backend-release-contract.sh
           bash -n .github/scripts/verify-llama-cpp-integration-checkout.sh
           bash -n .github/scripts/test-verify-llama-cpp-integration-checkout.sh
+          bash -n .github/scripts/certify-backend-neutrality.sh
           bash -n .github/scripts/bootstrap-vllm-backend.sh
           bash -n .github/scripts/package-linux-vllm-backend.sh
           bash -n .github/scripts/test-bootstrap-vllm-backend.sh
@@ -272,6 +276,7 @@ jobs:
           bash -n .github/scripts/test-generate-backend-index.sh
           bash -n .github/scripts/verify-public-backend-release.sh
           python3 -m py_compile .github/scripts/generate-backend-index.py
+          python3 -m py_compile .github/scripts/backend_neutrality.py
           python3 -m py_compile .github/scripts/import-signed-backend-release.py
           python3 -m py_compile .github/scripts/test_import_signed_backend_release.py
           python3 -m py_compile .github/scripts/verify-managed-vllm-connector-wheel.py

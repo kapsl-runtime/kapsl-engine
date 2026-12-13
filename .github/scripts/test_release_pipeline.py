@@ -1164,6 +1164,9 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
                 ".github/scripts/package-llama-cpp-backend-packs.sh",
+                ".github/backend-contract-integration.lock",
+                ".github/scripts/certify-backend-neutrality.sh",
+                ".github/scripts/backend_neutrality.py",
             ):
                 with self.subTest(event=event, path=path):
                     self.assertTrue(matches(path))
@@ -1196,11 +1199,41 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             ".github/scripts/certify-llama-cpp-cpu-parity.sh",
             ".github/scripts/llama_cpp_cpu_parity.py",
             ".github/scripts/test_llama_cpp_cpu_parity.py",
+            ".github/backend-contract-integration.lock",
+            ".github/scripts/certify-backend-neutrality.sh",
+            ".github/scripts/backend_neutrality.py",
             ".github/workflows/llama-cpp-cpu-conformance.yml",
         ):
             with self.subTest(path=path):
                 self.assertIn(f'      - "{path}"', triggers)
         self.assertIn("run: python3 .github/scripts/test_llama_cpp_cpu_parity.py", steps)
+        self.assertIn("bash -n .github/scripts/certify-backend-neutrality.sh", steps)
+        self.assertIn("python3 -m py_compile .github/scripts/backend_neutrality.py", steps)
+
+    def test_the_smoke_serves_the_backend_contract_fakes_with_the_same_engine(self):
+        # The neutrality check runs in this job, on every platform, with the
+        # engine binary the parity step built.
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        self.assertLess(block.index(".github/scripts/certify-llama-cpp-cpu-parity.sh"),
+                        block.index(".github/scripts/certify-backend-neutrality.sh"))
+        self.assertIn('KAPSL_NEUTRALITY_ENGINE_BINARY="$engine"', block)
+        self.assertIn("ref: ${{ steps.contract-integrations.outputs.ref }}", block)
+        lock = (ROOT / ".github/backend-contract-integration.lock").read_text()
+        self.assertRegex(lock, r"\A[0-9a-f]{40}\n\Z")
+        certifier = (ROOT / ".github/scripts/certify-backend-neutrality.sh").read_text()
+        # Nothing but the engine binary handles the packs once they are signed.
+        self.assertIn('"$engine_binary" build ', certifier)
+        self.assertIn('"$engine_binary" backend-plan ', certifier)
+        self.assertIn('"$engine_binary" bundle ', certifier)
+        self.assertIn('"$engine_binary" backend ensure "$bundle_path" --offline', certifier)
+        self.assertIn('"$engine_binary" run "$bundle_path"', certifier)
+        self.assertIn('--target "$platform-cpu"', certifier)
+        self.assertIn(r"socket='\\.\pipe\kapsl-backend-neutrality'", certifier)
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
+        self.assertIn("</dev/null", certifier)
+        self.assertNotIn("sha256sum", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', certifier)
 
     def test_the_model_is_pinned_and_verified_before_use(self):
         model = self.lock["model"]
