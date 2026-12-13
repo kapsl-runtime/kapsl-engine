@@ -18,7 +18,7 @@ use kapsl_managed_abi::{Admission, Capabilities};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -170,6 +170,9 @@ pub(crate) struct ManagedReplica {
     in_flight: Arc<InFlightRequests>,
     next_request: AtomicU64,
     next_grant: AtomicU64,
+    /// The KV control plane turned a reservation away for lack of mapped
+    /// memory, and the supervisor has not read the replica's pool since.
+    kv_demand: AtomicBool,
     watch: Mutex<Option<Watch>>,
 }
 
@@ -202,6 +205,7 @@ impl ManagedReplica {
             in_flight: Arc::default(),
             next_request: AtomicU64::new(1),
             next_grant: AtomicU64::new(1),
+            kv_demand: AtomicBool::new(false),
             watch: Mutex::new(None),
         });
         match Watch::start(&replica, supervision) {
@@ -243,6 +247,36 @@ impl ManagedReplica {
 
     pub(crate) fn label(&self) -> &str {
         self.launch.label()
+    }
+
+    /// Have the supervisor read the pool of the replica's backend now: the
+    /// KV control plane turned a reservation away for lack of mapped
+    /// memory. A replica that does not serve, or whose backend takes no
+    /// KV memory from the engine, has no pool to grow.
+    pub(crate) fn wake_for_kv_demand(&self) {
+        if !self.takes_kv() {
+            return;
+        }
+        {
+            let state = self.state.lock();
+            if !matches!(state.phase, Phase::Running) || state.loaded.is_none() {
+                return;
+            }
+        }
+        self.kv_demand.store(true, Ordering::Release);
+        if let Some(watch) = &*self.watch.lock() {
+            watch.wake();
+        }
+    }
+
+    /// Whether the supervisor was woken for KV demand since it last asked.
+    pub(super) fn take_kv_demand(&self) -> bool {
+        self.kv_demand.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn kv_demand_pending(&self) -> bool {
+        self.kv_demand.load(Ordering::Acquire)
     }
 
     pub(super) fn launch(&self) -> &Launch {

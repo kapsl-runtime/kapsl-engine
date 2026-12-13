@@ -8,6 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
+use super::kv_resize::{self, Resize, ResizePolicy, ResizeWatch};
 use super::replica::{ManagedReplica, ModelReports, Phase, Sampled, KV_ACTIVATION_POLL};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
 use crate::{
@@ -102,17 +103,28 @@ enum Look {
 fn supervise(replica: &Weak<ManagedReplica>, woken: &Receiver<()>, policy: &Supervision) {
     let mut health_failures = 0_u8;
     let mut restarts = VecDeque::new();
+    let mut resize = ResizeWatch::default();
+    // A look is due one interval after the one before. Waking for KV
+    // demand in between leaves that alone, so a pool that keeps turning a
+    // reservation away cannot hold up the health checks.
+    let mut next_look = Instant::now() + policy.interval;
     loop {
-        if matches!(
-            woken.recv_timeout(policy.interval),
-            Err(RecvTimeoutError::Disconnected)
-        ) {
-            return;
-        }
+        let until_look = next_look.saturating_duration_since(Instant::now());
+        let woke = match woken.recv_timeout(until_look) {
+            // A look that is due comes before anything else.
+            Ok(()) => !until_look.is_zero(),
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         let Some(replica) = replica.upgrade() else {
             return;
         };
-        match replica.look(&mut health_failures, policy) {
+        let for_kv_demand = replica.take_kv_demand();
+        if woke && for_kv_demand && replica.current().channel().closed_reason().is_none() {
+            replica.resize_on_demand(&mut resize);
+            continue;
+        }
+        match replica.look(&mut health_failures, &mut resize, policy) {
             Look::Fine => {}
             Look::Done => return,
             Look::Replace(reason) => {
@@ -120,8 +132,11 @@ fn supervise(replica: &Weak<ManagedReplica>, woken: &Receiver<()>, policy: &Supe
                 if !replica.replace_adapter(reason, woken, policy, &mut restarts) {
                     return;
                 }
+                // The new backend registers a new pool.
+                resize = ResizeWatch::default();
             }
         }
+        next_look = Instant::now() + policy.interval;
     }
 }
 
@@ -147,7 +162,12 @@ fn exceeds(planned: &MemoryReport, admitted: &MemoryReport) -> Option<String> {
 }
 
 impl ManagedReplica {
-    fn look(&self, health_failures: &mut u8, policy: &Supervision) -> Look {
+    fn look(
+        &self,
+        health_failures: &mut u8,
+        resize: &mut ResizeWatch,
+        policy: &Supervision,
+    ) -> Look {
         let session = {
             let state = self.state.lock();
             match state.phase {
@@ -179,13 +199,20 @@ impl ManagedReplica {
                 policy.cancel_grace
             ));
         }
-        let health = session.health().and_then(|()| self.confirm_kv());
+        let health = session
+            .health()
+            .and_then(|()| self.confirm_kv())
+            .and_then(|()| self.resize_kv(resize));
         let failure = health.clone().err();
         self.state.lock().health = Sampled::now(health);
         let Some(failure) = failure else {
             *health_failures = 0;
             return Look::Fine;
         };
+        // A pool the control plane fenced does not come back on this adapter.
+        if let Some(fenced) = self.kv_pool_fenced() {
+            return Look::Replace(fenced);
+        }
         *health_failures = health_failures.saturating_add(1);
         if *health_failures < policy.health_failures {
             return Look::Fine;
@@ -212,6 +239,66 @@ impl ManagedReplica {
             state.kv_gate = gate;
         }
         Ok(())
+    }
+
+    /// Read the KV pool of the replica's backend and start the resize it
+    /// needs. Only a pool the engine can resize has one. A growth the
+    /// devices have no room for is reported to the runtime, which may free
+    /// memory for it.
+    fn resize_kv(&self, watch: &mut ResizeWatch) -> Result<(), String> {
+        let Some(kv) = &self.launch().kv else {
+            return Ok(());
+        };
+        let Some(coordinator) = kv.coordinator() else {
+            return Ok(());
+        };
+        let resized = kv_resize::step(
+            &*coordinator,
+            self.participant_base(),
+            &ResizePolicy::default(),
+            watch,
+        )
+        .map_err(|error| format!("the live resize of its backend's KV pool failed: {error}"))?;
+        match resized {
+            Resize::Nothing => {}
+            Resize::Started { generation, target } => log::info!(
+                "resizing the KV pool of {} to {target} blocks (generation {generation})",
+                self.label()
+            ),
+            Resize::GrowthRefused(missing) => kv.report_growth_refused(self.model_id(), missing),
+        }
+        Ok(())
+    }
+
+    /// A reservation was turned away for lack of mapped KV memory. Grow the
+    /// pool of the replica's backend now if it is the one. What this
+    /// cannot do, the next look does or reports.
+    fn resize_on_demand(&self, watch: &mut ResizeWatch) {
+        {
+            let state = self.state.lock();
+            if !matches!(state.phase, Phase::Running)
+                || state.loaded.is_none()
+                || self.kv_withdrawn(&state).is_some()
+            {
+                return;
+            }
+        }
+        if let Err(error) = self.resize_kv(watch) {
+            log::debug!("{}: {error}; the next look tries again", self.label());
+        }
+    }
+
+    /// Why the pool of the replica's backend cannot serve again, if the KV
+    /// control plane fenced it after a resize that failed.
+    fn kv_pool_fenced(&self) -> Option<String> {
+        let coordinator = self.launch().kv.as_ref()?.coordinator()?;
+        let failure = coordinator
+            .managed_vllm_resize_snapshot(self.participant_base())
+            .ok()??
+            .failure?;
+        Some(format!(
+            "the KV control plane fenced the pool of its backend after a resize failed: {failure}"
+        ))
     }
 
     /// Stop the failed adapter, start a new one and load the model again.

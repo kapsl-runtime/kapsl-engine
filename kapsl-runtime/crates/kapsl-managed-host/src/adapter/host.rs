@@ -8,9 +8,10 @@ use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use crate::deployment::{kv_trim_candidate, trim_kv_pool};
+use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
-use kapsl_engine_core::runtime::memory::{KvTrimCandidate, MemoryOwner};
+use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
@@ -30,12 +31,23 @@ use std::time::Duration;
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
-    replicas: Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>,
+    replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
     supervision: Supervision,
     /// The engine's KV control plane, for a host that is connected to one.
     kv: Option<Arc<KvLink>>,
+    /// Wakes the supervisors of the host's replicas when the KV control
+    /// plane turns a reservation away for lack of mapped memory.
+    kv_demand_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ManagedPackHost {
+    fn drop(&mut self) {
+        if let Some(watch) = self.kv_demand_watch.get_mut().take() {
+            watch.abort();
+        }
+    }
 }
 
 /// A host, and the KV control socket it tells its adapters about. The
@@ -99,10 +111,11 @@ impl ManagedPackHost {
         };
         let host = Arc::new(Self {
             runtime_root,
-            replicas: Mutex::new(HashMap::new()),
+            replicas: Arc::default(),
             starts: Arc::default(),
             supervision,
             kv,
+            kv_demand_watch: Mutex::new(None),
         });
         Ok(PreparedManagedPackHost {
             host,
@@ -132,6 +145,41 @@ impl ManagedPackHost {
         let mut replicas = self.live_replicas();
         replicas.retain(|replica| replica.takes_kv());
         replicas
+    }
+
+    /// Grow a pool when its backend needs it, and not only at the next look
+    /// of its replica's supervisor: wake the supervisors whenever the
+    /// control plane turns a reservation away for lack of mapped memory.
+    /// The control plane does not say whose reservation it was, so every
+    /// serving replica reads its own pool.
+    ///
+    /// Outside a tokio runtime nothing waits, and pools grow at the looks.
+    fn watch_kv_demand(&self, coordinator: Arc<ExternalKvCoordinator>) {
+        let mut watch = self.kv_demand_watch.lock();
+        if watch.is_some() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let replicas = Arc::clone(&self.replicas);
+        *watch = Some(runtime.spawn(async move {
+            loop {
+                coordinator.wait_for_unmet_kv_demand().await;
+                let serving: Vec<_> = replicas
+                    .lock()
+                    .values()
+                    .flatten()
+                    .filter_map(Weak::upgrade)
+                    .collect();
+                for replica in serving {
+                    replica.wake_for_kv_demand();
+                }
+                // A backend repeats a waiting reservation many times a
+                // second. The growth it started needs a moment.
+                tokio::time::sleep(KV_DEMAND_SUPERVISION_GAP).await;
+            }
+        }));
     }
 
     fn register(&self, replica: &Arc<ManagedReplica>) {
@@ -318,10 +366,41 @@ impl PackHost for ManagedPackHost {
     /// with. A host that is not connected to the KV control plane has no use
     /// for it.
     fn install_kv(&self, coordinator: Arc<ExternalKvCoordinator>) -> Result<(), String> {
-        match &self.kv {
-            Some(kv) => kv.install(coordinator),
-            None => Ok(()),
+        let Some(kv) = &self.kv else {
+            return Ok(());
+        };
+        kv.install(Arc::clone(&coordinator))?;
+        self.watch_kv_demand(coordinator);
+        Ok(())
+    }
+
+    fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
+        if let Some(kv) = &self.kv {
+            kv.install_growth_demand(sender);
         }
+    }
+
+    /// Whether a pool of the model can still grow in place: the engine can
+    /// resize it, and it is below its maximum or growing. Then more load
+    /// is no reason yet for another replica.
+    fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
+        let Some(coordinator) = self.coordinator() else {
+            return false;
+        };
+        self.kv_replicas()
+            .into_iter()
+            .filter(|replica| replica.model_id() == model_id)
+            .any(|replica| {
+                coordinator
+                    .managed_vllm_resize_snapshot(replica.participant_base())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pool| {
+                        pool.failure.is_none()
+                            && (pool.pending_generation.is_some()
+                                || pool.current_block_count < pool.maximum_block_count)
+                    })
+            })
     }
 
     fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
