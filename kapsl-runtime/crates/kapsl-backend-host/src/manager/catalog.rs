@@ -41,29 +41,14 @@ impl SignedPackCatalog {
         )?;
         Ok(PackRouting::new(Arc::new(Self::new(manager)), selector))
     }
-}
 
-impl PackCatalog for SignedPackCatalog {
-    fn candidates(&self) -> Result<Vec<PackManifest>, String> {
-        let (_, index, _) = self
-            .manager
-            .verified_index_material()
-            .map_err(|error| error.to_string())?;
-        let (contract, other) = contract_entries(&index).map_err(|error| error.to_string())?;
-        for entry in &other {
-            log::debug!(
-                "backend index entry {} is not a backend contract v1 pack: {}",
-                entry.identity,
-                entry.reason
-            );
-        }
-        Ok(contract.into_iter().map(|entry| entry.manifest).collect())
-    }
-
-    /// The selection only names the pack. What is installed and returned is
-    /// the signed index entry, and a selection that differs from it is
-    /// refused.
-    fn ensure(&self, selection: &PackSelection) -> Result<InstalledPack, String> {
+    /// The entry of the signed index that `selection` names: its signed
+    /// manifest, and the entry as the manager installs it. A selection that
+    /// differs from its entry is refused.
+    pub(crate) fn signed_entry(
+        &self,
+        selection: &PackSelection,
+    ) -> Result<(PackManifest, BackendPackManifest), String> {
         let selected = &selection.manifest;
         let (index, bytes, _) = self
             .manager
@@ -89,12 +74,38 @@ impl PackCatalog for SignedPackCatalog {
         }
         let entry = index
             .packs
-            .iter()
+            .into_iter()
             .find(|pack| signed_identity(pack) == identity(&signed))
             .ok_or_else(not_signed)?;
+        Ok((signed, entry))
+    }
+}
+
+impl PackCatalog for SignedPackCatalog {
+    fn candidates(&self) -> Result<Vec<PackManifest>, String> {
+        let (_, index, _) = self
+            .manager
+            .verified_index_material()
+            .map_err(|error| error.to_string())?;
+        let (contract, other) = contract_entries(&index).map_err(|error| error.to_string())?;
+        for entry in &other {
+            log::debug!(
+                "backend index entry {} is not a backend contract v1 pack: {}",
+                entry.identity,
+                entry.reason
+            );
+        }
+        Ok(contract.into_iter().map(|entry| entry.manifest).collect())
+    }
+
+    /// The selection only names the pack. What is installed and returned is
+    /// the signed index entry, and a selection that differs from it is
+    /// refused.
+    fn ensure(&self, selection: &PackSelection) -> Result<InstalledPack, String> {
+        let (signed, entry) = self.signed_entry(selection)?;
         let root = self
             .manager
-            .ensure_pack(entry)
+            .ensure_pack(&entry)
             .map_err(|error| error.to_string())?;
         Ok(InstalledPack {
             manifest: signed,
@@ -175,4 +186,4 @@ fn contract_entry(pack: Value) -> Result<IndexEntry, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

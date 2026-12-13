@@ -6,17 +6,20 @@ use crate::manager::{
     BackendAccelerator, BackendManager, BackendTarget, LlamaCppBackendPackProfile,
     OnnxBackendPackProfile,
 };
+use crate::pack_route::{routed_pack, RoutedPack};
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_core::runtime::config::check_requested_device_usable;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, looks_like_model_file_path, resolve_serving_backend,
-    validate_model_contract, ResolvedServingBackend, ServingBackendDecision, ServingBackendPolicy,
+    serving_policy_keeps, validate_model_contract, ResolvedServingBackend, ServingBackendDecision,
+    ServingBackendPolicy,
 };
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
+use kapsl_pack_manifest::ExecutionMode;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use tar::Archive;
@@ -235,6 +238,43 @@ fn sum_safetensors_in_directory(path: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// The plan of a model on the backend pack the pack manifests chose for it,
+/// with the fields of every other plan.
+pub(crate) fn pack_plan(
+    manager: &BackendManager,
+    routed: &RoutedPack,
+    manifest: &Manifest,
+    has_cuda: bool,
+    cuda_source: &str,
+) -> serde_json::Value {
+    let installed = manager
+        .installed_pack_is_valid(&routed.entry)
+        .unwrap_or(false);
+    let decision = &routed.route.decision;
+    serde_json::json!({
+        "model": manifest.project_name,
+        "policy": decision.requested.as_str(),
+        "policy_source": decision.source.as_str(),
+        "selected_backend": routed.entry.backend,
+        "profile": routed.entry.profile,
+        "installed": installed,
+        "download_required": !installed,
+        "download_bytes": if installed { 0 } else { routed.entry.download_bytes },
+        "memory_admission": MemoryAdmissionStatus::Accepted,
+        "memory_required_bytes": None::<u64>,
+        "memory_available_bytes": None::<u64>,
+        "memory_reason":
+            "the backend pack reports its memory plan at model load, where it is admitted",
+        "execution_mode": routed.entry.execution_mode.as_str(),
+        "external_process": routed.route.pack().execution_mode == ExecutionMode::Managed,
+        "cuda": has_cuda,
+        "cuda_source": cuda_source,
+        "reason": decision.reason,
+        "serving_reason": decision.reason,
+        "onnx_route": "not_applicable",
+    })
+}
+
 pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynError> {
     let absolute_path = args.model.canonicalize().map_err(|error| {
         format!(
@@ -243,21 +283,51 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         )
     })?;
     let manifest = inspect_serving_manifest(&absolute_path)?;
-    validate_model_contract(&manifest)?;
     let mut planned_device_info = probe_devices();
     let (has_cuda, cuda_source) = match args.cuda {
         Some(value) => (value, "override"),
         None => (planned_device_info.has_cuda, "detected"),
     };
-    let decision = resolve_serving_backend(&manifest, args.serving_backend, has_cuda)?;
-    planned_device_info.has_cuda = has_cuda;
-    let mut memory =
-        preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;
     let synthetic_cuda_target = args.cuda == Some(true)
         && !planned_device_info
             .devices
             .iter()
             .any(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"));
+    // A model that no route of the serving policy keeps is planned on the
+    // backend pack the pack manifests choose for it.
+    if !serving_policy_keeps(&manifest, args.serving_backend) {
+        let mut target = BackendTarget::current(&planned_device_info);
+        match args.cuda {
+            Some(true) => {
+                target.accelerator = BackendAccelerator::Cuda;
+                if synthetic_cuda_target {
+                    target.cuda_version = Some("999.0".to_string());
+                    target.driver_version = Some("9999.0".to_string());
+                }
+            }
+            Some(false) => {
+                target.accelerator = BackendAccelerator::Cpu;
+                target.cuda_version = None;
+                target.driver_version = None;
+            }
+            None => {}
+        }
+        let manager = BackendManager::from_env(args.offline)?;
+        if let Some(routed) = routed_pack(&manager, &target, &manifest, args.serving_backend)? {
+            let plan = pack_plan(&manager, &routed, &manifest, has_cuda, cuda_source);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan)
+                    .map_err(|error| format!("Failed to encode backend plan: {error}"))?
+            );
+            return Ok(());
+        }
+    }
+    validate_model_contract(&manifest)?;
+    let decision = resolve_serving_backend(&manifest, args.serving_backend, has_cuda)?;
+    planned_device_info.has_cuda = has_cuda;
+    let mut memory =
+        preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;
     if synthetic_cuda_target && memory.status == MemoryAdmissionStatus::Rejected {
         memory.status = MemoryAdmissionStatus::Unknown;
         memory.reason = "CUDA was enabled by --cuda, but this host exposes no GPU capacity; final memory admission must run on the target host".to_string();

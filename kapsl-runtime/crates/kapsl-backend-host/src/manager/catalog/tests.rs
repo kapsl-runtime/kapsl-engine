@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::path::Path;
 
-const RUNTIME: &str = "0.3.3";
+pub(crate) const RUNTIME: &str = "0.3.3";
 const ENTRYPOINT: &[u8] = b"#!/bin/sh\nexit 0\n";
 const LICENSE: &[u8] = b"license text\n";
 
@@ -41,7 +41,12 @@ fn write_archive(path: &Path, payload: &BackendPayloadManifest) {
 
 /// The signed index entry of a backend contract v1 pack whose archive is in
 /// `root`: a managed CUDA pack, or a native CPU pack.
-fn contract_pack(root: &Path, signing: &SigningKey, backend: &str, managed: bool) -> Value {
+pub(crate) fn contract_pack(
+    root: &Path,
+    signing: &SigningKey,
+    backend: &str,
+    managed: bool,
+) -> Value {
     let (profile, accelerator, entrypoint, adapter_abi, mode) = if managed {
         (
             "cu130",
@@ -162,7 +167,7 @@ fn earlier_pack(signing: &SigningKey) -> Value {
     })
 }
 
-fn signing_key() -> SigningKey {
+pub(crate) fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[7_u8; 32])
 }
 
@@ -174,28 +179,41 @@ fn catalog_of(
 ) -> (tempfile::TempDir, SignedPackCatalog) {
     let root = tempfile::tempdir().unwrap();
     let signing = signing_key();
+    let packs = packs(root.path(), &signing);
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, offline);
+    (root, SignedPackCatalog::new(manager))
+}
+
+/// A manager for Kapsl `runtime` over a signed index of `packs`. The index
+/// and the pack cache are in `root`.
+pub(crate) fn manager_of(
+    root: &Path,
+    runtime: &str,
+    packs: Vec<Value>,
+    signing: &SigningKey,
+    offline: bool,
+) -> BackendManager {
     let index = json!({
         "schema_version": 1,
-        "runtime_version": RUNTIME,
+        "runtime_version": runtime,
         "generated_at": "2026-12-13T00:00:00Z",
-        "packs": packs(root.path(), &signing)
+        "packs": packs
     });
-    let index_path = root.path().join("backend-index.json");
+    let index_path = root.join("backend-index.json");
     let bytes = serde_json::to_vec_pretty(&index).unwrap();
     fs::write(&index_path, &bytes).unwrap();
     fs::write(
         format!("{}.sig", index_path.display()),
-        sign_index(&signing, &bytes),
+        sign_index(signing, &bytes),
     )
     .unwrap();
-    let manager = BackendManager::for_test(
-        root.path().join("cache"),
-        RUNTIME,
+    BackendManager::for_test(
+        root.join("cache"),
+        runtime,
         index_path,
         signing.verifying_key(),
         offline,
-    );
-    (root, SignedPackCatalog::new(manager))
+    )
 }
 
 fn three_packs(root: &Path, signing: &SigningKey) -> Vec<Value> {

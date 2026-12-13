@@ -10,6 +10,7 @@ use crate::bundle::{
     BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH,
     BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
 };
+use crate::pack_route::routed_pack;
 use crate::{
     llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
     onnx_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
@@ -223,9 +224,16 @@ fn validate_extracted_bundle(
         // Validate the embedded model contract before exposing its path to the
         // ordinary startup planner.
         let embedded_manifest = inspect_serving_manifest(&path)?;
+        // A bundle records the package's own decision: no load request here.
+        // A model that no route of the serving policy keeps needs the backend
+        // pack the bundle's index chooses for it on this host.
+        if let Some(routed) = routed_pack(manager, &target, &embedded_manifest, None)? {
+            required_backend_ids.insert(routed.identity());
+            models.push(path);
+            continue;
+        }
         validate_model_contract(&embedded_manifest)?;
         validate_serving_backend_declaration(&embedded_manifest)?;
-        // A bundle records the package's own decision: no load request here.
         let decision = resolve_serving_backend(
             &embedded_manifest,
             None,

@@ -120,6 +120,24 @@ pub fn ensure_backends(
             BackendManagerError::new(format!("invalid model path {}: {error}", model.display()))
         })?;
         let manifest = kapsl_engine_core::runtime::model::inspect_serving_manifest(&absolute)?;
+        // A model that no route of the serving policy keeps needs the
+        // backend pack the pack manifests choose for it.
+        if let Some(routed) =
+            crate::pack_route::routed_pack(&manager, &target, &manifest, args.serving_backend)?
+        {
+            if ensured.insert(routed.identity()) {
+                report(EnsuredBackend {
+                    path: manager.ensure_pack(&routed.entry)?,
+                    constraints: requested
+                        .as_ref()
+                        .map(|_| PackConstraints::of(&routed.entry)),
+                    backend: routed.entry.backend,
+                    profile: routed.entry.profile,
+                    selection_reason: Some(routed.route.decision.reason),
+                });
+            }
+            continue;
+        }
         kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
         let decision = kapsl_engine_core::runtime::model::resolve_serving_backend(
             &manifest,

@@ -10,6 +10,7 @@
 //! - `manager`: the signed index, the pack cache and `kapsl backend`
 //! - `native`: the in-process loader and engine bridge of the pack ABI
 //! - `llama_cpp`, `onnx`: the two pack routes of the model lifecycle
+//! - `pack_route`: the pack of a model that no backend-specific route keeps
 //! - `bundle`: offline bundles (`kapsl bundle`)
 //! - `selection`: `kapsl backend-plan` and preliminary memory admission
 
@@ -20,6 +21,7 @@ mod llama_cpp;
 mod manager;
 mod native;
 mod onnx;
+mod pack_route;
 mod packs;
 mod selection;
 #[cfg(test)]
