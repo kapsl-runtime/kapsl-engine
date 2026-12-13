@@ -1229,6 +1229,12 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertIn('"$engine_binary" run "$bundle_path"', certifier)
         self.assertIn('--target "$platform-cpu"', certifier)
         self.assertIn(r"socket='\\.\pipe\kapsl-backend-neutrality'", certifier)
+        # The packs are named by ID alone: in the package, and in a load
+        # request that also carries the pack's settings.
+        self.assertIn('--serving-backend "$backend" </dev/null', certifier)
+        self.assertIn("--serving-backend fake-managed", certifier)
+        self.assertIn("--request-backend fake-managed", certifier)
+        self.assertNotIn("--metadata-json", certifier)
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("</dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)

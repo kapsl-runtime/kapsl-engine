@@ -12,7 +12,9 @@
 # into a test index with a throwaway key, and then uses only the engine
 # binary: it packages one model per pack, plans both, puts them in an offline
 # bundle, installs the bundle's packs, serves both models from a fresh
-# process with no network, runs inference on each, and unloads them.
+# process with no network, runs inference on each, and unloads them. The
+# packs are named only by the IDs their manifests declare, in the package
+# (`kapsl build --serving-backend`) and in a load request.
 set -Eeuo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -180,7 +182,7 @@ for backend in fake-native fake-managed; do
     --model-type fake-echo \
     --task generate \
     --version 1.0.0 \
-    --metadata-json "{\"serving\":{\"backend\":\"$backend\"}}" </dev/null
+    --serving-backend "$backend" </dev/null
   packages+=("$package")
 
   # The plan is the pack the signed index chooses, not yet installed.
@@ -191,6 +193,16 @@ for backend in fake-native fake-managed; do
       >"$evidence_dir/plan-$backend.json"
   "$python_bin" "$helper" plan "$evidence_dir/plan-$backend.json" "$backend"
 done
+
+# A load request names a pack the same way, and replaces the package's choice.
+KAPSL_BACKEND_CACHE_DIR="$work_root/plan-backends" \
+KAPSL_BACKEND_INDEX_PATH="$index_path" \
+KAPSL_BACKEND_PUBLIC_KEYS="$public_key" \
+  "$engine_binary" backend-plan "${packages[0]}" --cuda false \
+    --serving-backend fake-managed \
+    >"$evidence_dir/plan-load-request.json"
+"$python_bin" "$helper" plan "$evidence_dir/plan-load-request.json" fake-managed \
+  --source load_request
 
 bundle_path="$work_root/neutrality.kapsl-bundle"
 KAPSL_BACKEND_CACHE_DIR="$work_root/bundle-builder-backends" \
@@ -258,10 +270,14 @@ done
 
 # Infer on both models and unload them. The managed pack's adapter process
 # runs while its model is loaded and is gone once the model is unloaded.
+# Then a load request alone names the managed pack, for the package that
+# names the native one, and gives the pack its settings.
 if ! "$python_bin" "$helper" serve \
   --base-url "$base_url" \
   "${models[@]}" \
   --adapter-process "kapsl-fake-managed-pack$executable_suffix" \
+  --request-package "${packages[0]}" \
+  --request-backend fake-managed \
   --output "$evidence_dir/results.json"; then
   tail -n 200 "$log_file" >&2 || true
   die "the engine did not serve and unload the models of the fake packs"
