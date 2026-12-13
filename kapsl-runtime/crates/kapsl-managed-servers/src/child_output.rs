@@ -46,11 +46,12 @@ pub(crate) fn spawn_logged_child(
     Ok(child)
 }
 
-fn drain_child_output(
+/// Copy one output pipe of a child to `archive` until the pipe closes.
+pub(crate) fn drain_child_output(
     mut reader: impl io::Read,
     archive: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
-    backend: &'static str,
-    stream: &'static str,
+    backend: &str,
+    stream: &str,
 ) {
     use io::Write;
     let mut buffer = [0_u8; 8192];

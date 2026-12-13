@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod adapter;
 mod bridge;
 mod child_output;
 mod deployment;
