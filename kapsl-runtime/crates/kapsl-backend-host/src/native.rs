@@ -425,7 +425,7 @@ pub(crate) fn create_native_backend_pack_engine(
         device_id,
         model_id,
         replica_id,
-        adapter_options,
+        NativeOptions::Route(adapter_options),
     )
 }
 
@@ -437,7 +437,7 @@ fn native_pack_engine(
     device_id: usize,
     model_id: u32,
     replica_id: u32,
-    adapter_options: &serde_json::Map<String, serde_json::Value>,
+    options: NativeOptions<'_>,
 ) -> Result<Box<dyn Engine>, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
@@ -451,7 +451,7 @@ fn native_pack_engine(
         device_id,
         model_id,
         replica_id,
-        adapter_options,
+        options,
     )?;
     Ok(Box::new(NativePackedEngine { instance }))
 }

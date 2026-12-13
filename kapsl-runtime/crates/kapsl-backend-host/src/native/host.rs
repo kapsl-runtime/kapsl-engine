@@ -1,7 +1,9 @@
 //! The host of native packs: it loads each pack's library once and builds
 //! engines on it.
 
-use crate::native::{load_native_backend_pack, native_pack_engine, ActiveNativePack};
+use crate::native::{
+    load_native_backend_pack, native_pack_engine, ActiveNativePack, NativeOptions,
+};
 use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::model::{InstalledPack, NativeBackendPackIdentity};
@@ -189,7 +191,7 @@ impl PackHost for NativePackHost {
             device_id,
             replica.model_id,
             replica.replica_id,
-            replica.settings.as_object(),
+            NativeOptions::Settings(replica.settings.as_object()),
         )
     }
 }
