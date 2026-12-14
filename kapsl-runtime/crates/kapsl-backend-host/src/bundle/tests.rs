@@ -4,9 +4,8 @@ use crate::bundle::{
     target_for_accelerator_profile, validate_bundle_relative_path, BundleRequest,
 };
 use crate::{
-    current_platform, sha256_file, BackendAccelerator, BackendAcceleratorRequirements,
-    BackendIndex, BackendManager, BackendMemoryBehavior, BackendPackCapabilities,
-    BackendPackManifest, BackendTarget, STANDARD_NATIVE_ADAPTER_ABI,
+    current_platform, sha256_file, BackendAccelerator, BackendManager, BackendPackManifest,
+    BackendTarget,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -111,96 +110,14 @@ fn bundle_manager_fixture() -> (tempfile::TempDir, BackendManager) {
         priority: 100,
     };
 
-    let onnx_artifact = root.path().join("onnx-cpu.tar.gz");
-    let file = File::create(&onnx_artifact).unwrap();
-    let encoder = GzEncoder::new(file, Compression::fast());
-    let mut archive = Builder::new(encoder);
-    let onnx_entrypoint = b"fixture ONNX native entrypoint";
-    let payload = serde_json::json!({
-        "schema_version": BACKEND_PACK_SCHEMA_VERSION,
-        "backend": "onnx",
-        "profile": crate::ONNX_CPU_PACK_PROFILE,
-        "pack_version": "test",
-        "runtime_abi": BACKEND_RUNTIME_ABI,
-        "adapter_abi": STANDARD_NATIVE_ADAPTER_ABI,
-        "platform": "linux-x86_64",
-        "execution_mode": "native",
-        "entrypoint": "libkapsl_backend_onnx.so"
-    });
-    append_bytes(
-        &mut archive,
-        "backend-pack.json",
-        &serde_json::to_vec(&payload).unwrap(),
-        0o644,
-    )
-    .unwrap();
-    append_bytes(
-        &mut archive,
-        "libkapsl_backend_onnx.so",
-        onnx_entrypoint,
-        0o644,
-    )
-    .unwrap();
-    archive.finish().unwrap();
-    archive.into_inner().unwrap().finish().unwrap();
-    let onnx_digest = sha256_file(&onnx_artifact).unwrap();
-    let onnx_pack = BackendPackManifest {
-        schema_version: BACKEND_PACK_SCHEMA_VERSION,
-        backend: "onnx".to_string(),
-        profile: crate::ONNX_CPU_PACK_PROFILE.to_string(),
-        pack_version: "test".to_string(),
-        runtime_abi: BACKEND_RUNTIME_ABI,
-        adapter_abi: Some(STANDARD_NATIVE_ADAPTER_ABI.to_string()),
-        compatible_kapsl: format!("={}", runtime_release_version()),
-        platform: "linux-x86_64".to_string(),
-        architecture: "x86_64".to_string(),
-        accelerator_profile: "cpu".to_string(),
-        accelerator_requirements: BackendAcceleratorRequirements {
-            kind: Some("cpu".to_string()),
-            execution_providers: vec!["cpu".to_string()],
-            implicit_cpu_fallback: Some(false),
-        },
-        minimum_cuda: None,
-        minimum_driver: None,
-        execution_mode: BackendExecutionMode::Native,
-        kv_mode: None,
-        formats: vec!["onnx".to_string()],
-        model_types: Vec::new(),
-        tasks: vec!["forward".to_string()],
-        capabilities: BackendPackCapabilities {
-            batching: true,
-            streaming: false,
-            cancellation: true,
-            memory_reporting: true,
-            governed_device_allocator: false,
-            scoped_device_allocator: false,
-            kv_participation: false,
-            concurrent_inference: true,
-        },
-        memory_behavior: BackendMemoryBehavior {
-            allocation_scope: None,
-            device_allocation: Some("none".to_string()),
-            planned_reporting: true,
-            live_reporting: true,
-            request_reporting: true,
-            synchronize_before_free: false,
-        },
-        entrypoint: "libkapsl_backend_onnx.so".to_string(),
-        artifact: "https://downloads.kapsl.test/onnx-cpu.tar.gz".to_string(),
-        download_bytes: fs::metadata(&onnx_artifact).unwrap().len(),
-        installed_bytes: 4096,
-        sha256: onnx_digest.clone(),
-        signature: sign_artifact(&signing, &onnx_digest),
-        memory: BackendMemoryManifest::default(),
-        installer: BackendInstaller::Extract,
-        files_blake3: None,
-        files: BTreeMap::from([(
-            "libkapsl_backend_onnx.so".to_string(),
-            sha256_bytes(onnx_entrypoint),
-        )]),
-        licenses: Vec::new(),
-        priority: 100,
-    };
+    // The ONNX pack is a backend contract v1 pack, which the pack selector
+    // reads.
+    let mut onnx_pack =
+        crate::manager::contract_index_fixture::contract_pack(root.path(), &signing, "onnx", false);
+    onnx_pack["compatible_kapsl"] = serde_json::json!(format!("={}", runtime_release_version()));
+    onnx_pack["formats"] = serde_json::json!(["onnx"]);
+    onnx_pack["model_types"] = serde_json::json!(["opaque"]);
+    onnx_pack["tasks"] = serde_json::json!(["forward"]);
 
     let llama_artifact = root.path().join("llama-cpp-cpu.tar.gz");
     let file = File::create(&llama_artifact).unwrap();
@@ -272,12 +189,16 @@ fn bundle_manager_fixture() -> (tempfile::TempDir, BackendManager) {
         licenses: Vec::new(),
         priority: 100,
     };
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: runtime_release_version(),
-        generated_at: "2026-08-25T00:00:00Z".to_string(),
-        packs: vec![vllm_pack, onnx_pack, llama_pack],
-    };
+    let index = serde_json::json!({
+        "schema_version": BACKEND_INDEX_SCHEMA_VERSION,
+        "runtime_version": runtime_release_version(),
+        "generated_at": "2026-08-25T00:00:00Z",
+        "packs": [
+            serde_json::to_value(&vllm_pack).unwrap(),
+            onnx_pack,
+            serde_json::to_value(&llama_pack).unwrap(),
+        ],
+    });
     let index_bytes = serde_json::to_vec_pretty(&index).unwrap();
     let index_path = root.path().join("backend-index.json");
     fs::write(&index_path, &index_bytes).unwrap();

@@ -556,19 +556,21 @@ fn test_onnx_session_config_resolves_global_and_per_model_overrides() {
 
     let profile =
         build_onnx_session_config_profile(&args).expect("valid ONNX session configuration");
-    let model_7 = profile.resolve(7);
-    assert_eq!(model_7.memory_pattern, Some(false));
-    assert_eq!(model_7.session_buckets, Some(2));
-    assert_eq!(model_7.disable_cpu_mem_arena, Some(true));
-    assert_eq!(model_7.peak_concurrency_hint, Some(8));
+    let model_7 = profile.onnx_tuning(Some(7), None);
+    assert_eq!(model_7["memory_pattern"], false);
+    assert_eq!(model_7["session_buckets"], 2);
+    assert_eq!(model_7["disable_cpu_mem_arena"], true);
+    assert_eq!(model_7["peak_concurrency_hint"], 8);
 
-    let model_9 = profile.resolve(9);
-    assert_eq!(model_9.memory_pattern, Some(false));
-    assert_eq!(model_9.session_buckets, Some(2));
-    assert_eq!(model_9.disable_cpu_mem_arena, Some(false));
+    let model_9 = profile.onnx_tuning(Some(9), None);
+    assert_eq!(model_9["memory_pattern"], false);
+    assert_eq!(model_9["session_buckets"], 2);
+    assert_eq!(model_9["disable_cpu_mem_arena"], false);
     assert_eq!(
-        model_9.peak_concurrency_hint,
-        auto_onnx_runtime_tuning(&args).peak_concurrency_hint
+        model_9["peak_concurrency_hint"],
+        auto_onnx_runtime_tuning(&args)
+            .peak_concurrency_hint
+            .expect("an automatic session count")
     );
 
     restore_env(saved_env);
@@ -594,13 +596,24 @@ fn test_onnx_session_config_uses_env_as_override_below_cli() {
 
     let profile =
         build_onnx_session_config_profile(&args).expect("valid ONNX session configuration");
-    let model_9 = profile.resolve(9);
-    assert_eq!(model_9.memory_pattern, Some(false));
-    assert_eq!(model_9.session_buckets, Some(2));
-    assert_eq!(model_9.peak_concurrency_hint, Some(3));
+    let model_9 = profile.onnx_tuning(Some(9), None);
+    assert_eq!(model_9["memory_pattern"], false);
+    assert_eq!(model_9["session_buckets"], 2);
+    assert_eq!(model_9["peak_concurrency_hint"], 3);
 
-    let model_7 = profile.resolve(7);
-    assert_eq!(model_7.peak_concurrency_hint, Some(8));
+    let model_7 = profile.onnx_tuning(Some(7), None);
+    assert_eq!(model_7["peak_concurrency_hint"], 8);
+    // Every deprecated way of setting them is named in the warning.
+    assert_eq!(
+        profile.deprecated,
+        [
+            ORT_MEMORY_PATTERN_ENV,
+            ORT_SESSION_BUCKETS_ENV,
+            MODEL_PEAK_CONCURRENCY_ENV,
+            "the --onnx-* flags",
+            "--onnx-model-tuning",
+        ]
+    );
 
     restore_env(saved_env);
 }

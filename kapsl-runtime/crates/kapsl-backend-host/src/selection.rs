@@ -4,7 +4,6 @@
 
 use crate::manager::{
     BackendAccelerator, BackendManager, BackendTarget, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile,
 };
 use crate::pack_route::{routed_pack, RoutedPack};
 use flate2::read::GzDecoder;
@@ -162,7 +161,6 @@ pub(crate) fn pack_plan(
         "cuda_source": cuda_source,
         "reason": decision.reason,
         "serving_reason": decision.reason,
-        "onnx_route": "not_applicable",
     })
 }
 
@@ -230,20 +228,10 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
             .to_string(),
     };
     let kind = EngineKind::resolve(&manifest);
-    let uses_onnx = kind.uses_onnx_session();
     let platform = crate::current_platform();
-    if (uses_onnx || kind.is_gguf()) && !crate::packs_published_for(&platform) {
+    if kind.is_gguf() && !crate::packs_published_for(&platform) {
         return Err(crate::packs_unpublished(&manifest, &platform).into());
     }
-    let onnx_profile = if uses_onnx {
-        match args.cuda {
-            Some(true) => crate::onnx_pack_profile_for_target(&manifest, BackendAccelerator::Cuda)?,
-            Some(false) => crate::onnx_pack_profile_for_target(&manifest, BackendAccelerator::Cpu)?,
-            None => crate::onnx_pack_profile_for_manifest(&manifest, &planned_device_info)?,
-        }
-    } else {
-        None
-    };
     let llama_profile = match args.cuda {
         Some(true) => crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cuda),
         Some(false) => crate::llama_cpp_pack_profile_for_target(&manifest, BackendAccelerator::Cpu),
@@ -251,29 +239,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
     };
     let mut selection_reason = decision.reason.to_string();
     let (selected_backend, installed, download_required, download_bytes, execution_mode, profile) =
-        if let Some(onnx_profile) = onnx_profile {
-            let mut target = BackendTarget::current(&planned_device_info);
-            target.accelerator = onnx_profile.accelerator();
-            if onnx_profile == OnnxBackendPackProfile::Cpu {
-                target.cuda_version = None;
-                target.driver_version = None;
-            } else if synthetic_cuda_target {
-                target.cuda_version = Some("999.0".to_string());
-                target.driver_version = Some("9999.0".to_string());
-            }
-            let manager = BackendManager::from_env(args.offline)?;
-            let requirements = crate::onnx_backend_pack_requirements(&manifest, onnx_profile)?;
-            let plan = manager.plan_compatible_backend(&requirements, &target)?;
-            selection_reason = plan.selection_reason.clone();
-            (
-                plan.selected_backend.clone(),
-                plan.installed,
-                plan.download_required,
-                plan.download_bytes,
-                plan.execution_mode,
-                Some(plan.profile),
-            )
-        } else if let Some(llama_profile) = llama_profile {
+        if let Some(llama_profile) = llama_profile {
             let mut target = BackendTarget::current(&planned_device_info);
             target.accelerator = llama_profile.accelerator();
             if llama_profile == LlamaCppBackendPackProfile::Cpu {
@@ -343,7 +309,6 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         "cuda_source": cuda_source,
         "reason": selection_reason,
         "serving_reason": decision.reason,
-        "onnx_route": if uses_onnx { "signed_pack" } else { "not_applicable" },
     });
     println!(
         "{}",

@@ -2,9 +2,10 @@
 //! command line words and prints it.
 
 use crate::manager::{
-    ensure_llama_profile, ensure_onnx_profile, BackendAccelerator, BackendCacheEntry,
-    BackendManager, BackendManagerError, BackendTarget, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile, PackConstraints, STANDARD_NATIVE_ADAPTER_ABI,
+    ensure_llama_profile, BackendAccelerator, BackendCacheEntry, BackendManager,
+    BackendManagerError, BackendTarget, LlamaCppBackendPackProfile, PackConstraints,
+    ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE,
+    STANDARD_NATIVE_ADAPTER_ABI,
 };
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
@@ -145,39 +146,11 @@ pub fn ensure_backends(
         )?;
         kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
         let kind = kapsl_core::EngineKind::resolve(&manifest);
-        if (kind.uses_onnx_session() || kind.is_gguf())
-            && !crate::packs_published_for(&target.platform)
-        {
+        if kind.is_gguf() && !crate::packs_published_for(&target.platform) {
             return Err(crate::packs_unpublished(&manifest, &target.platform).into());
         }
-        let onnx_profile = if kind.uses_onnx_session() {
-            ensure_onnx_profile(&manifest, &device_info, requested.as_ref())?
-        } else {
-            None
-        };
         let llama_profile = ensure_llama_profile(&manifest, &device_info, requested.as_ref());
-        if let Some(profile) = onnx_profile {
-            let mut onnx_target = target.clone();
-            onnx_target.accelerator = profile.accelerator();
-            if profile == OnnxBackendPackProfile::Cpu {
-                onnx_target.cuda_version = None;
-                onnx_target.driver_version = None;
-            }
-            let requirements = crate::onnx_backend_pack_requirements(&manifest, profile)?;
-            let plan = manager.plan_compatible_backend(&requirements, &onnx_target)?;
-            let identity = (plan.selected_backend.clone(), plan.profile.clone());
-            if ensured.insert(identity) {
-                report(EnsuredBackend {
-                    path: manager.ensure_pack(&plan.manifest)?,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&plan.manifest)),
-                    backend: plan.selected_backend,
-                    profile: plan.profile,
-                    selection_reason: Some(plan.selection_reason),
-                });
-            }
-        } else if let Some(profile) = llama_profile {
+        if let Some(profile) = llama_profile {
             let identity = ("llama-cpp".to_string(), profile.profile().to_string());
             if ensured.insert(identity) {
                 let mut llama_target = target.clone();
@@ -342,16 +315,11 @@ impl BackendManager {
             }
             InstallableBackend::Onnx => {
                 let profile = match target.accelerator {
-                    BackendAccelerator::Cpu => OnnxBackendPackProfile::Cpu,
-                    BackendAccelerator::Cuda => OnnxBackendPackProfile::Cuda12,
-                    BackendAccelerator::TensorRt => OnnxBackendPackProfile::TensorRt10,
+                    BackendAccelerator::Cpu => ONNX_CPU_PACK_PROFILE,
+                    BackendAccelerator::Cuda => ONNX_CUDA12_PACK_PROFILE,
+                    BackendAccelerator::TensorRt => ONNX_TENSORRT10_PACK_PROFILE,
                 };
-                let pack = self.select_pack(
-                    &self.load_index()?,
-                    "onnx",
-                    Some(profile.profile()),
-                    &target,
-                )?;
+                let pack = self.select_pack(&self.load_index()?, "onnx", Some(profile), &target)?;
                 // Activation accepts only the standard adapter ABI.
                 if pack.adapter_abi.as_deref() != Some(STANDARD_NATIVE_ADAPTER_ABI) {
                     return Err(BackendManagerError::new(format!(

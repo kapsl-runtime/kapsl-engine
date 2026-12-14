@@ -53,11 +53,8 @@ impl ModelRuntime {
         }
         #[cfg(feature = "gpu-device-pool")]
         {
-            let bootstrap = device_memory_bootstrap_plan(
-                std::iter::once(&plan),
-                self.device_info(),
-                self.resources.backend_packs(),
-            )?;
+            let bootstrap =
+                device_memory_bootstrap_plan(std::iter::once(&plan), self.device_info())?;
             self.resources.ensure_device_pools(&bootstrap)?;
         }
         let LoadedReplica {
@@ -218,8 +215,7 @@ mod tests {
 
     mod replica_options {
         use crate::runtime::model::load_plan::{
-            BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions,
-            ModelLoadPlanner,
+            ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
         };
         use crate::runtime::model::manager::ModelManager;
         use crate::runtime::model::{
@@ -227,20 +223,12 @@ mod tests {
             ServingBackendSource,
         };
         use crate::runtime::resources::RuntimeResources;
-        use kapsl_core::{EngineKind, ModelRegistry};
+        use kapsl_core::ModelRegistry;
         use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
         use std::path::PathBuf;
         use std::sync::Arc;
 
         const MODEL_ID: u32 = 3;
-
-        struct NoTuning;
-
-        impl BackendTuningProvider for NoTuning {
-            fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
-                BackendLoadTuning::None
-            }
-        }
 
         fn cpu_host() -> DeviceInfo {
             DeviceInfo {
@@ -284,7 +272,6 @@ mod tests {
                     scheduler_queue_delay_ms: 0,
                     options: ModelLoadOptions::new("data-parallel", 1),
                 },
-                Arc::new(NoTuning),
             ));
             let resources =
                 RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared()).unwrap();

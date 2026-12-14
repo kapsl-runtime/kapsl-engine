@@ -6,7 +6,7 @@ use crate::runtime::model::backend::{
     create_runtime_backend_for_device, load_runtime_backend, monitor_runtime_backend,
     reserve_isolated_worker_memory,
 };
-use crate::runtime::model::load_plan::{onnx_peak_sessions, start_isolated_worker, ModelLoadPlan};
+use crate::runtime::model::load_plan::{start_isolated_worker, ModelLoadPlan};
 use crate::runtime::model::pack_replica::load_pack_replica;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 use crate::runtime::resources::RuntimeResources;
@@ -98,16 +98,10 @@ pub(super) async fn load_in_process_replica(
     if plan.use_pipeline_backend {
         return Err(pipeline_executor_unavailable(&plan).into());
     }
-    // Resolve and verify native packs before any backend library or model
-    // session is constructed. Preliminary admission runs before a download.
+    // Resolve and verify the llama.cpp pack before any backend library or
+    // model is constructed. Preliminary admission runs before a download.
     let memory_snapshot = resources.memory().snapshot();
     resources.backend_packs().ensure_llama_cpp_pack(
-        &plan.loader.manifest,
-        &plan.model_file_path,
-        device_info,
-        Some(&memory_snapshot),
-    )?;
-    let onnx_route = resources.backend_packs().ensure_onnx_pack(
         &plan.loader.manifest,
         &plan.model_file_path,
         device_info,
@@ -153,10 +147,8 @@ pub(super) async fn load_in_process_replica(
             #[cfg(feature = "gpu-device-pool")]
             let planned = planned_gguf_report_for_worker(
                 &plan.loader.manifest,
-                onnx_route.as_ref(),
                 &domains,
                 device_info,
-                plan.backend_tuning.onnx(),
                 &resources,
                 plan.base_model_id,
                 plan.replica_id,
@@ -173,11 +165,6 @@ pub(super) async fn load_in_process_replica(
                     plan.base_model_id,
                     plan.replica_id,
                     EngineKind::resolve(&plan.loader.manifest),
-                    onnx_peak_sessions(
-                        EngineKind::resolve(&plan.loader.manifest),
-                        &plan.backend_tuning,
-                    ),
-                    plan.use_pipeline_backend,
                     plan.priority_weight,
                     planned.as_ref().map_err(String::as_str),
                 )
@@ -219,10 +206,8 @@ pub(super) async fn load_in_process_replica(
             };
             let backend = create_runtime_backend_for_device(
                 &plan.loader.manifest,
-                onnx_route.as_ref(),
                 device.id,
                 device_info,
-                plan.backend_tuning.onnx(),
                 &resources,
                 plan.base_model_id,
                 plan.replica_id,
@@ -271,10 +256,8 @@ pub(super) async fn load_in_process_replica(
             .ok_or_else(|| format!("No usable device for {}", role.selection_context(&plan)))?;
         let backend = create_runtime_backend_for_device(
             &plan.loader.manifest,
-            onnx_route.as_ref(),
             device_id,
             device_info,
-            plan.backend_tuning.onnx(),
             &resources,
             plan.base_model_id,
             plan.replica_id,
@@ -452,7 +435,6 @@ fn log_package_plan(plan: &ModelLoadPlan) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::model::load_plan::BackendLoadTuning;
     use crate::runtime::model::{
         NoBackendPacks, ResolvedServingBackend, ServingBackendDecision, ServingBackendSource,
     };
@@ -485,9 +467,6 @@ mod tests {
             worker_topology: "data-parallel",
             worker_tp_degree: 1,
             use_pipeline_backend: false,
-            backend_tuning: BackendLoadTuning::None,
-            #[cfg(feature = "gpu-device-pool")]
-            onnx_peak_concurrency: 1,
             isolate_process: false,
             isolate_strict: false,
         }

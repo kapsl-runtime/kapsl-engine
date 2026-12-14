@@ -1,15 +1,14 @@
 use crate::manager::{
-    current_platform, ensure_onnx_profile, host_install_target, lexical_target_stays_inside,
+    current_platform, host_install_target, lexical_target_stays_inside,
     published_pack_accelerators, read_json_bounded, sha256_file, validate_payload_manifest,
     BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
     BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
-    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
-    BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
-    LlamaCppBackendPackProfile, ManagerResult, OnnxBackendPackProfile, PackConstraints,
-    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    LLAMA_CPP_CUDA12_PACK_PROFILE, MANAGED_ADAPTER_ABI, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
-    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
-    STANDARD_NATIVE_ADAPTER_ABI,
+    BackendPackCapabilities, BackendPackManifest, BackendPayloadManifest, BackendTarget,
+    EnsuredBackend, InstallableBackend, InstalledPackRecord, LlamaCppBackendPackProfile,
+    ManagerResult, PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME,
+    LLAMA_CPP_CPU_PACK_PROFILE, LLAMA_CPP_CUDA12_PACK_PROFILE, MANAGED_ADAPTER_ABI,
+    MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE, ONNX_CUDA12_PACK_PROFILE,
+    ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME, STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -446,223 +445,6 @@ fn signed_pack_installs_atomically_and_is_reused() {
     let listed = manager.list().unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].valid);
-}
-
-#[test]
-fn capability_resolver_filters_model_contract_and_records_reason() {
-    let (_root, manager, pack, _) = fixture();
-    let mut compatible = standard_native_pack(pack.clone(), "fake-a", "cpu", "cpu");
-    compatible.priority = 20;
-    let mut wrong_task = standard_native_pack(pack, "fake-b", "cpu", "cpu");
-    wrong_task.priority = 100;
-    wrong_task.tasks = vec!["classify".to_string()];
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![wrong_task, compatible],
-    };
-    let requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        model_type: Some("causal-lm".to_string()),
-        task: Some("generate".to_string()),
-        execution_mode: Some(BackendExecutionMode::Native),
-        capabilities: BackendPackCapabilities {
-            batching: true,
-            streaming: true,
-            cancellation: true,
-            memory_reporting: true,
-            ..BackendPackCapabilities::default()
-        },
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-a");
-    assert!(selected
-        .reason
-        .contains("capability-based automatic selection"));
-    assert!(selected.reason.contains("causal-lm"));
-    assert!(selected.reason.contains("generate"));
-}
-
-#[test]
-fn capability_resolver_requires_the_selected_execution_provider() {
-    let (_root, manager, pack, _) = fixture();
-    let mut cuda = standard_native_pack(pack.clone(), "fake-cuda", "cuda12", "cuda");
-    cuda.priority = 100;
-    let tensorrt = standard_native_pack(pack, "fake-tensorrt", "tensorrt10", "tensorrt");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![cuda, tensorrt],
-    };
-    let requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        execution_provider: Some("tensorrt".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &tensorrt_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-tensorrt");
-    assert!(selected.reason.contains("provider `tensorrt`"));
-}
-
-#[test]
-fn capability_resolver_orders_semantic_versions_numerically() {
-    let (_root, manager, pack, _) = fixture();
-    let mut older = standard_native_pack(pack.clone(), "fake", "cpu", "cpu");
-    older.pack_version = "0.9.0".to_string();
-    let mut newer = standard_native_pack(pack, "fake", "cpu", "cpu");
-    newer.pack_version = "0.10.0".to_string();
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![older, newer],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.pack_version, "0.10.0");
-}
-
-#[test]
-fn explicit_backend_pin_fails_without_substitution() {
-    let (_root, manager, pack, _) = fixture();
-    let available = standard_native_pack(pack, "available", "cpu", "cpu");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![available],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("required".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("explicit backend `required`"));
-    assert!(error.contains("no compatible signed pack"));
-    assert!(!error.contains("selected available"));
-}
-
-#[test]
-fn equally_ranked_automatic_candidates_are_ambiguous() {
-    let (_root, manager, pack, _) = fixture();
-    let first = standard_native_pack(pack.clone(), "fake-a", "cpu", "cpu");
-    let second = standard_native_pack(pack, "fake-b", "cpu", "cpu");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![second, first],
-    };
-    let mut requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("ambiguous"));
-    assert!(error.contains("fake-a/cpu"));
-    assert!(error.contains("fake-b/cpu"));
-
-    requirements.backend_pin = Some("fake-b".to_string());
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-b");
-}
-
-#[test]
-fn scoped_allocator_requirement_rejects_unscoped_accelerator_pack() {
-    let (_root, manager, pack, _) = fixture();
-    let mut unscoped = standard_native_pack(pack, "fake-gpu", "cuda12", "cuda");
-    unscoped.capabilities.scoped_device_allocator = false;
-    unscoped.memory_behavior.allocation_scope = None;
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![unscoped],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake-gpu".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("generate".to_string()),
-        execution_mode: Some(BackendExecutionMode::Native),
-        capabilities: BackendPackCapabilities {
-            memory_reporting: true,
-            governed_device_allocator: true,
-            scoped_device_allocator: true,
-            ..BackendPackCapabilities::default()
-        },
-        allocation_scope: Some("kapsl-scoped-device-allocator-v1".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("scoped_device_allocator"));
-}
-
-#[test]
-fn governed_allocator_requirement_rejects_missing_device_synchronization() {
-    let (_root, manager, pack, _) = fixture();
-    let mut unsynchronized = standard_native_pack(pack, "fake-gpu", "cuda12", "cuda");
-    unsynchronized.memory_behavior.synchronize_before_free = false;
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![unsynchronized],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake-gpu".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("generate".to_string()),
-        execution_provider: Some("cuda".to_string()),
-        capabilities: BackendPackCapabilities {
-            governed_device_allocator: true,
-            scoped_device_allocator: true,
-            ..BackendPackCapabilities::default()
-        },
-        allocation_scope: Some("kapsl-scoped-device-allocator-v1".to_string()),
-        synchronize_before_free: true,
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("synchronize the device"));
 }
 
 #[test]
@@ -1249,41 +1031,6 @@ fn packs_are_published_per_platform_and_accelerator() {
             crate::packs_unpublished(&cuda_preferring_onnx_manifest(), platform).contains(platform)
         );
     }
-}
-
-#[test]
-fn explicit_cuda_target_selects_cuda_pack_without_a_gpu() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-    let target = BackendTarget::from_triple("linux-x86_64-cuda").unwrap();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
-        Some(OnnxBackendPackProfile::Cuda12)
-    );
-}
-
-#[test]
-fn no_target_keeps_probed_device_selection() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, None),
-        crate::onnx_pack_profile_for_manifest(&manifest, &info)
-    );
-}
-
-#[test]
-fn explicit_cpu_target_selects_cpu_pack_even_for_cuda_preferring_model() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-    let target = BackendTarget::from_triple("linux-x86_64-cpu").unwrap();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
-        Some(OnnxBackendPackProfile::Cpu)
-    );
 }
 
 #[test]

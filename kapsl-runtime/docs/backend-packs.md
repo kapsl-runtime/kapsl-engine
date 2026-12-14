@@ -26,6 +26,12 @@ Packs are published for Linux x86_64:
 | `onnx/cpu` | ONNX models on the CPU |
 | `onnx/cuda12` | ONNX models on the CUDA execution provider |
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
+
+Where a backend has several builds, the package's `preferred_provider` and then
+its `fallback_providers` choose among the ones this host can run, in that order:
+a package that asks for `cpu` first gets the CPU build on a GPU host. Provider
+names Kapsl does not know are skipped. A package without them gets the best
+build the host runs.
 | `vllm/cu130-flash-attn` | vLLM, as a managed pack |
 | `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
@@ -189,7 +195,6 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_OFFLINE=1` | No network access for the backend index or artifacts |
 | `KAPSL_LAZY_BACKENDS=0` | No automatic installs: a model loads only from packs already installed (by `kapsl backend install` or `ensure`, a bundle, or an earlier run), and a missing pack is an error |
 | `KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=1` | Allow a CUDA llama.cpp pack whose signed `kv_mode` is `native` (backend-owned KV). Published CUDA packs use `shared_pool` and do not need it |
-| `KAPSL_PROVIDER_PATH` | Extra Kapsl provider-manifest roots. Verified ONNX pack roots are added automatically; this is not a library search path |
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
 | `KAPSL_BACKEND_INDEX_PATH` | Local signed index with its adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Extra trusted raw Ed25519 public keys, for development or key rotation |

@@ -2,9 +2,9 @@
 
 use crate::models::{build_model_lifecycle_routes, ModelLifecycleRoutesConfig};
 use crate::route_tests::{local_request, unique_temp_path};
-use kapsl_core::{EngineKind, ModelRegistry};
+use kapsl_core::ModelRegistry;
 use kapsl_engine_core::runtime::model::load_plan::{
-    BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
+    ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{ModelManager, ModelRuntime, NoBackendPacks};
 use kapsl_engine_core::runtime::resources::RuntimeResources;
@@ -12,14 +12,6 @@ use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
 use std::path::PathBuf;
 use std::sync::Arc;
 use warp::http::StatusCode;
-
-struct NoTuning;
-
-impl BackendTuningProvider for NoTuning {
-    fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
-        BackendLoadTuning::None
-    }
-}
 
 fn cpu_host() -> Arc<DeviceInfo> {
     Arc::new(DeviceInfo {
@@ -63,7 +55,6 @@ fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
             scheduler_queue_delay_ms: 0,
             options: ModelLoadOptions::new("data-parallel", 1),
         },
-        Arc::new(NoTuning),
     ));
     let resources = RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared())
         .expect("runtime resources");

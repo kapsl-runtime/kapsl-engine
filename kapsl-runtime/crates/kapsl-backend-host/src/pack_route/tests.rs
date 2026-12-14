@@ -52,7 +52,6 @@ fn a_model_the_serving_policy_keeps_has_no_pack_here() {
     let cpu = host(BackendAccelerator::Cpu);
     for kept in [
         package("gguf", ""),
-        package("onnx", ""),
         package("gguf", "serving:\n  backend: auto\n"),
         names("llama_cpp"),
     ] {
@@ -60,13 +59,14 @@ fn a_model_the_serving_policy_keeps_has_no_pack_here() {
         assert!(routed.is_none(), "{:?}", kept.metadata);
     }
 
-    // A model for another backend does ask, and so does every SafeTensors
-    // model: vLLM and SGLang are packs.
+    // A model for another backend does ask, and so does every ONNX and
+    // SafeTensors model: packs serve them.
     for asks in [
         names("example-native"),
         names("vllm"),
         names("auto"),
         package("safetensors", ""),
+        package("onnx", ""),
     ] {
         let error = routed_pack(&manager, &cpu, &asks, None).err().unwrap();
         assert!(

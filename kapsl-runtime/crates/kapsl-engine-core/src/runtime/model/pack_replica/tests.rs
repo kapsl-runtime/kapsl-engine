@@ -4,9 +4,7 @@
 //! manifests, a catalog and a host.
 
 use super::*;
-use crate::runtime::model::load_plan::{
-    BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
-};
+use crate::runtime::model::load_plan::{ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner};
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
@@ -27,14 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const MODEL_ID: u32 = 7;
-
-struct NoTuning;
-
-impl BackendTuningProvider for NoTuning {
-    fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
-        BackendLoadTuning::None
-    }
-}
 
 /// A host with `cuda_devices` CUDA devices and 64 GiB of memory.
 fn host(cuda_devices: usize) -> DeviceInfo {
@@ -362,7 +352,6 @@ fn planner(
             scheduler_queue_delay_ms: 0,
             options: ModelLoadOptions::new("data-parallel", 1),
         },
-        Arc::new(NoTuning),
     );
     match packs {
         Some((catalog, target)) => planner.with_pack_routing(PackRouting::new(

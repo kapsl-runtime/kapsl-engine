@@ -6,7 +6,6 @@ use crate::runtime::env::{
 #[cfg(unix)]
 use crate::runtime::env::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
 use crate::runtime::memory::parse_cuda_memory_limit;
-use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::ServingBackendPolicy;
 use futures::stream;
 #[cfg(unix)]
@@ -70,7 +69,6 @@ pub(crate) struct WorkerSpec {
     /// The load request's serving backend, if any, so the worker plans the
     /// model as its parent did.
     serving_backend: Option<ServingBackendPolicy>,
-    onnx_tuning: Option<OnnxRuntimeTuning>,
     offline: bool,
 }
 
@@ -276,37 +274,6 @@ pub(crate) fn build_worker_command(
         // pool capacity as its siblings.
         command.env(GPU_DEVICE_POOL_DISABLED_ENV, "1");
     }
-    if let Some(onnx_tuning) = &spec.onnx_tuning {
-        if let Some(value) = onnx_tuning.memory_pattern {
-            command.arg("--onnx-memory-pattern").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.disable_cpu_mem_arena {
-            command
-                .arg("--onnx-disable-cpu-mem-arena")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.session_buckets {
-            command.arg("--onnx-session-buckets").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.bucket_dim_granularity {
-            command
-                .arg("--onnx-bucket-dim-granularity")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.bucket_max_dims {
-            command.arg("--onnx-bucket-max-dims").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.peak_concurrency_hint {
-            command
-                .arg("--onnx-peak-concurrency-hint")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.intra_op_threads {
-            command
-                .arg("--onnx-intra-op-threads")
-                .arg(value.to_string());
-        }
-    }
     Ok(command)
 }
 
@@ -323,7 +290,6 @@ pub(crate) fn spawn_worker_process(
     topology: &str,
     tp_degree: usize,
     serving_backend: Option<ServingBackendPolicy>,
-    onnx_tuning: Option<&OnnxRuntimeTuning>,
     offline: bool,
 ) -> Result<WorkerProcess, Box<dyn std::error::Error + Send + Sync>> {
     let spec = WorkerSpec {
@@ -336,7 +302,6 @@ pub(crate) fn spawn_worker_process(
         topology: topology.to_string(),
         tp_degree,
         serving_backend,
-        onnx_tuning: onnx_tuning.cloned(),
         offline,
     };
 
@@ -786,7 +751,6 @@ mod memory_guard_tests {
                 topology: "data-parallel".to_string(),
                 tp_degree: 1,
                 serving_backend: None,
-                onnx_tuning: None,
                 offline: true,
             },
             shutdown: AtomicBool::new(false),
@@ -861,7 +825,6 @@ mod command_tests {
             topology: "data-parallel".to_string(),
             tp_degree: 1,
             serving_backend,
-            onnx_tuning: None,
             offline: false,
         }
     }

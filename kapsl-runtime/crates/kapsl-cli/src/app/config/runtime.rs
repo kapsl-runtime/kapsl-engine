@@ -13,9 +13,7 @@ use crate::app::terminal::print_startup_banner;
 use crate::DynError;
 use clap::ArgMatches;
 use kapsl_auth::{ApiRoleTokenConfig, AuthService};
-use kapsl_backend_host::{
-    configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
-};
+use kapsl_backend_host::{configure_backend_packs, expand_run_bundles};
 use kapsl_engine_core::runtime::config::{
     env_flag, optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
 };
@@ -102,6 +100,7 @@ impl ResolvedRuntimeConfig {
             )
             .into());
         }
+        self.model_loading.warn_deprecated();
         self.transport.validate_tcp_exposure()?;
         #[cfg(feature = "grpc-server")]
         if let Some(grpc) = &self.grpc {
@@ -213,9 +212,7 @@ pub(crate) fn resolve_runtime_config(
     matches: &ArgMatches,
 ) -> Result<ResolvedRuntimeConfig, DynError> {
     args.model.extend(std::mem::take(&mut args.input));
-    configure_llama_cpp_backend_packs(args.offline);
-    configure_onnx_backend_packs(args.offline)
-        .map_err(|error| format!("Configure lazy ONNX backend packs: {error}"))?;
+    configure_backend_packs(args.offline);
     let applied_tuning = apply_performance_profile(&mut args, matches);
     propagate_kv_compression_bits(args.kv_compression_bits);
 

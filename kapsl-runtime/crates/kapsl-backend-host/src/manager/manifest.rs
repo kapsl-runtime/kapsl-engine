@@ -85,44 +85,6 @@ pub(crate) struct BackendPackCapabilities {
     pub(crate) concurrent_inference: bool,
 }
 
-impl BackendPackCapabilities {
-    pub(super) fn missing_required(&self, required: &Self) -> Vec<&'static str> {
-        [
-            (required.batching, self.batching, "batching"),
-            (required.streaming, self.streaming, "streaming"),
-            (required.cancellation, self.cancellation, "cancellation"),
-            (
-                required.memory_reporting,
-                self.memory_reporting,
-                "memory_reporting",
-            ),
-            (
-                required.governed_device_allocator,
-                self.governed_device_allocator,
-                "governed_device_allocator",
-            ),
-            (
-                required.scoped_device_allocator,
-                self.scoped_device_allocator,
-                "scoped_device_allocator",
-            ),
-            (
-                required.kv_participation,
-                self.kv_participation,
-                "kv_participation",
-            ),
-            (
-                required.concurrent_inference,
-                self.concurrent_inference,
-                "concurrent_inference",
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(needed, available, label)| (needed && !available).then_some(label))
-        .collect()
-    }
-}
-
 /// Accelerator policy asserted by the pack producer.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct BackendAcceleratorRequirements {
@@ -234,39 +196,6 @@ pub(crate) struct BackendIndex {
     pub(crate) runtime_version: String,
     pub(crate) generated_at: String,
     pub(crate) packs: Vec<BackendPackManifest>,
-}
-
-/// Model and runtime requirements used to query a signed backend index.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BackendPackRequirements {
-    pub(crate) backend_pin: Option<String>,
-    pub(crate) preferred_profile: Option<String>,
-    pub(crate) format: Option<String>,
-    pub(crate) model_type: Option<String>,
-    pub(crate) task: Option<String>,
-    pub(crate) execution_provider: Option<String>,
-    pub(crate) execution_mode: Option<BackendExecutionMode>,
-    pub(crate) adapter_abi: Option<String>,
-    pub(crate) capabilities: BackendPackCapabilities,
-    pub(crate) allocation_scope: Option<String>,
-    pub(crate) synchronize_before_free: bool,
-}
-
-impl BackendPackRequirements {
-    pub(crate) fn for_model(manifest: &kapsl_core::Manifest) -> Self {
-        Self {
-            format: Some(kapsl_core::engine_kind::effective_format(manifest)),
-            model_type: Some(kapsl_core::engine_kind::effective_model_type(manifest)),
-            task: Some(kapsl_core::engine_kind::effective_task(manifest)),
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BackendPackSelection {
-    pub(crate) manifest: BackendPackManifest,
-    pub(crate) reason: String,
 }
 
 /// Small manifest physically carried by a pack. Artifact hashes/signatures are

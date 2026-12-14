@@ -59,15 +59,6 @@ struct ActiveNativePack {
     library: libloading::Library,
 }
 
-/// The identity the signed index gives the pack of `manifest`.
-pub(crate) fn native_pack_identity(manifest: &BackendPackManifest) -> NativeBackendPackIdentity {
-    NativeBackendPackIdentity {
-        backend: manifest.backend.clone(),
-        profile: manifest.profile.clone(),
-        pack_version: manifest.pack_version.clone(),
-    }
-}
-
 /// Load the entry library of an installed pack.
 ///
 /// A pack ships the libraries its entrypoint links to beside it. Linux and

@@ -83,7 +83,7 @@ kapsl build ./model.safetensors \
 
 | Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
-| omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx/*` pack. The package's preferred and fallback providers and `KAPSL_PROVIDER_POLICY` choose CPU, CUDA or TensorRT |
+| omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx` pack. The package's preferred and then fallback providers choose its CPU, CUDA or TensorRT build, in that order; without them, the best build the host runs. TensorRT only when the package names it |
 | omitted or `auto` | GGUF | llama.cpp |
 | `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
 | omitted or `auto` | SafeTensors | The signed pack whose manifest fits the model's format, model type and task and the host; between backends the pack's `priority` decides. Rejected when none fits |
@@ -124,7 +124,7 @@ kapsl backend-plan ./model.aimod --serving-backend vllm --cuda true
 The JSON output includes `policy`, `policy_source` (`package` or
 `load_request`), `selected_backend`, `profile`, `installed`,
 `download_required`, `download_bytes`, `memory_admission`, `execution_mode`,
-`external_process`, `onnx_route`, `reason`, and `serving_reason`.
+`external_process`, `reason`, and `serving_reason`.
 `external_process` is true for a pack that runs as its own process, such as
 vLLM and SGLang: Kapsl supervises the pack's adapter and the server it starts,
 and you never start or address them yourself. Run the package with

@@ -9,7 +9,7 @@
 //!
 //! - `manager`: the signed index, the pack cache and `kapsl backend`
 //! - `native`: the in-process loader and engine bridge of the pack ABI
-//! - `llama_cpp`, `onnx`: the two pack routes of the model lifecycle
+//! - `llama_cpp`: the pack route of GGUF models
 //! - `pack_route`: the pack of a model that no backend-specific route keeps
 //! - `bundle`: offline bundles (`kapsl bundle`)
 //! - `selection`: `kapsl backend-plan` and preliminary memory admission
@@ -20,7 +20,6 @@ mod inventory_tests;
 mod llama_cpp;
 mod manager;
 mod native;
-mod onnx;
 mod pack_route;
 mod packs;
 mod selection;
@@ -28,12 +27,29 @@ mod selection;
 mod test_package;
 
 pub use bundle::*;
-pub use llama_cpp::*;
+pub(crate) use llama_cpp::*;
 pub use manager::*;
 pub use native::*;
-pub use onnx::*;
 pub use packs::*;
 pub use selection::*;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process uses only the backend packs that are installed.
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Configure the backend packs of this process before any model lifecycle
+/// work. Once an invocation is offline, later lifecycle operations cannot
+/// weaken it.
+pub fn configure_backend_packs(offline: bool) {
+    if offline {
+        OFFLINE.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn backend_packs_are_offline() -> bool {
+    OFFLINE.load(Ordering::Acquire)
+}
 
 /// `KAPSL_LAZY_BACKENDS` (default on) lets a model load install the signed
 /// pack it needs. Off, a load uses only packs already installed, as when Kapsl

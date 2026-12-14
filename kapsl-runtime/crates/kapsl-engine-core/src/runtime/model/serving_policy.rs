@@ -142,7 +142,7 @@ impl ServingBackendDecision {
 /// Whether the backend-specific routes of this module keep a load.
 ///
 /// They keep a load that names one of their backends, and a load that names
-/// no backend for a model in one of their formats. Every other load is for a
+/// no backend for a GGUF model. Every other load is for a
 /// backend pack chosen from the pack manifests
 /// ([`PackRouting`](super::PackRouting)). This is the border between the two
 /// until each backend here is such a pack.
@@ -150,14 +150,7 @@ impl ServingBackendDecision {
 /// `requested` is the backend the load request names. A package whose
 /// `metadata.serving` cannot be read stays here, where it is reported.
 pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<&BackendRequest>) -> bool {
-    let own_format = || {
-        matches!(
-            kapsl_core::ModelContract::from_manifest(manifest)
-                .format
-                .as_str(),
-            "onnx" | "gguf"
-        )
-    };
+    let own_format = || kapsl_core::ModelContract::from_manifest(manifest).format == "gguf";
     match requested.map(ServingBackendPolicy::of_request) {
         // A requested `auto` undoes the backend the package names.
         Some(Some(ServingBackendPolicy::Auto)) => return own_format(),
@@ -656,42 +649,44 @@ mod tests {
     fn the_routes_keep_the_loads_for_their_backends_and_their_formats() {
         use ServingBackendPolicy::{Auto, LlamaCpp};
 
-        // A model in one of their formats, unless it names another backend.
-        for (format, model_type, task) in [
-            ("gguf", "causal-lm", "generate"),
-            ("onnx", "embedding", "embed"),
-        ] {
-            let mut package = manifest(format, model_type, task);
-            assert!(serving_policy_keeps(&package, None), "{format}");
-            assert!(
-                serving_policy_keeps(&package, Some(&Auto.into())),
-                "{format}"
-            );
-            set_policy(&mut package, "auto");
-            assert!(serving_policy_keeps(&package, None), "{format}");
-            // A pack pin is not `metadata.serving.backend`: the ONNX route
-            // reads it.
-            set_pack_pin(&mut package, "onnxruntime");
-            assert!(serving_policy_keeps(&package, None), "{format}");
+        // A model in their format, unless it names another backend.
+        let format = "gguf";
+        let mut package = manifest(format, "causal-lm", "generate");
+        assert!(serving_policy_keeps(&package, None), "{format}");
+        assert!(
+            serving_policy_keeps(&package, Some(&Auto.into())),
+            "{format}"
+        );
+        set_policy(&mut package, "auto");
+        assert!(serving_policy_keeps(&package, None), "{format}");
+        // A pack pin is not `metadata.serving.backend`.
+        set_pack_pin(&mut package, "onnxruntime");
+        assert!(serving_policy_keeps(&package, None), "{format}");
 
-            set_policy(&mut package, "another-backend");
-            assert!(!serving_policy_keeps(&package, None), "{format}");
-            // The load request replaces what the package names.
-            assert!(
-                serving_policy_keeps(&package, Some(&LlamaCpp.into())),
-                "{format}"
-            );
-            assert!(
-                serving_policy_keeps(&package, Some(&Auto.into())),
-                "{format}"
-            );
-        }
+        set_policy(&mut package, "another-backend");
+        assert!(!serving_policy_keeps(&package, None), "{format}");
+        // The load request replaces what the package names.
+        assert!(
+            serving_policy_keeps(&package, Some(&LlamaCpp.into())),
+            "{format}"
+        );
+        assert!(
+            serving_policy_keeps(&package, Some(&Auto.into())),
+            "{format}"
+        );
+
         // SafeTensors is served by backend packs only, whatever it names.
         let mut safetensors = manifest("safetensors", "causal-lm", "generate");
         assert!(!serving_policy_keeps(&safetensors, None));
         assert!(!serving_policy_keeps(&safetensors, Some(&Auto.into())));
         set_policy(&mut safetensors, "auto");
         assert!(!serving_policy_keeps(&safetensors, None));
+        // So is ONNX.
+        let mut onnx = manifest("onnx", "embedding", "embed");
+        assert!(!serving_policy_keeps(&onnx, None));
+        assert!(!serving_policy_keeps(&onnx, Some(&Auto.into())));
+        set_policy(&mut onnx, "auto");
+        assert!(!serving_policy_keeps(&onnx, None));
 
         // A package from before the format axis.
         let mut legacy = manifest("gguf", "causal-lm", "generate");

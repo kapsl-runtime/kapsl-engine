@@ -30,18 +30,26 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 
-ONNX Runtime tuning flags apply to every ONNX model; each has an environment
-variable: `--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
+ONNX models run on the `onnx` backend pack. It takes its ONNX Runtime
+settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
+`disable_cpu_mem_arena`, `session_buckets`, `bucket_dim_granularity`,
+`bucket_max_dims`, `peak_concurrency_hint` and `intra_op_threads`. A package
+sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
+`--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
+object. Kapsl fills the settings the package leaves out from `--batch-size` and
+the host's cores.
+
+The flags and variables of earlier releases still set them in 0.3.3, on top of
+the package's settings and under `--pack-setting`, and Kapsl logs a warning
+when one is given. They will be removed in the release after 0.3.3:
+`--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
 `--onnx-disable-cpu-mem-arena` (`KAPSL_ORT_DISABLE_CPU_MEM_ARENA`),
 `--onnx-session-buckets` (`KAPSL_ORT_SESSION_BUCKETS`),
 `--onnx-bucket-dim-granularity` (`KAPSL_ORT_BUCKET_DIM_GRANULARITY`),
 `--onnx-bucket-max-dims` (`KAPSL_ORT_BUCKET_MAX_DIMS`),
-`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`), and
-`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`). Per model, repeat
-`--onnx-model-tuning <id|*>:key=value[,key=value]` with the keys
-`memory_pattern`, `disable_cpu_mem_arena`, `session_buckets`,
-`bucket_dim_granularity`, `bucket_max_dims`, `peak_concurrency`, and
-`intra_op_threads`.
+`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`),
+`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`), and
+`--onnx-model-tuning <id|*>:key=value[,key=value]`.
 
 ## Environment variables
 
@@ -115,7 +123,7 @@ model.
 | `KAPSL_CPU_THREADS` | Total threads for CPU inference. Default: the physical cores the process may use (CPU affinity and container quotas are respected). |
 | `KAPSL_CPU_THREADS_PER_REPLICA` | Threads of one CPU replica. Default: `KAPSL_CPU_THREADS` divided by the number of models that start on the CPU, but at least 4 (or all threads on a smaller host). |
 | `KAPSL_GGUF_THREADS` | Threads of each llama.cpp context. When a model starts on the CPU, or the host has no GPU, Kapsl sets it to the per-replica share; a value you set is kept. Otherwise llama.cpp uses 4. Keep it at or below the physical core count: more threads than cores can make llama.cpp many times slower. |
-| `KAPSL_ORT_INTRA_OP_THREADS` | Intra-op threads of each ONNX Runtime session (also `--onnx-intra-op-threads` and the per-model `intra_op_threads` key). Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
+| `KAPSL_ORT_INTRA_OP_THREADS` | Deprecated: the `intra_op_threads` of the `onnx` pack's `onnx_tuning` setting. Intra-op threads of each ONNX Runtime session. Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
 
 The autoscaler adds a replica to a CPU model only while that model's replicas
 leave room for one more under `KAPSL_CPU_THREADS`. A llama.cpp replica counts
@@ -126,8 +134,9 @@ replica count is always met.
 
 For more, smaller replicas, lower the threads of one: on 16 cores,
 `KAPSL_GGUF_THREADS=4` allows four llama.cpp replicas, and
-`KAPSL_CPU_THREADS_PER_REPLICA=4` allows four ONNX replicas (add
-`--onnx-intra-op-threads 4` to limit each session too). Extra replicas cost
+`KAPSL_CPU_THREADS_PER_REPLICA=4` allows four ONNX replicas (set
+`intra_op_threads` to 4 in the `onnx` pack's `onnx_tuning` to limit each
+session too). Extra replicas cost
 memory and are added only under sustained load.
 
 The settings are read when a model loads. `KAPSL_GGUF_THREADS` reaches every

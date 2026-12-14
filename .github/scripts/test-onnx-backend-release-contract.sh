@@ -12,9 +12,7 @@ require_literal() {
 
 manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
 manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.rs"
-manager_select="kapsl-runtime/crates/kapsl-backend-host/src/manager/select.rs"
 manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
-activator="kapsl-runtime/crates/kapsl-backend-host/src/onnx.rs"
 cpu_packager=".github/scripts/package-ort-cpu-backend.sh"
 accelerator_packager=".github/scripts/package-linux-ort-accelerator-backends.sh"
 integration_verifier=".github/scripts/verify-ort-integration-checkout.sh"
@@ -44,19 +42,6 @@ cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
 require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";'
 require_literal "$manager" 'pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";'
 require_literal "$manager" 'pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";'
-require_literal "$activator" 'TensorRT may only be selected when the .aimod explicitly declares it'
-require_literal "$activator" 'return Err(crate::packs_unpublished(manifest, &platform));'
-require_literal "$activator" 'onnx_backend_pack_requirements('
-require_literal "$activator" 'manager.load_index()'
-require_literal "$activator" '.select_compatible_pack(&index, &requirements, &target)'
-require_literal "$activator" 'selection.manifest.adapter_abi.as_deref()'
-require_literal "$activator" 'STANDARD_NATIVE_ADAPTER_ABI'
-require_literal "$activator" '.ensure_pack(&selection.manifest)'
-require_literal "$activator" 'activate_native_backend_pack(&selection.manifest, &installed)?;'
-require_literal "$runtime_backend" 'let OnnxBackendRoute { identity, reason } = onnx_route.ok_or_else('
-require_literal "$runtime_backend" '.create_onnx_engine('
-require_literal "$activator" 'pub(crate) fn create_onnx_pack_engine('
-require_literal "$activator" 'create_native_backend_pack_engine('
 require_literal "$native_host" 'KAPSL_BACKEND_ENTRYPOINT_SYMBOL'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR'
@@ -66,8 +51,6 @@ require_literal "$native_allocator" 'GpuDevicePool'
 require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
 require_literal "$native_instance" '"pack_root": pack.root'
-require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
-require_literal "$activator" 'onnx_adapter_options(&identity.profile, tuning)'
 for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
   if [ ! -f "$native_source" ]; then
     echo "$native_source is missing from the native host sources" >&2
@@ -118,9 +101,6 @@ require_literal "$release_importer" 'signature does not match a trusted release 
 require_literal "$index_generator" 'adapter_abi != "kapsl-backend-v1"'
 require_literal "$index_generator" 'validate_standard_native_contract(template, source)'
 require_literal "$index_generator" 'standard native packs must explicitly disable implicit CPU fallback'
-require_literal "$manager_select" 'pub(crate) fn select_compatible_pack('
-require_literal "$manager_select" 'backend selection is ambiguous between equally ranked signed packs'
-require_literal "$manager_manifest" 'execution_provider: Option<String>'
 require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle_create" 'manager.verify_pack_archive(pack, &candidate)?;'
@@ -137,9 +117,8 @@ require_literal "$parity_certifier" '"requests_per_payload": 1000'
 require_literal "$parity_certifier" 'certification_status=0'
 require_literal "$parity_certifier" 'rm -f "$evidence_dir/kapsl.sock"'
 require_literal "$parity_certifier" 'exit "$certification_status"'
-require_literal "$parity_certifier" 'Activated signed native backend pack onnx/cpu'
-require_literal "$parity_certifier" 'Selected signed native backend route onnx/cpu'
-require_literal "$parity_certifier" 'Activating signed backend route onnx/cpu'
+require_literal "$parity_certifier" 'Backend pack: onnx/cpu version'
+require_literal "$parity_certifier" 'on backend pack onnx/cpu version'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PACK_VERSION'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_BUNDLE'

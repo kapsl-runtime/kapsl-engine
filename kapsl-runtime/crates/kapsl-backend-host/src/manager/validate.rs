@@ -11,14 +11,6 @@ use semver::{Version, VersionReq};
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
-pub(super) fn signed_contract_contains(values: &[String], required: &str) -> bool {
-    let required = required.trim();
-    !required.is_empty()
-        && values
-            .iter()
-            .any(|value| value.trim().eq_ignore_ascii_case(required))
-}
-
 fn validate_signed_contract_values(
     label: &str,
     values: &[String],

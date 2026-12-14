@@ -3,22 +3,14 @@
 //! lifecycle stops the adapter.
 
 use super::*;
-use kapsl_core::{EngineKind, ModelRegistry};
+use kapsl_core::ModelRegistry;
 use kapsl_engine_core::runtime::model::load_plan::{
-    BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
+    ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{
     current_platform, BackendSelector, BackendTarget, ModelManager, ModelRuntime, PackCatalog,
     PackRouting, PackSelection,
 };
-
-struct NoTuning;
-
-impl BackendTuningProvider for NoTuning {
-    fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
-        BackendLoadTuning::None
-    }
-}
 
 /// A catalog of one pack that is already installed.
 struct OnePack(InstalledPack);
@@ -98,7 +90,6 @@ async fn the_model_runtime_serves_a_model_on_a_pack_it_knows_only_by_its_manifes
             scheduler_queue_delay_ms: 0,
             options: ModelLoadOptions::new("data-parallel", 1),
         },
-        Arc::new(NoTuning),
     )
     .with_pack_routing(PackRouting::new(
         Arc::new(OnePack(fixture.pack.clone())),

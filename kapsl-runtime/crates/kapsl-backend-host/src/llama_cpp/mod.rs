@@ -31,14 +31,11 @@ use kapsl_engine_core::runtime::model::{NativeBackendPackIdentity, ResolvedServi
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_hal::device::DeviceInfo;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ALLOW_NATIVE_KV_ENV: &str = "KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV";
 const PRELIMINARY_MEMORY_GUARD_PERCENT: u64 = 10;
 const MINIMUM_LLAMA_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
-
-static OFFLINE: AtomicBool = AtomicBool::new(false);
 
 struct ActiveLlamaPack {
     identity: (String, String, String),
@@ -71,12 +68,6 @@ impl LlamaCppPackKvMode {
 fn active_packs() -> &'static Mutex<Vec<Arc<ActiveLlamaPack>>> {
     static ACTIVE: OnceLock<Mutex<Vec<Arc<ActiveLlamaPack>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn configure_llama_cpp_backend_packs(offline: bool) {
-    if offline {
-        OFFLINE.store(true, Ordering::Release);
-    }
 }
 
 pub(crate) fn llama_cpp_pack_profile_for_target(
@@ -146,9 +137,10 @@ pub(crate) fn ensure_llama_cpp_backend_pack(
     let Some(profile) = llama_cpp_pack_profile_for_manifest(manifest, device_info) else {
         return Ok(false);
     };
-    let manager =
-        BackendManager::from_env(crate::installed_packs_only(OFFLINE.load(Ordering::Acquire)))
-            .map_err(|error| error.to_string())?;
+    let manager = BackendManager::from_env(crate::installed_packs_only(
+        crate::backend_packs_are_offline(),
+    ))
+    .map_err(|error| error.to_string())?;
     let target = target_for_profile(profile, device_info);
     let plan = manager
         .plan_llama_cpp(profile, &target)

@@ -133,16 +133,14 @@ impl RuntimeBootstrap {
 
         #[cfg(feature = "gpu-device-pool")]
         let resources = {
-            let backend_packs = SignedBackendPacks::shared();
             let bootstrap = device_memory_bootstrap_plan(
                 startup_plans.iter().map(|(_, plan)| plan),
                 &self.device_info,
-                backend_packs.as_ref(),
             )?;
             RuntimeResources::new_with_device_memory_plan(
                 &self.device_info,
                 &bootstrap,
-                backend_packs,
+                SignedBackendPacks::shared(),
             )?
         };
         #[cfg(not(feature = "gpu-device-pool"))]

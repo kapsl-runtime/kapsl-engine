@@ -38,7 +38,7 @@ pub(crate) fn routed_pack(
     let catalog = Arc::new(SignedPackCatalog::new(manager.clone()));
     let selector = BackendSelector::new(target.clone(), manager.runtime_version())?;
     let routing = PackRouting::new(catalog.clone(), selector);
-    let Some(routed) = routing.route_load(manifest, requested, &[]) else {
+    let Some(routed) = routing.route_load(manifest, None, requested, &[]) else {
         return Ok(None);
     };
     let route = routed.map_err(|refusal| refusal.to_string())?;

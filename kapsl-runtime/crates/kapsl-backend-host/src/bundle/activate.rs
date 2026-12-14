@@ -4,16 +4,14 @@
 
 use crate::bundle::{
     bundle_cache_root, inspect_bundle_manifest, read_bounded, read_bundle_manifest_file,
-    target_for_accelerator_profile, target_for_bundle_host, target_for_onnx_profile,
-    validate_bundle_manifest_shape, validate_bundle_relative_path, verify_bundle_tree,
-    verify_checksum_inventory, verify_digest, BUNDLE_CHECKSUMS_PATH,
-    BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH,
-    BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
+    target_for_accelerator_profile, target_for_bundle_host, validate_bundle_manifest_shape,
+    validate_bundle_relative_path, verify_bundle_tree, verify_checksum_inventory, verify_digest,
+    BUNDLE_CHECKSUMS_PATH, BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH,
+    BUNDLE_INDEX_SIGNATURE_PATH, BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
 };
 use crate::pack_route::routed_pack;
 use crate::{
-    llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
-    onnx_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
+    llama_cpp_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
     safe_extract_tar_gz, sha256_file, unique_nonce, BackendIndex, BackendManager,
 };
 use fs2::FileExt;
@@ -233,20 +231,8 @@ fn validate_extracted_bundle(
         validate_serving_backend_declaration(&embedded_manifest)?;
         resolve_serving_backend(&embedded_manifest, None)?;
         let kind = kapsl_core::EngineKind::resolve(&embedded_manifest);
-        if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
+        if kind.is_gguf() && !packs_published {
             return Err(packs_unpublished(&embedded_manifest, &target.platform).into());
-        }
-        if kind.uses_onnx_session() {
-            if let Some(profile) =
-                onnx_pack_profile_for_target(&embedded_manifest, target.accelerator)?
-            {
-                let pack_target = target_for_onnx_profile(&target, profile);
-                let requirements = onnx_backend_pack_requirements(&embedded_manifest, profile)?;
-                let selection =
-                    manager.select_compatible_pack(&index, &requirements, &pack_target)?;
-                required_backend_ids
-                    .insert((selection.manifest.backend, selection.manifest.profile));
-            }
         }
         if packs_published {
             if let Some(profile) =
