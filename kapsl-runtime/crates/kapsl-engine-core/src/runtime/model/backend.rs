@@ -9,6 +9,7 @@ use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{EngineError, EngineHandle};
 use kapsl_hal::device::DeviceInfo;
+use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +31,11 @@ pub(super) struct PreparedBackend {
     /// set). Routes known to take nothing from the pool clear it; every
     /// other route keeps it, as every load did before (#443).
     uses_device_pool: bool,
+    /// The label of a backend pack that draws from the device pool. Its
+    /// model is admitted to the pool under it, and only when its plan
+    /// leaves device memory to the runtime. `None` for the routes that
+    /// predate backend packs, which are labelled by their engine kind.
+    pool_backend: Option<PoolBackend>,
 }
 
 impl PreparedBackend {
@@ -39,6 +45,13 @@ impl PreparedBackend {
         self.uses_device_pool = false;
         self
     }
+
+    /// Mark a backend pack that draws from the device pool under `label`.
+    pub(super) fn with_pack_pool(mut self, label: PoolBackend) -> Self {
+        self.uses_device_pool = true;
+        self.pool_backend = Some(label);
+        self
+    }
 }
 
 impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
@@ -46,6 +59,7 @@ impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
         Self {
             inner,
             uses_device_pool: true,
+            pool_backend: None,
         }
     }
 }
@@ -204,6 +218,18 @@ impl std::error::Error for BackendLoadFailure {
     }
 }
 
+/// Whether `report` plans device memory that the runtime allocates for the
+/// backend: memory a pack takes from the device pool.
+fn leaves_device_memory_to_runtime(report: &kapsl_engine_api::MemoryReport) -> bool {
+    report.allocations.iter().any(|allocation| {
+        allocation.source == kapsl_engine_api::MemoryAllocationSource::RuntimeManaged
+            && matches!(
+                allocation.domain,
+                kapsl_engine_api::MemoryDomain::Cuda { .. }
+            )
+    })
+}
+
 /// Execute the runtime-owned backend load transaction.
 ///
 /// One backend-neutral plan is admitted before the backend can allocate,
@@ -227,6 +253,10 @@ pub(super) async fn load_runtime_backend(
     let mut planned_report = backend
         .planned_memory(model_file_path)
         .map_err(|error| format!("backend memory plan failed: {error}"))?;
+    // A pack draws from the device pool only for the device memory its
+    // plan leaves to the runtime.
+    let uses_device_pool = backend.uses_device_pool
+        && (backend.pool_backend.is_none() || leaves_device_memory_to_runtime(&planned_report));
     if engine_kind.uses_onnx_session() {
         // ORT's own arena grows with busy sessions (ResNet-50 loads at 950 MB
         // and reaches 1758 MB), so reserve the peak, not the load-time figure.
@@ -251,7 +281,7 @@ pub(super) async fn load_runtime_backend(
     let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, backend.uses_device_pool)
+        .begin_load(&plan, engine_kind, uses_device_pool, backend.pool_backend)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
 

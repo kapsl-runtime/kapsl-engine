@@ -8,6 +8,7 @@ use crate::runtime::memory::device::{
     DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, GGUF_POOL_BACKEND,
     NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
 };
+use crate::runtime::memory::device::{pack_bytes_in, quota_names, settings_of_0_3_2};
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
 use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::gpu_arena::{
@@ -560,4 +561,73 @@ fn the_pool_floor_refusal_text_is_the_one_the_harness_parses() {
             "automatic CUDA pool on device 1 is 1 bytes but the dynamic load requires at least 2 bytes; \
              the pool still has live allocations and cannot be rematerialized"
         );
+}
+
+#[test]
+fn a_pack_quota_list_gives_each_pack_its_bytes() {
+    const NAME: &str = "KAPSL_GPU_PACK_MAX_BYTES";
+    let list = " onnx=2G, llama-cpp = 512m ,vendor.backend-1=4096,";
+    assert_eq!(pack_bytes_in(list, NAME, &["onnx"]), Ok(Some(2 << 30)));
+    assert_eq!(
+        pack_bytes_in(list, NAME, &["llama-cpp"]),
+        Ok(Some(512 << 20))
+    );
+    assert_eq!(
+        pack_bytes_in(list, NAME, &["vendor.backend-1"]),
+        Ok(Some(4096))
+    );
+    assert_eq!(pack_bytes_in(list, NAME, &["sglang"]), Ok(None));
+    assert_eq!(pack_bytes_in("", NAME, &["onnx"]), Ok(None));
+    // The first of the names a workload goes by wins, wherever the list puts
+    // it, and a name is taken as it is written.
+    assert_eq!(
+        pack_bytes_in("llama-cpp=1G,gguf=2G", NAME, &["gguf", "llama-cpp"]),
+        Ok(Some(2 << 30))
+    );
+    assert_eq!(pack_bytes_in("ONNX=1G", NAME, &["onnx"]), Ok(None));
+
+    // A mistake anywhere in the list is refused, whichever pack is asked for.
+    for list in ["onnx", "=1G", "onnx=", "onnx=lots", "onnx=1G,llama-cpp"] {
+        let error = pack_bytes_in(list, NAME, &["sglang"]).unwrap_err();
+        assert!(error.starts_with("invalid entry `"), "{list}: {error}");
+        assert!(error.contains(NAME), "{error}");
+    }
+}
+
+#[test]
+fn a_pack_has_the_0_3_2_settings_of_its_backend_group() {
+    use kapsl_hal::pool_backend::PoolBackend;
+
+    let onnx = (
+        "KAPSL_GPU_ONNX_GUARANTEED_BYTES",
+        "KAPSL_GPU_ONNX_MAX_BYTES",
+    );
+    let gguf = (
+        "KAPSL_GPU_GGUF_GUARANTEED_BYTES",
+        "KAPSL_GPU_GGUF_MAX_BYTES",
+    );
+    let native = (
+        "KAPSL_GPU_NATIVE_GUARANTEED_BYTES",
+        "KAPSL_GPU_NATIVE_MAX_BYTES",
+    );
+    for (backend, settings) in [
+        (ONNX_POOL_BACKEND, onnx),
+        (PoolBackend::named("onnxruntime"), onnx),
+        (GGUF_POOL_BACKEND, gguf),
+        (PoolBackend::named("llama-cpp"), gguf),
+        (PoolBackend::named("llama_cpp"), gguf),
+        (NATIVE_POOL_BACKEND, native),
+        (PoolBackend::named("vendor.backend-1"), native),
+    ] {
+        assert_eq!(settings_of_0_3_2(backend), settings, "{backend}");
+    }
+
+    // A workload is named by its pack id; the llama.cpp route's group also by
+    // the llama.cpp pack's.
+    assert_eq!(
+        quota_names(PoolBackend::named("vendor.backend-1")),
+        ["vendor.backend-1"]
+    );
+    assert_eq!(quota_names(ONNX_POOL_BACKEND), ["onnx"]);
+    assert_eq!(quota_names(GGUF_POOL_BACKEND), ["gguf", "llama-cpp"]);
 }

@@ -128,6 +128,10 @@ impl NativePackInstance {
     ) -> Result<Arc<Self>, String> {
         let requires_governed_memory =
             pack.api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR != 0;
+        // A backend contract v1 pack's device-pool allocations carry its pack
+        // id, under which the engine admits its model. A route's pack keeps
+        // the label of its backend's group.
+        let labelled_by_pack_id = matches!(options, NativeOptions::Settings(_));
         let host = NativeBackendHost::new(
             resources,
             &pack.manifest.backend,
@@ -137,6 +141,7 @@ impl NativePackInstance {
             replica_id,
             requires_governed_memory,
             pack.api.capabilities & KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR != 0,
+            labelled_by_pack_id,
         )?;
         Self::initialize_with_host(
             pack, manifest, provider, host, device_id, model_id, replica_id, options,

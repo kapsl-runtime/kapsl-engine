@@ -923,3 +923,48 @@ async fn a_model_gets_no_more_replicas_than_its_pack_runs() {
     );
     assert_eq!(pool.size(), 2);
 }
+
+#[test]
+fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
+    // A native accelerator pack must take the governed allocator: its
+    // manifest is refused otherwise.
+    assert!(takes_device_pool(&pack("fake-native", "native", "cuda", |_| {})));
+    assert!(!takes_device_pool(&pack("fake-native", "native", "cpu", |_| {})));
+    // A managed pack's backend runs in its own process.
+    assert!(!takes_device_pool(&pack("fake-managed", "managed", "cuda", |_| {})));
+}
+
+#[test]
+fn a_packs_device_demand_follows_its_memory_estimate() {
+    use crate::runtime::model::load_plan::pack_device_demand_bytes;
+    use kapsl_pack_manifest::MemoryEstimate;
+
+    const MIB: u64 = 1 << 20;
+    // Nothing estimated: the weights alone.
+    assert_eq!(
+        pack_device_demand_bytes(&MemoryEstimate::default(), 100 * MIB),
+        100 * MIB
+    );
+    let estimate = MemoryEstimate {
+        accelerator_bytes: Some(64 * MIB),
+        workspace_weight_ppm: Some(250_000),
+        minimum_workspace_bytes: Some(32 * MIB),
+        ..MemoryEstimate::default()
+    };
+    // Fixed bytes, weights, and a quarter of the weights as workspace.
+    assert_eq!(
+        pack_device_demand_bytes(&estimate, 400 * MIB),
+        64 * MIB + 400 * MIB + 100 * MIB
+    );
+    // The workspace is never below the pack's minimum.
+    assert_eq!(
+        pack_device_demand_bytes(&estimate, 40 * MIB),
+        64 * MIB + 40 * MIB + 32 * MIB
+    );
+    // A huge estimate saturates instead of wrapping.
+    let huge = MemoryEstimate {
+        accelerator_bytes: Some(u64::MAX),
+        ..MemoryEstimate::default()
+    };
+    assert_eq!(pack_device_demand_bytes(&huge, MIB), u64::MAX);
+}

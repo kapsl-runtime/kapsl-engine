@@ -21,6 +21,60 @@ pub(super) fn configured_bytes(name: &str, device_id: usize) -> Result<Option<us
     })
 }
 
+/// What the list setting `name` gives the backend pack called one of
+/// `packs` on `device_id`: its `_<device>` form first, then the setting for
+/// every device. `None` when neither names the pack.
+pub(super) fn configured_pack_bytes(
+    name: &str,
+    packs: &[&str],
+    device_id: usize,
+) -> Result<Option<usize>, String> {
+    for name in [format!("{name}_{device_id}"), name.to_string()] {
+        let Some(raw) = optional_env_var(&name) else {
+            continue;
+        };
+        if let Some(bytes) = pack_bytes_in(&raw, &name, packs)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// The bytes `raw`, the value of the list setting `name`, gives the first
+/// of `packs` it names. Every entry is checked, so a mistake in the list is
+/// found whichever pack is asked for.
+pub(super) fn pack_bytes_in(
+    raw: &str,
+    name: &str,
+    packs: &[&str],
+) -> Result<Option<usize>, String> {
+    let mut found: Option<(usize, usize)> = None;
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let invalid = || {
+            format!(
+                "invalid entry `{entry}` in {name}; write <pack id>=<bytes>, comma separated, \
+                 with a positive byte count or a k/m/g suffix"
+            )
+        };
+        let (pack, bytes) = entry.split_once('=').ok_or_else(invalid)?;
+        let (pack, bytes) = (pack.trim(), bytes.trim());
+        if pack.is_empty() {
+            return Err(invalid());
+        }
+        let bytes = parse_cuda_memory_limit(bytes).ok_or_else(invalid)?;
+        if let Some(rank) = packs.iter().position(|candidate| *candidate == pack) {
+            if found.is_none_or(|(best, _)| rank < best) {
+                found = Some((rank, bytes));
+            }
+        }
+    }
+    Ok(found.map(|(_, bytes)| bytes))
+}
+
 fn configured_value(name: &str, device_id: usize) -> Option<(String, String)> {
     let per_device_name = format!("{name}_{device_id}");
     if let Some(value) = optional_env_var(&per_device_name) {

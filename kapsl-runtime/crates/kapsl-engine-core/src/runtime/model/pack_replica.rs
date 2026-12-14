@@ -18,6 +18,7 @@ use crate::runtime::resources::{PackReplicaRequest, RuntimeResources};
 use crate::DynError;
 use kapsl_core::EngineKind;
 use kapsl_hal::device::DeviceInfo;
+use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use kapsl_scheduler::Scheduler;
 use std::num::NonZeroU32;
@@ -110,10 +111,16 @@ pub(super) async fn load_pack_replica(
             metrics: shared_metrics,
         },
     )?;
-    // The engine kind only chooses a model's share of the device pool, and a
-    // pack takes nothing from that pool.
+    // A pack that takes the runtime's device allocator draws from the device
+    // pool under its own id; any other pack takes nothing from that pool.
+    let prepared = PreparedBackend::from(backend);
+    let prepared = if takes_device_pool(route.pack()) {
+        prepared.with_pack_pool(PoolBackend::named(&route.pack().backend))
+    } else {
+        prepared.without_device_pool()
+    };
     let backend = load_runtime_backend(
-        PreparedBackend::from(backend).without_device_pool(),
+        prepared,
         &plan.model_file_path,
         &placement.domains,
         &resources,
@@ -168,6 +175,15 @@ pub(super) fn pack_replica_limit(pack: &PackManifest) -> Option<u32> {
 /// pack built for an accelerator gets CUDA devices from the package's
 /// placement: one per rank for a managed pack, which runs its own ranks, and
 /// one for a native pack. Replicas take the devices in turn.
+/// Whether `pack` draws its device memory from the runtime's device pool: a
+/// native pack on an accelerator that takes the runtime's device allocator.
+/// A managed pack runs in its own process and never does.
+pub(super) fn takes_device_pool(pack: &PackManifest) -> bool {
+    pack.execution_mode == ExecutionMode::Native
+        && pack.accelerator_profile != AcceleratorProfile::Cpu
+        && pack.capabilities.governed_device_allocator
+}
+
 fn place_pack_replica(
     plan: &ModelLoadPlan,
     role: ReplicaLoadRole,

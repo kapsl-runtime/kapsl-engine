@@ -418,7 +418,7 @@ pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
     // process's device pool.
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, false)
+        .begin_load(&plan, engine_kind, false, None)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
     admission
