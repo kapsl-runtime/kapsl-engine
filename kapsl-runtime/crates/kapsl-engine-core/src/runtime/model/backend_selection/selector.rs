@@ -1,8 +1,8 @@
 //! Choosing the backend pack of one load from the pack manifests alone.
 
 use super::{
-    compare_pack_versions, BackendAccelerator, BackendRequest, BackendSource, BackendTarget,
-    PackHostNeeds,
+    compare_pack_versions, AcceleratorPreference, BackendAccelerator, BackendRequest,
+    BackendSource, BackendTarget, PackHostNeeds,
 };
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
@@ -61,11 +61,13 @@ enum Rejection {
 /// Chooses the backend pack of a load for one host and one engine version.
 ///
 /// It reads only what pack manifests declare: the ids, what the pack serves,
-/// where it runs and its priority.
+/// where it runs and its priority, and the accelerator builds the package
+/// asks for.
 #[derive(Clone, Debug)]
 pub struct BackendSelector {
     target: BackendTarget,
     runtime_version: Version,
+    accelerators: AcceleratorPreference,
 }
 
 impl BackendSelector {
@@ -76,6 +78,7 @@ impl BackendSelector {
         Ok(Self {
             target,
             runtime_version,
+            accelerators: AcceleratorPreference::default(),
         })
     }
 
@@ -83,19 +86,33 @@ impl BackendSelector {
         &self.target
     }
 
+    /// This selector for a package that asks for the accelerator builds of
+    /// `accelerators`, best first.
+    pub fn preferring(&self, accelerators: AcceleratorPreference) -> Self {
+        Self {
+            accelerators,
+            ..self.clone()
+        }
+    }
+
     /// Choose among `packs` the one that serves `contract` for `request`.
     ///
     /// A request that names a backend considers only the packs with that id
-    /// or alias. Among the compatible packs the highest `priority` wins. Two
-    /// packs of one backend with the same priority are ordered by how exactly
-    /// they match the target accelerator, then by pack version. Packs that
-    /// stay level, and equally ranked packs of different backends, are
-    /// refused as ambiguous: the engine does not guess.
+    /// or alias. A package that asks for accelerator builds gets only packs
+    /// of those builds, and the build it names first wins. Among the rest
+    /// the highest `priority` wins, and two packs of one backend with the
+    /// same priority are ordered by pack version. Packs that stay level, and
+    /// equally ranked packs of different backends, are refused as
+    /// ambiguous: the engine does not guess.
     ///
     /// A pack built for the CPU needs no accelerator, so it also runs on a
-    /// host that has one. There it serves only a backend that has no pack
-    /// for an accelerator for this model: where a backend has one, a load
-    /// must not land on the CPU because that pack does not fit the host.
+    /// host that has one. There it serves a package that asks for the CPU,
+    /// and otherwise only a backend that has no pack for an accelerator for
+    /// this model: where a backend has one, a load must not land on the CPU
+    /// because that pack does not fit the host.
+    ///
+    /// A TensorRT pack serves only a package that names `tensorrt`. It then
+    /// runs on a CUDA host too: the pack brings its own TensorRT runtime.
     pub fn select<'a>(
         &self,
         packs: impl IntoIterator<Item = &'a PackManifest>,
@@ -143,6 +160,7 @@ impl BackendSelector {
                 Some(rejection) => rejected.push((pack, rejection)),
                 None if self.on_accelerator()
                     && built_for_cpu(pack)
+                    && !self.accelerators.names(AcceleratorProfile::Cpu)
                     && accelerated.contains(pack.backend.as_str()) =>
                 {
                     rejected.push((
@@ -238,20 +256,45 @@ impl BackendSelector {
                 contract.task
             )));
         }
+        let profile = pack.accelerator_profile;
+        if profile == AcceleratorProfile::Tensorrt && !self.accelerators.names(profile) {
+            return Some(Rejection::Host(
+                "is built for TensorRT, which serves only a package that names `tensorrt` among \
+                 its providers"
+                    .to_string(),
+            ));
+        }
+        if self.accelerators.position(profile).is_none() {
+            return Some(Rejection::Host(format!(
+                "is built for {}, and the package asks for {}",
+                profile.as_str(),
+                self.accelerators.describe()
+            )));
+        }
         let needs = PackHostNeeds {
             platform: &pack.platform,
             architecture: &pack.architecture,
-            accelerator_profile: pack.accelerator_profile.as_str(),
+            accelerator_profile: profile.as_str(),
             minimum_cuda: pack.minimum_cuda.as_deref(),
             minimum_driver: pack.minimum_driver.as_deref(),
         };
-        // A pack built for the CPU is checked against the host without its
-        // accelerator: it needs none.
         let fits_host = if built_for_cpu(pack) && self.on_accelerator() {
+            // A pack built for the CPU is checked against the host without
+            // its accelerator: it needs none.
             BackendTarget {
                 accelerator: BackendAccelerator::Cpu,
                 cuda_version: None,
                 driver_version: None,
+                ..self.target.clone()
+            }
+            .check_pack(&needs)
+        } else if profile == AcceleratorProfile::Tensorrt
+            && self.target.accelerator == BackendAccelerator::Cuda
+        {
+            // The package named TensorRT, and the pack brings its runtime:
+            // a CUDA host runs it.
+            BackendTarget {
+                accelerator: BackendAccelerator::TensorRt,
                 ..self.target.clone()
             }
             .check_pack(&needs)
@@ -281,34 +324,33 @@ impl BackendSelector {
         self.target.accelerator != BackendAccelerator::Cpu
     }
 
-    /// Whether `pack` is built for exactly the target's accelerator. A CUDA
-    /// pack also runs on a TensorRT target, where a TensorRT pack fits better.
-    fn exact_accelerator(&self, pack: &PackManifest) -> bool {
-        pack.accelerator_profile.as_str() == self.target.accelerator.as_str()
+    /// Where `pack`'s build stands in the package's order. Only compatible
+    /// packs are ranked, and they all have a place.
+    fn position(&self, pack: &PackManifest) -> usize {
+        self.accelerators
+            .position(pack.accelerator_profile)
+            .unwrap_or(usize::MAX)
     }
 
     /// Best pack first.
     fn rank(&self, left: &PackManifest, right: &PackManifest) -> Ordering {
-        right
-            .priority
-            .cmp(&left.priority)
-            .then_with(|| {
-                self.exact_accelerator(right)
-                    .cmp(&self.exact_accelerator(left))
-            })
+        self.position(left)
+            .cmp(&self.position(right))
+            .then_with(|| right.priority.cmp(&left.priority))
             .then_with(|| compare_pack_versions(&right.pack_version, &left.pack_version))
             .then_with(|| left.backend.cmp(&right.backend))
             .then_with(|| left.profile.cmp(&right.profile))
     }
 
     /// Whether nothing the manifests declare ranks `pack` below `selected`.
-    /// Only `priority` ranks one backend against another.
+    /// Only the package's order and `priority` rank one backend against
+    /// another.
     fn level(&self, pack: &PackManifest, selected: &PackManifest) -> bool {
-        pack.priority == selected.priority
+        self.position(pack) == self.position(selected)
+            && pack.priority == selected.priority
             && (pack.backend != selected.backend
-                || (self.exact_accelerator(pack) == self.exact_accelerator(selected)
-                    && compare_pack_versions(&pack.pack_version, &selected.pack_version)
-                        == Ordering::Equal))
+                || compare_pack_versions(&pack.pack_version, &selected.pack_version)
+                    == Ordering::Equal)
     }
 }
 

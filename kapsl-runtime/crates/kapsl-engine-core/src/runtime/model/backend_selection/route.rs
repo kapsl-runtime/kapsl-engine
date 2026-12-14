@@ -2,8 +2,8 @@
 
 use super::kv::kv_serving_for;
 use super::{
-    backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
-    PackCatalog, PackSettings, SettingOverride,
+    backend_request_for, AcceleratorPreference, BackendDecision, BackendRequest, BackendSelector,
+    InstalledPack, PackCatalog, PackSettings, SettingOverride,
 };
 use crate::runtime::memory::KvServing;
 use crate::runtime::model::serving_policy::{serving_policy_keeps, validate_model_contract};
@@ -111,6 +111,7 @@ impl PackRouting {
             .map_err(|error| format!("the backend packs of this engine cannot be read: {error}"))?;
         let decision = self
             .selector
+            .preferring(AcceleratorPreference::of(manifest))
             .select(&candidates, &contract, &request, source)?;
         let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
         let kv = kv_serving_for(manifest, &decision.selected.manifest, &settings)?;

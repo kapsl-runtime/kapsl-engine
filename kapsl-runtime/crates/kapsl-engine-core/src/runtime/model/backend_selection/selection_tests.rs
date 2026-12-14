@@ -716,38 +716,7 @@ fn a_pack_must_accept_this_engine_version() {
 }
 
 #[test]
-fn one_backend_prefers_the_exact_accelerator_then_the_newest_pack() {
-    // On a TensorRT target a CUDA pack runs too, but the TensorRT pack is
-    // the exact match, even when it is the older one.
-    let packs = [
-        pack("ort", "cuda12", |manifest| {
-            manifest["pack_version"] = json!("2.0.0")
-        }),
-        pack("ort", "tensorrt10", |manifest| {
-            on_accelerator(manifest, "tensorrt")
-        }),
-    ];
-    let tensorrt = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
-    let decision = selector(tensorrt)
-        .select(
-            &packs,
-            &causal_lm(),
-            &BackendRequest::Auto,
-            BackendSource::Auto,
-        )
-        .unwrap();
-    assert_eq!(decision.selected.profile(), "tensorrt10");
-    // A CUDA target cannot run the TensorRT pack.
-    let decision = selector(cuda_host())
-        .select(
-            &packs,
-            &causal_lm(),
-            &BackendRequest::Auto,
-            BackendSource::Auto,
-        )
-        .unwrap();
-    assert_eq!(decision.selected.profile(), "cuda12");
-
+fn one_backend_prefers_the_newest_pack() {
     let packs = [
         pack("alpha", "cu126", |manifest| {
             manifest["pack_version"] = json!("1.9.0")
@@ -765,6 +734,84 @@ fn one_backend_prefers_the_exact_accelerator_then_the_newest_pack() {
         )
         .unwrap();
     assert_eq!(decision.selected.profile(), "cu124");
+}
+
+/// The CPU, CUDA and TensorRT builds of one backend, at one priority.
+fn three_builds() -> [PackManifest; 3] {
+    [
+        pack("onnx", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+        pack("onnx", "cuda12", |_| {}),
+        pack("onnx", "tensorrt10", |manifest| {
+            on_accelerator(manifest, "tensorrt")
+        }),
+    ]
+}
+
+/// The build of [`three_builds`] chosen on `target` for a package that
+/// names the providers `names`, first the preferred one.
+fn chosen(target: BackendTarget, names: &[&str]) -> Result<String, String> {
+    let mut manifest = package("");
+    let requirements = &mut manifest.hardware_requirements;
+    requirements.preferred_provider = names.first().map(|name| name.to_string());
+    requirements.fallback_providers = names.iter().skip(1).map(|name| name.to_string()).collect();
+    selector(target)
+        .preferring(AcceleratorPreference::of(&manifest))
+        .select(
+            &three_builds(),
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .map(|decision| decision.selected.profile().to_string())
+}
+
+#[test]
+fn the_packages_provider_order_picks_the_build() {
+    let cpu_host = BackendTarget {
+        accelerator: BackendAccelerator::Cpu,
+        cuda_version: None,
+        driver_version: None,
+        ..cuda_host()
+    };
+    let tensorrt_host = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
+
+    // A package that names no provider leaves it to the host, and never
+    // gets TensorRT.
+    assert_eq!(chosen(cuda_host(), &[]).unwrap(), "cuda12");
+    assert_eq!(chosen(tensorrt_host, &[]).unwrap(), "cuda12");
+    assert_eq!(chosen(cpu_host.clone(), &[]).unwrap(), "cpu");
+    // A CPU wish gets the CPU pack on a GPU host.
+    assert_eq!(chosen(cuda_host(), &["cpu"]).unwrap(), "cpu");
+    assert_eq!(chosen(cuda_host(), &["cpu", "cuda"]).unwrap(), "cpu");
+    // The first named build that runs here wins.
+    assert_eq!(chosen(cuda_host(), &["cuda", "cpu"]).unwrap(), "cuda12");
+    assert_eq!(chosen(cpu_host.clone(), &["cuda", "cpu"]).unwrap(), "cpu");
+    // TensorRT when the package names it, on a CUDA host too.
+    assert_eq!(
+        chosen(cuda_host(), &["tensorrt", "cuda"]).unwrap(),
+        "tensorrt10"
+    );
+    assert_eq!(
+        chosen(cuda_host(), &["cuda", "tensorrt"]).unwrap(),
+        "cuda12"
+    );
+    // A name that is no pack build is left out.
+    assert_eq!(chosen(cuda_host(), &["metal", " CPU "]).unwrap(), "cpu");
+    assert_eq!(chosen(cuda_host(), &["coreml"]).unwrap(), "cuda12");
+
+    // Nothing the package names runs here.
+    let error = chosen(cpu_host, &["cuda"]).unwrap_err();
+    assert!(
+        error.contains("onnx/cpu: is built for cpu, and the package asks for cuda"),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "onnx/tensorrt10: is built for TensorRT, which serves only a package that names \
+             `tensorrt` among its providers"
+        ),
+        "{error}"
+    );
 }
 
 #[test]
