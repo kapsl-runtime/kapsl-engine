@@ -9,6 +9,7 @@ use crate::runtime::model::backend::{
 use crate::runtime::model::load_plan::{start_isolated_worker, ModelLoadPlan};
 use crate::runtime::model::pack_replica::load_pack_replica;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::model::BackendRequest;
 use crate::runtime::resources::RuntimeResources;
 use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
@@ -174,8 +175,16 @@ pub(super) async fn load_in_process_replica(
     } else {
         None
     };
-    let worker =
-        start_isolated_worker(&plan, worker_memory, resources.backend_packs().offline()).await?;
+    let worker = start_isolated_worker(
+        &plan,
+        worker_memory,
+        resources.backend_packs().offline(),
+        plan.serving_backend
+            .load_request()
+            .map(BackendRequest::from),
+        Vec::new(),
+    )
+    .await?;
     let mut engines = if let Some(worker) = worker {
         let engine_count = if role.is_primary() {
             device_mesh

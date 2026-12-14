@@ -592,10 +592,21 @@ fn plan_pack_device_demand(
         return Ok(());
     }
     let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
-    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, plan.replica_id) else {
+    // An isolated worker plans its model as replica 0 of its own process.
+    let isolated = plan.isolate_process && pack.execution_mode == ExecutionMode::Native;
+    let replica_id = if isolated { 0 } else { plan.replica_id };
+    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, replica_id) else {
         // No CUDA device to place on: the load itself says why.
         return Ok(());
     };
+    if isolated {
+        // The worker allocates in its own process: keep its device free of
+        // a pool this process would provision for it.
+        for device_id in device_ids {
+            bootstrap.mark_isolated_worker(device_id);
+        }
+        return Ok(());
+    }
     let model_bytes = std::fs::metadata(&plan.model_file_path)
         .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
         .len();
@@ -622,16 +633,24 @@ pub(crate) fn pack_device_demand_bytes(
     memory: &kapsl_pack_manifest::MemoryEstimate,
     model_bytes: u64,
 ) -> u64 {
-    let workspace = u64::try_from(
-        u128::from(model_bytes) * u128::from(memory.workspace_weight_ppm.unwrap_or(0)) / 1_000_000,
-    )
-    .unwrap_or(u64::MAX)
-    .max(memory.minimum_workspace_bytes.unwrap_or(0));
     memory
         .accelerator_bytes
         .unwrap_or(0)
         .saturating_add(model_bytes)
-        .saturating_add(workspace)
+        .saturating_add(pack_workspace_bytes(memory, model_bytes))
+}
+
+/// The workspace a pack's manifest estimates for a model of `model_bytes`:
+/// its share of the weights, at least the pack's minimum.
+pub(crate) fn pack_workspace_bytes(
+    memory: &kapsl_pack_manifest::MemoryEstimate,
+    model_bytes: u64,
+) -> u64 {
+    u64::try_from(
+        u128::from(model_bytes) * u128::from(memory.workspace_weight_ppm.unwrap_or(0)) / 1_000_000,
+    )
+    .unwrap_or(u64::MAX)
+    .max(memory.minimum_workspace_bytes.unwrap_or(0))
 }
 
 /// Mark the model's devices as pool consumers when its route allocates from
@@ -778,10 +797,14 @@ fn planned_external_weight_bytes(kind: EngineKind, model_path: &Path) -> Result<
 /// parent's reservation for it (see [`reserve_isolated_worker_memory`]): it is
 /// tied to the worker's life, and dropped here when no worker is kept.
 /// `offline` is the parent's backend-pack setting, which the worker inherits.
+/// The worker plans the model with `serving_backend`, the backend the load
+/// request named, and `pack_settings`, the settings of its backend pack.
 pub(super) async fn start_isolated_worker(
     plan: &ModelLoadPlan,
     memory: Option<IsolatedWorkerMemory>,
     offline: bool,
+    serving_backend: Option<BackendRequest>,
+    pack_settings: Vec<String>,
 ) -> Result<Option<Arc<WorkerProcess>>, Box<dyn std::error::Error + Send + Sync>> {
     if !plan.isolate_process {
         return Ok(None);
@@ -802,7 +825,8 @@ pub(super) async fn start_isolated_worker(
         plan.scheduler_queue_delay_ms,
         plan.worker_topology,
         plan.worker_tp_degree,
-        plan.serving_backend.load_request(),
+        serving_backend,
+        pack_settings,
         offline,
     ) {
         Ok(worker) => {

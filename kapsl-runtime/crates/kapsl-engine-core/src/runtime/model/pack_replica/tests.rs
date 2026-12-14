@@ -719,16 +719,6 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
     let mut plan = planner
         .prepare(MODEL_ID, MODEL_ID, 0, &in_process, None)
         .unwrap();
-    plan.isolate_process = true;
-    assert_eq!(
-        load(plan).await,
-        "model `echo` asks for process isolation, which is not available for a model on the \
-         in-process backend pack fake-native/cpu"
-    );
-
-    let mut plan = planner
-        .prepare(MODEL_ID, MODEL_ID, 0, &in_process, None)
-        .unwrap();
     plan.use_pipeline_backend = true;
     assert_eq!(
         load(plan).await,
@@ -822,7 +812,13 @@ fn a_pack_for_an_accelerator_gets_its_devices_from_the_packages_placement() {
         } else {
             ReplicaLoadRole::Autoscaled
         };
-        place_pack_replica(&plan, role, &device_info, plan.pack_route().unwrap())
+        place_pack_replica(
+            &plan,
+            role,
+            &device_info,
+            plan.pack_route().unwrap(),
+            plan.replica_id,
+        )
     };
     let cuda = |device_ids: &[usize]| PackPlacement {
         device_ids: device_ids.to_vec(),
@@ -997,4 +993,60 @@ fn a_packs_device_demand_follows_its_memory_estimate() {
         ..MemoryEstimate::default()
     };
     assert_eq!(pack_device_demand_bytes(&huge, MIB), u64::MAX);
+}
+
+#[test]
+fn an_isolated_worker_reserves_what_its_pack_estimates() {
+    use kapsl_engine_api::{
+        MemoryAllocationClass as Class, MemoryAllocationSource as Source,
+        MemoryDomain as EngineDomain,
+    };
+    use kapsl_pack_manifest::MemoryEstimate;
+
+    const MIB: u64 = 1 << 20;
+    let mib = |count: u64| usize::try_from(count * MIB).unwrap();
+    let mut gpu = pack("fake-native", "native", "cuda", |_| {});
+    let domains = [MemoryDomain::Cuda { device_id: 1 }, MemoryDomain::Host];
+
+    // A pack that estimates nothing leaves the file-size estimate in place.
+    gpu.memory = MemoryEstimate::default();
+    assert_eq!(
+        pack_memory_report(&gpu, 100 * MIB, &domains, MODEL_ID, 2),
+        Err("backend pack fake-native/cuda estimates no memory".to_string())
+    );
+
+    gpu.memory = MemoryEstimate {
+        host_bytes: Some(8 * MIB),
+        accelerator_bytes: Some(64 * MIB),
+        workspace_weight_ppm: Some(250_000),
+        ..MemoryEstimate::default()
+    };
+    let report = pack_memory_report(&gpu, 400 * MIB, &domains, MODEL_ID, 2).unwrap();
+    let rows: Vec<(EngineDomain, Class, usize)> = report
+        .allocations
+        .iter()
+        .map(|row| (row.domain.clone(), row.class, row.bytes))
+        .collect();
+    // Fixed bytes and weights, then a quarter of the weights as workspace.
+    assert_eq!(
+        rows,
+        [
+            (
+                EngineDomain::Cuda { device_id: 1 },
+                Class::PersistentWeights,
+                mib(464)
+            ),
+            (
+                EngineDomain::Cuda { device_id: 1 },
+                Class::TransientWorkspace,
+                mib(100)
+            ),
+            (EngineDomain::Host, Class::ModelSession, mib(408)),
+            (EngineDomain::Host, Class::TransientWorkspace, mib(100)),
+        ]
+    );
+    assert!(report
+        .allocations
+        .iter()
+        .all(|row| row.source == Source::BackendManaged));
 }

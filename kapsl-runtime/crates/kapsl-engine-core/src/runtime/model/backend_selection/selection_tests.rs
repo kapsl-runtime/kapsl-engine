@@ -1372,3 +1372,52 @@ fn a_backend_without_a_model_gets_the_build_of_the_targets_accelerator() {
         Err("no backend pack has the id or alias `nobody`; the backends are: onnx".to_string())
     );
 }
+
+#[test]
+fn a_worker_is_given_the_settings_of_its_load_and_nothing_else() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = gamma_settings_schema();
+    });
+    let model = package("serving:\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n");
+    let overrides: Vec<SettingOverride> = ["flash_attention=null", r#"stop=["a=b"]"#]
+        .iter()
+        .map(|text| text.parse().unwrap())
+        .collect();
+    let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
+    let written: Vec<String> = settings
+        .worker_overrides(&model, &gamma)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    // Every setting, and null for each other key the package or the schema
+    // names.
+    let mut sorted = written.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [
+            "cache=null",
+            "flash_attention=null",
+            "fraction=null",
+            "n_ctx=4096",
+            r#"stop=["a=b"]"#,
+        ]
+    );
+
+    // The worker reads the same package, adds settings of its own, and ends
+    // up with the settings planned here.
+    struct WorkerDefaults;
+    impl PackSettingDefaults for WorkerDefaults {
+        fn for_pack(
+            &self,
+            _model_id: Option<u32>,
+            _pack: &PackManifest,
+            _declared: &serde_json::Map<String, Value>,
+        ) -> Vec<SettingOverride> {
+            vec!["fraction=0.5".parse().unwrap()]
+        }
+    }
+    let read: Vec<SettingOverride> = written.iter().map(|text| text.parse().unwrap()).collect();
+    let worker = PackSettings::for_load(&model, &gamma, Some((&WorkerDefaults, Some(7))), &read);
+    assert_eq!(worker, Ok(settings));
+}

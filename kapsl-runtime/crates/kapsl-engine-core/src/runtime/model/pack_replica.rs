@@ -9,14 +9,18 @@
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
 use crate::runtime::model::backend::{
-    load_runtime_backend, monitor_runtime_backend, PreparedBackend,
+    load_runtime_backend, monitor_runtime_backend, reserve_isolated_worker_memory, PreparedBackend,
 };
-use crate::runtime::model::load_plan::ModelLoadPlan;
+use crate::runtime::model::load_plan::{
+    pack_workspace_bytes, start_isolated_worker, ModelLoadPlan,
+};
 use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, ReplicaLoadRole};
 use crate::runtime::model::{select_replica_device_ids, PackRoute};
 use crate::runtime::resources::{PackReplicaRequest, RuntimeResources};
+use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
 use kapsl_core::EngineKind;
+use kapsl_engine_api::MemoryReport;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
@@ -60,21 +64,12 @@ pub(super) async fn load_pack_replica(
         )
         .into());
     }
-    if plan.isolate_process {
-        match mode {
-            ExecutionMode::Managed => log::info!(
-                "Ignoring the process-isolation request of model {}: backend pack {name} \
-                 already runs in a process of its own",
-                plan.base_model_id
-            ),
-            ExecutionMode::Native => {
-                return Err(format!(
-                    "model `{model}` asks for process isolation, which is not available for a \
-                     model on the in-process backend pack {name}"
-                )
-                .into());
-            }
-        }
+    if plan.isolate_process && mode == ExecutionMode::Managed {
+        log::info!(
+            "Ignoring the process-isolation request of model {}: backend pack {name} \
+             already runs in a process of its own",
+            plan.base_model_id
+        );
     }
     let host = resources.pack_host(mode).ok_or_else(|| {
         format!(
@@ -83,8 +78,17 @@ pub(super) async fn load_pack_replica(
             mode.as_str()
         )
     })?;
-    let placement = place_pack_replica(&plan, role, device_info, route)?;
+    let placement = place_pack_replica(&plan, role, device_info, route, plan.replica_id)?;
     let installed = route.install()?;
+    // An in-process pack asked to run apart runs in an isolated worker: a
+    // Kapsl process of its own that plans the same load on the same pack.
+    if plan.isolate_process && mode == ExecutionMode::Native {
+        if let Some(replica) =
+            load_in_worker(&plan, role, device_info, route, &resources, shared_metrics).await?
+        {
+            return Ok(replica);
+        }
+    }
 
     let backend = host.create_engine(
         &resources,
@@ -152,6 +156,151 @@ pub(super) async fn load_pack_replica(
     })
 }
 
+/// Load a replica of a native pack in an isolated worker: a Kapsl process of
+/// its own that plans the same model on the same pack, with the settings
+/// planned here, and serves it over a socket. The worker's memory is
+/// reserved here first, from the pack's estimate. `None` when the worker
+/// could not start and the plan lets the load run in this process instead.
+async fn load_in_worker(
+    plan: &ModelLoadPlan,
+    role: ReplicaLoadRole,
+    device_info: &DeviceInfo,
+    route: &PackRoute,
+    resources: &Arc<RuntimeResources>,
+    shared_metrics: &kapsl_monitor::metrics::KapslMetrics,
+) -> Result<Option<LoadedReplica>, DynError> {
+    let pack = route.pack();
+    // The worker plans its model as replica 0 of its own process.
+    let placement = place_pack_replica(plan, role, device_info, route, 0)?;
+    let planned = std::fs::metadata(&plan.model_file_path)
+        .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))
+        .and_then(|metadata| {
+            pack_memory_report(
+                pack,
+                metadata.len(),
+                &placement.domains,
+                plan.base_model_id,
+                plan.replica_id,
+            )
+        });
+    let memory = reserve_isolated_worker_memory(
+        &plan.model_file_path,
+        &placement.domains,
+        resources,
+        plan.base_model_id,
+        plan.replica_id,
+        EngineKind::Native,
+        plan.priority_weight,
+        planned.as_ref().map_err(String::as_str),
+    )
+    .await?;
+    let settings = route
+        .settings
+        .worker_overrides(&plan.loader.manifest, pack)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let Some(worker) = start_isolated_worker(
+        plan,
+        Some(memory),
+        resources.backend_packs().offline(),
+        route.decision.load_request().cloned(),
+        settings,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let engine = monitor_runtime_backend(
+        Box::new(RemoteEngine::new(plan.runtime_model_id, worker)),
+        plan.base_model_id,
+        &plan.loader.manifest.version,
+        shared_metrics,
+    );
+    let swap_handles = vec![engine.clone()];
+    let scheduler = Scheduler::new_with_cpu_pool(
+        vec![engine],
+        resources.cpu_pool().clone(),
+        1,
+        plan.scheduler_queue_size,
+        plan.scheduler_max_micro_batch,
+        plan.scheduler_queue_delay_ms,
+        None,
+    )
+    .with_queue_overflow_policy(plan.queue_overflow_policy);
+    log::info!(
+        "✓ Model {} replica {} is served by an isolated worker (backend pack {} version {})",
+        plan.base_model_id,
+        plan.replica_id,
+        route.pack_name(),
+        pack.pack_version
+    );
+    Ok(Some(LoadedReplica {
+        scheduler: Arc::new(scheduler),
+        swap_handles,
+        model_info: model_info_for_plan(plan, role, placement.provider),
+    }))
+}
+
+/// What a replica on `pack` uses on `domains`, from the pack's memory
+/// estimate for a model of `model_bytes`: on a CUDA device the pack's fixed
+/// accelerator bytes and the weights, on the host its fixed host bytes and
+/// the weights, and on each the workspace for them. `Err` when the pack
+/// estimates nothing; the caller then keeps the file-size estimate.
+fn pack_memory_report(
+    pack: &PackManifest,
+    model_bytes: u64,
+    domains: &[MemoryDomain],
+    model_id: u32,
+    replica_id: u32,
+) -> Result<MemoryReport, String> {
+    use kapsl_engine_api::{
+        MemoryAllocation, MemoryAllocationClass as Class, MemoryAllocationSource as Source,
+        MemoryDomain as EngineDomain,
+    };
+    let memory = &pack.memory;
+    if *memory == kapsl_pack_manifest::MemoryEstimate::default() {
+        return Err(format!(
+            "backend pack {}/{} estimates no memory",
+            pack.backend, pack.profile
+        ));
+    }
+    let bytes = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    let workspace = bytes(pack_workspace_bytes(memory, model_bytes));
+    let mut allocations = Vec::new();
+    for domain in domains {
+        let (engine_domain, weights, fixed) = match domain {
+            MemoryDomain::Cuda { device_id } => (
+                EngineDomain::Cuda {
+                    device_id: *device_id,
+                },
+                Class::PersistentWeights,
+                memory.accelerator_bytes,
+            ),
+            MemoryDomain::Host => (EngineDomain::Host, Class::ModelSession, memory.host_bytes),
+            // Other domains are planned from the file-size estimate.
+            _ => continue,
+        };
+        let weights_bytes = bytes(fixed.unwrap_or(0).saturating_add(model_bytes));
+        for (suffix, class, size) in [
+            ("weights", weights, weights_bytes),
+            ("workspace", Class::TransientWorkspace, workspace),
+        ] {
+            allocations.push(MemoryAllocation {
+                allocation_id: format!(
+                    "pack:{}:{model_id}:{replica_id}:{domain}:{suffix}",
+                    pack.backend
+                ),
+                domain: engine_domain.clone(),
+                class,
+                source: Source::BackendManaged,
+                bytes: size,
+            });
+        }
+    }
+    Ok(MemoryReport { allocations })
+}
+
 /// The most replicas of one model `pack` runs (`limits.replicas` in its
 /// manifest). `None` when the pack sets no limit.
 pub(super) fn pack_replica_limit(pack: &PackManifest) -> Option<u32> {
@@ -174,12 +323,14 @@ pub(super) fn takes_device_pool(pack: &PackManifest) -> bool {
 /// A pack built for the CPU runs on the CPU whatever the package prefers. A
 /// pack built for an accelerator gets CUDA devices from the package's
 /// placement: one per rank for a managed pack, which runs its own ranks, and
-/// one for a native pack. Replicas take the devices in turn.
+/// one for a native pack. Replicas take the devices in turn, and
+/// `replica_id` is the replica's place in that turn.
 fn place_pack_replica(
     plan: &ModelLoadPlan,
     role: ReplicaLoadRole,
     device_info: &DeviceInfo,
     route: &PackRoute,
+    replica_id: u32,
 ) -> Result<PackPlacement, String> {
     let pack: &PackManifest = route.pack();
     if pack.accelerator_profile == AcceleratorProfile::Cpu {
@@ -208,7 +359,7 @@ fn place_pack_replica(
              selected {cuda}"
         ));
     }
-    let device_ids = select_replica_device_ids(&selection.devices, ranks, plan.replica_id)?;
+    let device_ids = select_replica_device_ids(&selection.devices, ranks, replica_id)?;
     Ok(PackPlacement {
         domains: device_ids
             .iter()
