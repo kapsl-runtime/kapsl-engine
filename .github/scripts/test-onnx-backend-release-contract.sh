@@ -126,7 +126,11 @@ require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE'
 require_literal "$gpu_pool_certifier" 'onnx:$onnx_model_id:0:'
-require_literal "$gpu_pool_certifier" 'gguf:$gguf_model_id:0:'
+require_literal "$gpu_pool_certifier" 'llama-cpp:$gguf_model_id:0:'
+if grep -Fq 'gguf:$gguf_model_id:0:' "$gpu_pool_certifier"; then
+  echo "$gpu_pool_certifier must look for the llama.cpp pack's llama-cpp: pool owners" >&2
+  exit 1
+fi
 require_literal "$gpu_pack_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE: ${{ inputs.ort_profile }}'
 require_literal "$gpu_entry_workflow" 'candidate_artifact:'
 require_literal "$gpu_entry_workflow" 'candidate_artifact: ${{ needs.authorize-stable-release.outputs.candidate_artifact }}'

@@ -538,22 +538,23 @@ kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="onnx:0:0:pe
 kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="onnx:0:0:persistent-weights"} 4294967296
 kapsl_gpu_device_pool_owner_admitted{device="0",owner="onnx:0:0:persistent-weights"} 1
 kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="onnx:0:0:persistent-weights"} 1073741824
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:persistent-weights"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:persistent-weights"} 2147483648
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:kv-cache"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:kv-cache"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:kv-cache"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 2147483648
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:kv-cache"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
 EOF
   onnx_model_id=0
   gguf_model_id=1
   onnx_owner_prefix="onnx:$onnx_model_id:0:"
   onnx_allocation_owner="${onnx_owner_prefix}persistent-weights"
-  gguf_owner_prefix="gguf:$gguf_model_id:0:"
+  # The llama.cpp pack labels its pool owners with its pack id.
+  gguf_owner_prefix="llama-cpp:$gguf_model_id:0:"
   gguf_admission_owner="${gguf_owner_prefix}persistent-weights"
   gguf_kv_owner="${gguf_owner_prefix}kv-cache"
   logical_device_id=0
@@ -658,7 +659,7 @@ EOF
     || die "self-test rejected a valid unload snapshot"
   sed 's/kapsl_device_memory_external_bytes{device="0"} 0/kapsl_device_memory_external_bytes{device="0"} 2000/' \
     "$fixture/stopped-metrics.txt" >"$fixture/idle-metrics.txt"
-  awk '/owner="gguf:1:0:persistent-weights"/' "$fixture/metrics.txt" >>"$fixture/idle-metrics.txt"
+  awk '/owner="llama-cpp:1:0:persistent-weights"/' "$fixture/metrics.txt" >>"$fixture/idle-metrics.txt"
   reloaded_pool_snapshot_matches \
     "$fixture/idle-metrics.txt" 2000 2147483648 3 2147483648 4294967296 \
     || die "self-test rejected a valid reuse snapshot"
@@ -705,18 +706,18 @@ kapsl_gpu_device_pool_free_bytes{device="0"} 3221225472
 kapsl_gpu_device_pool_free_ranges{device="0"} 1
 kapsl_gpu_device_pool_largest_free_range_bytes{device="0"} 3221225472
 kapsl_gpu_device_pool_fragmentation_ratio{device="0"} 0
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:persistent-weights"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:persistent-weights"} 3221225472
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:kv-cache"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:kv-cache"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:kv-cache"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:kv-cache"} 3221225472
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 3221225472
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:kv-cache"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 3221225472
 EOF
-  sed -e '/owner="gguf:1:0:kv-cache"/d' \
+  sed -e '/owner="llama-cpp:1:0:kv-cache"/d' \
     -e 's/allocated_bytes{device="0"} 1073741824/allocated_bytes{device="0"} 0/' \
     -e 's/live_allocations{device="0"} 4/live_allocations{device="0"} 0/' \
     -e 's/free_bytes{device="0"} 3221225472/free_bytes{device="0"} 4294967296/' \
@@ -1192,7 +1193,8 @@ main() {
   gguf_model_id=1
   onnx_owner_prefix="onnx:$onnx_model_id:0:"
   onnx_allocation_owner="${onnx_owner_prefix}persistent-weights"
-  gguf_owner_prefix="gguf:$gguf_model_id:0:"
+  # The llama.cpp pack labels its pool owners with its pack id.
+  gguf_owner_prefix="llama-cpp:$gguf_model_id:0:"
   gguf_admission_owner="${gguf_owner_prefix}persistent-weights"
   gguf_kv_owner="${gguf_owner_prefix}kv-cache"
 
