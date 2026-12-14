@@ -926,12 +926,15 @@ async fn a_model_gets_no_more_replicas_than_its_pack_runs() {
 
 #[test]
 fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
+    let takes = |mode: &str, accelerator: &str| {
+        takes_device_pool(&pack(&format!("fake-{mode}"), mode, accelerator, |_| {}))
+    };
     // A native accelerator pack must take the governed allocator: its
     // manifest is refused otherwise.
-    assert!(takes_device_pool(&pack("fake-native", "native", "cuda", |_| {})));
-    assert!(!takes_device_pool(&pack("fake-native", "native", "cpu", |_| {})));
+    assert!(takes("native", "cuda"));
+    assert!(!takes("native", "cpu"));
     // A managed pack's backend runs in its own process.
-    assert!(!takes_device_pool(&pack("fake-managed", "managed", "cuda", |_| {})));
+    assert!(!takes("managed", "cuda"));
 }
 
 #[test]
