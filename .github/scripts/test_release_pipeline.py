@@ -397,30 +397,36 @@ class AssemblyTests(TestCase):
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
         # The engine archive and checksum, plus archive, checksum and manifest
-        # for each of the four stable packs (llama CPU and CUDA, vLLM, SGLang).
-        self.assertEqual(len(list(self.output.iterdir())), 14)
+        # for each of the four linux-x86_64 packs (llama CPU and CUDA, vLLM,
+        # SGLang) and the six CPU packs of the other platforms.
+        self.assertEqual(len(list(self.output.iterdir())), 32)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
-    def test_a_beta_also_needs_its_ort_and_other_platform_cpu_packs(self):
+    def test_a_beta_also_needs_its_linux_ort_packs(self):
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu", "ort-cuda12", "ort-tensorrt10"])
+        self.add_parts(["ort-cpu", "ort-cuda12"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64", "ort-cpu-windows-x86_64"])
-        with self.assertRaisesRegex(ValueError, "component set"):
-            build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-linux-aarch64", "llama-cpu-windows-x86_64"])
-        with self.assertRaisesRegex(ValueError, "component set"):
-            build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-macos-aarch64"])
+        self.add_parts(["ort-tensorrt10"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 14, plus archive, checksum and manifest for six ORT packs
-        # and three more llama.cpp CPU packs.
+        # The stable 32, plus archive, checksum and manifest for three ORT packs.
         self.assertEqual(len(list(self.output.iterdir())), 41)
-        # A stable build imports the ORT packs, so built ones are refused there.
-        self.assertEqual(build.assembled_components(True),
-                         [item["component"] for item in build.components(True)])
+
+    def test_stable_ships_every_platforms_cpu_packs_and_imports_the_linux_ort_packs(self):
+        stable = build.assembled_components(True)
+        for platform in build.ORT_CPU_PLATFORMS:
+            self.assertIn(f"ort-cpu-{platform}", stable)
+        for platform in build.LLAMA_CPU_PLATFORMS:
+            self.assertIn(f"llama-cpu-{platform}", stable)
+        # A stable build imports the linux-x86_64 ORT packs, so built ones are
+        # refused there.
+        for name in ["ort-cpu"] + [f"ort-{profile}" for profile in build.ORT_GPU_PROFILES]:
+            self.assertNotIn(name, stable)
+        next(self.root.glob("build-cuda-llama-cpu-macos-aarch64-*")).rename(
+            self.root.parent / "missing-macos-pack")
+        with self.assertRaisesRegex(ValueError, "component set"):
+            self.assemble()
 
     def test_missing_component_fails_without_moving_existing_outputs(self):
         next(self.root.iterdir()).rename(self.root.parent / "missing-component")
@@ -856,19 +862,18 @@ class WorkflowTests(TestCase):
         self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
         condition = " ".join(job(source, "assemble").split("runs-on:")[0].split())
         self.assertIn("needs.components.result == 'success'", condition)
-        self.assertIn("((needs.ort-gpu.result == 'success' "
-                      "&& needs.cpu-packs.result == 'success') "
-                      "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped' "
-                      "&& needs.cpu-packs.result == 'skipped'))", condition)
+        self.assertIn("&& needs.cpu-packs.result == 'success' "
+                      "&& (needs.ort-gpu.result == 'success' "
+                      "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped'))", condition)
         self.assertIn("if: inputs.stable_release",
                       step(source, "Import immutable signed ORT backend packs"))
         self.assertNotIn("collect-linux-tensorrt-runtime", source)
 
-    def test_betas_build_each_platforms_cpu_packs_natively(self):
+    def test_every_release_builds_each_platforms_cpu_packs_natively(self):
         source = workflow("build-linux-accelerators")
         block = job(source, "cpu-packs")
         self.assertIn("needs: prepare", block)
-        self.assertIn("if: '!inputs.cache_only && !inputs.stable_release'", block)
+        self.assertIn("if: '!inputs.cache_only'\n", block)
         self.assertNotIn("container:", block)
         rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)\n\s+llama: (true|false)", block)
         runners = {platform: runner for platform, runner, _ in rows}
@@ -950,12 +955,14 @@ class WorkflowTests(TestCase):
         self.assertRegex(cache, r'save-pr-cache:\n    required: false\n    default: "false"')
         self.assertNotIn("PRIVATE_KEY", cache)
 
-    def test_beta_packaging_requires_deliberate_dispatch_on_develop(self):
+    def test_beta_packaging_requires_deliberate_dispatch_on_develop_or_a_release_branch(self):
         source = workflow("beta-runtime-installers")
         trigger = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([a-z_]+):", trigger, re.MULTILINE),
                          ["workflow_dispatch"])
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'",
+        self.assertIn("      github.event_name == 'workflow_dispatch'\n"
+                      "      && (github.ref == 'refs/heads/develop' || "
+                      "startsWith(github.ref, 'refs/heads/release/'))\n",
                       job(source, "prepare-version"))
 
 
