@@ -1,13 +1,13 @@
 use crate::manager::{
-    current_platform, ensure_has_cuda, ensure_onnx_profile, host_install_target,
-    lexical_target_stays_inside, published_pack_accelerators, read_json_bounded, sha256_file,
-    validate_payload_manifest, BackendAccelerator, BackendAcceleratorRequirements,
-    BackendExecutionMode, BackendIndex, BackendInstaller, BackendManager, BackendMemoryBehavior,
-    BackendMemoryManifest, BackendPackCapabilities, BackendPackManifest, BackendPackRequirements,
-    BackendPayloadManifest, BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
-    LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
+    current_platform, ensure_onnx_profile, host_install_target, lexical_target_stays_inside,
+    published_pack_accelerators, read_json_bounded, sha256_file, validate_payload_manifest,
+    BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
+    BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
+    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
+    BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
+    LlamaCppBackendPackProfile, ManagerResult, OnnxBackendPackProfile, PackConstraints,
     BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
+    LLAMA_CPP_CUDA12_PACK_PROFILE, MANAGED_ADAPTER_ABI, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
     ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
@@ -16,7 +16,6 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use kapsl_hal::device::DeviceInfo;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -45,7 +44,7 @@ fn build_pack(path: &Path) {
         &BackendPayloadManifest {
             schema_version: 1,
             backend: "vllm".to_string(),
-            profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
+            profile: "cu130-flash-attn".to_string(),
             pack_version: "0.26.1".to_string(),
             runtime_abi: 1,
             adapter_abi: None,
@@ -96,7 +95,7 @@ fn fixture() -> (
     let pack = BackendPackManifest {
         schema_version: 1,
         backend: "vllm".to_string(),
-        profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
+        profile: "cu130-flash-attn".to_string(),
         pack_version: "0.26.1".to_string(),
         runtime_abi: 1,
         adapter_abi: None,
@@ -251,35 +250,64 @@ fn write_signed_index(root: &Path, packs: Vec<BackendPackManifest>, signing: &Si
     .unwrap();
 }
 
-fn sglang_pack(vllm: &BackendPackManifest) -> BackendPackManifest {
-    let mut sglang = vllm.clone();
-    sglang.backend = "sglang".to_string();
-    sglang.profile = MANAGED_SGLANG_PACK_PROFILE.to_string();
+/// The fixture's pack as an adapter-process pack of `backend`.
+fn managed_pack(base: &BackendPackManifest, backend: &str, profile: &str) -> BackendPackManifest {
+    let mut pack = base.clone();
+    pack.backend = backend.to_string();
+    pack.profile = profile.to_string();
+    pack.execution_mode = BackendExecutionMode::Managed;
+    pack.adapter_abi = Some(MANAGED_ADAPTER_ABI.to_string());
+    pack
+}
+
+fn sglang_pack(base: &BackendPackManifest) -> BackendPackManifest {
+    let mut sglang = managed_pack(base, "sglang", "cu130");
     sglang.pack_version = "0.5.23".to_string();
     sglang
 }
 
+fn vllm_pack(base: &BackendPackManifest) -> BackendPackManifest {
+    managed_pack(base, "vllm", "cu130-flash-attn")
+}
+
+/// The fixture's pack, chosen from the signed index as an install would.
+fn plan_fixture_pack(manager: &BackendManager) -> ManagerResult<BackendPackManifest> {
+    manager.select_pack(&manager.load_index()?, "vllm", None, &cuda_target())
+}
+
 #[test]
 fn sglang_and_vllm_packs_are_planned_from_their_own_index_entries() {
-    let (root, manager, vllm, signing) = fixture();
-    let sglang = sglang_pack(&vllm);
+    let (root, manager, base, signing) = fixture();
+    let vllm = vllm_pack(&base);
+    let sglang = sglang_pack(&base);
     write_signed_index(root.path(), vec![vllm.clone(), sglang.clone()], &signing);
 
-    let plan = manager.plan_sglang(&cuda_target()).unwrap();
+    let plan = manager
+        .plan_managed_pack("sglang", "SGLang", &cuda_target())
+        .unwrap();
     assert_eq!(plan.manifest, sglang);
     assert_eq!(plan.selected_backend, "sglang");
-    assert_eq!(plan.profile, MANAGED_SGLANG_PACK_PROFILE);
-    assert_eq!(plan.execution_mode, "external");
+    assert_eq!(plan.profile, "cu130");
+    assert_eq!(plan.execution_mode, "managed");
     assert!(plan.selection_reason.contains("SGLang"));
     assert!(plan.download_required);
-    assert_eq!(manager.plan_vllm(&cuda_target()).unwrap().manifest, vllm);
+    assert_eq!(
+        manager
+            .plan_managed_pack("vllm", "vLLM", &cuda_target())
+            .unwrap()
+            .manifest,
+        vllm
+    );
 }
 
 #[test]
 fn sglang_pack_must_be_in_the_signed_index() {
-    // The fixture index carries only the vLLM pack.
-    let (_root, manager, _vllm, _signing) = fixture();
-    let error = manager.plan_sglang(&cuda_target()).unwrap_err().to_string();
+    // The fixture index carries only the fixture's pack.
+    let (_root, manager, _base, _signing) = fixture();
+    let error = manager
+        .plan_managed_pack("sglang", "SGLang", &cuda_target())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("no compatible signed backend pack for `sglang`"),
         "{error}"
@@ -287,14 +315,15 @@ fn sglang_pack_must_be_in_the_signed_index() {
 }
 
 #[test]
-fn sglang_pack_must_use_external_execution_mode() {
-    let (root, manager, vllm, signing) = fixture();
-    let mut sglang = sglang_pack(&vllm);
-    sglang.execution_mode = BackendExecutionMode::Native;
-    write_signed_index(root.path(), vec![vllm, sglang], &signing);
-    let error = manager.plan_sglang(&cuda_target()).unwrap_err().to_string();
-    assert!(error.contains("managed SGLang"), "{error}");
-    assert!(error.contains("external execution mode"), "{error}");
+fn a_pack_from_before_contract_v1_is_not_planned() {
+    // The fixture's pack is an `external` vLLM pack of an earlier release.
+    let (_root, manager, _base, _signing) = fixture();
+    let error = manager
+        .plan_managed_pack("vllm", "vLLM", &cuda_target())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the vLLM backend pack vllm/"), "{error}");
+    assert!(error.contains("managed execution mode"), "{error}");
 }
 
 #[test]
@@ -341,9 +370,9 @@ fn blake3_requires_the_complete_legacy_file_set_and_valid_digests() {
 fn installed_blake3_is_bound_to_the_signed_index_not_the_receipt() {
     let (root, manager, mut pack, signing) = fixture();
     add_signed_blake3(root.path(), &mut pack, &signing);
-    let plan = manager.plan_vllm(&cuda_target()).unwrap();
-    assert_eq!(plan.manifest, pack);
-    let installed = manager.ensure_pack(&plan.manifest).unwrap();
+    let planned = plan_fixture_pack(&manager).unwrap();
+    assert_eq!(planned, pack);
+    let installed = manager.ensure_pack(&planned).unwrap();
     assert!(manager.list().unwrap()[0].valid);
     assert!(manager.installed_pack_is_valid(&pack).unwrap());
     fs::write(installed.join(&pack.entrypoint), b"#!/bin/sh\nexit 1\n").unwrap();
@@ -408,8 +437,8 @@ fn blake3_does_not_allow_an_escaping_symlink_with_matching_bytes() {
 #[test]
 fn signed_pack_installs_atomically_and_is_reused() {
     let (_root, manager, pack, _) = fixture();
-    let selected = manager.plan_vllm(&cuda_target()).unwrap();
-    assert!(!selected.installed);
+    assert_eq!(plan_fixture_pack(&manager).unwrap(), pack);
+    assert!(!manager.installed_pack_is_valid(&pack).unwrap());
     let installed = manager.ensure_pack(&pack).unwrap();
     assert!(installed.join("bin/python").is_file());
     assert!(manager.installed_pack_is_valid(&pack).unwrap());
@@ -919,27 +948,27 @@ fn install_refuses_a_platform_without_published_packs() {
 }
 
 #[test]
-fn install_fetches_each_managed_servers_one_cuda_pack() {
+fn install_fetches_the_one_cuda_pack_of_vllm_and_sglang() {
     let (root, manager, base, signing) = fixture();
     let packs = vec![
-        installable(root.path(), &signing, base.clone()),
+        installable(root.path(), &signing, vllm_pack(&base)),
         installable(root.path(), &signing, sglang_pack(&base)),
     ];
     write_signed_index(root.path(), packs, &signing);
 
-    let vllm = format!("vllm/{MANAGED_VLLM_PACK_PROFILE}");
+    let vllm = "vllm/cu130-flash-attn".to_string();
     let installed = |backend, target| installed_backend(&manager, backend, target);
     assert_eq!(installed(InstallableBackend::Vllm, cuda_target()), vllm);
     // A TensorRT host runs the same CUDA pack.
     assert_eq!(installed(InstallableBackend::Vllm, tensorrt_target()), vllm);
     assert_eq!(
         installed(InstallableBackend::Sglang, cuda_target()),
-        format!("sglang/{MANAGED_SGLANG_PACK_PROFILE}")
+        "sglang/cu130"
     );
 }
 
 #[test]
-fn install_refuses_managed_servers_on_a_cpu_target() {
+fn install_refuses_vllm_and_sglang_on_a_cpu_target() {
     let (root, manager, base, signing) = fixture();
     let packs = vec![
         installable(root.path(), &signing, base.clone()),
@@ -1091,8 +1120,7 @@ fn offline_missing_pack_has_actionable_error() {
         signing.verifying_key(),
         true,
     );
-    assert!(manager
-        .plan_vllm(&cuda_target())
+    assert!(plan_fixture_pack(&manager)
         .unwrap_err()
         .to_string()
         .contains("offline"));
@@ -1229,7 +1257,6 @@ fn explicit_cuda_target_selects_cuda_pack_without_a_gpu() {
     let manifest = cuda_preferring_onnx_manifest();
     let target = BackendTarget::from_triple("linux-x86_64-cuda").unwrap();
 
-    assert!(ensure_has_cuda(&info, Some(&target)));
     assert_eq!(
         ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
         Some(OnnxBackendPackProfile::Cuda12)
@@ -1241,7 +1268,6 @@ fn no_target_keeps_probed_device_selection() {
     let info = no_gpu_device_info();
     let manifest = cuda_preferring_onnx_manifest();
 
-    assert!(!ensure_has_cuda(&info, None));
     assert_eq!(
         ensure_onnx_profile(&manifest, &info, None),
         crate::onnx_pack_profile_for_manifest(&manifest, &info)
@@ -1254,7 +1280,6 @@ fn explicit_cpu_target_selects_cpu_pack_even_for_cuda_preferring_model() {
     let manifest = cuda_preferring_onnx_manifest();
     let target = BackendTarget::from_triple("linux-x86_64-cpu").unwrap();
 
-    assert!(!ensure_has_cuda(&info, Some(&target)));
     assert_eq!(
         ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
         Some(OnnxBackendPackProfile::Cpu)

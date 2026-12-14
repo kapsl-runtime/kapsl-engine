@@ -420,9 +420,7 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
         "{}",
         route.decision.reason
     );
-    // None of the serving policy's backends is involved, and a managed pack
-    // sizes its own threads.
-    assert!(!plan.uses_managed_vllm() && !plan.uses_managed_sglang());
+    // A managed pack sizes its own threads.
     assert!(!plan.selects_cpu_provider(&device_info));
     assert!(!plan.uses_managed_pack_kv());
 

@@ -53,22 +53,27 @@ fn a_model_the_serving_policy_keeps_has_no_pack_here() {
     for kept in [
         package("gguf", ""),
         package("onnx", ""),
-        package("safetensors", ""),
-        names("vllm"),
-        names("auto"),
+        package("gguf", "serving:\n  backend: auto\n"),
+        names("llama_cpp"),
     ] {
         let routed = routed_pack(&manager, &cpu, &kept, None).unwrap();
         assert!(routed.is_none(), "{:?}", kept.metadata);
     }
 
-    // A model for another backend does ask.
-    let error = routed_pack(&manager, &cpu, &names("example-native"), None)
-        .err()
-        .unwrap();
-    assert!(
-        error.contains("the backend packs of this engine cannot be read"),
-        "{error}"
-    );
+    // A model for another backend does ask, and so does every SafeTensors
+    // model: vLLM and SGLang are packs.
+    for asks in [
+        names("example-native"),
+        names("vllm"),
+        names("auto"),
+        package("safetensors", ""),
+    ] {
+        let error = routed_pack(&manager, &cpu, &asks, None).err().unwrap();
+        assert!(
+            error.contains("the backend packs of this engine cannot be read"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

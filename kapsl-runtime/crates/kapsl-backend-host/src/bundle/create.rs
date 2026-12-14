@@ -12,16 +12,15 @@ use crate::pack_route::routed_pack;
 use crate::{
     llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
     onnx_pack_profile_for_target, packs_published_for, packs_unpublished, sha256_file,
-    BackendAccelerator, BackendIndex, BackendManager, BackendPackManifest, BackendTarget,
+    BackendIndex, BackendManager, BackendPackManifest, BackendTarget,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration, ResolvedServingBackend,
+    validate_serving_backend_declaration,
 };
-use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
@@ -51,20 +50,7 @@ fn policy_packs(
 ) -> Result<(), DynError> {
     validate_model_contract(manifest)?;
     validate_serving_backend_declaration(manifest)?;
-    let decision = resolve_serving_backend(
-        manifest,
-        None,
-        target.accelerator != BackendAccelerator::Cpu,
-    )?;
-    if decision.selected == ResolvedServingBackend::Vllm {
-        let pack = manager.select_pack(index, "vllm", Some(MANAGED_VLLM_PACK_PROFILE), target)?;
-        required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-    }
-    if decision.selected == ResolvedServingBackend::Sglang {
-        let pack =
-            manager.select_pack(index, "sglang", Some(MANAGED_SGLANG_PACK_PROFILE), target)?;
-        required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-    }
+    resolve_serving_backend(manifest, None)?;
     let kind = kapsl_core::EngineKind::resolve(manifest);
     if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
         return Err(packs_unpublished(manifest, &target.platform).into());

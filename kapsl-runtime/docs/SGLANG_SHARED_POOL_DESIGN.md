@@ -13,7 +13,7 @@ its own pool and takes a capacity lease per request. The pieces:
 - the adapter's shared-pool tier: `kapsl-sglang-adapter` 0.3.0 in
   kapsl-integrations, for SGLang 0.5.23.
 
-Settings and limits are in [Managed SGLang](configuration.md#managed-sglang)
+Settings and limits are in [SGLang](configuration.md#sglang)
 and [Elastic SGLang KV pool](configuration.md#elastic-sglang-kv-pool). The
 per-device topology both backends share is in the
 [GPU memory pool design](../../docs/gpu-memory-pool-design.md).

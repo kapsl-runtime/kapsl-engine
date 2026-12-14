@@ -9,17 +9,16 @@ use crate::route_tests::{
     generation_rag, local_request, open_auth, test_pressure_config, OpenAiTestEngine, GEN_INPUT,
 };
 use kapsl_core::{ModelInfo, ModelRegistry};
-use kapsl_engine_api::EngineHandle;
+use kapsl_engine_api::{EngineError, EngineHandle};
 use kapsl_engine_core::runtime::memory::DevicePoolError;
 use kapsl_engine_core::runtime::model::{
-    IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
+    BackendLoadFailure, IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
 };
 use kapsl_engine_core::runtime::resources::{
     ModelTelemetry, ResourcePressure, RuntimePressureState,
 };
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_engine_core::DynError;
-use kapsl_managed_host::managed_vllm_planner_load_error_for_tests;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -226,14 +225,16 @@ async fn native_infer_routes_report_a_denied_idle_reload_as_unavailable() {
     assert!(unknown.headers().get("retry-after").is_none());
 }
 
-/// The failure seen on a GPU shared with training: the managed vLLM planner
-/// of an idle reload ran out of CUDA memory.
+/// The failure seen on a GPU shared with training: the backend pack of an
+/// idle reload ran out of CUDA memory and refused the load.
 #[tokio::test]
-async fn a_planner_out_of_memory_idle_reload_is_503_with_retry_after_also_when_cached() {
-    let load_error = managed_vllm_planner_load_error_for_tests(
-        "runtime_geometry_unavailable",
-        "certified runtime geometry provider failed: CUDA out of memory. Tried to allocate 260.00 MiB. Process 27985 has 21.83 GiB memory in use.",
-    );
+async fn a_backend_out_of_memory_idle_reload_is_503_with_retry_after_also_when_cached() {
+    let load_error: DynError = Box::new(BackendLoadFailure::new(
+        "Failed to load model 7 on device 0",
+        EngineError::resource_exhausted(
+            "CUDA out of memory. Tried to allocate 260.00 MiB. Process 27985 has 21.83 GiB memory in use.",
+        ),
+    ));
     let (models, inference, loads) = counted_idle_unloaded_model(Err(
         IdleReloadError::from_load_error(7, load_error.as_ref()),
     ));
@@ -359,11 +360,11 @@ async fn an_internal_device_pool_fault_of_an_idle_reload_stays_500_without_retry
 }
 
 #[tokio::test]
-async fn other_planner_failures_of_an_idle_reload_stay_500_without_retry_after() {
-    let load_error = managed_vllm_planner_load_error_for_tests(
-        "planning_failed",
-        "--max-model-len must be positive",
-    );
+async fn other_backend_failures_of_an_idle_reload_stay_500_without_retry_after() {
+    let load_error: DynError = Box::new(BackendLoadFailure::new(
+        "Failed to load model 7 on device 0",
+        EngineError::backend("--max-model-len must be positive"),
+    ));
     let (models, inference) = idle_unloaded_model(Err(IdleReloadError::from_load_error(
         7,
         load_error.as_ref(),

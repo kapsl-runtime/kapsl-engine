@@ -27,12 +27,7 @@ mod tests {
     /// isolated worker can pass one on as text.
     #[test]
     fn a_policy_backend_is_named_as_the_runtime_names_it() {
-        for policy in [
-            ServingBackendPolicy::Auto,
-            ServingBackendPolicy::LlamaCpp,
-            ServingBackendPolicy::Vllm,
-            ServingBackendPolicy::Sglang,
-        ] {
+        for policy in [ServingBackendPolicy::Auto, ServingBackendPolicy::LlamaCpp] {
             let request = parse_serving_backend(policy.as_str()).expect("a policy name");
             assert_eq!(request.as_str(), policy.as_str());
             assert_eq!(ServingBackendPolicy::of_request(&request), Some(policy));
@@ -46,10 +41,16 @@ mod tests {
     #[test]
     fn any_other_backend_is_named_by_its_pack_id() {
         assert_eq!(parse_serving_backend("auto"), Ok(BackendRequest::Auto));
-        assert_eq!(
-            parse_serving_backend("Fake-Native"),
-            Ok(BackendRequest::Pack("fake-native".to_string()))
-        );
+        for (value, pack) in [
+            ("Fake-Native", "fake-native"),
+            ("vllm", "vllm"),
+            ("SGLang", "sglang"),
+        ] {
+            assert_eq!(
+                parse_serving_backend(value),
+                Ok(BackendRequest::Pack(pack.to_string()))
+            );
+        }
         for value in ["", "not a backend!", "-leading"] {
             assert!(parse_serving_backend(value).is_err(), "{value:?}");
         }

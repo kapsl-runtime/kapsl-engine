@@ -7,7 +7,6 @@ use crate::manager::{
     BackendTarget, LlamaCppBackendPackProfile, ManagerResult,
 };
 use kapsl_engine_core::runtime::model::compare_pack_versions;
-use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,28 +46,21 @@ impl BackendManager {
         })
     }
 
-    pub(crate) fn plan_vllm(&self, target: &BackendTarget) -> ManagerResult<BackendPackPlan> {
-        self.plan_managed_server_pack("vllm", MANAGED_VLLM_PACK_PROFILE, "vLLM", target)
-    }
-
-    pub(crate) fn plan_sglang(&self, target: &BackendTarget) -> ManagerResult<BackendPackPlan> {
-        self.plan_managed_server_pack("sglang", MANAGED_SGLANG_PACK_PROFILE, "SGLang", target)
-    }
-
-    /// Plan the pack of a server Kapsl launches as a child process. Such a
-    /// pack carries a Python environment, so it must use external execution.
-    fn plan_managed_server_pack(
+    /// Plan the pack of `backend`, a backend whose pack runs as an adapter
+    /// process that speaks `kapsl-managed-v1`: the profile that suits
+    /// `target` best.
+    pub(crate) fn plan_managed_pack(
         &self,
         backend: &str,
-        profile: &str,
         name: &str,
         target: &BackendTarget,
     ) -> ManagerResult<BackendPackPlan> {
         let index = self.load_index()?;
-        let pack = self.select_pack(&index, backend, Some(profile), target)?;
-        if pack.execution_mode != BackendExecutionMode::External {
+        let pack = self.select_pack(&index, backend, None, target)?;
+        if pack.execution_mode != BackendExecutionMode::Managed {
             return Err(BackendManagerError::new(format!(
-                "the managed {name} backend pack must use external execution mode"
+                "the {name} backend pack {}/{} must use managed execution mode",
+                pack.backend, pack.profile
             )));
         }
         let installed = self.installed_pack_is_valid(&pack).unwrap_or(false);
@@ -76,7 +68,7 @@ impl BackendManager {
             selected_backend: pack.backend.clone(),
             profile: pack.profile.clone(),
             selection_reason: format!(
-                "explicit {name} profile `{}` matched the signed backend index",
+                "{name} profile `{}` matched the signed backend index",
                 pack.profile
             ),
             installed,

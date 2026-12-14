@@ -10,7 +10,7 @@
 //! The host knows no backend, so it sizes a pool with what the control plane
 //! shows of it: its bounds, its leased blocks and the demand it turned away.
 
-use crate::deployment::kv_block_bytes;
+use crate::kv_pool::kv_block_bytes;
 use crate::kv_sizing::PoolReading;
 use crate::{
     DEFAULT_KV_GROW_UTILIZATION_PERCENT, DEFAULT_KV_SHRINK_IDLE_SECONDS,

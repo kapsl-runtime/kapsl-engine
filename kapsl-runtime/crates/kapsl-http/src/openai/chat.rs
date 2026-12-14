@@ -12,47 +12,10 @@ use kapsl_engine_api::{
     OpenAiWireResponseHead, OpenAiWireStreamResponse,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_engine_core::runtime::serving::{
-    managed_vllm_chat_input, AdmittedPriority, InferenceService, ManagedChatMessage, RequestLoad,
-};
+use kapsl_engine_core::runtime::serving::{AdmittedPriority, InferenceService, RequestLoad};
 use std::sync::Arc;
 use warp::hyper::body::Buf;
 use warp::Filter;
-
-const VLLM_BRIDGE_MODE_ENV: &str = "KAPSL_VLLM_BRIDGE_MODE";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ManagedVllmOpenAiMode {
-    Translated,
-    Wire,
-}
-
-impl ManagedVllmOpenAiMode {
-    fn from_environment() -> Self {
-        Self::from_value(std::env::var(VLLM_BRIDGE_MODE_ENV).ok().as_deref())
-    }
-
-    fn from_value(value: Option<&str>) -> Self {
-        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            None | Some("") | Some("wire") => Self::Wire,
-            Some("legacy" | "async-translated" | "translated") => Self::Translated,
-            Some(other) => {
-                log::warn!(
-                    "Ignoring unsupported {VLLM_BRIDGE_MODE_ENV}={other:?}; expected wire, async-translated, or legacy"
-                );
-                Self::Wire
-            }
-        }
-    }
-
-    fn metric_mode(self, streaming: bool) -> &'static str {
-        match (self, streaming) {
-            (Self::Wire, _) => "wire",
-            (Self::Translated, true) => "async_translated",
-            (Self::Translated, false) => "legacy",
-        }
-    }
-}
 
 pub(crate) struct ChatCompletionsConfig {
     pub(crate) models: Arc<ModelManager>,
@@ -110,7 +73,6 @@ pub(crate) fn build_chat_completions_route(
         inference,
         auth,
     } = config;
-    let managed_vllm_mode = ManagedVllmOpenAiMode::from_environment();
 
     warp::path!("v1" / "chat" / "completions")
         .and(warp::post())
@@ -137,7 +99,6 @@ pub(crate) fn build_chat_completions_route(
                             caller,
                             &models,
                             &inference,
-                            managed_vllm_mode,
                         )
                         .await,
                     )
@@ -156,7 +117,6 @@ async fn handle_chat_completion(
     caller: ApiCaller,
     models: &Arc<ModelManager>,
     inference: &Arc<InferenceService>,
-    managed_vllm_mode: ManagedVllmOpenAiMode,
 ) -> warp::reply::Response {
     use warp::http::StatusCode;
 
@@ -231,18 +191,15 @@ async fn handle_chat_completion(
         );
     }
 
-    // The vLLM and SGLang servers speak the OpenAI protocol themselves, so
-    // their requests are relayed rather than rendered into a prompt.
-    let managed_server = models
-        .registry()
-        .get(resolved.id)
-        .map(|model| model.device)
-        .filter(|device| matches!(device.as_str(), "vllm" | "sglang"));
-    let is_managed_server = managed_server.is_some();
-    if managed_server.as_deref() == Some("vllm") {
-        inference.observe_managed_vllm_ingress(
+    // The requests of a model whose engines take OpenAI requests as they
+    // come (its backend pack declares it in its manifest) are relayed rather
+    // than rendered into a prompt.
+    let relay_wire = models.speaks_openai_wire(resolved.id);
+    if let Some(pack) = models.serving_pack(resolved.id).filter(|_| relay_wire) {
+        inference.observe_openai_wire_ingress(
+            &pack.backend,
             &resolved.name,
-            managed_vllm_mode.metric_mode(chat.stream),
+            "wire",
             ingress_started.elapsed(),
         );
     }
@@ -263,14 +220,6 @@ async fn handle_chat_completion(
         });
     let scoped_session_id = caller.scope_session_id(client_session_id.as_deref());
 
-    // So are the requests of any other model whose engines take OpenAI
-    // requests as they come: a managed backend pack declares that in its
-    // manifest. Only the two servers have the translated bridge modes.
-    let relay_wire = if is_managed_server {
-        managed_vllm_mode == ManagedVllmOpenAiMode::Wire
-    } else {
-        models.speaks_openai_wire(resolved.id)
-    };
     if relay_wire {
         if let Some(object) = normalized_body.as_object_mut() {
             object.insert(
@@ -284,7 +233,7 @@ async fn handle_chat_completion(
                 "invalid_request_error",
             );
         }
-        return relay_managed_vllm_wire(ManagedVllmWireArgs {
+        return relay_openai_wire(OpenAiWireArgs {
             inference: inference.clone(),
             model_id: resolved.id,
             normalized_body,
@@ -308,24 +257,7 @@ async fn handle_chat_completion(
 
     // A UTF-8 prompt tensor is shaped `[1, byte_len]`, matching the RAG and
     // native inference path. `[1]` only validates for a one-byte prompt.
-    let data = if is_managed_server {
-        let messages = chat
-            .messages
-            .iter()
-            .map(|message| ManagedChatMessage {
-                role: &message.role,
-                content: &message.content,
-            })
-            .collect::<Vec<_>>();
-        match managed_vllm_chat_input(&messages, &stops) {
-            Ok(data) => data,
-            Err(error) => {
-                return openai_error(StatusCode::BAD_REQUEST, error, "invalid_request_error");
-            }
-        }
-    } else {
-        prompt.as_bytes().to_vec()
-    };
+    let data = prompt.as_bytes().to_vec();
     let input = match BinaryTensorPacket::new(
         vec![1, data.len() as i64],
         kapsl_engine_api::TensorDtype::Utf8,
@@ -429,7 +361,7 @@ async fn handle_chat_completion(
     }
 }
 
-struct ManagedVllmWireArgs {
+struct OpenAiWireArgs {
     inference: Arc<InferenceService>,
     model_id: u32,
     normalized_body: serde_json::Value,
@@ -442,8 +374,8 @@ struct ManagedVllmWireArgs {
     caller: ApiCaller,
 }
 
-async fn relay_managed_vllm_wire(args: ManagedVllmWireArgs) -> warp::reply::Response {
-    let ManagedVllmWireArgs {
+async fn relay_openai_wire(args: OpenAiWireArgs) -> warp::reply::Response {
+    let OpenAiWireArgs {
         inference,
         model_id,
         mut normalized_body,
@@ -555,12 +487,12 @@ fn logged_wire_error(model_id: u32, error: EngineError, stage: &str) -> warp::re
     let status = status_code_for_engine_error(&error);
     if status == warp::http::StatusCode::INTERNAL_SERVER_ERROR {
         log::error!(
-            "Managed vLLM wire {stage} failed: model_id={model_id} status={} error={error}",
+            "OpenAI wire {stage} failed: model_id={model_id} status={} error={error}",
             status.as_u16()
         );
     } else {
         log::warn!(
-            "Managed vLLM wire {stage} rejected: model_id={model_id} status={} error={error}",
+            "OpenAI wire {stage} rejected: model_id={model_id} status={} error={error}",
             status.as_u16()
         );
     }
@@ -572,12 +504,12 @@ fn wire_response_builder(
 ) -> Result<warp::http::response::Builder, String> {
     head.validate().map_err(|error| error.to_string())?;
     let status = warp::http::StatusCode::from_u16(head.status)
-        .map_err(|error| format!("Invalid managed vLLM response status: {error}"))?;
+        .map_err(|error| format!("Invalid OpenAI wire response status: {error}"))?;
     let mut builder = warp::http::Response::builder().status(status);
     for OpenAiWireHeader { name, value } in &head.headers {
         let value = warp::http::HeaderValue::from_bytes(value).map_err(|error| {
             format!(
-                "Invalid managed vLLM response header '{}': {error}",
+                "Invalid OpenAI wire response header '{}': {error}",
                 name.as_str()
             )
         })?;
@@ -589,7 +521,7 @@ fn wire_response_builder(
 fn wire_buffered_response(response: OpenAiWireResponse) -> Result<warp::reply::Response, String> {
     wire_response_builder(&response.head)?
         .body(warp::hyper::Body::from(response.body))
-        .map_err(|error| format!("Failed to build managed vLLM response: {error}"))
+        .map_err(|error| format!("Failed to build OpenAI wire response: {error}"))
 }
 
 fn wire_stream_response(
@@ -597,12 +529,12 @@ fn wire_stream_response(
 ) -> Result<warp::reply::Response, String> {
     let body = response.body.map(|item| {
         item.map(warp::hyper::body::Bytes::from).map_err(|error| {
-            std::io::Error::other(format!("managed vLLM response stream failed: {error}"))
+            std::io::Error::other(format!("OpenAI wire response stream failed: {error}"))
         })
     });
     wire_response_builder(&response.head)?
         .body(warp::hyper::Body::wrap_stream(body))
-        .map_err(|error| format!("Failed to build managed vLLM stream response: {error}"))
+        .map_err(|error| format!("Failed to build OpenAI wire stream response: {error}"))
 }
 
 struct StreamChatArgs {
@@ -892,30 +824,6 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn managed_vllm_wire_is_default_with_explicit_translated_rollback() {
-        assert_eq!(
-            ManagedVllmOpenAiMode::from_value(None),
-            ManagedVllmOpenAiMode::Wire
-        );
-        assert_eq!(
-            ManagedVllmOpenAiMode::from_value(Some("wire")),
-            ManagedVllmOpenAiMode::Wire
-        );
-        assert_eq!(
-            ManagedVllmOpenAiMode::from_value(Some("async-translated")),
-            ManagedVllmOpenAiMode::Translated
-        );
-        assert_eq!(
-            ManagedVllmOpenAiMode::from_value(Some("legacy")),
-            ManagedVllmOpenAiMode::Translated
-        );
-        assert_eq!(
-            ManagedVllmOpenAiMode::from_value(Some("invalid")),
-            ManagedVllmOpenAiMode::Wire
-        );
-    }
 
     #[tokio::test]
     async fn chat_body_filter_rejects_before_buffering_above_the_wire_limit() {

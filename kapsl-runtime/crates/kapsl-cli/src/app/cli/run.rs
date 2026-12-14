@@ -35,8 +35,9 @@ pub(crate) struct Args {
     #[cfg_attr(windows, arg(short, long, default_value = r"\\.\pipe\kapsl"))]
     pub(crate) socket: String,
 
-    /// Unix socket for versioned external KV participants. Managed vLLM
-    /// configures a private socket automatically.
+    /// Unix socket for versioned external KV participants. Without it, a
+    /// private socket is made when a model that starts with the runtime runs
+    /// on a backend pack that takes its KV memory from Kapsl.
     #[arg(long, value_name = "PATH")]
     pub(crate) kv_control_socket: Option<PathBuf>,
 
@@ -50,7 +51,6 @@ pub(crate) struct Args {
     pub(crate) kv_control_lease_ttl_ms: u64,
 
     /// Exact conformance-tested shared-pool adapter profiles to allow.
-    /// Managed vLLM adds its certified profile automatically.
     /// Format: adapter_id,adapter_version,backend_version,profile_id.
     #[arg(long, value_name = "PROFILE", action = clap::ArgAction::Append)]
     pub(crate) kv_shared_pool_profile: Vec<String>,
@@ -185,7 +185,7 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) fail_fast: bool,
 
-    /// When a model cannot load, or a managed vLLM KV pool cannot grow, for
+    /// When a model cannot load, or a backend's KV pool cannot grow, for
     /// lack of memory, Kapsl first trims idle KV pools, then unloads idle
     /// models with a lower priority weight. A model with the same weight is
     /// unloaded only once it has been idle this many seconds; a higher

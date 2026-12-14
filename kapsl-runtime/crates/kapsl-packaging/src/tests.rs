@@ -250,8 +250,10 @@ fn test_context_build_preserves_axes_required_by_vllm_policy() {
     assert_eq!(manifest.model_type.as_deref(), Some("causal-lm"));
     assert_eq!(manifest.task.as_deref(), Some("generate"));
     assert_eq!(
-        manifest_serving_backend(&manifest).expect("backend policy"),
-        Some(ServingBackendPolicy::Vllm)
+        kapsl_engine_core::runtime::model::package_backend_request(&manifest),
+        Ok(Some(
+            kapsl_engine_core::runtime::model::BackendRequest::Pack("vllm".to_string())
+        ))
     );
 }
 

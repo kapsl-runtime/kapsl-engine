@@ -14,17 +14,14 @@ use crate::pack_route::routed_pack;
 use crate::{
     llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
     onnx_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
-    safe_extract_tar_gz, sha256_file, unique_nonce, BackendAccelerator, BackendIndex,
-    BackendManager,
+    safe_extract_tar_gz, sha256_file, unique_nonce, BackendIndex, BackendManager,
 };
 use fs2::FileExt;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration, ResolvedServingBackend,
+    validate_serving_backend_declaration,
 };
-use kapsl_engine_core::runtime::release::{
-    runtime_release_version, MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
-};
+use kapsl_engine_core::runtime::release::runtime_release_version;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
@@ -234,21 +231,7 @@ fn validate_extracted_bundle(
         }
         validate_model_contract(&embedded_manifest)?;
         validate_serving_backend_declaration(&embedded_manifest)?;
-        let decision = resolve_serving_backend(
-            &embedded_manifest,
-            None,
-            target.accelerator != BackendAccelerator::Cpu,
-        )?;
-        if decision.selected == ResolvedServingBackend::Vllm {
-            required_backend_ids
-                .insert(("vllm".to_string(), MANAGED_VLLM_PACK_PROFILE.to_string()));
-        }
-        if decision.selected == ResolvedServingBackend::Sglang {
-            required_backend_ids.insert((
-                "sglang".to_string(),
-                MANAGED_SGLANG_PACK_PROFILE.to_string(),
-            ));
-        }
+        resolve_serving_backend(&embedded_manifest, None)?;
         let kind = kapsl_core::EngineKind::resolve(&embedded_manifest);
         if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
             return Err(packs_unpublished(&embedded_manifest, &target.platform).into());

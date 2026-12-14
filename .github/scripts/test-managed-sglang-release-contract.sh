@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Keep the managed-SGLang pins identical across the certified dependency lock,
-# the packager, the pack-local bootstrap, the runtime, and the release build.
+# the packager, the pack-local bootstrap, and the release build.
 
 lock_file=".github/scripts/managed-sglang-cu130.lock"
 integration_lock=".github/sglang-integration.lock"
@@ -10,8 +10,6 @@ bootstrap=".github/scripts/bootstrap-sglang-backend.sh"
 packager=".github/scripts/package-linux-sglang-backend.sh"
 checkout_verifier=".github/scripts/verify-sglang-integration-checkout.sh"
 wheel_verifier=".github/scripts/verify-managed-sglang-adapter-wheel.py"
-runtime="kapsl-runtime/crates/kapsl-managed-host/src/sglang.rs"
-runtime_release="kapsl-runtime/crates/kapsl-engine-core/src/runtime/release.rs"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
 build_inputs=".github/scripts/release_build_inputs.py"
 adapter_version="0.3.0"
@@ -99,10 +97,6 @@ if ! grep -Exq '[0-9a-f]{40}' "$integration_lock" \
   echo "$integration_lock must contain exactly one lowercase 40-hex commit." >&2
   exit 1
 fi
-
-require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = \"$adapter_version\";"
-require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = \"$sglang_version\";"
-require_literal "$runtime_release" "pub const MANAGED_SGLANG_PACK_PROFILE: &str = \"$pack_profile\";"
 
 require_literal "$packager" ': "${KAPSL_SGLANG_INTEGRATIONS_REF:?'
 require_literal "$packager" 'verify-sglang-integration-checkout.sh "$integrations_dir" "$integrations_ref"'

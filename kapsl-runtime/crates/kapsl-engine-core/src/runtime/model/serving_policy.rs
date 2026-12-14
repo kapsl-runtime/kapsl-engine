@@ -9,7 +9,6 @@ use crate::runtime::model::{
     normalize_backend_id, BackendRequest, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY,
     SERVING_METADATA_KEY,
 };
-use crate::runtime::resources::{no_cuda_reason, BUILD_USES_CUDA};
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
@@ -31,8 +30,6 @@ pub enum ServingBackendPolicy {
     Auto,
     #[serde(alias = "llama-cpp", alias = "llama.cpp")]
     LlamaCpp,
-    Vllm,
-    Sglang,
 }
 
 impl ServingBackendPolicy {
@@ -40,8 +37,6 @@ impl ServingBackendPolicy {
         match self {
             Self::Auto => "auto",
             Self::LlamaCpp => "llama_cpp",
-            Self::Vllm => "vllm",
-            Self::Sglang => "sglang",
         }
     }
 
@@ -59,10 +54,8 @@ impl ServingBackendPolicy {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "llama_cpp" | "llama-cpp" | "llama.cpp" => Ok(Self::LlamaCpp),
-            "vllm" => Ok(Self::Vllm),
-            "sglang" => Ok(Self::Sglang),
             other => Err(format!(
-                "unknown metadata.serving.backend `{other}`; expected `auto`, `llama_cpp`, `vllm`, or `sglang`"
+                "unknown metadata.serving.backend `{other}`; expected `auto` or `llama_cpp`"
             )),
         }
     }
@@ -84,8 +77,6 @@ pub enum ResolvedServingBackend {
     /// `metadata.serving.backend` existed, and for formats outside this policy.
     Builtin,
     LlamaCpp,
-    Vllm,
-    Sglang,
 }
 
 impl ResolvedServingBackend {
@@ -93,15 +84,7 @@ impl ResolvedServingBackend {
         match self {
             Self::Builtin => "builtin",
             Self::LlamaCpp => "llama_cpp",
-            Self::Vllm => "vllm",
-            Self::Sglang => "sglang",
         }
-    }
-
-    /// Whether Kapsl launches and supervises this backend as a child server
-    /// that owns its own GPU memory.
-    pub fn is_managed_server(self) -> bool {
-        matches!(self, Self::Vllm | Self::Sglang)
     }
 }
 
@@ -172,7 +155,7 @@ pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<&BackendReque
             kapsl_core::ModelContract::from_manifest(manifest)
                 .format
                 .as_str(),
-            "onnx" | "gguf" | "safetensors"
+            "onnx" | "gguf"
         )
     };
     match requested.map(ServingBackendPolicy::of_request) {
@@ -309,8 +292,7 @@ pub fn manifest_serving_backend(
         return Ok(None);
     };
     let value = value.as_str().ok_or_else(|| {
-        "metadata.serving.backend must be a string: `auto`, `llama_cpp`, `vllm`, or `sglang`"
-            .to_string()
+        "metadata.serving.backend must be a string: `auto` or a backend id".to_string()
     })?;
     ServingBackendPolicy::parse_manifest_value(value).map(Some)
 }
@@ -342,21 +324,6 @@ pub fn manifest_backend_pack_pin(manifest: &Manifest) -> Result<Option<String>, 
         format!("metadata.serving.backend_pack `{value}` is not a valid backend ID")
     })?;
     Ok((normalized != "auto").then_some(normalized))
-}
-
-fn is_vllm_model_contract(manifest: &Manifest) -> bool {
-    manifest
-        .format
-        .as_deref()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("safetensors"))
-        && manifest
-            .model_type
-            .as_deref()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("causal-lm"))
-        && manifest
-            .task
-            .as_deref()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("generate"))
 }
 
 /// Validate model-policy compatibility without making a hardware decision.
@@ -395,16 +362,6 @@ fn validate_serving_backend_policy(
             manifest.project_name,
             EngineKind::resolve(manifest).label()
         )),
-        // SGLang serves the same model contract as vLLM.
-        ServingBackendPolicy::Vllm | ServingBackendPolicy::Sglang
-            if is_vllm_model_contract(manifest) =>
-        {
-            Ok(())
-        }
-        ServingBackendPolicy::Vllm | ServingBackendPolicy::Sglang => Err(format!(
-            "{named} requires explicit format=`safetensors`, model_type=`causal-lm`, and task=`generate` axes for model `{}`",
-            manifest.project_name
-        )),
     }
 }
 
@@ -416,11 +373,10 @@ fn validate_serving_backend_policy(
 /// `metadata.serving.backend`, and it is checked against the model contract
 /// the same way. `None` lets the package decide. A requested `auto` is the
 /// real `auto` even when the package names an engine, so a caller can undo a
-/// package's choice; `auto` still never picks SGLang.
+/// package's choice.
 pub fn resolve_serving_backend(
     manifest: &Manifest,
     requested: Option<ServingBackendPolicy>,
-    has_cuda: bool,
 ) -> Result<ServingBackendDecision, String> {
     let (requested, source) = match requested {
         Some(policy) => (Some(policy), ServingBackendSource::LoadRequest),
@@ -432,20 +388,6 @@ pub fn resolve_serving_backend(
     validate_serving_backend_policy(manifest, requested, source)?;
     let kind = EngineKind::resolve(manifest);
     let from_request = source == ServingBackendSource::LoadRequest;
-    let without_cuda = |policy: ServingBackendPolicy| match source {
-        ServingBackendSource::Package => format!(
-            "model `{}` requires serving backend `{}`, but {}",
-            manifest.project_name,
-            policy.as_str(),
-            no_cuda_reason(BUILD_USES_CUDA)
-        ),
-        ServingBackendSource::LoadRequest => format!(
-            "serving backend `{}` was requested for model `{}`, but {}",
-            policy.as_str(),
-            manifest.project_name,
-            no_cuda_reason(BUILD_USES_CUDA)
-        ),
-    };
 
     let (selected, reason) = match requested {
         None => (
@@ -460,32 +402,9 @@ pub fn resolve_serving_backend(
                 "package explicitly requires llama.cpp"
             },
         ),
-        Some(ServingBackendPolicy::Vllm) if has_cuda => (
-            ResolvedServingBackend::Vllm,
-            if from_request {
-                "the load request asks for vLLM on CUDA"
-            } else {
-                "package explicitly requires vLLM on CUDA"
-            },
-        ),
-        Some(policy @ ServingBackendPolicy::Vllm) => return Err(without_cuda(policy)),
-        // SGLang is never chosen by `auto`: it must be asked for by name.
-        Some(ServingBackendPolicy::Sglang) if has_cuda => (
-            ResolvedServingBackend::Sglang,
-            if from_request {
-                "the load request asks for SGLang on CUDA"
-            } else {
-                "package explicitly requires SGLang on CUDA"
-            },
-        ),
-        Some(policy @ ServingBackendPolicy::Sglang) => return Err(without_cuda(policy)),
         Some(ServingBackendPolicy::Auto) if kind.is_gguf() => (
             ResolvedServingBackend::LlamaCpp,
             "auto policy: GGUF is served by llama.cpp",
-        ),
-        Some(ServingBackendPolicy::Auto) if is_vllm_model_contract(manifest) && has_cuda => (
-            ResolvedServingBackend::Vllm,
-            "auto policy: CUDA SafeTensors causal-LM generation is served by vLLM",
         ),
         Some(ServingBackendPolicy::Auto) => (
             ResolvedServingBackend::Builtin,
@@ -506,22 +425,13 @@ pub fn validate_runtime_serving_backend(
     manifest: &Manifest,
     decision: ServingBackendDecision,
 ) -> Result<(), String> {
-    if decision.selected.is_managed_server()
-        && !cfg!(all(feature = "gpu-device-pool", target_os = "linux"))
-    {
-        return Err(format!(
-            "selected managed serving backend `{}` ({}), but this Kapsl binary is not a Linux gpu-device-pool build. Use the Kapsl CUDA distribution; refusing to fall back to a different backend.",
-            decision.selected.as_str(),
-            decision.reason
-        ));
-    }
     if decision.selected == ResolvedServingBackend::Builtin
         && EngineKind::resolve(manifest) == EngineKind::Native
     {
         return Err(
             "SafeTensors selected the built-in native backend, which Kapsl does not have. \
-             Refusing to pass SafeTensors weights to ONNX Runtime; select the certified managed \
-             vLLM deployment"
+             Refusing to pass SafeTensors weights to ONNX Runtime; serve them with a backend \
+             pack, such as vLLM"
                 .to_string(),
         );
     }
@@ -744,13 +654,12 @@ mod tests {
 
     #[test]
     fn the_routes_keep_the_loads_for_their_backends_and_their_formats() {
-        use ServingBackendPolicy::{Auto, LlamaCpp, Vllm};
+        use ServingBackendPolicy::{Auto, LlamaCpp};
 
         // A model in one of their formats, unless it names another backend.
         for (format, model_type, task) in [
             ("gguf", "causal-lm", "generate"),
             ("onnx", "embedding", "embed"),
-            ("safetensors", "causal-lm", "generate"),
         ] {
             let mut package = manifest(format, model_type, task);
             assert!(serving_policy_keeps(&package, None), "{format}");
@@ -777,6 +686,13 @@ mod tests {
                 "{format}"
             );
         }
+        // SafeTensors is served by backend packs only, whatever it names.
+        let mut safetensors = manifest("safetensors", "causal-lm", "generate");
+        assert!(!serving_policy_keeps(&safetensors, None));
+        assert!(!serving_policy_keeps(&safetensors, Some(&Auto.into())));
+        set_policy(&mut safetensors, "auto");
+        assert!(!serving_policy_keeps(&safetensors, None));
+
         // A package from before the format axis.
         let mut legacy = manifest("gguf", "causal-lm", "generate");
         legacy.format = None;
@@ -787,13 +703,21 @@ mod tests {
         let mut other = manifest("kapsl-fake", "fake-echo", "generate");
         assert!(!serving_policy_keeps(&other, None));
         assert!(!serving_policy_keeps(&other, Some(&Auto.into())));
-        assert!(serving_policy_keeps(&other, Some(&Vllm.into())));
+        assert!(serving_policy_keeps(&other, Some(&LlamaCpp.into())));
         set_pack_pin(&mut other, "fake-native");
         assert!(!serving_policy_keeps(&other, None));
-        for name in ["vllm", "sglang", "llama_cpp", "llama.cpp"] {
+        for name in ["llama_cpp", "llama.cpp"] {
             set_policy(&mut other, name);
             assert!(serving_policy_keeps(&other, None), "{name}");
             assert!(!serving_policy_keeps(&other, Some(&Auto.into())), "{name}");
+        }
+        // vLLM and SGLang are backend packs.
+        for name in ["vllm", "sglang"] {
+            set_policy(&mut other, name);
+            assert!(!serving_policy_keeps(&other, None), "{name}");
+            let mut gguf = manifest("gguf", "causal-lm", "generate");
+            set_policy(&mut gguf, name);
+            assert!(!serving_policy_keeps(&gguf, None), "{name}");
         }
 
         // A policy that cannot be read stays, and is reported here.
@@ -810,14 +734,12 @@ mod tests {
     #[test]
     fn a_package_is_checked_for_the_route_that_will_serve_it() {
         // A package for the routes of the serving policy: their checks.
-        let mut gguf = manifest("gguf", "causal-lm", "generate");
+        let gguf = manifest("gguf", "causal-lm", "generate");
         assert!(validate_package(&gguf).is_ok());
-        set_policy(&mut gguf, "vllm");
-        let error = validate_package(&gguf).unwrap_err();
-        assert!(
-            error.contains("requires explicit format=`safetensors`"),
-            "{error}"
-        );
+        let mut onnx = manifest("onnx", "embedding", "embed");
+        set_policy(&mut onnx, "llama_cpp");
+        let error = validate_package(&onnx).unwrap_err();
+        assert!(error.contains("requires a GGUF package"), "{error}");
 
         // A package in another format, or one that names another backend,
         // is for a backend pack: it states a contract and a readable
@@ -861,12 +783,8 @@ mod tests {
 
     #[test]
     fn legacy_package_preserves_builtin_selection() {
-        let decision = resolve_serving_backend(
-            &manifest("safetensors", "causal-lm", "generate"),
-            None,
-            true,
-        )
-        .expect("legacy decision");
+        let decision = resolve_serving_backend(&manifest("onnx", "embedding", "embed"), None)
+            .expect("legacy decision");
         assert_eq!(decision.requested, None);
         assert_eq!(decision.source, ServingBackendSource::Package);
         assert_eq!(decision.selected, ResolvedServingBackend::Builtin);
@@ -875,7 +793,7 @@ mod tests {
     #[test]
     fn a_load_request_decides_for_a_package_that_names_no_engine() {
         let gguf = manifest("gguf", "causal-lm", "generate");
-        let decision = resolve_serving_backend(&gguf, Some(ServingBackendPolicy::LlamaCpp), false)
+        let decision = resolve_serving_backend(&gguf, Some(ServingBackendPolicy::LlamaCpp))
             .expect("requested llama.cpp");
         assert_eq!(decision.requested, Some(ServingBackendPolicy::LlamaCpp));
         assert_eq!(decision.source, ServingBackendSource::LoadRequest);
@@ -886,53 +804,28 @@ mod tests {
             Some(ServingBackendPolicy::LlamaCpp)
         );
 
-        let package_decides = resolve_serving_backend(&gguf, None, false).unwrap();
+        let package_decides = resolve_serving_backend(&gguf, None).unwrap();
         assert_eq!(package_decides.selected, ResolvedServingBackend::Builtin);
         assert_eq!(package_decides.load_request(), None);
     }
 
     #[test]
     fn a_load_request_replaces_the_engine_the_package_names() {
-        let mut safetensors = manifest("safetensors", "causal-lm", "generate");
-        set_policy(&mut safetensors, "sglang");
-
-        let vllm = resolve_serving_backend(&safetensors, Some(ServingBackendPolicy::Vllm), true)
-            .expect("requested vLLM");
-        assert_eq!(vllm.selected, ResolvedServingBackend::Vllm);
-        assert_eq!(vllm.reason, "the load request asks for vLLM on CUDA");
-
-        // A requested `auto` is the real auto, not the package's SGLang: vLLM on
-        // CUDA, the built-in backend without it.
+        let mut gguf = manifest("gguf", "causal-lm", "generate");
+        set_policy(&mut gguf, "llama_cpp");
+        // A requested `auto` is the real auto, not the package's choice.
         let auto = Some(ServingBackendPolicy::Auto);
-        let decision = resolve_serving_backend(&safetensors, auto, true).unwrap();
-        assert_eq!(decision.selected, ResolvedServingBackend::Vllm);
+        let decision = resolve_serving_backend(&gguf, auto).unwrap();
+        assert_eq!(decision.selected, ResolvedServingBackend::LlamaCpp);
+        assert_eq!(decision.reason, "auto policy: GGUF is served by llama.cpp");
         assert_eq!(decision.load_request(), auto);
-        assert_eq!(
-            resolve_serving_backend(&safetensors, auto, false)
-                .unwrap()
-                .selected,
-            ResolvedServingBackend::Builtin
-        );
     }
 
     #[test]
     fn a_load_request_is_checked_against_the_model_contract() {
-        let gguf = manifest("gguf", "causal-lm", "generate");
-        for policy in [ServingBackendPolicy::Vllm, ServingBackendPolicy::Sglang] {
-            let error = resolve_serving_backend(&gguf, Some(policy), true).unwrap_err();
-            assert!(
-                error.contains(&format!(
-                    "the requested serving backend `{}` requires explicit format=`safetensors`",
-                    policy.as_str()
-                )),
-                "{error}"
-            );
-        }
-
-        let safetensors = manifest("safetensors", "causal-lm", "generate");
+        let onnx = manifest("onnx", "embedding", "embed");
         let error =
-            resolve_serving_backend(&safetensors, Some(ServingBackendPolicy::LlamaCpp), true)
-                .unwrap_err();
+            resolve_serving_backend(&onnx, Some(ServingBackendPolicy::LlamaCpp)).unwrap_err();
         assert!(
             error.contains("the requested serving backend `llama_cpp` requires a GGUF package"),
             "{error}"
@@ -941,86 +834,17 @@ mod tests {
         // The package's backend-pack pin still applies.
         let mut pinned = manifest("gguf", "causal-lm", "generate");
         set_pack_pin(&mut pinned, "vendor-backend");
-        let error = resolve_serving_backend(&pinned, Some(ServingBackendPolicy::LlamaCpp), false)
-            .unwrap_err();
-        assert!(error.contains("only to ONNX contracts"), "{error}");
-    }
-
-    #[test]
-    fn a_requested_managed_engine_without_cuda_says_it_was_requested() {
-        let safetensors = manifest("safetensors", "causal-lm", "generate");
         let error =
-            resolve_serving_backend(&safetensors, Some(ServingBackendPolicy::Sglang), false)
-                .unwrap_err();
-        assert!(
-            error.contains(&format!(
-                "serving backend `sglang` was requested for model `test-model`, but {}",
-                no_cuda_reason(BUILD_USES_CUDA)
-            )),
-            "{error}"
-        );
+            resolve_serving_backend(&pinned, Some(ServingBackendPolicy::LlamaCpp)).unwrap_err();
+        assert!(error.contains("only to ONNX contracts"), "{error}");
     }
 
     #[test]
     fn auto_selects_llama_cpp_for_gguf() {
         let mut manifest = manifest("gguf", "causal-lm", "generate");
         set_policy(&mut manifest, "auto");
-        let decision = resolve_serving_backend(&manifest, None, true).expect("GGUF decision");
+        let decision = resolve_serving_backend(&manifest, None).expect("GGUF decision");
         assert_eq!(decision.selected, ResolvedServingBackend::LlamaCpp);
-    }
-
-    #[test]
-    fn auto_selects_vllm_only_for_cuda_safetensors_generation() {
-        let mut manifest = manifest("safetensors", "causal-lm", "generate");
-        set_policy(&mut manifest, "auto");
-        assert_eq!(
-            resolve_serving_backend(&manifest, None, true)
-                .expect("CUDA decision")
-                .selected,
-            ResolvedServingBackend::Vllm
-        );
-        assert_eq!(
-            resolve_serving_backend(&manifest, None, false)
-                .expect("CPU decision")
-                .selected,
-            ResolvedServingBackend::Builtin
-        );
-    }
-
-    #[test]
-    fn sglang_is_selected_only_by_name_and_only_on_cuda() {
-        let mut safetensors = manifest("safetensors", "causal-lm", "generate");
-        set_policy(&mut safetensors, "sglang");
-        let decision = resolve_serving_backend(&safetensors, None, true).expect("CUDA decision");
-        assert_eq!(decision.requested, Some(ServingBackendPolicy::Sglang));
-        assert_eq!(decision.selected, ResolvedServingBackend::Sglang);
-        assert_eq!(decision.selected.as_str(), "sglang");
-        assert!(decision.selected.is_managed_server());
-        assert!(resolve_serving_backend(&safetensors, None, false)
-            .unwrap_err()
-            .contains(&format!(
-                "requires serving backend `sglang`, but {}",
-                no_cuda_reason(BUILD_USES_CUDA)
-            )));
-
-        let mut gguf = manifest("gguf", "causal-lm", "generate");
-        set_policy(&mut gguf, "sglang");
-        assert!(validate_serving_backend_declaration(&gguf)
-            .unwrap_err()
-            .contains("`sglang` requires explicit format=`safetensors`"));
-
-        let result = validate_runtime_serving_backend(&safetensors, decision);
-        if cfg!(all(feature = "gpu-device-pool", target_os = "linux")) {
-            assert!(result.is_ok());
-        } else {
-            let error = result.unwrap_err();
-            assert!(error.contains("managed serving backend `sglang`"));
-            assert!(error.contains("not a Linux gpu-device-pool build"));
-        }
-
-        assert!(!ResolvedServingBackend::Builtin.is_managed_server());
-        assert!(!ResolvedServingBackend::LlamaCpp.is_managed_server());
-        assert!(ResolvedServingBackend::Vllm.is_managed_server());
     }
 
     #[test]
@@ -1030,12 +854,6 @@ mod tests {
         assert!(validate_serving_backend_declaration(&safetensors)
             .unwrap_err()
             .contains("requires a GGUF package"));
-
-        let mut gguf = manifest("gguf", "causal-lm", "generate");
-        set_policy(&mut gguf, "vllm");
-        assert!(validate_serving_backend_declaration(&gguf)
-            .unwrap_err()
-            .contains("requires explicit format=`safetensors`"));
     }
 
     #[test]
@@ -1108,25 +926,6 @@ mod tests {
         converted.format = Some("onnx".to_string());
         converted.model_file = "converted.onnx".to_string();
         assert!(validate_model_contract(&converted).is_ok());
-    }
-
-    #[test]
-    fn runtime_requires_the_managed_vllm_build_contract() {
-        let decision = ServingBackendDecision {
-            requested: Some(ServingBackendPolicy::Vllm),
-            source: ServingBackendSource::Package,
-            selected: ResolvedServingBackend::Vllm,
-            reason: "test selection",
-        };
-        let manifest = manifest("safetensors", "causal-lm", "generate");
-        let result = validate_runtime_serving_backend(&manifest, decision);
-        if cfg!(all(feature = "gpu-device-pool", target_os = "linux")) {
-            assert!(result.is_ok());
-        } else {
-            let error = result.unwrap_err();
-            assert!(error.contains("not a Linux gpu-device-pool build"));
-            assert!(error.contains("refusing to fall back"));
-        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ with `POST /api/engine/package` ([HTTP API](http-api.md#package-management)).
 |--------|-----------|-------|
 | ONNX | `.onnx` | Widest backend support |
 | GGUF | `.gguf` | LLMs and pooled tasks through llama.cpp |
-| SafeTensors | `.safetensors` | Managed vLLM or SGLang on Linux CUDA, or a binary built with the `native` feature |
+| SafeTensors | `.safetensors` | A backend pack that serves it, such as vLLM or SGLang on Linux CUDA |
 
 PyTorch (`.pt`, `.pth`), TensorFlow (`.pb`), and unknown model extensions are
 rejected at build and load; Kapsl never treats them as ONNX. Export to a
@@ -50,9 +50,10 @@ available as `POST /api/engine/push` and `/api/engine/pull`.
 ## Serving backend policy
 
 `metadata.serving.backend` is a deployment-time policy: `auto`, `llama_cpp`,
-`vllm`, or `sglang`. Without it Kapsl uses its built-in backend factory and
-never moves a package to vLLM just because the host has CUDA. There is no
-`onnx` value: ONNX Runtime is the only engine for ONNX packages, so the
+or the ID of a backend pack such as `vllm` or `sglang`. Without it, or with
+`auto`, Kapsl picks by the model's format: ONNX Runtime for ONNX, llama.cpp
+for GGUF, and for SafeTensors the signed pack that fits the model and the
+host. There is no `onnx` value: ONNX Runtime is the only engine for ONNX packages, so the
 policy never changes how they are served. ONNX packages
 may instead pin a signed-pack backend ID at `metadata.serving.backend_pack`
 (omitted or `auto` means capability-based selection; an unsupported pin is an
@@ -73,8 +74,8 @@ kapsl build ./model.gguf \
   --format gguf --model-type causal-lm --task generate \
   --serving-backend llama_cpp
 
-# Portable policy: managed vLLM on a CUDA host with the certified pack,
-# otherwise a native-enabled binary
+# Portable policy: whichever signed pack serves SafeTensors generation on
+# the host that runs it
 kapsl build ./model.safetensors \
   --format safetensors --model-type causal-lm --task generate \
   --serving-backend auto
@@ -82,15 +83,11 @@ kapsl build ./model.safetensors \
 
 | Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
-| omitted | any | Built-in backend factory |
 | omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx/*` pack. The package's preferred and fallback providers and `KAPSL_PROVIDER_POLICY` choose CPU, CUDA or TensorRT |
+| omitted or `auto` | GGUF | llama.cpp |
 | `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
-| `vllm` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM; other contracts are rejected |
-| `sglang` | CUDA, explicit SafeTensors / causal-lm / generate | Managed SGLang from the signed `sglang/cu130` pack (or `KAPSL_SGLANG_PYTHON`); other contracts are rejected. Never chosen by `auto` |
-| `auto` | GGUF | llama.cpp |
-| `auto` | CUDA, explicit SafeTensors / causal-lm / generate | Managed vLLM |
-| `auto` | SafeTensors without a matching external target | Built-in native backend when compiled; otherwise rejected before ONNX Runtime |
-| `auto` | anything else | Built-in backend factory |
+| omitted or `auto` | SafeTensors | The signed pack whose manifest fits the model's format, model type and task and the host; between backends the pack's `priority` decides. Rejected when none fits |
+| a pack ID such as `vllm` or `sglang` | any | That backend's pack; rejected with the reason when its manifest does not fit the model or the host |
 
 A load can choose instead of the package, for example for a pulled package
 that names no backend: `kapsl run`, `kapsl add-model`, `kapsl backend-plan`
@@ -128,11 +125,12 @@ The JSON output includes `policy`, `policy_source` (`package` or
 `load_request`), `selected_backend`, `profile`, `installed`,
 `download_required`, `download_bytes`, `memory_admission`, `execution_mode`,
 `external_process`, `onnx_route`, `reason`, and `serving_reason`.
-`external_process` is true for vLLM and SGLang because Kapsl supervises a
-separate Python process; you never start or address it yourself. Run the
-package with `kapsl run ./model.aimod`; Kapsl keeps its own HTTP and native
-endpoints in front. Pinned versions and package settings are in
-[Configuration](configuration.md#managed-vllm), offline bundles in
+`external_process` is true for a pack that runs as its own process, such as
+vLLM and SGLang: Kapsl supervises the pack's adapter and the server it starts,
+and you never start or address them yourself. Run the package with
+`kapsl run ./model.aimod`; Kapsl keeps its own HTTP and native endpoints in
+front. Package settings are in
+[Configuration](configuration.md#vllm), offline bundles in
 [Lazy Backend Packs](backend-packs.md#offline-bundles).
 
 ## Load a model at runtime
@@ -168,8 +166,8 @@ curl -X POST http://127.0.0.1:9095/api/models/0/scaling \
 | `cooldown_seconds` | `300` | Minimum time before scaling down |
 
 CPU models are also limited by the CPU thread budget
-([CPU threads](configuration.md#cpu-threads)), and managed SGLang models run
-one replica.
+([CPU threads](configuration.md#cpu-threads)), and a backend pack's
+`limits.replicas` bounds the replicas of the models it serves.
 
 ## Model cache
 

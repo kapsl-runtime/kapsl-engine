@@ -128,20 +128,15 @@ and ends with `data: [DONE]`. Disconnecting cancels the generation. A failure
 after the stream has started is sent in band as `data: {"error": {...}}`
 followed by `[DONE]`, never as an empty `finish_reason: "stop"` answer.
 
-### Managed vLLM and SGLang
+### vLLM, SGLang and other packs that take OpenAI requests
 
-For a model served by managed vLLM or SGLang, Kapsl relays the Chat
-Completions body to that server with `model` set to the served name (`n`
-above 1 is still rejected). The server applies the model's own chat template,
-counts tokens and decides which other parameters it honors, so the parameter
-notes above and the limitations below apply to the other backends.
-`KAPSL_VLLM_BRIDGE_MODE=async-translated` (or `legacy`) switches back to the
-translated path, which still sends the messages rather than a flattened
-prompt. See [Managed vLLM](../kapsl-runtime/docs/configuration.md#managed-vllm).
-
-A model on a managed backend pack whose manifest declares `openai_wire` is
-relayed the same way, whatever `KAPSL_VLLM_BRIDGE_MODE` says: the pack's
-adapter receives the Chat Completions body and answers it.
+For a model served by a backend pack whose manifest declares `openai_wire`,
+such as the vLLM and SGLang packs, Kapsl relays the Chat Completions body to
+the pack's adapter with `model` set to the served name (`n` above 1 is still
+rejected). The server behind the adapter applies the model's own chat
+template, counts tokens and decides which other parameters it honors, so the
+parameter notes above and the limitations below apply to the other backends.
+See [vLLM](../kapsl-runtime/docs/configuration.md#vllm).
 
 ## Responses
 

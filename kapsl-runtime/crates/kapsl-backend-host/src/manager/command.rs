@@ -2,12 +2,10 @@
 //! command line words and prints it.
 
 use crate::manager::{
-    ensure_has_cuda, ensure_llama_profile, ensure_onnx_profile, BackendAccelerator,
-    BackendCacheEntry, BackendManager, BackendManagerError, BackendTarget,
-    LlamaCppBackendPackProfile, OnnxBackendPackProfile, PackConstraints,
-    STANDARD_NATIVE_ADAPTER_ABI,
+    ensure_llama_profile, ensure_onnx_profile, BackendAccelerator, BackendCacheEntry,
+    BackendManager, BackendManagerError, BackendTarget, LlamaCppBackendPackProfile,
+    OnnxBackendPackProfile, PackConstraints, STANDARD_NATIVE_ADAPTER_ABI,
 };
-use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -46,8 +44,8 @@ impl InstallableBackend {
         }
     }
 
-    /// A server Kapsl runs as a child process; it needs a CUDA build.
-    fn is_managed_server(self) -> bool {
+    /// A backend whose pack runs only on CUDA hosts.
+    fn needs_cuda(self) -> bool {
         matches!(self, Self::Vllm | Self::Sglang)
     }
 }
@@ -111,7 +109,6 @@ pub fn ensure_backends(
     let target = requested
         .clone()
         .unwrap_or_else(|| BackendTarget::current(&device_info));
-    let has_cuda = ensure_has_cuda(&device_info, requested.as_ref());
     let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;
     let manager = BackendManager::from_env(args.offline)?;
     let named_backend = args.serving_backend.as_ref();
@@ -145,23 +142,10 @@ pub fn ensure_backends(
             // What is left names `auto` or one of the serving policy's backends.
             named_backend
                 .and_then(kapsl_engine_core::runtime::model::ServingBackendPolicy::of_request),
-            has_cuda,
         )?;
         kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
-        let memory =
-            crate::preliminary_memory_admission(&absolute, &manifest, decision, &device_info)?;
-        // An explicit target is prepared on a host that need not own the
-        // accelerator, so admission is deferred to the serving host.
-        if requested.is_none() && memory.status == crate::MemoryAdmissionStatus::Rejected {
-            return Err(format!(
-                "preliminary memory admission rejected `{}` before backend download: {}",
-                manifest.project_name, memory.reason
-            )
-            .into());
-        }
         let kind = kapsl_core::EngineKind::resolve(&manifest);
-        if !decision.selected.is_managed_server()
-            && (kind.uses_onnx_session() || kind.is_gguf())
+        if (kind.uses_onnx_session() || kind.is_gguf())
             && !crate::packs_published_for(&target.platform)
         {
             return Err(crate::packs_unpublished(&manifest, &target.platform).into());
@@ -172,31 +156,7 @@ pub fn ensure_backends(
             None
         };
         let llama_profile = ensure_llama_profile(&manifest, &device_info, requested.as_ref());
-        if decision.selected == kapsl_engine_core::runtime::model::ResolvedServingBackend::Vllm
-            && ensured.insert(("vllm".to_string(), MANAGED_VLLM_PACK_PROFILE.to_string()))
-        {
-            report(EnsuredBackend {
-                backend: "vllm".to_string(),
-                profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
-                path: manager.ensure_vllm(&target)?,
-                selection_reason: None,
-                constraints: None,
-            });
-        } else if decision.selected
-            == kapsl_engine_core::runtime::model::ResolvedServingBackend::Sglang
-            && ensured.insert((
-                "sglang".to_string(),
-                MANAGED_SGLANG_PACK_PROFILE.to_string(),
-            ))
-        {
-            report(EnsuredBackend {
-                backend: "sglang".to_string(),
-                profile: MANAGED_SGLANG_PACK_PROFILE.to_string(),
-                path: manager.ensure_sglang(&target)?,
-                selection_reason: None,
-                constraints: None,
-            });
-        } else if let Some(profile) = onnx_profile {
+        if let Some(profile) = onnx_profile {
             let mut onnx_target = target.clone();
             onnx_target.accelerator = profile.accelerator();
             if profile == OnnxBackendPackProfile::Cpu {
@@ -254,7 +214,7 @@ pub fn ensure_backends(
                         .map(|_| PackConstraints::of(&plan.manifest)),
                 });
             }
-        } else if !decision.selected.is_managed_server() {
+        } else {
             return Err(format!(
                 "model `{}` ({}) has no backend in Kapsl",
                 manifest.project_name,
@@ -281,10 +241,9 @@ pub fn install_backend(
         .transpose()?;
     // For this host, a pack it can never serve is refused. An explicit
     // target prepares another host, which may run a CUDA build.
-    if requested.is_none() && args.backend.is_managed_server() && !cfg!(feature = "gpu-device-pool")
-    {
+    if requested.is_none() && args.backend.needs_cuda() && !cfg!(feature = "gpu-device-pool") {
         return Err(format!(
-            "this build of Kapsl cannot serve {}: managed servers need a CUDA build; pass --target <os>-<architecture>-cuda to prepare the pack for another host",
+            "this build of Kapsl cannot serve {}: its packs need a CUDA build; pass --target <os>-<architecture>-cuda to prepare the pack for another host",
             args.backend.name()
         )
         .into());
@@ -356,7 +315,7 @@ impl BackendManager {
             InstallableBackend::LlamaCpp | InstallableBackend::Onnx => {
                 crate::packs_published_for(&target.platform)
             }
-            // The signed index alone says where the managed server packs exist.
+            // The signed index alone says where these packs exist.
             InstallableBackend::Vllm | InstallableBackend::Sglang => true,
         };
         if !published {
@@ -409,11 +368,12 @@ impl BackendManager {
                         target.platform
                     )));
                 }
-                if backend == InstallableBackend::Vllm {
-                    self.plan_vllm(&target)?.manifest
+                let id = if backend == InstallableBackend::Vllm {
+                    "vllm"
                 } else {
-                    self.plan_sglang(&target)?.manifest
-                }
+                    "sglang"
+                };
+                self.plan_managed_pack(id, name, &target)?.manifest
             }
         };
         Ok(EnsuredBackend {

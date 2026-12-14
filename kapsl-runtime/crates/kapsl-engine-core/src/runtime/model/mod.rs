@@ -1,18 +1,14 @@
 //! Model planning, loading, lifecycle, registry, and scaling orchestration.
 
-use crate::runtime::config::select_mesh_devices;
-use crate::runtime::memory::{
-    KvGrowthDemand, MemoryAdmission, MemoryAdmissionFailure, MemoryDomain, MemoryOwner,
-    MemorySnapshot,
-};
+use crate::runtime::memory::{KvGrowthDemand, MemoryAdmissionFailure, MemorySnapshot};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
-use crate::runtime::resources::{CpuThreadBudget, ManagedPreflight, RuntimeResources};
+use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
 use kapsl_communication::transport::TransportServer;
-use kapsl_core::{EngineKind, ModelInfo, ModelRegistry};
+use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::{ReplicaPool, ReplicaScheduler, Scheduler};
@@ -57,7 +53,6 @@ pub use model_path::*;
 pub use onnx_tuning::OnnxRuntimeTuning;
 pub use reclaim::*;
 use replica::*;
-use serving_backend::*;
 pub use serving_policy::*;
 
 /// Worker-only values translated from CLI arguments at the application edge.
@@ -94,17 +89,17 @@ pub struct ModelRuntime {
     shared_metrics: kapsl_monitor::metrics::KapslMetrics,
 }
 
-/// CUDA devices for the ranks of one managed-server replica.
+/// CUDA devices for the ranks of one replica of a backend pack.
 ///
 /// Replicas take disjoint groups of `rank_count` devices in order and wrap
 /// around once the selection is used up.
-fn select_managed_server_device_ids(
+fn select_replica_device_ids(
     devices: &[kapsl_hal::device::Device],
     rank_count: usize,
     replica_id: u32,
 ) -> Result<Vec<usize>, String> {
     if rank_count == 0 {
-        return Err("a managed server replica needs at least one rank".to_string());
+        return Err("a replica needs at least one rank".to_string());
     }
     let cuda = devices
         .iter()
@@ -113,7 +108,7 @@ fn select_managed_server_device_ids(
         .collect::<Vec<_>>();
     if cuda.len() < rank_count {
         return Err(format!(
-            "a managed server replica with {rank_count} ranks requires {rank_count} CUDA devices, but selection produced {}",
+            "a replica with {rank_count} ranks requires {rank_count} CUDA devices, but selection produced {}",
             cuda.len()
         ));
     }
@@ -121,7 +116,7 @@ fn select_managed_server_device_ids(
     let group = usize::try_from(replica_id).unwrap_or(usize::MAX) % disjoint_groups;
     let start = group
         .checked_mul(rank_count)
-        .ok_or_else(|| "managed server replica device-group index overflowed".to_string())?;
+        .ok_or_else(|| "replica device-group index overflowed".to_string())?;
     Ok(cuda[start..start + rank_count].to_vec())
 }
 
@@ -154,9 +149,15 @@ impl ModelRuntime {
 
     /// Whether the model's replicas can still grow their KV capacity in
     /// place, so load on them need not mean another process.
-    pub(crate) fn has_in_place_kv_headroom(&self, model: &ModelInfo, base_model_id: u32) -> bool {
-        serving_backend_strategy_for_device(&model.device)
-            .is_some_and(|backend| backend.has_in_place_kv_headroom(&self.resources, base_model_id))
+    ///
+    /// Only a model on a backend pack can: the host of its pack knows.
+    pub(crate) fn has_in_place_kv_headroom(&self, base_model_id: u32) -> bool {
+        self.models.serving_pack(base_model_id).is_some()
+            && self
+                .resources
+                .pack_hosts()
+                .iter()
+                .any(|host| host.model_has_live_resize_headroom(base_model_id))
     }
 
     pub fn models(&self) -> &Arc<ModelManager> {
@@ -346,129 +347,6 @@ impl ModelRuntime {
 
         Ok((Arc::new(pool), swap_handles))
     }
-
-    /// Reserve the aggregate managed-vLLM weight/workspace estimate before Kapsl
-    /// performs any backend download or starts a backend child. The reservation is
-    /// intentionally temporary: ordinary per-model load transactions repeat the
-    /// admission after installation and retain the authoritative leases.
-    ///
-    /// Startup keeps the models that load, so unless `all_must_fit` a set that
-    /// does not fit together is not refused here as long as one of the models
-    /// fits alone. The per-model admissions then decide which ones load.
-    ///
-    /// No deployment exists yet, so the launch policy and the estimate come
-    /// from `backend`.
-    pub async fn preflight_managed_vllm_admission(
-        &self,
-        plans: &[(PathBuf, ModelLoadPlan)],
-        all_must_fit: bool,
-        backend: &dyn ManagedPreflight,
-    ) -> Result<Option<MemoryAdmission>, DynError> {
-        use kapsl_engine_api::MemoryReport;
-
-        let mut report = MemoryReport::default();
-        let mut domains = Vec::new();
-        let mut per_model = Vec::new();
-        for (_, plan) in plans.iter().filter(|(_, plan)| plan.uses_managed_vllm()) {
-            backend.validate_launch_policy(&plan.loader.manifest)?;
-            if plan.use_pipeline_backend {
-                return Err("managed vLLM does not support pipeline topology".into());
-            }
-            let selection = select_mesh_devices(
-                &plan.loader.manifest.hardware_requirements,
-                self.device_info(),
-            )
-            .map_err(|error| {
-                format!(
-                    "Failed to select a CUDA device for preliminary admission of model {}: {error}",
-                    plan.base_model_id
-                )
-            })?;
-            let device_ids = select_managed_server_device_ids(
-                &selection.devices,
-                plan.worker_tp_degree,
-                plan.replica_id,
-            )?;
-            let model_report = backend.memory_report(
-                &plan.loader.manifest,
-                &plan.model_file_path,
-                &device_ids,
-                plan.base_model_id,
-                plan.replica_id,
-            )?;
-            let model_domains: Vec<_> = device_ids
-                .iter()
-                .map(|&device_id| MemoryDomain::Cuda { device_id })
-                .collect();
-            for domain in &model_domains {
-                if !domains.contains(domain) {
-                    domains.push(domain.clone());
-                }
-            }
-            report
-                .allocations
-                .extend(model_report.allocations.iter().cloned());
-            per_model.push((model_domains, model_report));
-        }
-        if report.allocations.is_empty() {
-            return Ok(None);
-        }
-
-        let together = match self.admit_managed_vllm_preflight(&domains, &report).await {
-            Ok(admission) => return Ok(Some(admission)),
-            Err(error) => error,
-        };
-        if all_must_fit || per_model.len() < 2 {
-            return Err(together);
-        }
-        let mut fitting = 0usize;
-        for (model_domains, model_report) in &per_model {
-            // Dropped at once: this only asks whether the model fits alone.
-            if self
-                .admit_managed_vllm_preflight(model_domains, model_report)
-                .await
-                .is_ok()
-            {
-                fitting += 1;
-            }
-        }
-        if fitting == 0 {
-            return Err(together);
-        }
-        log::warn!(
-            "The {} managed vLLM models do not fit together ({together}). {fitting} of them fit alone, so each is admitted as it loads and one that does not fit is reported as failed",
-            per_model.len()
-        );
-        Ok(None)
-    }
-
-    async fn admit_managed_vllm_preflight(
-        &self,
-        domains: &[MemoryDomain],
-        report: &kapsl_engine_api::MemoryReport,
-    ) -> Result<MemoryAdmission, DynError> {
-        // One synthetic owner lets all startup models targeting the same device be
-        // checked atomically under one device load lock. The admission is dropped
-        // after backend installation, before real model IDs acquire their leases.
-        let owner = MemoryOwner::new(u32::MAX, u32::MAX);
-        let plan = self
-            .resources
-            .memory()
-            .model_load_plan_with_report(domains, owner, 0, 0, report)?;
-        self.resources.memory().check_cuda_load_sampling(&plan)?;
-        let admission = self
-            .resources
-            .memory()
-            // Managed vLLM takes nothing from the device pool.
-            .begin_load(&plan, EngineKind::Native, false, None)
-            .await
-            .map_err(|error| {
-                format!(
-                    "preliminary managed-vLLM memory admission rejected before backend download: {error}"
-                )
-            })?;
-        Ok(admission)
-    }
 }
 
 pub async fn run_worker(
@@ -566,19 +444,10 @@ mod managed_vllm_device_tests {
     fn managed_vllm_tp_replicas_use_disjoint_device_groups_before_wrapping() {
         let devices = vec![cuda(0), cuda(1), cuda(2), cuda(3)];
 
-        assert_eq!(
-            select_managed_server_device_ids(&devices, 2, 0).unwrap(),
-            [0, 1]
-        );
-        assert_eq!(
-            select_managed_server_device_ids(&devices, 2, 1).unwrap(),
-            [2, 3]
-        );
-        assert_eq!(
-            select_managed_server_device_ids(&devices, 2, 2).unwrap(),
-            [0, 1]
-        );
-        assert!(select_managed_server_device_ids(&devices, 5, 0)
+        assert_eq!(select_replica_device_ids(&devices, 2, 0).unwrap(), [0, 1]);
+        assert_eq!(select_replica_device_ids(&devices, 2, 1).unwrap(), [2, 3]);
+        assert_eq!(select_replica_device_ids(&devices, 2, 2).unwrap(), [0, 1]);
+        assert!(select_replica_device_ids(&devices, 5, 0)
             .unwrap_err()
             .contains("requires 5 CUDA devices"));
     }

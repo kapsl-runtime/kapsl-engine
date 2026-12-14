@@ -172,8 +172,8 @@ pub(super) fn create_runtime_backend_for_device(
         ));
     }
 
-    // Kapsl has no backend of its own: GGUF and ONNX models run on signed
-    // backend packs, other formats on managed servers.
+    // Kapsl has no backend of its own: every model runs on a signed backend
+    // pack.
     Err(if engine_kind.is_gguf() {
         format!(
             "no signed llama.cpp pack serves GGUF model `{}`: the packs are published for \
