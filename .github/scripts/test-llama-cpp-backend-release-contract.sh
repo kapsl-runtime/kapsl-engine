@@ -95,5 +95,11 @@ fi
 
 require_literal ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml" \
   'KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK'
+# The stable vLLM gate's mixed check serves llama.cpp from the candidate's own
+# signed pack, installed offline before the runtime starts.
+stable_gate=".github/workflows/vllm-shared-pool-conformance.yml"
+require_literal "$stable_gate" "Install the candidate's signed llama.cpp pack"
+require_literal "$stable_gate" '"$RUNTIME_BINARY" backend ensure "$bundle" --offline'
+require_literal "$stable_gate" 'KAPSL_BACKEND_CACHE_DIR="$LLAMA_PACK_CACHE_DIR"'
 
 echo "llama.cpp backend release contract tests passed."
