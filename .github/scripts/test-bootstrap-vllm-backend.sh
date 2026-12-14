@@ -30,6 +30,12 @@ exit 1
 EOF
 chmod 755 "$bootstrap_root/python/bin/python3.12"
 printf 'fixture wheel\n' > "$bootstrap_root/wheels/fixture.whl"
+# A stand-in for the backend contract v1 adapter: the bootstrap only installs it.
+mkdir -p "$bootstrap_root/adapter/bin"
+printf '#!/bin/sh\nexit 0\n' > "$bootstrap_root/adapter/bin/kapsl-vllm-adapter"
+chmod 755 "$bootstrap_root/adapter/bin/kapsl-vllm-adapter"
+printf 'adapter license\n' > "$bootstrap_root/adapter/LICENSE"
+printf 'adapter notice\n' > "$bootstrap_root/adapter/NOTICE"
 printf 'fixture==1.0\n' > "$bootstrap_root/requirements.lock"
 cat > "$bootstrap_root/installed-manifest.json" <<'EOF'
 {
@@ -50,7 +56,7 @@ cat > "$bootstrap_root/installed-manifest.json" <<'EOF'
 }
 EOF
 (cd "$bootstrap_root" && {
-  find python wheels -type f -print0
+  find python wheels adapter -type f -print0
   printf 'requirements.lock\0installed-manifest.json\0'
 } | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
@@ -60,6 +66,10 @@ printf 'old installation\n' > "$target_root/old-installation"
 test -x "$target_root/bin/python"
 test -x "$target_root/bin/python3"
 test -x "$target_root/bin/python3.12"
+test -x "$target_root/bin/kapsl-vllm-adapter"
+test -f "$target_root/LICENSE"
+test -f "$target_root/NOTICE"
+cmp -s .github/scripts/bootstrap-vllm-backend.sh "$target_root/bootstrap.sh"
 test -f "$target_root/kapsl-vllm-backend.json"
 test ! -e "$target_root/old-installation"
 grep -qF 'vllm-v1-packed-cuda-ipc/flash-attn' "$target_root/kapsl-vllm-backend.json"
@@ -79,7 +89,7 @@ manifest["connector"] = "0.7.0"
 path.write_text(json.dumps(manifest), encoding="utf-8")
 PY
 (cd "$bootstrap_root" && {
-  find python wheels -type f -print0
+  find python wheels adapter -type f -print0
   printf 'requirements.lock\0installed-manifest.json\0'
 } | sort -z | xargs -0 sha256sum > SHA256SUMS)
 set +e
@@ -103,7 +113,7 @@ manifest["connector"] = "0.7.3"
 path.write_text(json.dumps(manifest), encoding="utf-8")
 PY
 (cd "$bootstrap_root" && {
-  find python wheels -type f -print0
+  find python wheels adapter -type f -print0
   printf 'requirements.lock\0installed-manifest.json\0'
 } | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
@@ -124,7 +134,7 @@ manifest[sys.argv[2]] = sys.argv[3]
 path.write_text(json.dumps(manifest), encoding="utf-8")
 PY
   (cd "$bootstrap_root" && {
-    find python wheels -type f -print0
+    find python wheels adapter -type f -print0
     printf 'requirements.lock\0installed-manifest.json\0'
   } | sort -z | xargs -0 sha256sum > SHA256SUMS)
 }
@@ -147,6 +157,19 @@ expect_ref_rejected() {
 expect_ref_rejected integrations_ref develop
 expect_ref_rejected sdk_ref 1111111111111111111111111111111111111111
 set_manifest_ref integrations_ref 1111111111111111111111111111111111111111
+
+# An adapter that no longer matches its checksum is refused.
+cp -p "$bootstrap_root/adapter/bin/kapsl-vllm-adapter" "$test_root/adapter.good"
+printf 'tampered\n' >> "$bootstrap_root/adapter/bin/kapsl-vllm-adapter"
+set +e
+.github/scripts/bootstrap-vllm-backend.sh "$bootstrap_root" "$target_root" >/dev/null 2>&1
+status=$?
+set -e
+if [ "$status" -eq 0 ]; then
+  echo "A tampered managed-vLLM adapter unexpectedly installed." >&2
+  exit 1
+fi
+cp -p "$test_root/adapter.good" "$bootstrap_root/adapter/bin/kapsl-vllm-adapter"
 
 printf 'corrupt\n' >> "$bootstrap_root/wheels/fixture.whl"
 set +e

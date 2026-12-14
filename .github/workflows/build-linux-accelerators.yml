@@ -88,7 +88,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        if: matrix.component != 'vllm' && matrix.component != 'sglang'
         uses: ./.github/actions/setup-rust
 
       - name: Cache engine dependencies
@@ -178,12 +177,6 @@ jobs:
         if: matrix.component == 'vllm'
         run: .github/scripts/verify-vllm-integration-checkout.sh kapsl-integrations-vllm "$KAPSL_VLLM_INTEGRATIONS_REF"
 
-      - name: Package certified managed-vLLM backend
-        if: matrix.component == 'vllm'
-        env:
-          KAPSL_VLLM_INTEGRATIONS_DIR: kapsl-integrations-vllm
-        run: .github/scripts/package-linux-vllm-backend.sh
-
       - name: Resolve certified SGLang integrations commit
         if: matrix.component == 'sglang'
         id: sglang-integrations
@@ -206,6 +199,22 @@ jobs:
       - name: Verify certified SGLang integrations checkout
         if: matrix.component == 'sglang'
         run: .github/scripts/verify-sglang-integration-checkout.sh kapsl-integrations-sglang "$KAPSL_SGLANG_INTEGRATIONS_REF"
+
+      # The managed vLLM and SGLang packs ship the integrations' Rust adapter
+      # (backend contract v1), built with the checkout's own toolchain.
+      - name: Install certified managed adapter toolchain
+        if: matrix.component == 'vllm' || matrix.component == 'sglang'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "kapsl-integrations-${{ matrix.component }}/rust-toolchain.toml" | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Package certified managed-vLLM backend
+        if: matrix.component == 'vllm'
+        env:
+          KAPSL_VLLM_INTEGRATIONS_DIR: kapsl-integrations-vllm
+        run: .github/scripts/package-linux-vllm-backend.sh
 
       - name: Package certified managed-SGLang backend
         if: matrix.component == 'sglang'

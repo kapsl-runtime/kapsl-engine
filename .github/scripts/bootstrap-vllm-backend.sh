@@ -13,9 +13,13 @@ wheelhouse="$bootstrap_root/wheels"
 checksums="$bootstrap_root/SHA256SUMS"
 requirements_lock="$bootstrap_root/requirements.lock"
 installed_manifest="$bootstrap_root/installed-manifest.json"
+# The backend contract v1 adapter Kapsl starts, with its notices.
+adapter_source="$bootstrap_root/adapter"
+adapter_entrypoint="bin/kapsl-vllm-adapter"
 
 for required in \
   "$python_source/bin/python3.12" \
+  "$adapter_source/$adapter_entrypoint" \
   "$requirements_lock" \
   "$installed_manifest" \
   "$checksums"; do
@@ -26,6 +30,11 @@ for required in \
 done
 if [ ! -d "$wheelhouse" ]; then
   echo "Incomplete managed-vLLM bootstrap: missing $wheelhouse" >&2
+  exit 1
+fi
+
+if [ ! -x "$adapter_source/$adapter_entrypoint" ]; then
+  echo "Incomplete managed-vLLM bootstrap: $adapter_entrypoint is not executable" >&2
   exit 1
 fi
 
@@ -48,6 +57,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cp -a "$python_source/." "$staging_root/"
+# The adapter finds the pack's Python as bin/python, next to itself.
+cp -a "$adapter_source/." "$staging_root/"
+# The signed pack lists its installer among the installed files.
+cp "${BASH_SOURCE[0]}" "$staging_root/bootstrap.sh"
 if [ -d "$bootstrap_root/licenses" ]; then
   cp -a "$bootstrap_root/licenses" "$staging_root/licenses"
 fi

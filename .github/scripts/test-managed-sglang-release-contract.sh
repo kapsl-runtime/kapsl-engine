@@ -20,7 +20,6 @@ torchaudio_version="2.11.0"
 kv_abi_major="1"
 kv_abi_minor="5"
 participant_config_env="KAPSL_KV_PARTICIPANT_CONFIG"
-pack_profile="cu130"
 
 require_literal() {
   local file="$1"
@@ -111,10 +110,6 @@ require_literal "$packager" "torchaudio_version=\"$torchaudio_version\""
 require_literal "$packager" "kv_abi_major=\"$kv_abi_major\""
 require_literal "$packager" "kv_abi_minor=\"$kv_abi_minor\""
 require_literal "$packager" "participant_config_env=\"$participant_config_env\""
-require_literal "$packager" "pack_profile=\"$pack_profile\""
-require_literal "$packager" '"backend": "sglang"'
-require_literal "$packager" '"runtime_abi": 1'
-require_literal "$packager" '"execution_mode": "external"'
 require_literal "$packager" '"integrations_ref": "$integrations_ref"'
 require_literal "$packager" '"kv_abi": {"major": $kv_abi_major, "minor": $kv_abi_minor}'
 require_literal "$bootstrap" '--constraint "$requirements_lock"'
@@ -133,6 +128,25 @@ require_literal "$build_workflow" 'ref: ${{ steps.sglang-integrations.outputs.re
 require_literal "$build_workflow" 'verify-sglang-integration-checkout.sh kapsl-integrations-sglang "$KAPSL_SGLANG_INTEGRATIONS_REF"'
 require_literal "$build_workflow" '.github/scripts/package-linux-sglang-backend.sh'
 require_literal "$build_inputs" '{"component": "sglang", "target": "", "profile": ""}'
+
+# The pack is the integrations' backend contract v1 adapter: its own
+# pack/package.py states the contract, the packager only adds the bootstrap,
+# and the bootstrap installs the adapter next to the pack's Python.
+require_literal "$packager" 'adapter_crate="kapsl-sglang-managed"'
+require_literal "$packager" 'pack_script="$integrations_dir/integrations/sglang/adapter/pack/package.py"'
+require_literal "$packager" 'CARGO_TARGET_DIR="$adapter_target" cargo build --locked --release -p "$adapter_crate"'
+require_literal "$packager" '.github/scripts/package-managed-adapter-pack.py'
+require_literal "$packager" '--installed-manifest kapsl-sglang-backend.json'
+require_literal "$packager" 'find python wheels adapter -type f -print0'
+require_literal "$bootstrap" 'adapter_entrypoint="bin/kapsl-sglang-managed"'
+require_literal "$bootstrap" 'cp -a "$adapter_source/." "$staging_root/"'
+require_literal "$bootstrap" 'cp "${BASH_SOURCE[0]}" "$staging_root/bootstrap.sh"'
+require_literal .github/scripts/package-managed-adapter-pack.py '"installer": {"kind": "bootstrap", "path": BOOTSTRAP}'
+require_literal .github/workflows/build-linux-accelerators.yml 'Install certified managed adapter toolchain'
+if grep -Eq '"execution_mode": "external"|"entrypoint": "bin/python"' "$packager"; then
+  echo "$packager must ship the backend contract v1 adapter, not an external Python pack." >&2
+  exit 1
+fi
 
 if grep -Eq 'KAPSL_SGLANG_INTEGRATIONS_REF:-' "$packager" "$build_workflow"; then
   echo "Managed-SGLang release paths must not carry a fallback integrations ref." >&2
