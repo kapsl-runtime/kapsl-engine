@@ -17,6 +17,7 @@ impl DeviceMemoryManager {
             .ok_or_else(|| format!("CUDA device {device_id} has no runtime memory authority"))?;
         authority
             .cuda
+            .context()
             .bind_to_thread()
             .map_err(|error| format!("failed to bind CUDA device {device_id}: {error}"))?;
         cuda_result::mem_get_info()

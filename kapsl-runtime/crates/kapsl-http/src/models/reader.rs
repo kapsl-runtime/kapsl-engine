@@ -148,10 +148,10 @@ pub(crate) fn build_model_reader_routes(
                     metrics.decode_tokens_evaluated_total,
                     metrics.kv_partial_reuse_hits_total,
                     metrics.kv_partial_reuse_tokens_saved_total,
-                    metrics.onnx_session_pool_total,
-                    metrics.onnx_session_pool_idle,
-                    metrics.onnx_session_pool_waits_total,
-                    metrics.onnx_session_pool_wait_seconds_total,
+                    metrics.session_pool().total,
+                    metrics.session_pool().idle,
+                    metrics.session_pool().waits_total,
+                    metrics.session_pool().wait_seconds_total,
                 )
             } else {
                 ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
@@ -338,10 +338,10 @@ pub(crate) fn build_model_reader_routes(
                                 metrics.decode_tokens_evaluated_total,
                                 metrics.kv_partial_reuse_hits_total,
                                 metrics.kv_partial_reuse_tokens_saved_total,
-                                metrics.onnx_session_pool_total,
-                                metrics.onnx_session_pool_idle,
-                                metrics.onnx_session_pool_waits_total,
-                                metrics.onnx_session_pool_wait_seconds_total,
+                                metrics.session_pool().total,
+                                metrics.session_pool().idle,
+                                metrics.session_pool().waits_total,
+                                metrics.session_pool().wait_seconds_total,
                             )
                         } else {
                             ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)

@@ -2,6 +2,7 @@
 //! and the kind of error it ended with.
 
 use crate::bridge::ManagedVllmBridgeError;
+use crate::telemetry::VLLM_BACKEND;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,9 +28,10 @@ impl ManagedVllmBridgeTelemetry {
 
     pub(super) fn request(&self, mode: &'static str, streaming: bool) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_requests_total
             .with_label_values(&[
+                VLLM_BACKEND,
                 self.model.as_str(),
                 self.replica.as_str(),
                 mode,
@@ -40,21 +42,32 @@ impl ManagedVllmBridgeTelemetry {
 
     pub(super) fn stage(&self, mode: &'static str, stage: &'static str, elapsed: Duration) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_stage_seconds
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), mode, stage])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                mode,
+                stage,
+            ])
             .observe(elapsed.as_secs_f64());
     }
 
     pub(super) fn relayed(&self, mode: &'static str, bytes: usize) {
-        let labels = &[self.model.as_str(), self.replica.as_str(), mode];
+        let labels = &[
+            VLLM_BACKEND,
+            self.model.as_str(),
+            self.replica.as_str(),
+            mode,
+        ];
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_relayed_bytes_total
             .with_label_values(labels)
             .inc_by(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_relayed_chunks_total
             .with_label_values(labels)
             .inc();
@@ -62,33 +75,49 @@ impl ManagedVllmBridgeTelemetry {
 
     pub(super) fn stream_started(&self, mode: &'static str) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_active_streams
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), mode])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                mode,
+            ])
             .inc();
     }
 
     pub(super) fn stream_finished(&self, mode: &'static str) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_active_streams
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), mode])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                mode,
+            ])
             .dec();
     }
 
     pub(super) fn cancellation(&self, mode: &'static str) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_cancellations_total
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), mode])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                mode,
+            ])
             .inc();
     }
 
     pub(super) fn error(&self, mode: &'static str, error: &ManagedVllmBridgeError) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_upstream_errors_total
             .with_label_values(&[
+                VLLM_BACKEND,
                 self.model.as_str(),
                 self.replica.as_str(),
                 mode,
@@ -99,25 +128,40 @@ impl ManagedVllmBridgeTelemetry {
 
     pub(super) fn connection_attempt(&self) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_connection_attempts_total
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), "async"])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                "async",
+            ])
             .inc();
     }
 
     pub(super) fn connection_opened(&self) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_open_connections
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), "async"])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                "async",
+            ])
             .inc();
     }
 
     pub(super) fn connection_closed(&self) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_open_connections
-            .with_label_values(&[self.model.as_str(), self.replica.as_str(), "async"])
+            .with_label_values(&[
+                VLLM_BACKEND,
+                self.model.as_str(),
+                self.replica.as_str(),
+                "async",
+            ])
             .dec();
     }
 }

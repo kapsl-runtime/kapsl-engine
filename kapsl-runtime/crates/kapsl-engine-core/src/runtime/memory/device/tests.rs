@@ -5,13 +5,14 @@ use crate::runtime::memory::device::{
     init_error_means_no_visible_device, parse_nonnegative_cuda_bytes, pool_admission_refusal,
     pool_floor_refusal, pool_owner_metric_label, pool_snapshot_metrics, reservation_outcome,
     resolve_device_pool_mode_values, unprotected_free_bytes, untracked_observed_bytes,
-    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome,
+    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, GGUF_POOL_BACKEND,
+    NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
 };
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
+use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::gpu_arena::{
-    GpuDevicePoolSnapshot, PoolAllocationClass, PoolBackend, PoolOwner, PoolOwnerSnapshot,
+    GpuDevicePoolSnapshot, PoolAllocationClass, PoolOwner, PoolOwnerSnapshot,
 };
-use kapsl_llm::cuda_ordinal::CudaMatch;
 
 fn admitted(owner: PoolOwner, usage_bytes: usize, guaranteed_bytes: usize) -> PoolOwnerSnapshot {
     PoolOwnerSnapshot {
@@ -38,11 +39,31 @@ fn pool_snapshot(capacity_bytes: usize, owners: Vec<PoolOwnerSnapshot>) -> GpuDe
     }
 }
 
-const STT: PoolOwner = PoolOwner::onnx(1, 0, PoolAllocationClass::PersistentWeights);
-const LLM: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::PersistentWeights);
-const LLM_KV: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::KvCache);
-const TTS: PoolOwner = PoolOwner::onnx(3, 0, PoolAllocationClass::PersistentWeights);
-const DETECTOR: PoolOwner = PoolOwner::onnx(4, 0, PoolAllocationClass::PersistentWeights);
+const STT: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    1,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const LLM: PoolOwner = PoolOwner::new(
+    GGUF_POOL_BACKEND,
+    2,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const LLM_KV: PoolOwner = PoolOwner::new(GGUF_POOL_BACKEND, 2, 0, PoolAllocationClass::KvCache);
+const TTS: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    3,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const DETECTOR: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    4,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
 
 /// The pool of #250 scaled to 2,400 bytes: three residents with the default
 /// guarantee of a quarter (600). The GGUF one has grown past its quarter,
@@ -93,7 +114,7 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
             admitted(LLM, 0, 600),
             admitted(TTS, 0, 600),
             admitted(
-                PoolOwner::native(5, 0, PoolAllocationClass::KvCache),
+                PoolOwner::new(NATIVE_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache),
                 0,
                 600,
             ),
@@ -132,7 +153,7 @@ fn a_refused_pool_admission_says_who_the_free_bytes_are_held_for() {
 #[test]
 fn a_process_that_sees_no_device_gets_an_empty_enumeration_that_hides_every_device() {
     use cudarc::driver::sys::CUresult;
-    use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
+    use kapsl_hal::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
     // `CUDA_VISIBLE_DEVICES=""`: `cuInit` fails with this code.
     assert!(init_error_means_no_visible_device(
@@ -380,7 +401,8 @@ fn load_sampling_does_not_double_charge_runtime_allocations() {
 #[test]
 fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
     assert_eq!(
-        pool_owner_metric_label(PoolOwner::onnx(
+        pool_owner_metric_label(PoolOwner::new(
+            ONNX_POOL_BACKEND,
             11,
             2,
             PoolAllocationClass::TransientWorkspace
@@ -388,12 +410,17 @@ fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
         "onnx:11:2:transient-workspace"
     );
     assert_eq!(
-        pool_owner_metric_label(PoolOwner::gguf(42, 3, PoolAllocationClass::KvCache)),
+        pool_owner_metric_label(PoolOwner::new(
+            GGUF_POOL_BACKEND,
+            42,
+            3,
+            PoolAllocationClass::KvCache
+        )),
         "gguf:42:3:kv-cache"
     );
     assert_eq!(
         pool_owner_metric_label(PoolOwner::unattributed(
-            PoolBackend::Native,
+            NATIVE_POOL_BACKEND,
             PoolAllocationClass::ExternallyOwned
         )),
         "native:unattributed:externally-owned"
@@ -403,9 +430,14 @@ fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
 #[test]
 fn arena_region_preserves_mixed_and_unattributed_logical_owners() {
     let owners = [
-        PoolOwner::onnx(1, 2, PoolAllocationClass::TransientWorkspace),
-        PoolOwner::gguf(3, 4, PoolAllocationClass::KvCache),
-        PoolOwner::unattributed(PoolBackend::Native, PoolAllocationClass::BlockTable),
+        PoolOwner::new(
+            ONNX_POOL_BACKEND,
+            1,
+            2,
+            PoolAllocationClass::TransientWorkspace,
+        ),
+        PoolOwner::new(GGUF_POOL_BACKEND, 3, 4, PoolAllocationClass::KvCache),
+        PoolOwner::unattributed(NATIVE_POOL_BACKEND, PoolAllocationClass::BlockTable),
     ];
     let usage = arena_region_usage(kapsl_hal::gpu_arena::GpuDevicePoolSnapshot {
         capacity_bytes: 4096,
@@ -452,7 +484,7 @@ fn pool_snapshot_maps_every_live_and_owner_metric() {
         largest_free_range_bytes: 500,
         fragmentation_ratio: 1.0 / 6.0,
         owners: vec![kapsl_hal::gpu_arena::PoolOwnerSnapshot {
-            owner: PoolOwner::gguf(9, 4, PoolAllocationClass::KvCache),
+            owner: PoolOwner::new(GGUF_POOL_BACKEND, 9, 4, PoolAllocationClass::KvCache),
             usage_bytes: 400,
             guaranteed_bytes: 300,
             max_bytes: 800,

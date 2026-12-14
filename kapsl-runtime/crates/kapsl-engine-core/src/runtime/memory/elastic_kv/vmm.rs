@@ -7,14 +7,14 @@ use crate::runtime::memory::gpu_pool::{
 };
 use crate::runtime::memory::gpu_regions::GpuRegionIsolation;
 use crate::runtime::memory::MemoryOwner;
-use cudarc::driver::{result, sys, CudaDevice};
+use cudarc::driver::{result, sys, CudaStream};
 use kapsl_hal::gpu_region::GpuRegionError;
 use kapsl_hal::gpu_vmm_region::GpuVmmRegion;
 use std::sync::Arc;
 
 pub(super) struct VmmBacking {
     region: GpuRegionLease,
-    device: Arc<CudaDevice>,
+    device: Arc<CudaStream>,
 }
 
 impl VmmBacking {
@@ -79,6 +79,7 @@ impl ElasticKvBacking for VmmBacking {
     fn zero(&self, ranges: &[(usize, usize)]) -> Result<(), String> {
         let base = self.base_address()? as sys::CUdeviceptr;
         self.device
+            .context()
             .bind_to_thread()
             .map_err(|error| format!("bind CUDA device to clear KV blocks: {error}"))?;
         for (offset, bytes) in ranges {
@@ -89,7 +90,7 @@ impl ElasticKvBacking for VmmBacking {
                     base + *offset as sys::CUdeviceptr,
                     0,
                     *bytes,
-                    *self.device.cu_stream(),
+                    self.device.cu_stream(),
                 )
             }
             .map_err(|error| format!("clear KV blocks: {error}"))?;

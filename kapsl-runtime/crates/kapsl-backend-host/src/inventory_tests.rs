@@ -8,8 +8,8 @@ use crate::{
 };
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
 use kapsl_engine_core::runtime::resources::restrict_to_build;
+use kapsl_hal::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
-use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
 /// What the hardware probe reports on a workstation with one NVIDIA GPU,
 /// whatever `CUDA_VISIBLE_DEVICES` says.

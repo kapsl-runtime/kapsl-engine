@@ -19,9 +19,10 @@ test-util = []
 # domain and the CUDA side of the backend packs.
 gpu-device-pool = [
     "dep:cudarc",
-    # cudarc 0.12 only publishes bindings through CUDA 12.6. Pin that stable
-    # driver API instead of rejecting newer, backward-compatible toolkits at
-    # build time (the conformance image currently carries CUDA 13.0).
+    # Bind the CUDA 12.6 driver API, as kapsl-hal's own checks do, instead of
+    # taking the version of a toolkit at build time: release builds have no
+    # toolkit, and newer drivers keep this API (the conformance image
+    # carries CUDA 13.0).
     "cudarc/cuda-12060",
     "kapsl-hal/cuda",
     # Probe CUDA devices through NVML. `nvidia-smi` takes 1.4-1.8 s on Cloud
@@ -34,16 +35,16 @@ gpu-device-pool = [
 kapsl-core = "=0.4.1"
 # Pack manifests of backend contract v1, which backend selection reads.
 kapsl-pack-manifest = "=0.1.0"
-kapsl-hal = "=0.3.4"
+kapsl-hal = "=0.4.0"
 nvml-wrapper = "0.10"
 nvml-wrapper-sys = "0.8"
-kapsl-engine-api = "0.3.0"
-kapsl-scheduler = "0.5.1"
+kapsl-engine-api = "0.3.2"
+kapsl-scheduler = "0.6.0"
 kapsl-communication = "0.6.1"
-kapsl-monitor = "0.3.1"
+kapsl-monitor = "0.4.0"
 # Default features off: the engine uses only helpers that need neither
 # llama.cpp nor ONNX Runtime. Both run only from signed backend packs.
-kapsl-llm = { version = "0.4.1", default-features = false }
+kapsl-llm = { version = "0.6.0", default-features = false }
 kapsl-kv-abi = "0.6.4"
 kapsl-auth = { path = "../kapsl-auth" }
 prometheus = "0.14"
@@ -62,7 +63,8 @@ base64 = "0.22"
 ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
 rand = "0.8"
 dirs = "6.0.0"
-cudarc = { version = "0.12", optional = true }
+# The same cudarc as kapsl-hal: the device pool hands its streams over.
+cudarc = { version = "0.19", optional = true }
 libc = "0.2"
 semver = "1.0"
 # Checks pack settings against a pack's `settings_schema`. Default features
