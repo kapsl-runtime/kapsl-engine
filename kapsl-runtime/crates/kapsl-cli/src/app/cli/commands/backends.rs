@@ -2,13 +2,13 @@
 
 use std::path::PathBuf;
 
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 
 use super::{parse_serving_backend, ServingBackendArg};
 use kapsl_backend_host::{
     BackendEnsureRequest, BackendInstallRequest, BackendPlanRequest, BackendPruneRequest,
-    InstallableBackend,
 };
+use kapsl_engine_core::runtime::model::BackendRequest;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct BackendPlanCommandArgs {
@@ -85,10 +85,12 @@ pub(crate) struct BackendEnsureCommandArgs {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct BackendInstallCommandArgs {
-    /// Backend whose pack to install. The pack is the one a model of that
-    /// backend loads on the target's accelerator; vllm and sglang need CUDA.
-    #[arg(value_enum)]
-    pub(crate) backend: InstallableBackendArg,
+    /// Backend whose pack to install, by the id or an alias of its packs:
+    /// onnx, llama-cpp, vllm, sglang, or another backend of the signed
+    /// index. The pack is the build a load on the target's accelerator
+    /// runs; vllm and sglang have CUDA builds only.
+    #[arg(value_name = "BACKEND", value_parser = parse_installed_backend)]
+    pub(crate) backend: ServingBackendArg,
 
     /// Refuse network access and report a missing pack
     #[arg(long)]
@@ -101,35 +103,21 @@ pub(crate) struct BackendInstallCommandArgs {
     pub(crate) target: Option<String>,
 }
 
-/// The values `kapsl backend install` accepts: the command-line form of the
-/// pack host's `InstallableBackend`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum InstallableBackendArg {
-    #[value(name = "llama-cpp", alias = "llama_cpp", alias = "llama.cpp")]
-    LlamaCpp,
-    #[value(name = "onnx")]
-    Onnx,
-    #[value(name = "vllm")]
-    Vllm,
-    #[value(name = "sglang")]
-    Sglang,
-}
-
-impl From<InstallableBackendArg> for InstallableBackend {
-    fn from(value: InstallableBackendArg) -> Self {
-        match value {
-            InstallableBackendArg::LlamaCpp => Self::LlamaCpp,
-            InstallableBackendArg::Onnx => Self::Onnx,
-            InstallableBackendArg::Vllm => Self::Vllm,
-            InstallableBackendArg::Sglang => Self::Sglang,
+/// Read the backend `kapsl backend install` installs. `auto` chooses a
+/// backend for each model, so it names none to install.
+fn parse_installed_backend(value: &str) -> Result<ServingBackendArg, String> {
+    match parse_serving_backend(value)? {
+        BackendRequest::Auto => {
+            Err("`auto` chooses a backend for each model; name the backend to install".to_string())
         }
+        named => Ok(named),
     }
 }
 
 impl From<BackendInstallCommandArgs> for BackendInstallRequest {
     fn from(args: BackendInstallCommandArgs) -> Self {
         Self {
-            backend: args.backend.into(),
+            backend: args.backend,
             offline: args.offline,
             target: args.target,
         }

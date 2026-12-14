@@ -391,7 +391,7 @@ fn linux_multi_model_bundle_deduplicates_onnx_cpu_pack() {
     assert_eq!(manifest.models.len(), 2);
     assert_eq!(manifest.backends.len(), 1);
     assert_eq!(manifest.backends[0].backend, "onnx");
-    assert_eq!(manifest.backends[0].profile, crate::ONNX_CPU_PACK_PROFILE);
+    assert_eq!(manifest.backends[0].profile, "cpu");
 }
 
 #[test]

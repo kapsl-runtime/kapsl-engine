@@ -87,16 +87,19 @@ cache:
 ```bash
 kapsl backend-plan model.aimod
 kapsl backend ensure model.aimod
-kapsl backend install llama-cpp   # or onnx, vllm, sglang: one backend's pack, no model needed
+kapsl backend install onnx    # one backend's pack, by id or alias; no model needed
 kapsl backend list            # --json for every field
 kapsl backend prune           # --old-versions also removes other runtime versions' caches
 ```
 
 `backend-plan` reports obvious GPU overcapacity without fetching the pack; its
 fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy).
-`backend install` fetches the pack a load on this host would use: llama.cpp or
-ONNX Runtime for the host's accelerator, or the one CUDA pack of vLLM or
-SGLang, which a CPU target or a build without CUDA support refuses. The
+`backend install` takes a backend by the id or an alias of its packs
+(`onnx`, `llama-cpp`, `vllm`, `sglang`, or any other backend of the signed
+index) and fetches the build a load on this host would use: the one for the
+host's accelerator, else its CPU build. A backend without a CPU build, such
+as vLLM or SGLang, is refused on a CPU target, and a build of Kapsl without
+CUDA support installs CPU builds. The
 installer's `--prefetch-backends` runs it for each listed backend with the
 installed accelerator as `--target`. It is an explicit request, so it
 ignores `KAPSL_LAZY_BACKENDS`. On a terminal `kapsl backend list` prints a table with
@@ -116,8 +119,8 @@ KAPSL_BACKEND_CACHE_DIR=/opt/kapsl/backends \
 ```
 
 Targets are `<os>-<architecture>-cpu`, `-cuda`, or `-tensorrt`; for
-`backend install` of llama-cpp, vllm or sglang, `-tensorrt` means the CUDA
-pack. Signature and
+`backend install`, `-tensorrt` takes a backend's TensorRT build, else its
+CUDA build. Signature and
 hash checks are unchanged. The command prints the installed path and the pack's
 `accelerator`, `minimum_cuda`, and `minimum_driver`; these minimums and memory
 admission are not checked on the build host, so compare them with the serving

@@ -10,7 +10,6 @@ require_literal() {
   fi
 }
 
-manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
 manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.rs"
 manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
 cpu_packager=".github/scripts/package-ort-cpu-backend.sh"
@@ -39,9 +38,6 @@ bundle="kapsl-runtime/crates/kapsl-backend-host/src/bundle.rs"
 bundle_create="kapsl-runtime/crates/kapsl-backend-host/src/bundle/create.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
 
-require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";'
-require_literal "$manager" 'pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";'
-require_literal "$manager" 'pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";'
 require_literal "$native_host" 'KAPSL_BACKEND_ENTRYPOINT_SYMBOL'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR'

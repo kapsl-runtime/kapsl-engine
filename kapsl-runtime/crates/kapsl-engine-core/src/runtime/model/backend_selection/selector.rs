@@ -221,6 +221,79 @@ impl BackendSelector {
         })
     }
 
+    /// Choose the pack of the backend with id or alias `id` that runs here
+    /// when no model is named: the pack `kapsl backend install` fetches
+    /// before a model needs it.
+    ///
+    /// The host rules of [`Self::select`] apply, and the builds are taken in
+    /// the target's order: on a TensorRT target the TensorRT build, then the
+    /// CUDA build, then the CPU build; on a CUDA target the CUDA build, then
+    /// the CPU build; on a CPU target the CPU build. Among the packs of one
+    /// build the highest `priority` wins, then the newest version.
+    pub fn select_backend<'a>(
+        &self,
+        packs: impl IntoIterator<Item = &'a PackManifest>,
+        id: &str,
+    ) -> Result<PackSelection, String> {
+        let packs: Vec<&PackManifest> = packs.into_iter().collect();
+        let named: Vec<&PackManifest> = packs
+            .iter()
+            .copied()
+            .filter(|pack| pack.names().any(|name| name == id))
+            .collect();
+        if named.is_empty() {
+            return Err(format!(
+                "no backend pack has the id or alias `{id}`; {}",
+                known_backends(&packs)
+            ));
+        }
+        let builds = match self.target.accelerator {
+            BackendAccelerator::Cpu => vec![AcceleratorProfile::Cpu],
+            BackendAccelerator::Cuda => vec![AcceleratorProfile::Cuda, AcceleratorProfile::Cpu],
+            BackendAccelerator::TensorRt => vec![
+                AcceleratorProfile::Tensorrt,
+                AcceleratorProfile::Cuda,
+                AcceleratorProfile::Cpu,
+            ],
+        };
+        // A TensorRT build runs only for a target that names TensorRT.
+        let selector = if self.target.accelerator == BackendAccelerator::TensorRt {
+            self.preferring(AcceleratorPreference::new(builds.clone()))
+        } else {
+            self.preferring(AcceleratorPreference::default())
+        };
+        let build = |pack: &PackManifest| {
+            builds
+                .iter()
+                .position(|profile| *profile == pack.accelerator_profile)
+                .unwrap_or(usize::MAX)
+        };
+        let mut compatible = Vec::new();
+        let mut rejected = Vec::new();
+        for pack in named {
+            match selector.host_rejection(pack) {
+                None => compatible.push(pack),
+                Some(rejection) => rejected.push((pack, rejection)),
+            }
+        }
+        compatible.sort_by(|left, right| {
+            build(left)
+                .cmp(&build(right))
+                .then_with(|| selector.rank(left, right))
+        });
+        match compatible.first() {
+            Some(&selected) => Ok(PackSelection {
+                manifest: selected.clone(),
+            }),
+            None => Err(format!(
+                "backend `{id}` has no pack for {} ({}){}",
+                self.target.platform,
+                self.target.accelerator.as_str(),
+                rejected_packs(&rejected, &BackendRequest::Pack(id.to_string()))
+            )),
+        }
+    }
+
     /// Whether one of `packs` serves `contract` on some host and engine
     /// version: the model is one a backend pack is made for, whether or not
     /// that pack can be chosen here.
@@ -256,6 +329,11 @@ impl BackendSelector {
                 contract.task
             )));
         }
+        self.host_rejection(pack)
+    }
+
+    /// Why `pack` cannot run here, whatever it serves. `None` when it can.
+    fn host_rejection(&self, pack: &PackManifest) -> Option<Rejection> {
         let profile = pack.accelerator_profile;
         if profile == AcceleratorProfile::Tensorrt && !self.accelerators.names(profile) {
             return Some(Rejection::Host(

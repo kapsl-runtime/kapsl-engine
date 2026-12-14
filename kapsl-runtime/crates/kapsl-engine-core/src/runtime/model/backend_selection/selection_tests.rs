@@ -1307,3 +1307,68 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         );
     }
 }
+
+// --- A backend without a model ---
+
+#[test]
+fn a_backend_without_a_model_gets_the_build_of_the_targets_accelerator() {
+    use BackendAccelerator::{Cpu, Cuda, TensorRt};
+
+    let build = |profile: &str, accelerator: &str| {
+        pack("onnx", profile, |manifest| {
+            on_accelerator(manifest, accelerator);
+            manifest["aliases"] = json!(["onnxruntime"]);
+        })
+    };
+    let onnx = [
+        build("cpu", "cpu"),
+        build("cuda12", "cuda"),
+        build("tensorrt10", "tensorrt"),
+    ];
+    let on = |accelerator| match accelerator {
+        Cpu => BackendTarget {
+            accelerator,
+            cuda_version: None,
+            driver_version: None,
+            ..cuda_host()
+        },
+        _ => BackendTarget {
+            accelerator,
+            ..cuda_host()
+        },
+    };
+    let chosen = |packs: &[PackManifest], id: &str, accelerator| {
+        selector(on(accelerator))
+            .select_backend(packs, id)
+            .map(|selection| selection.profile().to_string())
+    };
+    assert_eq!(chosen(&onnx, "onnx", Cpu), Ok("cpu".to_string()));
+    assert_eq!(chosen(&onnx, "onnx", Cuda), Ok("cuda12".to_string()));
+    assert_eq!(
+        chosen(&onnx, "onnx", TensorRt),
+        Ok("tensorrt10".to_string())
+    );
+    assert_eq!(chosen(&onnx, "onnxruntime", Cuda), Ok("cuda12".to_string()));
+
+    // Without a build for the accelerator, the next build in the target's
+    // order.
+    assert_eq!(
+        chosen(&onnx[..2], "onnx", TensorRt),
+        Ok("cuda12".to_string())
+    );
+    assert_eq!(chosen(&onnx[..1], "onnx", Cuda), Ok("cpu".to_string()));
+    let vllm = [pack("vllm", "cu130", |_| {})];
+    assert_eq!(chosen(&vllm, "vllm", TensorRt), Ok("cu130".to_string()));
+    assert_eq!(
+        chosen(&vllm, "vllm", Cpu),
+        Err(
+            "backend `vllm` has no pack for linux-x86_64 (cpu); rejected: vllm/cu130: \
+             accelerator profile cuda does not match cpu"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        chosen(&onnx, "nobody", Cuda),
+        Err("no backend pack has the id or alias `nobody`; the backends are: onnx".to_string())
+    );
+}

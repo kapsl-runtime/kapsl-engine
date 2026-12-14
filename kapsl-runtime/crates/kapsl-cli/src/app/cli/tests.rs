@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::{Cli, InstallableBackendArg, KapslCommand, ServingBackendArg};
+use super::{Cli, KapslCommand, ServingBackendArg};
 
 #[test]
 fn run_accepts_positional_and_backward_compatible_model_paths() {
@@ -216,13 +216,15 @@ fn backend_ensure_target_is_optional() {
 
 #[test]
 fn backend_install_accepts_each_backend_and_a_target() {
+    let pack = |id: &str| ServingBackendArg::Pack(id.to_string());
     for (value, expected) in [
-        ("llama-cpp", InstallableBackendArg::LlamaCpp),
-        ("llama_cpp", InstallableBackendArg::LlamaCpp),
-        ("llama.cpp", InstallableBackendArg::LlamaCpp),
-        ("onnx", InstallableBackendArg::Onnx),
-        ("vllm", InstallableBackendArg::Vllm),
-        ("sglang", InstallableBackendArg::Sglang),
+        ("llama-cpp", pack("llama_cpp")),
+        ("llama_cpp", pack("llama_cpp")),
+        ("llama.cpp", pack("llama_cpp")),
+        ("onnx", pack("onnx")),
+        ("vllm", pack("vllm")),
+        ("SGLang", pack("sglang")),
+        ("fake-native", pack("fake-native")),
     ] {
         let cli = Cli::try_parse_from([
             "kapsl",
@@ -248,7 +250,8 @@ fn backend_install_accepts_each_backend_and_a_target() {
 
 #[test]
 fn backend_install_refuses_names_that_are_not_one_backend() {
-    for value in ["auto", "triton", "all"] {
+    // Which backends exist is the signed index's to say, at install time.
+    for value in ["auto", "", "not a backend!", "_leading"] {
         assert!(Cli::try_parse_from(["kapsl", "backend", "install", value]).is_err());
     }
 }

@@ -6,7 +6,7 @@ use crate::native::allocator::tests::FakePool;
 use crate::native::{
     pack_capabilities_from_abi, NativeOptions, NativePackInstance, NativePackedEngine,
 };
-use crate::{current_platform, SignedBackendPacks, ONNX_CUDA12_PACK_PROFILE};
+use crate::{current_platform, SignedBackendPacks};
 use kapsl_core::Manifest;
 use kapsl_engine_core::runtime::model::{PackSettings, SettingOverride};
 use kapsl_hal::device::DeviceInfo;
@@ -33,7 +33,7 @@ fn installed_pack() -> InstalledPack {
         "schema_version": 1,
         "backend": "fake-native",
         "aliases": ["fake"],
-        "profile": ONNX_CUDA12_PACK_PROFILE,
+        "profile": "cuda12",
         "pack_version": "1.0.0",
         "runtime_abi": 1,
         "adapter_abi": "kapsl-backend-v1",
@@ -107,7 +107,7 @@ fn a_contract_pack_is_loaded_once_and_checked_against_its_manifest() {
     assert_eq!(
         error,
         format!(
-            "native backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} version 1.0.0 is already \
+            "native backend pack fake-native/cuda12 version 1.0.0 is already \
              loaded with a different signed manifest"
         )
     );
@@ -214,14 +214,14 @@ fn the_host_builds_engines_for_native_packs_on_one_device() {
     assert_eq!(
         create(&managed, &[0]),
         format!(
-            "backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} is managed, not an in-process \
+            "backend pack fake-native/cuda12 is managed, not an in-process \
              native pack"
         )
     );
     assert_eq!(
         create(&installed, &[0, 1]),
         format!(
-            "native backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} runs a replica on one \
+            "native backend pack fake-native/cuda12 runs a replica on one \
              device, and 2 were given"
         )
     );

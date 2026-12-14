@@ -173,9 +173,9 @@ fn complete_api(capabilities: u64) -> KapslBackendApiV1 {
 
 pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> NativePackManifest {
     let profile = match accelerator_profile {
-        "cpu" => crate::ONNX_CPU_PACK_PROFILE,
-        "cuda" => crate::ONNX_CUDA12_PACK_PROFILE,
-        "tensorrt" => crate::ONNX_TENSORRT10_PACK_PROFILE,
+        "cpu" => "cpu",
+        "cuda" => "cuda12",
+        "tensorrt" => "tensorrt10",
         other => other,
     };
     NativePackManifest::from(&BackendPackManifest {
