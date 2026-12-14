@@ -560,6 +560,115 @@ jobs:
             echo "LLAMA_PACKAGE=$llama_package"
           } >> "$GITHUB_ENV"
 
+      - name: Download the exact CUDA release candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.candidate_artifact }}
+          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Kapsl serves every model from a signed backend pack, so the gates below
+      # run the exact vLLM and llama.cpp packs this release publishes. An
+      # offline bundle of the two packages carries them, `backend ensure`
+      # installs them (the vLLM pack's bootstrap lays out its certified Python
+      # next to the adapter), and every runtime below starts offline from that
+      # cache.
+      - name: Install the candidate's signed vLLM and llama.cpp packs
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_cache="$RUNNER_TEMP/kapsl-vllm-packs-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_work="$RUNNER_TEMP/kapsl-vllm-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          version="${RELEASE_TAG#v}"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The packs accept exactly this release, so the runtime built here
+          # must be it.
+          "$RUNTIME_BINARY" --version > "$OUTPUT_DIR/runtime-under-test-version.txt"
+          grep -Eq "(^|[[:space:]])$version([[:space:]]|$)" \
+            "$OUTPUT_DIR/runtime-under-test-version.txt" || {
+            echo "The runtime under test is not $version, so the candidate's packs cannot load in it." >&2
+            exit 1
+          }
+          test -s "$candidate_artifacts/backend-index.json"
+          test -s "$candidate_artifacts/backend-index.json.sig"
+          python3 - "$candidate_artifacts" "$version" "$OUTPUT_DIR/candidate-vllm-gate-packs.json" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          artifacts, version, output = sys.argv[1:]
+          index = json.loads(pathlib.Path(artifacts, "backend-index.json").read_text(encoding="utf-8"))
+          if index.get("schema_version") != 1 or index.get("runtime_version") != version:
+              raise SystemExit("candidate backend index does not target the stable runtime")
+          # The packs these gates serve: vLLM through its backend contract v1
+          # adapter, llama.cpp's CUDA build in process.
+          expected = {
+              "vllm": {"profile": "cu130-flash-attn", "execution_mode": "managed",
+                       "adapter_abi": "kapsl-managed-v1"},
+              "llama-cpp": {"profile": "cuda12", "execution_mode": "native",
+                            "adapter_abi": "kapsl-backend-v1"},
+          }
+          report = {"runtime_version": version, "packs": {}}
+          for backend, contract in expected.items():
+              packs = [
+                  pack for pack in index.get("packs", [])
+                  if pack.get("backend") == backend and pack.get("profile") == contract["profile"]
+              ]
+              if len(packs) != 1:
+                  raise SystemExit(f"expected one {backend}/{contract['profile']} pack, found {len(packs)}")
+              pack = packs[0]
+              for key, value in contract.items():
+                  if pack.get(key) != value:
+                      raise SystemExit(f"candidate {backend} pack has {key}={pack.get(key)!r}, not {value!r}")
+              if pack.get("compatible_kapsl") != f"={version}":
+                  raise SystemExit(f"candidate {backend} pack does not exactly target this runtime")
+              archive = pathlib.Path(artifacts, pack["artifact"].rsplit("/", 1)[-1])
+              digest = hashlib.sha256()
+              with archive.open("rb") as handle:
+                  for block in iter(lambda: handle.read(1 << 20), b""):
+                      digest.update(block)
+              if digest.hexdigest() != pack.get("sha256"):
+                  raise SystemExit(f"{archive.name} does not match the sha256 the index signed")
+              report["packs"][backend] = {
+                  key: pack.get(key)
+                  for key in ("profile", "pack_version", "sha256", "download_bytes", "installed_bytes")
+              }
+              report["packs"][backend]["archive"] = archive.name
+          pathlib.Path(output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print("candidate packs:", json.dumps(report, sort_keys=True))
+          PY
+          mkdir -p "$pack_work"
+          bundle="$pack_work/vllm-gates.kapsl-bundle"
+          KAPSL_BACKEND_INDEX_PATH="$candidate_artifacts/backend-index.json" \
+          KAPSL_BACKEND_CACHE_DIR="$pack_work/bundle-build-cache" \
+            "$RUNTIME_BINARY" bundle "$FIXED_PACKAGE" "$LLAMA_PACKAGE" \
+              --target linux-x86_64-cuda \
+              --backend-artifacts-dir "$candidate_artifacts" \
+              --output "$bundle" \
+            >"$OUTPUT_DIR/pack-bundle.log" 2>&1 \
+            || { tail -n 40 "$OUTPUT_DIR/pack-bundle.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+          KAPSL_BUNDLE_CACHE_DIR="$pack_work/ensure-bundles" \
+            "$RUNTIME_BINARY" backend ensure "$bundle" --offline \
+            >"$OUTPUT_DIR/pack-ensure.log" 2>&1 \
+            || { tail -n 80 "$OUTPUT_DIR/pack-ensure.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+            "$RUNTIME_BINARY" backend list --json >"$OUTPUT_DIR/installed-packs.json"
+          jq -e '
+            [.[] | select(.valid) | "\(.backend)/\(.profile)"] | sort
+              == ["llama-cpp/cuda12", "vllm/cu130-flash-attn"]
+          ' "$OUTPUT_DIR/installed-packs.json" >/dev/null \
+            || { cat "$OUTPUT_DIR/installed-packs.json" >&2; exit 1; }
+          # The multi-gigabyte bundle is not needed once its packs are installed.
+          rm -rf "$pack_work"
+          {
+            echo "PACK_CACHE_DIR=$pack_cache"
+            echo "PACK_INDEX_PATH=$candidate_artifacts/backend-index.json"
+          } >> "$GITHUB_ENV"
+
       - name: Start the exact elastic managed-vLLM runtime
         shell: bash
         run: |
@@ -579,9 +688,10 @@ jobs:
             used=$(nvidia-smi --id="$device" --query-gpu=memory.used --format=csv,noheader,nounits)
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-live.txt"
           done
-          KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
-          KAPSL_VLLM_BRIDGE_MODE=wire \
           KAPSL_VLLM_VMM_CONFORMANCE=1 \
           "$RUNTIME_BINARY" run "$ELASTIC_PACKAGE" \
             --transport socket \
@@ -689,9 +799,10 @@ jobs:
             used=$(nvidia-smi --id="$device" --query-gpu=memory.used --format=csv,noheader,nounits)
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-fixed.txt"
           done
-          KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
-          KAPSL_VLLM_BRIDGE_MODE=wire \
           "$RUNTIME_BINARY" run "$FIXED_PACKAGE" \
             --transport socket \
             --socket "$fixed_dir/inference.sock" \
@@ -986,9 +1097,10 @@ jobs:
             used=$(nvidia-smi --id="$device" --query-gpu=memory.used --format=csv,noheader,nounits)
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-crossover.txt"
           done
-          KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
-          KAPSL_VLLM_BRIDGE_MODE=wire \
           "$RUNTIME_BINARY" run "$FIXED_PACKAGE" \
             --transport socket \
             --socket "$crossover_dir/inference.sock" \
@@ -1184,10 +1296,10 @@ jobs:
             used=$(nvidia-smi --id="$device" --query-gpu=memory.used --format=csv,noheader,nounits)
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-mixed.txt"
           done
-          KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
-          KAPSL_VLLM_BRIDGE_MODE=wire \
-          KAPSL_GGUF_DISABLE_SHARED_KV=0 \
           KAPSL_GPU_DEVICE_POOL_MODE=auto \
           "$RUNTIME_BINARY" run "$FIXED_PACKAGE" \
             --transport socket \
@@ -1361,12 +1473,6 @@ jobs:
               exit 1
             fi
           fi
-
-      - name: Download the exact CUDA release candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.candidate_artifact }}
-          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify the immutable ORT bridge candidate
         shell: bash
@@ -1675,7 +1781,10 @@ jobs:
           candidate_root="$RUNNER_TEMP/kapsl-release-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bridge_work="$RUNNER_TEMP/kapsl-ort-bridge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           sglang_work="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work"
+          pack_cache="$RUNNER_TEMP/kapsl-vllm-packs-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_work="$RUNNER_TEMP/kapsl-vllm-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work" \
+            "$pack_cache" "$pack_work"
 
       - name: Upload conformance evidence
         if: always() && env.OUTPUT_DIR != ''

@@ -180,6 +180,23 @@ if grep -Fq 'kapsl-runtime/kapsl-sdk' "$packager" \
   exit 1
 fi
 
+# The stable vLLM gate qualifies the packs the release publishes: its runtimes
+# start offline from the candidate's signed vLLM and llama.cpp packs, never
+# from a Python environment the gate assembled itself.
+gate=.github/workflows/vllm-shared-pool-conformance.yml
+require_literal "$gate" "Install the candidate's signed vLLM and llama.cpp packs"
+require_literal "$gate" '"$RUNTIME_BINARY" backend ensure "$bundle" --offline'
+require_literal "$gate" '== ["llama-cpp/cuda12", "vllm/cu130-flash-attn"]'
+if [[ "$(grep -F -c -- 'KAPSL_OFFLINE=1' "$gate")" != "4" \
+  || "$(grep -F -c -- 'KAPSL_BACKEND_CACHE_DIR="$PACK_CACHE_DIR"' "$gate")" != "4" ]]; then
+  echo "Every managed-vLLM gate runtime must start offline from the candidate's installed packs." >&2
+  exit 1
+fi
+if grep -Eq 'KAPSL_VLLM_PYTHON=|KAPSL_VLLM_BRIDGE_MODE|KAPSL_GGUF_DISABLE_SHARED_KV' "$gate"; then
+  echo "The vLLM gate runs the pack's own Python and adapter; drop the old route's settings." >&2
+  exit 1
+fi
+
 awk -F '==' '
   /^[[:space:]]*($|#)/ { next }
   NF != 2 || $1 !~ /^[A-Za-z0-9_.-]+$/ || $2 == "" {
