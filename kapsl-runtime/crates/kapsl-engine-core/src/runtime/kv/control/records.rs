@@ -1,7 +1,9 @@
 //! What the coordinator remembers about a participant, a pool resize and
 //! an external lease.
 
-use crate::runtime::kv::control::{SharedPoolLeaseAllocation, SharedPoolSet};
+use crate::runtime::kv::control::{
+    ManagedKvGrantSnapshot, SharedPoolLeaseAllocation, SharedPoolSet,
+};
 use crate::runtime::memory::{MemoryLease, MemoryOwner};
 use kapsl_kv_abi::{
     KvContractError, KvLease, KvParticipantRegistration, KvPoolResizeOperation, KvPoolResizeStage,
@@ -18,6 +20,8 @@ pub(super) struct ParticipantRecord {
     pub(super) shared_pools: Option<Arc<SharedPoolSet>>,
     pub(super) shared_activation: Option<SharedPoolActivation>,
     pub(super) resize: Option<SharedPoolResizeRecord>,
+    /// The provisional grant the participant registered with, if any.
+    pub(super) grant: Option<ManagedKvGrantSnapshot>,
     /// Blocks the latest reservation needed that an elastic pool could not
     /// supply, and when. Live resize grows the pool on this signal: leased
     /// utilization alone never shows a request the pool turned away.

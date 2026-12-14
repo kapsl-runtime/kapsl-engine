@@ -1,8 +1,8 @@
 //! How the adapter of one replica is started: the first time, and again
 //! after it failed.
 
+use super::gauges::ReplicaGauges;
 use super::kv::KvLink;
-use super::kv_gauges::KvGauges;
 use super::kv_resize::ResizePolicy;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
@@ -41,9 +41,8 @@ pub(crate) struct Launch {
     /// When the engine resizes the KV pool of the replica's backend: the
     /// package's thresholds, or the defaults.
     pub(super) resize_policy: ResizePolicy,
-    /// The series that show the KV pool of the replica's backend, for a
-    /// pack that takes its KV memory from the engine.
-    pub(crate) kv_gauges: Option<KvGauges>,
+    /// The series of the replica, under the backend of its pack.
+    pub(crate) gauges: ReplicaGauges,
 }
 
 impl Launch {

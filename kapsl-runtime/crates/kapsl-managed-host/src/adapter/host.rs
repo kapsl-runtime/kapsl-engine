@@ -2,8 +2,8 @@
 //! and gives the runtime an engine that talks to it.
 
 use super::engine::ManagedPackEngine;
+use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
-use super::kv_gauges::KvGauges;
 use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
@@ -332,14 +332,12 @@ impl PackHost for ManagedPackHost {
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
         };
-        let kv_gauges = kv.as_ref().map(|_| {
-            KvGauges::new(
-                replica.metrics.clone(),
-                &manifest.backend,
-                &replica.manifest.project_name,
-                replica_id,
-            )
-        });
+        let gauges = ReplicaGauges::new(
+            replica.metrics.clone(),
+            &manifest.backend,
+            &replica.manifest.project_name,
+            replica_id,
+        );
         let launch = Launch {
             spec,
             manifest: manifest.clone(),
@@ -371,7 +369,7 @@ impl PackHost for ManagedPackHost {
                 .as_ref()
                 .map(ResizePolicy::from)
                 .unwrap_or_default(),
-            kv_gauges,
+            gauges,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);
@@ -477,20 +475,20 @@ impl PackHost for ManagedPackHost {
         trim_kv_pool(coordinator, participant_id, target_block_count, timeout).await
     }
 
-    /// Publish the KV pools of the replicas' backends. A scrape calls this,
-    /// so what it reports is what the control plane reports.
+    /// Publish the KV pools of the replicas' backends and the grants they
+    /// registered with. A scrape calls this, so what it reports is what the
+    /// control plane reports.
     fn refresh_kv_gauges(&self) {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
         for replica in self.kv_replicas() {
-            let Some(gauges) = &replica.launch().kv_gauges else {
-                continue;
-            };
+            let base = replica.participant_base();
             let pool = coordinator
-                .managed_vllm_kv_snapshot(replica.participant_base())
+                .managed_vllm_kv_snapshot(base)
                 .unwrap_or_default();
-            gauges.publish(&pool);
+            let grant = coordinator.managed_kv_grant_snapshot(base).ok().flatten();
+            replica.gauges().publish_kv(&pool, grant.as_ref());
         }
     }
 

@@ -6,6 +6,7 @@
 //! the adapter takes the current one for the length of one call.
 
 use super::channel::ChannelError;
+use super::gauges::{Relay, ReplicaGauges};
 use super::launch::Launch;
 use super::session::AdapterSession;
 use super::supervisor::{Supervision, Watch};
@@ -170,6 +171,8 @@ pub(crate) struct ManagedReplica {
     in_flight: Arc<InFlightRequests>,
     next_request: AtomicU64,
     next_grant: AtomicU64,
+    /// Adapters the replica started before the adapter of the moment.
+    generation: AtomicU64,
     /// The KV control plane turned a reservation away for lack of mapped
     /// memory, and the supervisor has not read the replica's pool since.
     kv_demand: AtomicBool,
@@ -205,9 +208,11 @@ impl ManagedReplica {
             in_flight: Arc::default(),
             next_request: AtomicU64::new(1),
             next_grant: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
             kv_demand: AtomicBool::new(false),
             watch: Mutex::new(None),
         });
+        replica.gauges().set_generation(0);
         match Watch::start(&replica, supervision) {
             Ok(watch) => *replica.watch.lock() = Some(watch),
             Err(error) => {
@@ -283,6 +288,10 @@ impl ManagedReplica {
         &self.launch
     }
 
+    pub(super) fn gauges(&self) -> &ReplicaGauges {
+        &self.launch.gauges
+    }
+
     pub(super) fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }
@@ -292,9 +301,11 @@ impl ManagedReplica {
         Arc::clone(&self.session.lock())
     }
 
-    /// Make `session` the adapter of the moment.
+    /// Make `session`, a new adapter, the adapter of the moment.
     pub(super) fn replace_session(&self, session: Arc<AdapterSession>) {
         *self.session.lock() = session;
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.gauges().set_generation(generation);
     }
 
     /// Why the replica does not serve, if it does not.
@@ -447,6 +458,20 @@ impl ManagedReplica {
         session.cancel(request_ids);
     }
 
+    /// [`Self::cancel`] requests whose callers stopped waiting for them,
+    /// and count them.
+    pub(super) fn cancel_for_caller(
+        &self,
+        session: &AdapterSession,
+        request_ids: Vec<u64>,
+        relay: Relay,
+    ) {
+        if self.capabilities.cancellation {
+            self.gauges().cancelled(relay, request_ids.len());
+        }
+        self.cancel(session, request_ids);
+    }
+
     /// Whether the adapter was told to stop a request more than `grace` ago
     /// and has not ended it.
     pub(super) fn ignores_cancel(&self, grace: Duration) -> bool {
@@ -474,10 +499,8 @@ impl ManagedReplica {
                 self.watch.lock().take(),
             )
         };
-        // No scrape shows the pool of a backend that is being taken down.
-        if let Some(gauges) = &self.launch().kv_gauges {
-            gauges.clear();
-        }
+        // No scrape shows a replica that is being taken down.
+        self.gauges().clear();
         // From here on the supervisor publishes no adapter.
         self.launch.end_kv_launcher();
         let session = self.current();

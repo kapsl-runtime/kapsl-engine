@@ -52,6 +52,35 @@ pub struct ProvisionalKvGrantRequest {
     pub ttl: Duration,
 }
 
+/// What the engine granted the KV pool of a managed backend, in bytes per
+/// memory domain. Each figure is a whole number of blocks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedKvGrantSnapshot {
+    /// The preferred candidate: what the backend asked for.
+    pub requested_bytes: u64,
+    /// The candidate the engine granted.
+    pub granted_bytes: u64,
+    /// The hard minimum candidate.
+    pub minimum_bytes: u64,
+    /// Whole maximum-length sequences the granted candidate admits.
+    pub effective_target_concurrency: u64,
+}
+
+impl ManagedKvGrantSnapshot {
+    fn of(request: &ProvisionalKvGrantRequest, granted: &ProvisionalKvCandidate) -> Self {
+        let bytes =
+            |candidate: &ProvisionalKvCandidate| candidate.block_count * candidate.bytes_per_block;
+        // Validated: the candidates are not empty and their sizes overflow
+        // nothing.
+        Self {
+            requested_bytes: request.candidates.first().map_or(0, bytes),
+            granted_bytes: bytes(granted),
+            minimum_bytes: request.candidates.last().map_or(0, bytes),
+            effective_target_concurrency: granted.effective_target_concurrency,
+        }
+    }
+}
+
 /// Result of one atomic exact-KV selection and MemoryAuthority reservation.
 pub struct ProvisionalKvGrant {
     pub proof: KvProvisioningGrant,
@@ -106,6 +135,8 @@ pub(super) struct ProvisionalKvGrantRecord {
     memory_domains: BTreeSet<KvMemoryDomain>,
     candidate: ProvisionalKvCandidate,
     pub(super) minimum_block_count: u64,
+    /// What the grant shows the participant that consumes it.
+    pub(super) snapshot: ManagedKvGrantSnapshot,
     maximum_block_count: Option<u64>,
     pub(super) stripe_count: Option<u32>,
     pub(super) owner: MemoryOwner,
@@ -440,6 +471,7 @@ impl ExternalKvCoordinator {
                 memory_domains: request.memory_domains.clone(),
                 candidate: selected_candidate.clone(),
                 minimum_block_count,
+                snapshot: ManagedKvGrantSnapshot::of(request, &selected_candidate),
                 maximum_block_count: request.maximum_block_count,
                 stripe_count: request.stripe_count,
                 owner,

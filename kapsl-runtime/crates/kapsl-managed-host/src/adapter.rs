@@ -13,9 +13,9 @@
 
 mod channel;
 mod engine;
+mod gauges;
 mod host;
 mod kv;
-mod kv_gauges;
 mod kv_resize;
 mod launch;
 mod process;

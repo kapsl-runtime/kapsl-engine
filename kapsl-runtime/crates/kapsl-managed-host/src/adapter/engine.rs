@@ -9,6 +9,7 @@
 //! completely, and not when the caller stops waiting.
 
 use super::channel::{ChannelError, Hold, StreamEvent};
+use super::gauges::Relay;
 use super::replica::ManagedReplica;
 use super::session::{blocking, AdapterSession};
 use crate::DEFAULT_REQUEST_TIMEOUT;
@@ -174,9 +175,9 @@ impl Requests {
         slot.acquire_owned().await.ok()
     }
 
-    /// Dispatch a command that has one answer and wait for it on this
-    /// thread, cancelling the requests when `cancellation` fires or the
-    /// deadline passes.
+    /// Dispatch a command of tensor requests that has one answer and wait
+    /// for it on this thread, cancelling the requests when `cancellation`
+    /// fires or the deadline passes.
     fn run(
         &self,
         session: &AdapterSession,
@@ -211,7 +212,7 @@ impl Requests {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     // The adapter ends the request with its own answer.
                     cancellation = None;
-                    replica.cancel(session, request_ids.to_vec());
+                    replica.cancel_for_caller(session, request_ids.to_vec(), Relay::Tensor);
                 }
             }
         })
@@ -252,6 +253,7 @@ impl Requests {
                 .replica
                 .grant(&session, vec![request_id], planned.report),
         };
+        self.replica.gauges().relayed(Relay::Tensor, false, 1);
         let response = self.run(
             &session,
             command,
@@ -299,6 +301,9 @@ impl Requests {
             requests: batch,
             admission: self.replica.grant(&session, request_ids.clone(), limits),
         };
+        self.replica
+            .gauges()
+            .relayed(Relay::Tensor, false, request_ids.len());
         let response = self.run(
             &session,
             command,
@@ -374,8 +379,9 @@ impl Requests {
             replica: &self.replica,
             session: &session,
             request_id,
-            cancel_sent: false,
+            settled: false,
         };
+        self.replica.gauges().relayed(Relay::Wire, false, 1);
         let answer = session.channel().call_async(
             command,
             wire_deadline(request),
@@ -387,14 +393,16 @@ impl Requests {
                 answer = &mut answer => answer,
                 () = cancellation.cancelled() => {
                     // The adapter ends the request with its own answer.
-                    unanswered.cancel();
+                    unanswered.abandon();
                     answer.await
                 }
             },
             None => answer.await,
         };
-        if !matches!(answer, Err(ChannelError::TimedOut { .. })) {
-            unanswered.cancel_sent = true;
+        if matches!(answer, Err(ChannelError::TimedOut { .. })) {
+            unanswered.expire();
+        } else {
+            unanswered.settled = true;
         }
         drop(unanswered);
         match answer.map_err(|error| self.replica.failed(&session, error))? {
@@ -431,6 +439,7 @@ impl Requests {
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
         let in_flight = self.replica.in_flight(&[request_id]);
+        let relay = Relay::of(&input);
         let command = Command::InferStream {
             request: Request { request_id, input },
             admission: self
@@ -441,11 +450,13 @@ impl Requests {
             .channel()
             .stream(command, Some(Box::new((memory, slot, in_flight))))
             .map_err(|error| self.replica.failed(&session, error))?;
+        self.replica.gauges().relayed(relay, true, 1);
         Ok(StreamRun {
             events,
             replica: Arc::clone(&self.replica),
             session,
             request_id,
+            relay,
             cancellation,
             deadline: tokio::time::Instant::now() + deadline,
             cancel_sent: false,
@@ -454,18 +465,28 @@ impl Requests {
     }
 }
 
-/// A dispatched request with one answer, until the caller has that answer.
+/// A dispatched OpenAI request with one answer, until the caller has that
+/// answer. A caller that goes away before then cancels the request.
 struct Unanswered<'a> {
     replica: &'a ManagedReplica,
     session: &'a AdapterSession,
     request_id: u64,
-    cancel_sent: bool,
+    /// The caller has the answer, or the adapter was told to stop.
+    settled: bool,
 }
 
 impl Unanswered<'_> {
-    fn cancel(&mut self) {
-        if !self.cancel_sent {
-            self.cancel_sent = true;
+    /// The caller stopped waiting for the answer.
+    fn abandon(&mut self) {
+        if !std::mem::replace(&mut self.settled, true) {
+            self.replica
+                .cancel_for_caller(self.session, vec![self.request_id], Relay::Wire);
+        }
+    }
+
+    /// The deadline passed before the answer came.
+    fn expire(&mut self) {
+        if !std::mem::replace(&mut self.settled, true) {
             self.replica.cancel(self.session, vec![self.request_id]);
         }
     }
@@ -473,7 +494,7 @@ impl Unanswered<'_> {
 
 impl Drop for Unanswered<'_> {
     fn drop(&mut self) {
-        self.cancel();
+        self.abandon();
     }
 }
 
@@ -484,6 +505,7 @@ struct StreamRun {
     /// The adapter the stream was opened on.
     session: Arc<AdapterSession>,
     request_id: u64,
+    relay: Relay,
     cancellation: Option<CancellationToken>,
     deadline: tokio::time::Instant,
     cancel_sent: bool,
@@ -491,10 +513,18 @@ struct StreamRun {
 }
 
 impl StreamRun {
-    fn cancel(&mut self) {
+    /// Tell the adapter to end the stream: `by_caller` when its consumer
+    /// stopped waiting for it, and not its deadline.
+    fn cancel(&mut self, by_caller: bool) {
         if !self.cancel_sent {
             self.cancel_sent = true;
-            self.replica.cancel(&self.session, vec![self.request_id]);
+            let request_ids = vec![self.request_id];
+            if by_caller {
+                self.replica
+                    .cancel_for_caller(&self.session, request_ids, self.relay);
+            } else {
+                self.replica.cancel(&self.session, request_ids);
+            }
         }
     }
 
@@ -533,9 +563,9 @@ impl StreamRun {
                     };
                 }
                 // The adapter ends the stream with its own event.
-                () = cancelled => self.cancel(),
+                () = cancelled => self.cancel(true),
                 () = tokio::time::sleep_until(self.deadline) => {
-                    self.cancel();
+                    self.cancel(false);
                     self.finished = true;
                     return Some(Err(EngineError::timeout(format!(
                         "{}: the stream did not end within its deadline",
@@ -571,7 +601,7 @@ impl Drop for StreamRun {
     /// stays held until the adapter has ended the stream.
     fn drop(&mut self) {
         if !self.finished {
-            self.cancel();
+            self.cancel(true);
         }
     }
 }

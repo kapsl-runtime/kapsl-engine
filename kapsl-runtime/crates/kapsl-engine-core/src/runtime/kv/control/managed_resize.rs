@@ -3,8 +3,9 @@
 
 use crate::runtime::kv::control::{
     managed_participant_id_locked, participant_matches_managed_base, CoordinatorState,
-    ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
-    SharedPoolResizeRecord, RESIZE_ACK_TIMEOUT, RESIZE_DRAIN_TIMEOUT, UNMET_KV_DEMAND_TTL,
+    ExternalKvCoordinator, ManagedKvGrantSnapshot, ManagedVllmKvDeviceSnapshot,
+    ManagedVllmKvResizeSnapshot, SharedPoolResizeRecord, RESIZE_ACK_TIMEOUT, RESIZE_DRAIN_TIMEOUT,
+    UNMET_KV_DEMAND_TTL,
 };
 use kapsl_kv_abi::{
     KvContractError, KvFeature, KvGroupReservation, KvMemoryDomain, KvPoolResizeStage,
@@ -52,6 +53,23 @@ impl ExternalKvCoordinator {
             (pools, active, active_sequences)
         };
         Ok(pools.managed_device_snapshots(active_sequences, active))
+    }
+
+    /// What the engine granted the KV pool of one supervised managed
+    /// namespace. `None` until its participant registers, and for one that
+    /// registered without a provisional grant.
+    pub fn managed_kv_grant_snapshot(
+        &self,
+        participant_base: &str,
+    ) -> Result<Option<ManagedKvGrantSnapshot>, String> {
+        let state = self.state.lock();
+        let Some(participant_id) = managed_participant_id_locked(&state, participant_base)? else {
+            return Ok(None);
+        };
+        Ok(state
+            .participants
+            .get(&participant_id)
+            .and_then(|participant| participant.grant.clone()))
     }
 
     pub fn managed_vllm_resize_snapshot(
