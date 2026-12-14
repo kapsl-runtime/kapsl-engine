@@ -22,6 +22,9 @@ mod engine;
 mod ffi;
 mod host;
 mod instance;
+// Only a runtime with GPU pool authority gives a pack engine-owned KV.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+mod kv_native;
 mod stream;
 
 // Only `ffi` and `host` hold items used outside this module. The other
@@ -248,9 +251,11 @@ fn validate_native_backend_api(
     }
     if manifest.accelerator_profile != "cpu"
         && api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR == 0
+        && !manifest.owns_device_memory
     {
         return Err(format!(
-            "native {}/{} pack does not require the governed device allocator",
+            "native {}/{} pack neither requires the governed device allocator nor declares \
+             that it allocates its device memory itself",
             manifest.backend, manifest.profile
         ));
     }
@@ -417,10 +422,13 @@ pub(crate) fn create_native_backend_pack_engine(
         model_id,
         replica_id,
         NativeOptions::Route(adapter_options),
+        None,
     )
 }
 
-/// The engine of one replica on a loaded pack.
+/// The engine of one replica on a loaded pack, with the engine-owned KV
+/// pools of a pack that takes its KV memory from the engine.
+#[allow(clippy::too_many_arguments)]
 fn native_pack_engine(
     pack: Arc<ActiveNativePack>,
     manifest: &Manifest,
@@ -429,6 +437,7 @@ fn native_pack_engine(
     model_id: u32,
     replica_id: u32,
     options: NativeOptions<'_>,
+    kv: Option<kv_native::NativeKvHost>,
 ) -> Result<Box<dyn Engine>, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
@@ -443,6 +452,7 @@ fn native_pack_engine(
         model_id,
         replica_id,
         options,
+        kv,
     )?;
     Ok(Box::new(NativePackedEngine { instance }))
 }

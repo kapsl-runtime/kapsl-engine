@@ -2,6 +2,7 @@
 //! its load and unload lifecycle.
 
 use crate::native::allocator::NativeBackendHost;
+use crate::native::kv_native::NativeKvHost;
 use crate::native::{
     native_bridge_runtime, read_ffi_error, status_engine_error, take_owned_buffer,
     ActiveNativePack, NativeCancelTarget, NativeCancellationWatches,
@@ -125,6 +126,7 @@ impl NativePackInstance {
         model_id: u32,
         replica_id: u32,
         options: NativeOptions<'_>,
+        kv: Option<NativeKvHost>,
     ) -> Result<Arc<Self>, String> {
         let requires_governed_memory =
             pack.api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR != 0;
@@ -142,7 +144,8 @@ impl NativePackInstance {
             requires_governed_memory,
             pack.api.capabilities & KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR != 0,
             labelled_by_pack_id,
-        )?;
+        )?
+        .with_native_kv(kv);
         Self::initialize_with_host(
             pack, manifest, provider, host, device_id, model_id, replica_id, options,
         )

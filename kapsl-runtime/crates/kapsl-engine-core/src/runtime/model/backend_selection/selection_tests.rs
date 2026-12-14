@@ -1268,6 +1268,34 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         assert_eq!(kv_of(metadata, &[]), KvServing::default(), "{metadata}");
     }
 
+    // The switch is the engine's: the pack is not given it, on or off. What
+    // else the package sets there stays, and so does a value that is not a
+    // switch.
+    let given = |metadata: &str| {
+        let (_, settings) = read(metadata, &[]).unwrap();
+        Value::Object(settings.for_the_pack())
+    };
+    assert_eq!(
+        given("serving:\n  gamma:\n    live_resize: true\n"),
+        json!({})
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    n_ctx: 512\n    live_resize:\n      enabled: false\n"),
+        json!({ "n_ctx": 512 })
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize: true\n"),
+        json!({ "kv_cache": { "mode": "auto" } })
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    kv_cache:\n      live_resize: true\n"),
+        json!({})
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    live_resize: sometimes\n"),
+        json!({ "live_resize": "sometimes" })
+    );
+
     // Both spellings in one package are refused.
     assert_eq!(
         read(
@@ -1288,8 +1316,25 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
          `gamma` are both set; keep metadata.serving.kv.live_resize"
     );
 
+    // A pack whose schema takes no such setting still loads a 0.3.2 package
+    // that has it: the schema checks what the pack is given.
+    let strict = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = gamma_settings_schema();
+    });
+    let model = package("serving:\n  gamma:\n    n_ctx: 512\n    live_resize: true\n");
+    let settings = PackSettings::for_pack(&model, &strict, &[]).unwrap();
+    assert_eq!(
+        kv_serving_for(&model, &strict, &settings),
+        Ok(on(KvLiveResize::default()))
+    );
+    assert_eq!(
+        Value::Object(settings.for_the_pack()),
+        json!({ "n_ctx": 512 })
+    );
+
     // A pack that does not take its KV memory from the engine has no pool to
-    // resize: the switch does nothing for it, in either spelling.
+    // resize: the switch does nothing for it, in either spelling, and the
+    // pack is not given it.
     let plain = pack("plain", "cpu", |manifest| {
         on_accelerator(manifest, "cpu");
         manifest["capabilities"]["kv_participation"] = json!(false);
@@ -1305,6 +1350,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
             Ok(KvServing::default()),
             "{metadata}"
         );
+        assert!(settings.for_the_pack().is_empty(), "{metadata}");
     }
 }
 

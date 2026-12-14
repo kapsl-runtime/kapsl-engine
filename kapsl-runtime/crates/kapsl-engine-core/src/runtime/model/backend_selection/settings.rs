@@ -163,6 +163,12 @@ impl PackSettings {
         &self.0
     }
 
+    /// What the pack is given: these settings without the switch a 0.3.2
+    /// package turns elastic KV on with, which is the engine's.
+    pub fn for_the_pack(&self) -> Map<String, Value> {
+        super::kv::without_switch_of_0_3_2(&self.0)
+    }
+
     pub fn into_object(self) -> Map<String, Value> {
         self.0
     }
@@ -209,7 +215,8 @@ fn check(pack: &PackManifest, settings: &Map<String, Value>) -> Result<(), Strin
         .map_err(|error| {
             format!("the settings schema of backend pack `{pack_name}` cannot be used: {error}")
         })?;
-    let settings = Value::Object(settings.clone());
+    // The engine's 0.3.2 switch is not the pack's to accept.
+    let settings = Value::Object(super::kv::without_switch_of_0_3_2(settings));
     let mut problems = validator.iter_errors(&settings).map(|error| {
         let setting = setting_name(error.instance_path());
         if setting.is_empty() {

@@ -59,7 +59,7 @@ for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engi
 done
 require_literal "$native_host" 'pointer.cast::<KapslBackendApiPrefixV1>().read()'
 require_literal "$native_instance" 'pack.api.shutdown'
-require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
+require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.1"'
 require_literal "$cpu_packager" ': "${KAPSL_ORT_INTEGRATIONS_REF:?'
 require_literal "$cpu_packager" 'verify-ort-integration-checkout.sh'
 require_literal "$cpu_packager" 'integrations/ort/packaging/build_cpu_pack.sh'

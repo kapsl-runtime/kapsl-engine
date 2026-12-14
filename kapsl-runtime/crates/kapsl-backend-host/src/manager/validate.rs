@@ -132,9 +132,14 @@ impl BackendManager {
                     pack.backend, pack.profile
                 )));
             }
-            if pack.accelerator_profile != "cpu" && !pack.capabilities.governed_device_allocator {
+            let owns_device_memory = pack.memory_behavior.device_allocation.as_deref()
+                == Some(kapsl_pack_manifest::BACKEND_DEVICE_ALLOCATION);
+            if pack.accelerator_profile != "cpu"
+                && !pack.capabilities.governed_device_allocator
+                && !owns_device_memory
+            {
                 return Err(BackendManagerError::new(format!(
-                    "standard native accelerator pack {}/{} must use the governed device allocator",
+                    "standard native accelerator pack {}/{} must use the governed device allocator, or declare memory_behavior.device_allocation \"backend\"",
                     pack.backend, pack.profile
                 )));
             }

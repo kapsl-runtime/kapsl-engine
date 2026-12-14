@@ -293,6 +293,10 @@ fn signed_profile_and_execution_capabilities_must_match_exactly() {
         &unmanaged_cuda
     )
     .is_err());
+    // Unless its signed manifest says it allocates its device memory itself.
+    let mut owner = test_manifest("cuda", unmanaged_cuda.capabilities);
+    owner.owns_device_memory = true;
+    assert!(validate_native_backend_api(&owner, &unmanaged_cuda).is_ok());
 
     let governed_cuda = complete_api(
         KAPSL_BACKEND_CAP_CUDA

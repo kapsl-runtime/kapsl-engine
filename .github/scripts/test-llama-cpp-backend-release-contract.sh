@@ -32,7 +32,7 @@ if [ -e kapsl-runtime/crates/kapsl-backend-llama-cpp ] \
   exit 1
 fi
 require_literal "$integration_verifier" '--ignored=matching'
-require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
+require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.1"'
 require_literal "$header" '#define KAPSL_LLAMA_CPP_ABI_VERSION 1u'
 require_literal "$header" 'const kapsl_llama_cpp_api_v1 *kapsl_llama_cpp_backend_v1(void);'
 require_literal "$manager" 'pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";'

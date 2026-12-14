@@ -2,6 +2,7 @@
 //! in host-only tests; ABI validation, attribution and lifecycle are shared.
 
 use crate::native::host_log;
+use crate::native::kv_native::{NativeKvCall, NativeKvHost};
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, EngineError, MemoryReport};
 use kapsl_engine_core::runtime::memory::{
@@ -9,6 +10,7 @@ use kapsl_engine_core::runtime::memory::{
 };
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
+use kapsl_kv_abi::native::{KAPSL_NATIVE_KV_EXTENSION_NAME, KAPSL_NATIVE_KV_VERSION};
 use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -125,6 +127,8 @@ pub(super) struct GovernedDeviceHost {
 pub(super) struct NativeAllocationCall<'a> {
     host: Option<&'a GovernedDeviceHost>,
     operation: u64,
+    /// The same call, marked for the replica's engine-owned KV.
+    _kv: Option<NativeKvCall>,
 }
 
 impl Drop for NativeAllocationCall<'_> {
@@ -147,8 +151,11 @@ impl Drop for NativeAllocationCall<'_> {
 }
 
 pub(super) struct NativeBackendHost {
-    table: Box<KapslBackendHostScopedAllocatorV1>,
+    table: Box<KapslBackendHostExtensionsV1>,
     pub(super) allocator: Option<Arc<GovernedDeviceHost>>,
+    /// The replica's engine-owned KV pools, which the pack finds through the
+    /// table's extension query.
+    kv: Option<NativeKvHost>,
 }
 
 impl NativeBackendHost {
@@ -254,24 +261,38 @@ impl NativeBackendHost {
                 .as_ref()
                 .map(|_| synchronize_device as KapslDeviceSynchronizeFn),
         };
-        let table = if allocator.is_some() {
+        let scoped = if allocator.is_some() {
             KapslBackendHostScopedAllocatorV1::new(base, allocate_device_scoped)
         } else {
+            // The extension query sits behind the scoped allocator's fields.
+            // Without its callbacks a pack sees no scoped allocator.
             KapslBackendHostScopedAllocatorV1 {
                 base,
-                scoped_allocator_version: 0,
+                scoped_allocator_version: KAPSL_SCOPED_DEVICE_ALLOCATOR_VERSION,
                 reserved: 0,
                 allocate_device_scoped: None,
             }
         };
+        let table =
+            KapslBackendHostExtensionsV1::new(scoped, std::ptr::null_mut(), query_extension);
         Self {
             table: Box::new(table),
             allocator,
+            kv: None,
         }
     }
 
+    /// Offer the pack the replica's engine-owned KV pools.
+    pub(super) fn with_native_kv(mut self, kv: Option<NativeKvHost>) -> Self {
+        if let Some(kv) = kv {
+            self.table.extension_user_data = kv.table() as *mut c_void;
+            self.kv = Some(kv);
+        }
+        self
+    }
+
     pub(super) fn table(&self) -> *const KapslBackendHostV1 {
-        &self.table.base
+        &self.table.base.base
     }
 
     pub(super) fn begin_model_call(&self) -> Result<NativeAllocationCall<'_>, String> {
@@ -279,6 +300,7 @@ impl NativeBackendHost {
             return Ok(NativeAllocationCall {
                 host: None,
                 operation: 0,
+                _kv: self.kv.as_ref().map(NativeKvHost::begin_model_call),
             });
         };
         let mut ledger = host.ledger.lock().unwrap_or_else(|p| p.into_inner());
@@ -295,6 +317,7 @@ impl NativeBackendHost {
         Ok(NativeAllocationCall {
             host: Some(host),
             operation,
+            _kv: self.kv.as_ref().map(NativeKvHost::begin_model_call),
         })
     }
 
@@ -311,10 +334,12 @@ impl NativeBackendHost {
                 "native request was cancelled before allocation admission",
             ));
         }
+        let kv = self.kv.as_ref();
         let Some(host) = self.allocator.as_deref() else {
             return Ok(NativeAllocationCall {
                 host: None,
                 operation: 0,
+                _kv: kv.map(|kv| kv.begin_requests(&requests)),
             });
         };
         let mut ledger = host.ledger.lock().unwrap_or_else(|p| p.into_inner());
@@ -334,6 +359,7 @@ impl NativeBackendHost {
             ));
         }
         let operation = ledger.next_operation().map_err(EngineError::backend)?;
+        let kv = kv.map(|kv| kv.begin_requests(&requests));
         for (id, cancellation) in requests {
             ledger.requests.insert(
                 id,
@@ -347,6 +373,7 @@ impl NativeBackendHost {
         Ok(NativeAllocationCall {
             host: Some(host),
             operation,
+            _kv: kv,
         })
     }
 
@@ -769,6 +796,26 @@ impl Drop for GovernedDeviceHost {
 }
 
 // Read only the size prefix until the caller proves a complete ABI object.
+/// The host's extension query. `user_data` is the replica's
+/// `kapsl-kv-native` v1 table, or null when its pack's KV is its own; no
+/// other extension is offered.
+unsafe extern "C" fn query_extension(
+    user_data: *mut c_void,
+    name: KapslSlice,
+    version: u32,
+) -> *const c_void {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the adapter lends the name for this call.
+        let name = unsafe { name.as_bytes() };
+        if name == Some(KAPSL_NATIVE_KV_EXTENSION_NAME) && version == KAPSL_NATIVE_KV_VERSION {
+            user_data as *const c_void
+        } else {
+            std::ptr::null()
+        }
+    }))
+    .unwrap_or(std::ptr::null())
+}
+
 unsafe fn read_sized<T: Copy>(pointer: *const T) -> Result<T, String> {
     if pointer.is_null() || !(pointer as usize).is_multiple_of(std::mem::align_of::<T>()) {
         return Err("null or misaligned native allocator argument".into());

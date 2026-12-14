@@ -17,6 +17,9 @@
 mod bundle;
 #[cfg(test)]
 mod inventory_tests;
+// Only a runtime with GPU pool authority makes KV pools.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+mod kv_pool;
 mod llama_cpp;
 mod manager;
 mod native;

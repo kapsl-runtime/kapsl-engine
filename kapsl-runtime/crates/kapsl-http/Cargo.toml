@@ -59,4 +59,4 @@ kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 kapsl-managed-host = { path = "../kapsl-managed-host" }
 # One route test classifies a pack's error as the pack host does.
 kapsl-backend-host = { path = "../kapsl-backend-host" }
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"

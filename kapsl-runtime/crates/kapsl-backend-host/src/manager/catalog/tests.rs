@@ -367,6 +367,45 @@ fn ensure_installs_the_selected_pack_from_its_signed_entry() {
     assert!(installed.root.join("lib/libadapter.so").is_file());
 }
 
+/// A native accelerator pack that allocates its device memory itself is a
+/// contract pack when it says so, and installs. An index with one that
+/// neither says so nor uses the governed allocator is refused.
+#[test]
+fn a_native_accelerator_pack_may_own_its_device_memory() {
+    let build = |root: &Path, signing: &SigningKey, backend: &str, allocation: &str| {
+        let mut pack = contract_build(root, signing, backend, "cuda12", "cuda", false);
+        pack["capabilities"]["governed_device_allocator"] = json!(false);
+        pack["memory_behavior"]["device_allocation"] = json!(allocation);
+        pack
+    };
+    let (_root, unruly) = catalog_of(
+        |root, signing| vec![build(root, signing, "unruly", "host")],
+        false,
+    );
+    let error = unruly.candidates().unwrap_err();
+    assert!(
+        error.contains("memory_behavior.device_allocation \"backend\""),
+        "{error}"
+    );
+
+    let (_root, catalog) = catalog_of(
+        |root, signing| vec![build(root, signing, "owner", "backend")],
+        false,
+    );
+    let packs = catalog.candidates().unwrap();
+    let backends: Vec<&str> = packs.iter().map(|pack| pack.backend.as_str()).collect();
+    assert_eq!(backends, ["owner"]);
+    let installed = catalog
+        .ensure(&PackSelection {
+            manifest: packs[0].clone(),
+        })
+        .unwrap();
+    assert!(installed
+        .root
+        .join(&installed.manifest.entrypoint)
+        .is_file());
+}
+
 #[test]
 fn ensure_refuses_a_selection_that_is_not_the_signed_entry() {
     let (_root, catalog) = catalog_of(three_packs, false);
