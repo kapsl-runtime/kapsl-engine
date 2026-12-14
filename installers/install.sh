@@ -147,6 +147,182 @@ download() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Connection, disk and memory checks
+# ---------------------------------------------------------------------------
+# Stop before anything is downloaded when the download server cannot be
+# reached. Any HTTP answer, a 404 included, shows that the connection works.
+check_connection() {
+    server="${BASE_URL#*://}"
+    server="${server%%/*}"
+    probe="${BASE_URL}/${RUNTIME_PATH}/latest.txt"
+    printf "Checking the connection to %s... " "$server"
+    status=0
+    if command -v curl >/dev/null 2>&1; then
+        curl -sSL -o /dev/null --connect-timeout 10 --max-time 30 "$probe" 2>/dev/null || status=$?
+        case "$status" in
+            0) reason="" ;;
+            5) reason="the proxy's host name could not be resolved" ;;
+            6) reason="its host name could not be resolved" ;;
+            7) reason="the connection was refused" ;;
+            28) reason="the connection timed out" ;;
+            35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 82 | 83 | 90 | 91)
+                reason="the secure (TLS) connection failed"
+                ;;
+            *) reason="curl failed with exit code ${status}" ;;
+        esac
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O /dev/null --timeout=15 --tries=1 "$probe" 2>/dev/null || status=$?
+        case "$status" in
+            # 8: the server answered with an error.
+            0 | 8) reason="" ;;
+            4) reason="a network error occurred" ;;
+            5) reason="the secure (TLS) connection failed" ;;
+            *) reason="wget failed with exit code ${status}" ;;
+        esac
+    else
+        echo ""
+        echo "curl or wget is required" >&2
+        exit 1
+    fi
+    if [ -z "$reason" ]; then
+        echo "ok"
+        return 0
+    fi
+    echo "failed"
+    echo "Cannot reach ${server}: ${reason}." >&2
+    echo "Check this host's internet connection, and any proxy (HTTPS_PROXY) or firewall between it and ${server}." >&2
+    exit 1
+}
+
+# BYTES as people read them, for example 12.4 GB.
+human_size() {
+    awk -v bytes="$1" 'BEGIN {
+        split("bytes KB MB GB TB", unit, " ")
+        size = bytes + 0
+        i = 1
+        while (size >= 1024 && i < 5) { size /= 1024; i++ }
+        if (i == 1) printf "%d %s\n", size, unit[i]
+        else printf "%.1f %s\n", size, unit[i]
+    }'
+}
+
+# DIR, or its nearest parent that exists: df needs an existing path.
+existing_dir() {
+    dir="$1"
+    while [ ! -d "$dir" ] && [ "$dir" != "/" ] && [ "$dir" != "." ]; do
+        dir="$(dirname "$dir")"
+    done
+    echo "$dir"
+}
+
+# The bytes free on the disk that holds DIR, or nothing when df cannot say.
+free_bytes() {
+    free_kib="$(df -Pk "$(existing_dir "$1")" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    case "$free_kib" in
+        "" | *[!0-9]*) ;;
+        *) echo "$((free_kib * 1024))" ;;
+    esac
+}
+
+# The filesystem that holds DIR.
+filesystem_of() {
+    df -P "$(existing_dir "$1")" 2>/dev/null | awk 'NR == 2 { print $1 }'
+}
+
+# Stop unless the disk that holds DIR has NEED bytes free for WHAT.
+check_room() {
+    room_need="$1"
+    room_what="$2"
+    room_dir="$3"
+    room_free="$(free_bytes "$room_dir")"
+    [ -n "$room_free" ] || return 0
+    [ "$room_free" -lt "$room_need" ] || return 0
+    echo "Not enough disk space: ${room_what} needs $(human_size "$room_need") on the disk that holds ${room_dir}, which has $(human_size "$room_free") free." >&2
+    echo "Free some space, or choose another directory: --install-dir for Kapsl, TMPDIR for the download." >&2
+    exit 1
+}
+
+# The size in bytes of the file at URL, or nothing when the server does not
+# say.
+remote_size() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSLI --connect-timeout 10 --max-time 30 "$1" 2>/dev/null
+    else
+        wget -q -S --spider --timeout=15 --tries=1 "$1" 2>&1
+    fi | tr -d '\r' | awk 'tolower($1) == "content-length:" && $2 ~ /^[0-9]+$/ { size = $2 } END { print size }'
+}
+
+# Where Kapsl caches backend packs, as the runtime chooses it.
+backend_cache_dir() {
+    if [ -n "${KAPSL_BACKEND_CACHE_DIR:-}" ]; then
+        echo "$KAPSL_BACKEND_CACHE_DIR"
+    elif [ "$(uname -s)" = "Darwin" ]; then
+        echo "${HOME}/Library/Application Support/kapsl/backends"
+    else
+        echo "${XDG_DATA_HOME:-${HOME}/.local/share}/kapsl/backends"
+    fi
+}
+
+# The free and total memory of this host, or nothing when it cannot be read.
+memory_text() {
+    case "$(uname -s)" in
+        Linux)
+            [ -r /proc/meminfo ] || return 0
+            mem_total="$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)"
+            mem_free="$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)"
+            [ -n "$mem_free" ] || mem_free="$(awk '$1 == "MemFree:" { print $2 }' /proc/meminfo)"
+            mem_total="${mem_total:+$((mem_total * 1024))}"
+            mem_free="${mem_free:+$((mem_free * 1024))}"
+            ;;
+        Darwin)
+            mem_total="$(sysctl -n hw.memsize 2>/dev/null || true)"
+            mem_free="$(vm_stat 2>/dev/null | awk '
+                /page size of/ { for (i = 1; i < NF; i++) if ($i == "of") size = $(i + 1) }
+                /^Pages (free|inactive|speculative):/ { sub(/\.$/, "", $NF); pages += $NF }
+                END { if (size && pages) printf "%.0f\n", pages * size }' || true)"
+            ;;
+        *) return 0 ;;
+    esac
+    case "${mem_total}:${mem_free}" in
+        *[!0-9:]* | :* | *:) return 0 ;;
+    esac
+    echo "$(human_size "$mem_free") of $(human_size "$mem_total")"
+}
+
+# Show what this host has free for Kapsl: disk space, memory and GPU memory.
+# Information only: each download checks its own room.
+report_resources() {
+    pack_dir="$(backend_cache_dir)"
+    echo "Free disk space:"
+    for place in "${INSTALL_DIR}|Kapsl" "$(dirname "$TMP_DIR")|download" "${pack_dir}|backend packs"; do
+        place_dir="${place%|*}"
+        place_free="$(free_bytes "$place_dir")"
+        if [ -n "$place_free" ]; then
+            echo "  $(human_size "$place_free") in ${place_dir} (${place##*|})"
+        else
+            echo "  unknown in ${place_dir} (${place##*|})"
+        fi
+    done
+    memory="$(memory_text)"
+    if [ -n "$memory" ]; then
+        echo "Free memory: ${memory}"
+    fi
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null \
+        | while IFS=',' read -r gpu_index gpu_name gpu_free gpu_total; do
+            gpu_index="$(echo "$gpu_index" | tr -d ' ')"
+            gpu_name="$(echo "$gpu_name" | sed 's/^ *//; s/ *$//')"
+            gpu_free="$(echo "$gpu_free" | tr -d ' ')"
+            gpu_total="$(echo "$gpu_total" | tr -d ' ')"
+            # Some GPUs report no memory of their own ([N/A]).
+            case "${gpu_free}:${gpu_total}" in
+                *[!0-9:]* | :* | *:) continue ;;
+            esac
+            echo "Free GPU memory: GPU ${gpu_index} (${gpu_name}) $(human_size "$((gpu_free * 1048576))") of $(human_size "$((gpu_total * 1048576))")"
+        done
+}
+
 # Install a bundle tarball into "$INSTALL_DIR". Returns non-zero (after
 # reporting why) if it could not be downloaded, unpacked, or did not carry the
 # binary, so the caller can try a different bundle.
@@ -156,10 +332,29 @@ install_bundle() {
     bundle_tmp="${TMP_DIR}/${bundle_file}"
     extract_dir="${TMP_DIR}/extract-${bundle_file}"
 
+    bundle_bytes="$(remote_size "$bundle_url")"
+    if [ -n "$bundle_bytes" ]; then
+        check_room "$bundle_bytes" "the download of ${bundle_file}" "$TMP_DIR"
+    fi
     if ! download "$bundle_url" "$bundle_tmp"; then
         echo "Bundle ${bundle_file} is unavailable." >&2
         return 1
     fi
+
+    # The archive's contents go to the temporary directory, then to the
+    # install directory.
+    unpacked_bytes="$(gzip -l "$bundle_tmp" 2>/dev/null | awk 'NR == 2 { print $2 }' || true)"
+    case "$unpacked_bytes" in
+        "" | *[!0-9]*) ;;
+        *)
+            if [ "$(filesystem_of "$TMP_DIR")" = "$(filesystem_of "$INSTALL_DIR")" ]; then
+                check_room "$((unpacked_bytes * 2))" "unpacking ${bundle_file}" "$INSTALL_DIR"
+            else
+                check_room "$unpacked_bytes" "unpacking ${bundle_file}" "$TMP_DIR"
+                check_room "$unpacked_bytes" "installing ${bundle_file}" "$INSTALL_DIR"
+            fi
+            ;;
+    esac
 
     mkdir -p "$extract_dir"
     if ! tar -xzf "$bundle_tmp" -C "$extract_dir"; then
@@ -306,6 +501,8 @@ case "$ACCELERATOR" in
         ;;
 esac
 
+check_connection
+
 if [ -z "$VERSION" ]; then
     printf "Fetching latest version... "
     VERSION="$(latest_version)"
@@ -333,6 +530,8 @@ mkdir -p "$INSTALL_DIR"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+report_resources
 
 if ! install_bundle "$BUNDLE_FILE"; then
     if [ "$ACCELERATOR" != "cpu" ]; then

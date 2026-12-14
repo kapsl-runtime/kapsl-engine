@@ -122,7 +122,8 @@ cp "${asset_dir}/${portable_asset}" "${beta_asset_dir}/${portable_asset}"
 cp "${asset_dir}/${cuda_asset}" "${beta_asset_dir}/${cuda_asset}"
 
 # --- fixture server ---------------------------------------------------------
-python3 -m http.server 18081 \
+# Unbuffered, so the log holds every request when the server is stopped.
+PYTHONUNBUFFERED=1 python3 -m http.server 18081 \
     --bind 127.0.0.1 \
     --directory "${release_dir}" \
     >"${server_log}" 2>&1 &
@@ -282,6 +283,7 @@ cat > "${fake_bin}/nvidia-smi" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
     -L) echo 'GPU 0: fixture' ;;
+    --query-gpu=*) echo '0, fixture GPU, 20480, 24576' ;;
 esac
 exit 0
 EOF
@@ -289,6 +291,7 @@ chmod +x "${fake_bin}/nvidia-smi"
 run_cuda_wrapper "beta-wrapper-cuda" "${installer_dir}/install-beta.sh"
 expect_status 0
 expect_binary "cuda12"
+expect_log "Free GPU memory: GPU 0 (fixture GPU) 20.0 GB of 24.0 GB"
 
 echo "case: vllm prefetch goes through kapsl backend install"
 run_install "cuda-prefetch" cuda vllm
@@ -447,6 +450,11 @@ run_install "cpu" cpu
 expect_status 0
 expect_binary "portable"
 expect_only_kapsl
+expect_log "Checking the connection to 127.0.0.1:18081... ok"
+expect_log "Free disk space:"
+if [ -r /proc/meminfo ]; then
+    expect_log "Free memory:"
+fi
 reject_log "CUDA compiled"
 reject_backend_install
 run_install "default" -
@@ -486,6 +494,54 @@ if [ "${install_status}" -eq 0 ]; then
 fi
 expect_log "no CPU runtime was substituted"
 cp "${test_root}/valid-cuda.tar.gz" "${asset_dir}/${cuda_asset}"
+
+echo "case: an unreachable download server stops the install before downloading"
+saved_base_url="${base_url}"
+base_url="http://127.0.0.1:1"
+run_install "unreachable" cpu
+if [ "${install_status}" -eq 0 ]; then
+    fail "an install from an unreachable server unexpectedly succeeded"
+fi
+expect_log "Cannot reach 127.0.0.1:1: the connection was refused"
+if [ -e "${install_dir}" ]; then
+    fail "an install from an unreachable server created ${install_dir}"
+fi
+run_cuda_wrapper "unreachable-wrapper" "${installer_dir}/install-cuda.sh"
+if [ "${install_status}" -eq 0 ]; then
+    fail "a wrapper whose installer download failed unexpectedly succeeded"
+fi
+expect_log "Cannot download the Kapsl installer from http://127.0.0.1:1/install.sh"
+base_url="${saved_base_url}"
+
+echo "case: a disk without room stops the install before it fills up"
+cat > "${fake_bin}/df" <<'EOF'
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "fixture 1000 1000 ${FIXTURE_DF_FREE_KIB} 100% /"
+EOF
+chmod +x "${fake_bin}/df"
+export FIXTURE_DF_FREE_KIB=0
+run_install "no-room-download" cpu
+if [ "${install_status}" -eq 0 ]; then
+    fail "an install onto a full disk unexpectedly succeeded"
+fi
+expect_log "Not enough disk space: the download of ${portable_asset} needs"
+expect_log "which has 0 bytes free"
+if [ -e "${install_dir}/kapsl" ]; then
+    fail "an install onto a full disk installed a runtime"
+fi
+# Room for the archive, not for what it holds.
+export FIXTURE_DF_FREE_KIB=4
+run_install "no-room-unpack" cpu
+if [ "${install_status}" -eq 0 ]; then
+    fail "an install onto a nearly full disk unexpectedly succeeded"
+fi
+expect_log "Not enough disk space: unpacking ${portable_asset} needs"
+if [ -e "${install_dir}/kapsl" ]; then
+    fail "an install onto a nearly full disk installed a runtime"
+fi
+unset FIXTURE_DF_FREE_KIB
+rm -f "${fake_bin}/df"
 
 echo "case: old CPU release without a bundle uses the bare executable"
 mv "${asset_dir}/${portable_asset}" "${test_root}/held-portable.tar.gz"

@@ -202,6 +202,15 @@ try {
     Assert-OnlyKapsl
     Assert-NoBackendInstall
     Assert-Log "signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use"
+    Assert-Log "Checking the connection to 127.0.0.1:$Port... ok"
+    Assert-Log "Free disk space:"
+    Assert-Log "Free memory:"
+
+    Write-Host "case: an unreachable download server stops the install before downloading"
+    Invoke-Install "unreachable" -Environment @{ KAPSL_BASE_URL = "http://127.0.0.1:1" }
+    Assert-Failed "an install from an unreachable server"
+    Assert-Log "Cannot reach 127.0.0.1:1: the connection was refused"
+    Assert-NothingInstalled
 
     Write-Host "case: llama-cpp and onnx prefetch goes through kapsl backend install"
     Invoke-Install "prefetch-packs" -Arguments @("-PrefetchBackends", "llama-cpp,onnx")

@@ -11,6 +11,15 @@ commands remain stable.
   forward to `install.ps1`, which says so; they stay for old links.
 - `install-beta*` selects the beta channel and its accelerator variants.
 
+Before downloading, `install.sh` and `install.ps1` check that the download
+server answers and stop with the reason when it does not (name resolution,
+refused connection, timeout or TLS). They show the free disk space where Kapsl,
+the download and the backend packs go, the free memory, and the free memory of
+each NVIDIA GPU; those lines are information only. A download stops before it
+starts when the disk cannot hold it, and again before unpacking when the disk
+cannot hold what the archive contains. The wrappers download the installer
+before running it, so a failed download stops them too.
+
 Keep public filenames backward compatible. If a filename must change, retain
 the old published entry point as a forwarding wrapper for at least one release
 cycle.

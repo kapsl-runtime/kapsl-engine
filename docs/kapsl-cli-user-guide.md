@@ -31,6 +31,12 @@ side of the pipe (`curl ... | KAPSL_CHANNEL=beta sh`):
 curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --version 0.3.1
 ```
 
+Before downloading, the installers check that the download server answers,
+and stop with the reason (name resolution, refused connection, timeout or TLS)
+when it does not. They print the free disk space for Kapsl, the download and
+the backend packs, the free memory, and the free memory of each NVIDIA GPU, and
+stop before a download that the disk cannot hold.
+
 ### Build from source
 
 ```bash
