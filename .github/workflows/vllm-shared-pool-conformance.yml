@@ -560,6 +560,98 @@ jobs:
             echo "LLAMA_PACKAGE=$llama_package"
           } >> "$GITHUB_ENV"
 
+      - name: Download the exact CUDA release candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.candidate_artifact }}
+          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Kapsl serves llama.cpp only from its signed pack, so the mixed gate
+      # below runs the exact llama.cpp CUDA pack this release publishes: an
+      # offline bundle of the gate's llama.cpp package carries it, `backend
+      # ensure` installs it, and the mixed runtime starts offline from that
+      # cache. vLLM keeps the certified environment KAPSL_VLLM_PYTHON names.
+      - name: Install the candidate's signed llama.cpp pack
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_cache="$RUNNER_TEMP/kapsl-llama-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_work="$RUNNER_TEMP/kapsl-llama-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          version="${RELEASE_TAG#v}"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The pack accepts exactly this release, so the runtime built here
+          # must be it.
+          "$RUNTIME_BINARY" --version > "$OUTPUT_DIR/runtime-under-test-version.txt"
+          grep -Eq "(^|[[:space:]])$version([[:space:]]|$)" \
+            "$OUTPUT_DIR/runtime-under-test-version.txt" || {
+            echo "The runtime under test is not $version, so the candidate's packs cannot load in it." >&2
+            exit 1
+          }
+          test -s "$candidate_artifacts/backend-index.json"
+          test -s "$candidate_artifacts/backend-index.json.sig"
+          python3 - "$candidate_artifacts" "$version" "$OUTPUT_DIR/candidate-llama-pack.json" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          artifacts, version, output = sys.argv[1:]
+          index = json.loads(pathlib.Path(artifacts, "backend-index.json").read_text(encoding="utf-8"))
+          if index.get("schema_version") != 1 or index.get("runtime_version") != version:
+              raise SystemExit("candidate backend index does not target the stable runtime")
+          packs = [
+              pack for pack in index.get("packs", [])
+              if pack.get("backend") == "llama-cpp" and pack.get("profile") == "cuda12"
+              and pack.get("platform") == "linux-x86_64"
+          ]
+          if len(packs) != 1:
+              raise SystemExit(f"expected one llama-cpp/cuda12 pack, found {len(packs)}")
+          pack = packs[0]
+          if pack.get("execution_mode") != "native":
+              raise SystemExit("candidate llama.cpp pack is not an in-process native pack")
+          if pack.get("compatible_kapsl") != f"={version}":
+              raise SystemExit("candidate llama.cpp pack does not exactly target this runtime")
+          archive = pathlib.Path(artifacts, pack["artifact"].rsplit("/", 1)[-1])
+          digest = hashlib.sha256()
+          with archive.open("rb") as handle:
+              for block in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(block)
+          if digest.hexdigest() != pack.get("sha256"):
+              raise SystemExit(f"{archive.name} does not match the sha256 the index signed")
+          report = {key: pack.get(key) for key in ("profile", "pack_version", "sha256", "installed_bytes")}
+          report.update(runtime_version=version, archive=archive.name)
+          pathlib.Path(output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print("candidate llama.cpp pack:", json.dumps(report, sort_keys=True))
+          PY
+          mkdir -p "$pack_work"
+          bundle="$pack_work/llama-gate.kapsl-bundle"
+          KAPSL_BACKEND_INDEX_PATH="$candidate_artifacts/backend-index.json" \
+          KAPSL_BACKEND_CACHE_DIR="$pack_work/bundle-build-cache" \
+            "$RUNTIME_BINARY" bundle "$LLAMA_PACKAGE" \
+              --target linux-x86_64-cuda \
+              --backend-artifacts-dir "$candidate_artifacts" \
+              --output "$bundle" \
+            >"$OUTPUT_DIR/llama-pack-bundle.log" 2>&1 \
+            || { tail -n 40 "$OUTPUT_DIR/llama-pack-bundle.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+          KAPSL_BUNDLE_CACHE_DIR="$pack_work/ensure-bundles" \
+            "$RUNTIME_BINARY" backend ensure "$bundle" --offline \
+            >"$OUTPUT_DIR/llama-pack-ensure.log" 2>&1 \
+            || { tail -n 80 "$OUTPUT_DIR/llama-pack-ensure.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+            "$RUNTIME_BINARY" backend list --json >"$OUTPUT_DIR/installed-llama-pack.json"
+          jq -e '[.[] | select(.valid) | "\(.backend)/\(.profile)"] == ["llama-cpp/cuda12"]' \
+            "$OUTPUT_DIR/installed-llama-pack.json" >/dev/null \
+            || { cat "$OUTPUT_DIR/installed-llama-pack.json" >&2; exit 1; }
+          rm -rf "$pack_work"
+          {
+            echo "LLAMA_PACK_CACHE_DIR=$pack_cache"
+            echo "PACK_INDEX_PATH=$candidate_artifacts/backend-index.json"
+          } >> "$GITHUB_ENV"
+
       - name: Start the exact elastic managed-vLLM runtime
         shell: bash
         run: |
@@ -1185,6 +1277,9 @@ jobs:
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-mixed.txt"
           done
           KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$LLAMA_PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
           KAPSL_VLLM_BRIDGE_MODE=wire \
           KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=0 \
@@ -1363,12 +1458,6 @@ jobs:
             fi
           fi
 
-      - name: Download the exact CUDA release candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.candidate_artifact }}
-          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: Verify the immutable ORT bridge candidate
         shell: bash
         env:
@@ -1418,7 +1507,12 @@ jobs:
           if index.get("schema_version") != 1 or index.get("runtime_version") != version_text:
               raise SystemExit("candidate backend index does not target the stable runtime")
           expected_profiles = lock.get("profiles")
-          packs = [pack for pack in index.get("packs", []) if pack.get("backend") == "onnx"]
+          # The index also lists the other platforms' ONNX CPU packs; the lock
+          # names the linux-x86_64 packs.
+          packs = [
+              pack for pack in index.get("packs", [])
+              if pack.get("backend") == "onnx" and pack.get("platform") == "linux-x86_64"
+          ]
           actual_profiles = sorted(pack.get("profile") for pack in packs)
           if actual_profiles != sorted(expected_profiles):
               raise SystemExit(
@@ -1676,7 +1770,10 @@ jobs:
           candidate_root="$RUNNER_TEMP/kapsl-release-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bridge_work="$RUNNER_TEMP/kapsl-ort-bridge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           sglang_work="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work"
+          llama_pack="$RUNNER_TEMP/kapsl-llama-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          llama_pack_work="$RUNNER_TEMP/kapsl-llama-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work" \
+            "$llama_pack" "$llama_pack_work"
 
       - name: Upload conformance evidence
         if: always() && env.OUTPUT_DIR != ''
