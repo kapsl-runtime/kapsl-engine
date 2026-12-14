@@ -3,9 +3,8 @@ use crate::manager::{
     published_pack_accelerators, read_json_bounded, sha256_file, validate_payload_manifest,
     BackendAccelerator, BackendExecutionMode, BackendIndex, BackendInstaller, BackendManager,
     BackendMemoryManifest, BackendPackManifest, BackendPayloadManifest, BackendTarget, CpuHost,
-    EnsuredBackend, InstalledPackRecord, LlamaCppBackendPackProfile, ManagerResult,
-    PackConstraints, BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    LLAMA_CPP_CUDA12_PACK_PROFILE, MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME,
+    EnsuredBackend, InstalledPackRecord, ManagerResult, PackConstraints,
+    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -201,9 +200,17 @@ fn write_signed_index(root: &Path, packs: Vec<BackendPackManifest>, signing: &Si
     .unwrap();
 }
 
-/// The fixture's pack, chosen from the signed index as an install would.
+/// The fixture's pack, read from the signed index and checked for a CUDA
+/// target.
 fn plan_fixture_pack(manager: &BackendManager) -> ManagerResult<BackendPackManifest> {
-    manager.select_pack(&manager.load_index()?, "vllm", None, &cuda_target())
+    let index = manager.load_index()?;
+    let pack = index
+        .packs
+        .into_iter()
+        .find(|pack| pack.backend == "vllm")
+        .expect("the fixture's pack");
+    manager.validate_pack_for_target(&pack, &cuda_target())?;
+    Ok(pack)
 }
 
 #[test]
@@ -381,117 +388,6 @@ fn payload_must_repeat_the_signed_adapter_abi() {
     assert!(validate_payload_manifest(&signed, &payload).is_err());
 }
 
-#[test]
-fn llama_cpp_plan_requires_an_exact_native_profile() {
-    let (_root, manager, mut pack, signing) = fixture();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = LLAMA_CPP_CPU_PACK_PROFILE.to_string();
-    pack.accelerator_profile = "cpu".to_string();
-    pack.minimum_cuda = None;
-    pack.execution_mode = BackendExecutionMode::Native;
-    pack.kv_mode = Some("native".to_string());
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-08-25T00:00:00Z".to_string(),
-        packs: vec![pack],
-    };
-    let bytes = serde_json::to_vec_pretty(&index).unwrap();
-    let index_path = manager.config.index_path.as_ref().unwrap();
-    fs::write(index_path, &bytes).unwrap();
-    fs::write(
-        format!("{}.sig", index_path.display()),
-        sign_index(&signing, &bytes),
-    )
-    .unwrap();
-
-    let plan = manager
-        .plan_llama_cpp(LlamaCppBackendPackProfile::Cpu, &cpu_target())
-        .unwrap();
-    assert_eq!(plan.selected_backend, "llama-cpp");
-    assert_eq!(plan.profile, LLAMA_CPP_CPU_PACK_PROFILE);
-    assert_eq!(plan.execution_mode, "native");
-    assert!(manager
-        .plan_llama_cpp(LlamaCppBackendPackProfile::Cuda12, &cpu_target())
-        .unwrap_err()
-        .to_string()
-        .contains("requires a cuda target"));
-}
-
-#[test]
-fn llama_cpp_pack_requires_a_signed_kv_mode() {
-    let (_root, manager, mut pack, _) = fixture();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = LLAMA_CPP_CPU_PACK_PROFILE.to_string();
-    pack.accelerator_profile = "cpu".to_string();
-    pack.minimum_cuda = None;
-    pack.execution_mode = BackendExecutionMode::Native;
-
-    let error = manager
-        .validate_pack_manifest(&pack, Some(&cpu_target()))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("must sign an explicit kv_mode"));
-}
-
-/// `target` on Linux x86_64, the platform with published llama.cpp and ONNX
-/// packs, whatever host runs the test.
-fn linux(target: BackendTarget) -> BackendTarget {
-    BackendTarget {
-        platform: "linux-x86_64".to_string(),
-        architecture: "x86_64".to_string(),
-        ..target
-    }
-}
-
-/// `pack` for Linux x86_64, with an archive whose payload manifest matches
-/// it, signed like the fixture's pack.
-fn installable(
-    root: &Path,
-    signing: &SigningKey,
-    mut pack: BackendPackManifest,
-) -> BackendPackManifest {
-    pack.platform = "linux-x86_64".to_string();
-    pack.architecture = "x86_64".to_string();
-    let artifact = root.join(format!("{}-{}.tar.gz", pack.backend, pack.profile));
-    write_pack_archive(
-        &artifact,
-        &BackendPayloadManifest {
-            schema_version: pack.schema_version,
-            backend: pack.backend.clone(),
-            profile: pack.profile.clone(),
-            pack_version: pack.pack_version.clone(),
-            runtime_abi: pack.runtime_abi,
-            adapter_abi: pack.adapter_abi.clone(),
-            platform: pack.platform.clone(),
-            execution_mode: pack.execution_mode,
-            kv_mode: pack.kv_mode.clone(),
-            entrypoint: pack.entrypoint.clone(),
-        },
-    );
-    let digest = sha256_file(&artifact).unwrap();
-    pack.artifact = format!("file://{}", artifact.display());
-    pack.download_bytes = fs::metadata(&artifact).unwrap().len();
-    pack.signature = sign_artifact(signing, &digest);
-    pack.sha256 = digest;
-    pack
-}
-
-fn llama_cpp_pack(
-    base: &BackendPackManifest,
-    profile: &str,
-    accelerator: &str,
-) -> BackendPackManifest {
-    let mut pack = base.clone();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = profile.to_string();
-    pack.accelerator_profile = accelerator.to_string();
-    pack.minimum_cuda = (accelerator != "cpu").then(|| "12.0".to_string());
-    pack.execution_mode = BackendExecutionMode::Native;
-    pack.kv_mode = Some("native".to_string());
-    pack
-}
-
 /// `backend/profile` of the pack `install_backend` installed for `target`.
 fn installed_backend(manager: &BackendManager, backend: &str, target: BackendTarget) -> String {
     let EnsuredBackend {
@@ -513,27 +409,37 @@ fn installed_backend(manager: &BackendManager, backend: &str, target: BackendTar
     format!("{backend}/{profile}")
 }
 
+/// The llama.cpp builds of a release: contract v1 packs under the ids the
+/// serving policy of 0.3.2 used as aliases.
+fn llama_cpp_builds(root: &Path, signing: &SigningKey) -> Vec<serde_json::Value> {
+    use crate::manager::contract_index_fixture::contract_build;
+
+    [("cpu", "cpu"), ("cuda12", "cuda")]
+        .into_iter()
+        .map(|(profile, accelerator)| {
+            let mut pack = contract_build(root, signing, "llama-cpp", profile, accelerator, false);
+            pack["aliases"] = serde_json::json!(["llama_cpp", "llama.cpp"]);
+            pack["formats"] = serde_json::json!(["gguf"]);
+            pack
+        })
+        .collect()
+}
+
 #[test]
 fn install_picks_the_llama_cpp_pack_by_accelerator() {
-    let (root, manager, base, signing) = fixture();
-    let packs = vec![
-        llama_cpp_pack(&base, LLAMA_CPP_CPU_PACK_PROFILE, "cpu"),
-        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
-    ]
-    .into_iter()
-    .map(|pack| installable(root.path(), &signing, pack))
-    .collect();
-    write_signed_index(root.path(), packs, &signing);
+    use crate::manager::contract_index_fixture::{manager_of, signing_key, RUNTIME};
 
-    let llama = |name, target| installed_backend(&manager, name, linux(target));
-    let cpu = format!("llama-cpp/{LLAMA_CPP_CPU_PACK_PROFILE}");
-    let cuda = format!("llama-cpp/{LLAMA_CPP_CUDA12_PACK_PROFILE}");
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let packs = llama_cpp_builds(root.path(), &signing);
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, false);
+    let llama = |name, target| installed_backend(&manager, name, target);
     for name in ["llama-cpp", "llama_cpp", "llama.cpp"] {
-        assert_eq!(llama(name, cpu_target()), cpu, "{name}");
+        assert_eq!(llama(name, cpu_target()), "llama-cpp/cpu", "{name}");
     }
-    assert_eq!(llama("llama-cpp", cuda_target()), cuda);
+    assert_eq!(llama("llama-cpp", cuda_target()), "llama-cpp/cuda12");
     // llama.cpp has no TensorRT pack; a TensorRT host runs the CUDA one.
-    assert_eq!(llama("llama-cpp", tensorrt_target()), cuda);
+    assert_eq!(llama("llama-cpp", tensorrt_target()), "llama-cpp/cuda12");
 }
 
 #[test]
@@ -634,17 +540,16 @@ fn install_takes_only_packs_of_the_backend_contract() {
 
 #[test]
 fn install_reports_constraints_for_an_explicit_target() {
-    let (root, manager, base, signing) = fixture();
-    let pack = installable(
-        root.path(),
-        &signing,
-        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
-    );
-    write_signed_index(root.path(), vec![pack], &signing);
+    use crate::manager::contract_index_fixture::{manager_of, signing_key, RUNTIME};
+
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let packs = llama_cpp_builds(root.path(), &signing);
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, false);
     let constraints = manager
         .install_backend(
             &BackendRequest::parse("llama-cpp").unwrap(),
-            linux(cuda_target()),
+            cuda_target(),
             true,
             None,
         )
@@ -653,29 +558,6 @@ fn install_reports_constraints_for_an_explicit_target() {
         .expect("an explicit target reports constraints");
     assert_eq!(constraints.accelerator, "cuda");
     assert_eq!(constraints.minimum_cuda.as_deref(), Some("12.0"));
-}
-
-#[test]
-fn install_refuses_llama_cpp_on_a_platform_without_published_packs() {
-    let (_root, manager, _, _) = fixture();
-    let target = BackendTarget {
-        platform: "freebsd-x86_64".to_string(),
-        architecture: "x86_64".to_string(),
-        ..cpu_target()
-    };
-    let error = manager
-        .install_backend(
-            &BackendRequest::parse("llama-cpp").unwrap(),
-            target,
-            false,
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("not published for freebsd-x86_64"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -892,26 +774,6 @@ fn no_gpu_device_info() -> DeviceInfo {
     }
 }
 
-fn cuda_preferring_onnx_manifest() -> kapsl_core::Manifest {
-    kapsl_core::Manifest {
-        project_name: "ensure-target-test".to_string(),
-        framework: "onnx".to_string(),
-        version: "1.0.0".to_string(),
-        created_at: "2026-08-25T00:00:00Z".to_string(),
-        format: Some("onnx".to_string()),
-        model_type: Some("embedding".to_string()),
-        task: Some("embed".to_string()),
-        model_file: "model.onnx".to_string(),
-        metadata: None,
-        hardware_requirements: kapsl_core::HardwareRequirements {
-            preferred_provider: Some("cuda".to_string()),
-            fallback_providers: vec!["cpu".to_string()],
-            ..kapsl_core::HardwareRequirements::default()
-        },
-        cron_jobs: Vec::new(),
-    }
-}
-
 #[test]
 fn packs_are_published_per_platform_and_accelerator() {
     use BackendAccelerator::{Cpu, Cuda, TensorRt};
@@ -921,16 +783,11 @@ fn packs_are_published_per_platform_and_accelerator() {
     );
     for platform in ["linux-aarch64", "macos-aarch64", "windows-x86_64"] {
         assert_eq!(published_pack_accelerators(platform), &[Cpu], "{platform}");
-        assert!(crate::packs_published_for(platform));
     }
     for platform in ["macos-x86_64", "freebsd-x86_64"] {
         assert!(
             published_pack_accelerators(platform).is_empty(),
             "{platform}"
-        );
-        assert!(!crate::packs_published_for(platform));
-        assert!(
-            crate::packs_unpublished(&cuda_preferring_onnx_manifest(), platform).contains(platform)
         );
     }
 }

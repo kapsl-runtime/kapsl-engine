@@ -2,13 +2,10 @@
 //! command line words and prints it.
 
 use crate::manager::{
-    ensure_llama_profile, BackendAccelerator, BackendCacheEntry, BackendManager,
-    BackendManagerError, BackendPackManifest, BackendTarget, LlamaCppBackendPackProfile,
-    PackConstraints, SignedPackCatalog,
+    BackendAccelerator, BackendCacheEntry, BackendManager, BackendManagerError,
+    BackendPackManifest, BackendTarget, PackConstraints, SignedPackCatalog,
 };
-use kapsl_engine_core::runtime::model::{
-    BackendRequest, BackendSelector, PackCatalog, ServingBackendPolicy,
-};
+use kapsl_engine_core::runtime::model::{BackendRequest, BackendSelector, PackCatalog};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -87,7 +84,7 @@ pub fn ensure_backends(
         .transpose()?;
     let target = requested
         .clone()
-        .unwrap_or_else(|| BackendTarget::current(&device_info));
+        .unwrap_or_else(|| host_install_target(&device_info).0);
     let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;
     let manager = BackendManager::from_env(args.offline)?;
     let named_backend = args.serving_backend.as_ref();
@@ -97,81 +94,17 @@ pub fn ensure_backends(
             BackendManagerError::new(format!("invalid model path {}: {error}", model.display()))
         })?;
         let manifest = kapsl_engine_core::runtime::model::inspect_serving_manifest(&absolute)?;
-        // A model that no route of the serving policy keeps needs the
-        // backend pack the pack manifests choose for it.
-        if let Some(routed) =
-            crate::pack_route::routed_pack(&manager, &target, &manifest, named_backend)?
-        {
-            if ensured.insert(routed.identity()) {
-                report(EnsuredBackend {
-                    path: manager.ensure_pack(&routed.entry)?,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&routed.entry)),
-                    backend: routed.entry.backend,
-                    profile: routed.entry.profile,
-                    selection_reason: Some(routed.route.decision.reason),
-                });
-            }
-            continue;
-        }
-        kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
-        let decision = kapsl_engine_core::runtime::model::resolve_serving_backend(
-            &manifest,
-            // What is left names `auto` or one of the serving policy's backends.
-            named_backend
-                .and_then(kapsl_engine_core::runtime::model::ServingBackendPolicy::of_request),
-        )?;
-        kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
-        let kind = kapsl_core::EngineKind::resolve(&manifest);
-        if kind.is_gguf() && !crate::packs_published_for(&target.platform) {
-            return Err(crate::packs_unpublished(&manifest, &target.platform).into());
-        }
-        let llama_profile = ensure_llama_profile(&manifest, &device_info, requested.as_ref());
-        if let Some(profile) = llama_profile {
-            let identity = ("llama-cpp".to_string(), profile.profile().to_string());
-            if ensured.insert(identity) {
-                let mut llama_target = target.clone();
-                llama_target.accelerator = profile.accelerator();
-                if profile == LlamaCppBackendPackProfile::Cpu {
-                    llama_target.cuda_version = None;
-                    llama_target.driver_version = None;
-                }
-                let plan = manager.plan_llama_cpp(profile, &llama_target)?;
-                if requested.is_none() {
-                    let admission = crate::preliminary_llama_cpp_memory_admission(
-                        profile,
-                        &absolute,
-                        &manifest,
-                        &device_info,
-                        &plan.manifest,
-                        None,
-                    )?;
-                    if admission.status == crate::MemoryAdmissionStatus::Rejected {
-                        return Err(format!(
-                            "preliminary memory admission rejected `{}` before backend download: {}",
-                            manifest.project_name, admission.reason
-                        )
-                        .into());
-                    }
-                }
-                report(EnsuredBackend {
-                    backend: "llama-cpp".to_string(),
-                    profile: profile.profile().to_string(),
-                    path: manager.ensure_pack(&plan.manifest)?,
-                    selection_reason: None,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&plan.manifest)),
-                });
-            }
-        } else {
-            return Err(format!(
-                "model `{}` ({}) has no backend in Kapsl",
-                manifest.project_name,
-                kind.label()
-            )
-            .into());
+        let routed = crate::pack_route::routed_pack(&manager, &target, &manifest, named_backend)?;
+        if ensured.insert(routed.identity()) {
+            report(EnsuredBackend {
+                path: manager.ensure_pack(&routed.entry)?,
+                constraints: requested
+                    .as_ref()
+                    .map(|_| PackConstraints::of(&routed.entry)),
+                backend: routed.entry.backend,
+                profile: routed.entry.profile,
+                selection_reason: Some(routed.route.decision.reason),
+            });
         }
     }
     Ok(())
@@ -257,18 +190,12 @@ impl BackendManager {
             target.cuda_version = None;
             target.driver_version = None;
         }
-        let pack =
-            if ServingBackendPolicy::of_request(backend) == Some(ServingBackendPolicy::LlamaCpp) {
-                self.llama_cpp_install_pack(target)?
-            } else {
-                let Some(id) = backend.pack_id() else {
-                    return Err(BackendManagerError::new(
-                        "`kapsl backend install` needs a backend: `auto` chooses one for each \
-                         model",
-                    ));
-                };
-                self.contract_install_pack(id, &target, cpu_host)?
-            };
+        let Some(id) = backend.pack_id() else {
+            return Err(BackendManagerError::new(
+                "`kapsl backend install` needs a backend: `auto` chooses one for each model",
+            ));
+        };
+        let pack = self.contract_install_pack(id, &target, cpu_host)?;
         Ok(EnsuredBackend {
             path: self.ensure_pack(&pack)?,
             constraints: report_constraints.then(|| PackConstraints::of(&pack)),
@@ -276,28 +203,6 @@ impl BackendManager {
             profile: pack.profile,
             selection_reason: None,
         })
-    }
-
-    /// The llama.cpp pack for `target`: `cpu`, or `cuda12` for an
-    /// accelerator. llama.cpp has no TensorRT build: a TensorRT target runs
-    /// the CUDA one, as `ensure` picks it.
-    fn llama_cpp_install_pack(
-        &self,
-        mut target: BackendTarget,
-    ) -> Result<BackendPackManifest, BackendManagerError> {
-        if !crate::packs_published_for(&target.platform) {
-            return Err(BackendManagerError::new(format!(
-                "signed llama.cpp backend packs are not published for {}",
-                target.platform
-            )));
-        }
-        let profile = if target.accelerator == BackendAccelerator::Cpu {
-            LlamaCppBackendPackProfile::Cpu
-        } else {
-            LlamaCppBackendPackProfile::Cuda12
-        };
-        target.accelerator = profile.accelerator();
-        Ok(self.plan_llama_cpp(profile, &target)?.manifest)
     }
 
     /// The index entry of the pack of backend `id` that `target` runs

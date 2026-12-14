@@ -50,8 +50,8 @@ impl ModelLoadingConfig {
         self.onnx.warn_deprecated();
     }
 
-    /// A planner that routes the loads no serving-policy route keeps to the
-    /// backend packs of this release's signed index.
+    /// A planner that routes every load to the backend packs of this
+    /// release's signed index.
     pub(crate) fn planner(&self, device_info: Arc<DeviceInfo>) -> ModelLoadPlanner {
         let packs = SignedPackCatalog::routing(&device_info, self.offline);
         let planner = ModelLoadPlanner::new(device_info, self.defaults.clone());

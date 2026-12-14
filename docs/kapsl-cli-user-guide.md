@@ -88,7 +88,7 @@ The options used most often:
 | --- | --- | --- |
 | `[MODEL_OR_BUNDLE]...`, `-m, --model <PATH>` | | Packages or bundles to load |
 | `--offline` | off | No network access; backend packs must be cached or come from a bundle |
-| `--serving-backend <B>` | package's | Backend for the models given here, in place of the package's `metadata.serving.backend`: `auto`, `llama_cpp`, `vllm`, `sglang`, or another backend by the ID of its pack (see [Backends and offline bundles](#backends-and-offline-bundles)) |
+| `--serving-backend <B>` | package's | Backend for the models given here, in place of the package's `metadata.serving.backend`: `auto`, or a backend by the ID or an alias of its pack, such as `llama-cpp`, `onnx`, `vllm` or `sglang` (see [Backends and offline bundles](#backends-and-offline-bundles)) |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models, on top of the package's; repeat for more (see [Backends and offline bundles](#backends-and-offline-bundles)) |
 | `--transport <MODE>` | `socket` | `socket`, `tcp`, `shm`, `hybrid` or `auto` (see [Transports](#transports)) |
 | `--http-bind <IP>` | `127.0.0.1` | HTTP server address; a non-loopback address needs `KAPSL_ALLOW_INSECURE_HTTP=1` and belongs behind a TLS proxy |
@@ -131,9 +131,10 @@ is a signed pack, Kapsl downloads, verifies and caches it on first use:
 - ONNX models on Linux x86_64 use one `onnx/cpu`, `onnx/cuda12` or
   `onnx/tensorrt10` pack. Fallbacks declared in the package are followed
   exactly, and TensorRT is used only when the package names it.
-- GGUF models on Linux x86_64 use the `llama-cpp/cpu` pack, loaded into the
-  Kapsl process through a versioned C ABI. The CUDA build runs GGUF on its
-  built-in llama.cpp with shared KV instead.
+- GGUF models use the `llama-cpp` pack, loaded into the Kapsl process
+  through backend contract v1: its `cpu` build, or on Linux x86_64 with a
+  CUDA build of Kapsl and a usable CUDA device, its `cuda12` build, whose KV
+  memory comes from Kapsl's shared pool.
 - SafeTensors LLM packages can be served by managed vLLM or SGLang, which run
   as supervised child processes (see
   [Serving backend policy](../kapsl-runtime/docs/configuration.md#serving-backend-policy)).
@@ -147,9 +148,9 @@ pulled SafeTensors package with vLLM:
 kapsl run model.aimod --serving-backend vllm
 ```
 
-The choice must suit the model: `llama_cpp` needs a GGUF package, `vllm` and
-`sglang` a SafeTensors causal-lm package and a CUDA build. ONNX packages
-always run on ONNX Runtime, so there is no `onnx` value. `add-model` can
+The choice must suit the model: `llama-cpp` needs a GGUF package, `onnx` an
+ONNX package, `vllm` and `sglang` a SafeTensors causal-lm package and a CUDA
+build. `add-model` can
 ask for vLLM or SGLang only when the runtime started with a model served by
 it.
 
@@ -231,7 +232,7 @@ polls the model until it settles.
 | `--topology <T>` | `data-parallel` | Same values as `kapsl run --topology` |
 | `--tp-degree <N>` | `1` | Tensor-parallel devices |
 | `--idle-unload-seconds <S>` | runtime's | Idle timeout for these models only; `0` keeps them loaded |
-| `--serving-backend <B>` | package's | Backend for these models: `auto`, `llama_cpp`, `vllm`, `sglang`, or another backend by the ID of its pack |
+| `--serving-backend <B>` | package's | Backend for these models: `auto`, or a backend by the ID or an alias of its pack |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models; repeat for more |
 | `--timeout-ms <MS>` | `600000` | Request timeout; without `--no-wait` it covers admission and the full load |
 | `--no-wait` | off | Return once the load is queued |
@@ -403,7 +404,7 @@ kapsl build ./model.gguf \
 | `--format <F>` | `onnx`, `gguf` or `safetensors` |
 | `--model-type <T>` | `causal-lm`, `embedding`, `seq-classifier`, `seq2seq` or `opaque` |
 | `--task <T>` | `generate`, `embed`, `classify`, `rerank` or `forward` |
-| `--serving-backend <B>` | `auto`, `llama_cpp`, `vllm`, `sglang`, or another backend by the ID of its pack, stored as `metadata.serving.backend` |
+| `--serving-backend <B>` | `auto`, or a backend by the ID or an alias of its pack, stored as `metadata.serving.backend` |
 | `--version <V>` | Package version (default `1.0.0`) |
 | `--metadata-json <JSON>` | JSON object merged into the package metadata |
 | `--framework <TAG>` | Deprecated combined tag; use `--format`, `--model-type` and `--task` |

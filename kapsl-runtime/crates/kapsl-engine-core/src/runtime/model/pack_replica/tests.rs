@@ -9,7 +9,7 @@ use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
     BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, NoBackendPacks,
-    PackCatalog, PackRouting, PackSelection, ResolvedServingBackend, ServingBackendPolicy,
+    PackCatalog, PackRouting, PackSelection,
 };
 use crate::runtime::resources::PackHost;
 use futures::stream;
@@ -378,7 +378,7 @@ fn refusal(planner: &ModelLoadPlanner, model: &Path, options: Option<&ModelLoadO
 }
 
 #[test]
-fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
+fn a_model_is_planned_on_the_pack_that_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let model = package(
         dir.path(),
@@ -394,7 +394,7 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
     let plan = planner
         .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
         .unwrap();
-    let route = plan.pack_route().expect("a backend pack serves the load");
+    let route = plan.pack_route();
     assert_eq!(route.pack_name(), "fake-managed/cpu");
     assert_eq!(route.pack().execution_mode, ExecutionMode::Managed);
     assert_eq!(
@@ -410,7 +410,7 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
         route.decision.reason
     );
     // A managed pack sizes its own threads.
-    assert!(!plan.selects_cpu_provider(&device_info));
+    assert!(!plan.selects_cpu_provider());
     assert!(!plan.uses_managed_pack_kv());
 
     // A managed pack that takes its KV memory from the engine needs the KV
@@ -431,15 +431,15 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
     let plan = planner
         .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
         .unwrap();
-    let route = plan.pack_route().unwrap();
+    let route = plan.pack_route();
     assert_eq!(route.pack_name(), "fake-native/cpu");
     assert!(route.settings.is_empty());
-    assert!(plan.selects_cpu_provider(&device_info));
+    assert!(plan.selects_cpu_provider());
 
     // A requested `auto` undoes the package's choice. Two level packs serve
     // the model, and the engine does not guess.
-    let auto = ModelLoadOptions::new("data-parallel", 1)
-        .with_serving_backend(Some(ServingBackendPolicy::Auto.into()));
+    let auto =
+        ModelLoadOptions::new("data-parallel", 1).with_serving_backend(Some(BackendRequest::Auto));
     let error = refusal(&planner, &model, Some(&auto));
     assert!(
         error.starts_with(
@@ -459,7 +459,7 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
     let plan = planner
         .prepare(MODEL_ID, MODEL_ID, 0, &model, Some(&named))
         .unwrap();
-    let route = plan.pack_route().unwrap();
+    let route = plan.pack_route();
     assert_eq!(route.pack_name(), "fake-managed/cpu");
     assert_eq!(
         Value::Object(route.settings.as_object().clone()),
@@ -488,13 +488,14 @@ fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
 }
 
 #[test]
-fn the_models_of_the_serving_policy_stay_on_its_routes_whatever_packs_exist() {
+fn a_gguf_model_is_planned_on_the_pack_that_serves_it() {
     let dir = tempfile::tempdir().unwrap();
-    // A pack that would serve every GGUF model, at the highest priority.
-    let catalog = ScriptedCatalog::new(vec![pack("eager", "native", "cpu", |manifest| {
-        manifest["formats"] = json!(["gguf", "kapsl-fake"]);
+    // A pack for GGUF that is also named `llama_cpp`, as the llama.cpp pack
+    // is: the backend of the 0.3.2 serving policy.
+    let catalog = ScriptedCatalog::new(vec![pack("gguf-native", "native", "cpu", |manifest| {
+        manifest["aliases"] = json!(["llama_cpp", "llama.cpp"]);
+        manifest["formats"] = json!(["gguf"]);
         manifest["model_types"] = json!([]);
-        manifest["priority"] = json!(1000);
     })]);
     let device_info = host(0);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cpu")));
@@ -502,51 +503,22 @@ fn the_models_of_the_serving_policy_stay_on_its_routes_whatever_packs_exist() {
     let raw = dir.path().join("model.gguf");
     std::fs::write(&raw, b"GGUF").unwrap();
     let plan = planner.prepare(MODEL_ID, MODEL_ID, 0, &raw, None).unwrap();
-    assert!(plan.pack_route().is_none());
-    assert_eq!(
-        plan.serving_backend.selected,
-        ResolvedServingBackend::Builtin
-    );
+    assert_eq!(plan.pack_route().pack_name(), "gguf-native/cpu");
+    for name in ["llama_cpp", "llama.cpp"] {
+        let named = ModelLoadOptions::new("data-parallel", 1)
+            .with_serving_backend(Some(BackendRequest::parse(name).unwrap()));
+        let plan = planner
+            .prepare(MODEL_ID, MODEL_ID, 0, &raw, Some(&named))
+            .unwrap();
+        assert_eq!(plan.pack_route().pack_name(), "gguf-native/cpu", "{name}");
+    }
 
-    // A requested backend of the serving policy stays there too.
-    let llama_cpp = ModelLoadOptions::new("data-parallel", 1)
-        .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp.into()));
-    let plan = planner
-        .prepare(MODEL_ID, MODEL_ID, 0, &raw, Some(&llama_cpp))
-        .unwrap();
-    assert!(plan.pack_route().is_none());
-    assert_eq!(
-        plan.serving_backend.selected,
-        ResolvedServingBackend::LlamaCpp
-    );
-
-    // Pack settings are for a backend pack: a load on one of the serving
-    // policy's routes refuses them instead of dropping them.
-    let with_setting = ModelLoadOptions::new("data-parallel", 1)
-        .with_pack_settings(vec!["threads=2".parse().unwrap()]);
-    let error = refusal(&planner, &raw, Some(&with_setting));
-    assert_eq!(
-        error,
-        "Pack settings rejected model 7 replica 0: `threads` was given as a pack setting, but \
-         this load is not served by a backend pack that takes settings"
-    );
-
-    // Without a pack index, a request for another backend cannot be met.
-    let other = ModelLoadOptions::new("data-parallel", 1)
-        .with_serving_backend(Some(BackendRequest::parse("fake-native").unwrap()));
-    let error = refusal(&self::planner(&device_info, None), &raw, Some(&other));
-    assert_eq!(
-        error,
-        "Serving backend policy rejected model 7 replica 0: the requested serving backend \
-         `fake-native` is served by a backend pack, and this engine has no pack index to choose \
-         one from"
-    );
-
-    // So does a model that names one of them, in a format they do not have.
+    // A model in another format that names it is refused by the pack's
+    // manifest, which does not list that format.
     let model = package(dir.path(), fake_model(json!({ "backend": "llama_cpp" })));
     let error = refusal(&planner, &model, None);
     assert!(
-        error.starts_with("Model contract rejected model 7 replica 0:"),
+        error.starts_with("Backend selection rejected model 7 replica 0:"),
         "{error}"
     );
 }
@@ -565,7 +537,7 @@ fn a_model_that_no_pack_serves_is_refused_with_the_reason() {
          backend pack has that id or alias; the backends are: fake-managed, fake-native"
     );
 
-    // A file the serving policy explains better than "no pack serves it".
+    // A file the model contract explains better than "no pack serves it".
     let mut pytorch = fake_model(json!({}));
     pytorch["framework"] = json!("pytorch");
     pytorch["model_file"] = json!("weights.bin");
@@ -581,12 +553,61 @@ fn a_model_that_no_pack_serves_is_refused_with_the_reason() {
         "{error}"
     );
 
-    // An engine that was given no packs refuses the made-up format as before.
+    // An engine that was given no packs has no backend for any model.
     let without_packs = planner(&device_info, None);
     let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
-    let error = refusal(&without_packs, &model, None);
+    assert_eq!(
+        refusal(&without_packs, &model, None),
+        "Backend selection rejected model 7 replica 0: this engine has no backend packs to \
+         serve model `echo`"
+    );
+}
+
+#[test]
+fn a_replica_reports_its_runtime_assets_and_model_axes() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-native" })));
+    let mut plan = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")))
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    plan.absolute_path = PathBuf::from("/source/model.aimod");
+    plan.model_file_path = PathBuf::from("/cache/fake-model.json");
+
+    let info = model_info_for_plan(&plan, ReplicaLoadRole::Primary, "cpu");
+
+    assert_eq!(info.device, "cpu");
+    assert_eq!(info.model_path, "/cache/fake-model.json");
+    assert_eq!(info.format.as_deref(), Some("kapsl-fake"));
+    assert_eq!(info.model_type.as_deref(), Some("fake-echo"));
+    assert_eq!(info.task.as_deref(), Some("generate"));
+}
+
+#[tokio::test]
+async fn a_pipeline_load_is_refused_on_a_backend_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-native" })));
+    let mut plan = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")))
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    plan.use_pipeline_backend = true;
+    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+
+    let refused = load_replica(
+        plan,
+        ReplicaLoadRole::Primary,
+        &device_info,
+        resources,
+        &metrics(),
+    )
+    .await;
+
+    let error = refused
+        .err()
+        .expect("backend packs have no pipeline executor");
     assert!(
-        error.starts_with("Model contract rejected model 7 replica 0:"),
+        error.to_string().contains("multi-device pipeline executor"),
         "{error}"
     );
 }
@@ -816,7 +837,7 @@ fn a_pack_for_an_accelerator_gets_its_devices_from_the_packages_placement() {
             &plan,
             role,
             &device_info,
-            plan.pack_route().unwrap(),
+            plan.pack_route(),
             plan.replica_id,
         )
     };
@@ -912,6 +933,42 @@ async fn the_runtime_knows_the_pack_that_serves_a_model_while_it_is_loaded() {
     assert!(models.serving_pack(MODEL_ID + 1).is_some());
 }
 
+/// A replica asks for the backend its model was loaded with, not the
+/// runtime's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scale_up_replica_plans_with_its_models_load_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let (runtime, _, models) = runtime_on(&device_info, two_cpu_packs());
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+    let plan_replica = |replica_id: u32| {
+        runtime.plan_scale_up_replica(MODEL_ID, replica_id, 1000 + replica_id, &model)
+    };
+
+    let plan = plan_replica(1)
+        .await
+        .expect("a replica of a command-line model takes the runtime defaults");
+    assert_eq!(plan.pack_route().pack_name(), "fake-managed/cpu");
+
+    let asking_for = |backend: &str| {
+        ModelLoadOptions::new("data-parallel", 1)
+            .with_serving_backend(Some(BackendRequest::parse(backend).unwrap()))
+    };
+    models.remember_load_options(MODEL_ID, asking_for("fake-native"));
+    let plan = plan_replica(2)
+        .await
+        .expect("a replica on the pack asked for");
+    assert_eq!(plan.pack_route().pack_name(), "fake-native/cpu");
+
+    models.remember_load_options(MODEL_ID, asking_for("nobody"));
+    let error = plan_replica(3)
+        .await
+        .err()
+        .expect("the replica must ask for that backend too")
+        .to_string();
+    assert!(error.contains("names backend `nobody`"), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_gets_no_more_replicas_than_its_pack_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -952,12 +1009,89 @@ fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
     let takes = |mode: &str, accelerator: &str| {
         takes_device_pool(&pack(&format!("fake-{mode}"), mode, accelerator, |_| {}))
     };
-    // A native accelerator pack must take the governed allocator: its
-    // manifest is refused otherwise.
     assert!(takes("native", "cuda"));
     assert!(!takes("native", "cpu"));
     // A managed pack's backend runs in its own process.
     assert!(!takes("managed", "cuda"));
+
+    // A native accelerator pack that allocates its device memory itself
+    // takes nothing from the pool but its KV memory, when it takes that
+    // from the engine.
+    let owner = |kv_mode: &str, accelerator: &str| {
+        pack("fake-native", "native", accelerator, |manifest| {
+            manifest["kv_mode"] = json!(kv_mode);
+            if accelerator != "cpu" {
+                manifest["capabilities"]["governed_device_allocator"] = json!(false);
+                manifest["memory_behavior"]["device_allocation"] = json!("backend");
+            }
+            if kv_mode == "shared_pool" {
+                manifest["capabilities"]["kv_participation"] = json!(true);
+                manifest["capabilities"]["concurrent_inference"] = json!(false);
+            }
+        })
+    };
+    assert!(!takes_device_pool(&owner("native", "cuda")));
+    assert!(!takes_engine_kv(&owner("native", "cuda")));
+    assert!(!takes_device_pool(&owner("shared_pool", "cuda")));
+    assert!(takes_engine_kv(&owner("shared_pool", "cuda")));
+    assert!(!takes_engine_kv(&owner("native", "cpu")));
+    assert!(!takes_engine_kv(&pack(
+        "fake-managed",
+        "managed",
+        "cuda",
+        |_| {}
+    )));
+}
+
+/// At startup the device pool is sized for the packs that draw from it. A
+/// pack that allocates its device memory itself keeps its estimate beside
+/// the pool, and the pool is made for its KV unless that KV is elastic.
+#[cfg(feature = "gpu-device-pool")]
+#[test]
+fn the_startup_pool_is_made_for_the_kv_a_pack_takes_from_the_engine() {
+    use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let estimate = json!({ "accelerator_bytes": 1000, "minimum_workspace_bytes": 500 });
+    let catalog = ScriptedCatalog::new(vec![
+        pack("fake-governed", "native", "cuda", |manifest| {
+            manifest["memory"] = estimate.clone();
+        }),
+        pack("fake-owner", "native", "cuda", |manifest| {
+            manifest["memory"] = estimate.clone();
+            manifest["kv_mode"] = json!("shared_pool");
+            manifest["capabilities"]["governed_device_allocator"] = json!(false);
+            manifest["capabilities"]["kv_participation"] = json!(true);
+            manifest["capabilities"]["concurrent_inference"] = json!(false);
+            manifest["memory_behavior"]["device_allocation"] = json!("backend");
+        }),
+    ]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let demand = |serving: Value| {
+        let mut manifest = fake_model(serving);
+        manifest["hardware_requirements"] =
+            json!({ "preferred_provider": "cuda", "strategy": "pool" });
+        let model = package(dir.path(), manifest);
+        let plan = planner
+            .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+            .unwrap();
+        device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
+            .unwrap()
+            .implicit_pool_demand(0)
+    };
+    let model_bytes = b"{\"kapsl_fake_model\": 1}".len();
+    let bytes = 1000 + model_bytes + 500;
+
+    assert_eq!(
+        demand(json!({ "backend": "fake-governed" })),
+        Some((bytes, 0))
+    );
+    assert_eq!(demand(json!({ "backend": "fake-owner" })), Some((0, bytes)));
+    assert_eq!(
+        demand(json!({ "backend": "fake-owner", "kv": { "live_resize": true } })),
+        None
+    );
 }
 
 #[test]

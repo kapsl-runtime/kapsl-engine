@@ -6,14 +6,14 @@ use super::{
     InstalledPack, PackCatalog, PackSettingDefaults, PackSettings, SettingOverride,
 };
 use crate::runtime::memory::KvServing;
-use crate::runtime::model::serving_policy::{serving_policy_keeps, validate_model_contract};
+use crate::runtime::model::package_manifest::validate_model_contract;
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::PackManifest;
 use std::fmt;
 use std::sync::Arc;
 
-/// Why a load that no route of the serving policy keeps got no backend pack.
+/// Why a load got no backend pack.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackRouteRefusal {
     /// The package is not a model the engine serves at all: the load names
@@ -70,9 +70,7 @@ impl PackRouting {
             .is_ok_and(|candidates| self.selector.any_pack_serves(&candidates, &contract))
     }
 
-    /// Route the load of `manifest` to a backend pack, when no route of the
-    /// serving policy keeps it. `None` for a load the policy keeps: it is
-    /// planned and loaded there.
+    /// Route the load of `manifest` to a backend pack.
     ///
     /// `model_id` is the model the load is for, when it is one model's.
     /// `requested` is the backend the load request names: `auto`, or a
@@ -84,26 +82,21 @@ impl PackRouting {
         model_id: Option<u32>,
         requested: Option<&BackendRequest>,
         overrides: &[SettingOverride],
-    ) -> Option<Result<PackRoute, PackRouteRefusal>> {
-        if serving_policy_keeps(manifest, requested) {
-            return None;
-        }
-        Some(
-            self.route(manifest, model_id, requested, overrides)
-                .map_err(|error| {
-                    // A load that names no backend, for a model no pack is made
-                    // for, may be for a file the model contract refuses with a
-                    // better explanation.
-                    let names_a_backend = backend_request_for(manifest, requested)
-                        .is_ok_and(|(request, _)| request.pack_id().is_some());
-                    if !names_a_backend && !self.serves(manifest) {
-                        if let Err(contract) = validate_model_contract(manifest) {
-                            return PackRouteRefusal::Contract(contract);
-                        }
+    ) -> Result<PackRoute, PackRouteRefusal> {
+        self.route(manifest, model_id, requested, overrides)
+            .map_err(|error| {
+                // A load that names no backend, for a model no pack is made
+                // for, may be for a file the model contract refuses with a
+                // better explanation.
+                let names_a_backend = backend_request_for(manifest, requested)
+                    .is_ok_and(|(request, _)| request.pack_id().is_some());
+                if !names_a_backend && !self.serves(manifest) {
+                    if let Err(contract) = validate_model_contract(manifest) {
+                        return PackRouteRefusal::Contract(contract);
                     }
-                    PackRouteRefusal::Selection(error)
-                }),
-        )
+                }
+                PackRouteRefusal::Selection(error)
+            })
     }
 
     /// Choose the pack that serves the model of `manifest`, and read the

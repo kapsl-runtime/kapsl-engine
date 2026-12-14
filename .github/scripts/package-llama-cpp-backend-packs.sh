@@ -4,6 +4,12 @@
 # windows-x86_64 (under Git Bash). Packs are built natively on each platform;
 # there is no cross-compilation.
 #
+# Both profiles are backend contract v1 packs: the library exports
+# `kapsl_backend_v1`, and the signed manifest describes what that table
+# reports. The cuda12 pack takes its KV memory from the engine through the
+# `kapsl-kv-native` host extension and allocates its weights and workspace
+# itself (`memory_behavior.device_allocation: backend`).
+#
 # On macOS, set KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK to re-sign the pack's
 # library with the Developer ID that signs kapsl (see
 # sign-macos-pack-libraries.sh).
@@ -74,9 +80,8 @@ for command_name in "${required_commands[@]}"; do
   fi
 done
 
-header="kapsl-runtime/include/kapsl_llama_cpp_backend.h"
 llama_license=".github/licenses/LLAMA-CPP-LICENSE"
-for required in "$header" "$llama_license" LICENSE NOTICE; do
+for required in "$llama_license" LICENSE NOTICE; do
   if [ ! -f "$required" ]; then
     echo "Missing required llama.cpp pack input: $required" >&2
     exit 1
@@ -372,7 +377,7 @@ package_profile() {
   override="$4"
   kv_mode="$5"
   root="$work_root/payload-$profile"
-  mkdir -p "$root/lib" "$root/include" "$root/licenses"
+  mkdir -p "$root/lib" "$root/licenses"
 
   if [ -z "$override" ]; then
     verify_integrations_checkout
@@ -415,25 +420,15 @@ package_profile() {
       ;;
   esac
   exports="$(exported_names "$library")"
-  if ! grep -qx 'kapsl_llama_cpp_backend_v1' <<< "$exports"; then
-    echo "llama.cpp $profile entrypoint is missing kapsl_llama_cpp_backend_v1" >&2
+  # Every profile serves every task through the backend-neutral table. A
+  # library that still exports the llama.cpp-specific table was built from an
+  # adapter older than backend contract v1.
+  if ! grep -qx 'kapsl_backend_v1' <<< "$exports"; then
+    echo "llama.cpp $profile entrypoint is missing kapsl_backend_v1" >&2
     exit 1
   fi
-  # The CPU pack also serves pooled GGUF tasks (embed, rerank, classify)
-  # through the backend-neutral table, and its signed manifest declares that
-  # adapter contract. Accelerator packs must not export the table: the
-  # standard ABI requires the governed device allocator there.
-  if grep -qx 'kapsl_backend_v1' <<< "$exports"; then
-    has_pooled_table=true
-  else
-    has_pooled_table=false
-  fi
-  if [ "$accelerator" = cpu ] && [ "$has_pooled_table" != true ]; then
-    echo "llama.cpp $profile entrypoint is missing kapsl_backend_v1 for pooled GGUF tasks" >&2
-    exit 1
-  fi
-  if [ "$accelerator" != cpu ] && [ "$has_pooled_table" = true ]; then
-    echo "llama.cpp $profile entrypoint must not export kapsl_backend_v1 without a governed allocator" >&2
+  if grep -qx 'kapsl_llama_cpp_backend_v1' <<< "$exports"; then
+    echo "llama.cpp $profile entrypoint exports kapsl_llama_cpp_backend_v1, the table of an adapter older than backend contract v1" >&2
     exit 1
   fi
   if [ "${platform%%-*}" = linux ]; then
@@ -450,7 +445,6 @@ package_profile() {
   fi
 
   cp "$library" "$root/$entrypoint"
-  cp "$header" "$root/include/"
   cp LICENSE "$root/licenses/KAPSL-LICENSE"
   cp NOTICE "$root/licenses/KAPSL-NOTICE"
   cp "$llama_license" "$root/licenses/LLAMA-CPP-LICENSE"
@@ -502,10 +496,6 @@ package_profile() {
     codesign --verify --strict "$root/$entrypoint"
   fi
 
-  adapter_abi_line=""
-  if [ "$accelerator" = cpu ]; then
-    adapter_abi_line='  "adapter_abi": "kapsl-backend-v1",'
-  fi
   cat > "$root/backend-pack.json" <<EOF
 {
   "schema_version": 1,
@@ -513,7 +503,7 @@ package_profile() {
   "profile": "$profile",
   "pack_version": "$pack_version",
   "runtime_abi": 1,
-${adapter_abi_line}
+  "adapter_abi": "kapsl-backend-v1",
   "platform": "$platform",
   "execution_mode": "native",
   "kv_mode": "$kv_mode",
@@ -580,41 +570,48 @@ template = {
 if accelerator == "cuda":
     template["minimum_cuda"] = "12.0"
     template["minimum_driver"] = "560.28.03"
-if accelerator == "cpu":
-    # The CPU library's `kapsl_backend_v1` table serves pooled GGUF tasks.
-    # Generation stays on the legacy table, which the `kv_mode` fields cover.
-    # These values must match that table's capabilities and descriptor.
-    template.update(
-        {
-            "adapter_abi": "kapsl-backend-v1",
-            "formats": ["gguf"],
-            "model_types": ["causal-lm", "embedding", "seq-classifier"],
-            "tasks": ["classify", "embed", "rerank"],
-            "capabilities": {
-                "batching": False,
-                "streaming": True,
-                "cancellation": True,
-                "memory_reporting": True,
-                "governed_device_allocator": False,
-                "scoped_device_allocator": False,
-                "kv_participation": False,
-                "concurrent_inference": True,
-            },
-            "accelerator_requirements": {
-                "kind": "cpu",
-                "execution_providers": ["cpu"],
-                "implicit_cpu_fallback": False,
-            },
-            "memory_behavior": {
-                "allocation_scope": None,
-                "device_allocation": "none",
-                "planned_reporting": True,
-                "live_reporting": True,
-                "request_reporting": True,
-                "synchronize_before_free": False,
-            },
-        }
-    )
+# Backend contract v1. These values must match what the library's
+# `kapsl_backend_v1` table reports for its profile: its capabilities and its
+# descriptor. The CPU pack also serves pooled GGUF tasks. The cuda12 pack
+# generates text one request at a time with its KV in the engine's pool, and
+# allocates its weights and workspace itself.
+shared_pool = kv_mode == "shared_pool"
+template.update(
+    {
+        "aliases": ["llama_cpp", "llama.cpp"],
+        "adapter_abi": "kapsl-backend-v1",
+        "formats": ["gguf"],
+        "model_types": (
+            ["causal-lm"] if accelerator == "cuda" else ["causal-lm", "embedding", "seq-classifier"]
+        ),
+        "tasks": (
+            ["generate"] if accelerator == "cuda" else ["classify", "embed", "generate", "rerank"]
+        ),
+        "capabilities": {
+            "batching": True,
+            "streaming": True,
+            "cancellation": True,
+            "memory_reporting": True,
+            "governed_device_allocator": False,
+            "scoped_device_allocator": False,
+            "kv_participation": shared_pool,
+            "concurrent_inference": not shared_pool,
+        },
+        "accelerator_requirements": {
+            "kind": accelerator,
+            "execution_providers": [accelerator],
+            "implicit_cpu_fallback": False,
+        },
+        "memory_behavior": {
+            "allocation_scope": None,
+            "device_allocation": "none" if accelerator == "cpu" else "backend",
+            "planned_reporting": True,
+            "live_reporting": True,
+            "request_reporting": True,
+            "synchronize_before_free": False,
+        },
+    }
+)
 # LF line endings on every platform, so a template is the same bytes everywhere.
 with template_path.open("w", encoding="utf-8", newline="\n") as stream:
     stream.write(json.dumps(template, indent=2, sort_keys=True) + "\n")

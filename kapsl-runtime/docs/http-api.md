@@ -92,8 +92,8 @@ the model is active, `409` with `"reason": "memory_admission"` (and the
 `requested` bytes per domain) or `"reason": "device_unavailable"` when it is
 refused, `500` when the load fails. `idle_unload_seconds` sets this model's
 idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
-`serving_backend` (`auto`, `llama_cpp`, `vllm`, `sglang`, or another backend
-by the ID or an alias of its pack) chooses the backend for this load instead
+`serving_backend` (`auto`, or a backend by the ID or an alias of its pack,
+such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load instead
 of the package's `metadata.serving.backend`. A value that cannot be a backend
 ID is `400`; a backend no pack declares, or one the model cannot use, fails
 the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
@@ -105,9 +105,7 @@ no such pack serves fails when it is given pack settings.
 startup is `inactive` with `load_error`; an idle-stopped one has
 `idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
 backend pack that serves a loaded model (`backend`, `profile`, `version`,
-`execution_mode`); it is `null` for a model that is not loaded and for one on
-llama.cpp or ONNX Runtime, which the
-[serving policy](model-packaging.md#serving-backend-policy) routes. A model
+`execution_mode`); it is `null` for a model that is not loaded. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).

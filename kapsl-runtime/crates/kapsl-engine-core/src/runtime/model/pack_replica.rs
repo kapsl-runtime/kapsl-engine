@@ -23,7 +23,7 @@ use kapsl_core::EngineKind;
 use kapsl_engine_api::MemoryReport;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
-use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
+use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, KvMode, PackManifest};
 use kapsl_scheduler::Scheduler;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -48,10 +48,7 @@ pub(super) async fn load_pack_replica(
     resources: Arc<RuntimeResources>,
     shared_metrics: &kapsl_monitor::metrics::KapslMetrics,
 ) -> Result<LoadedReplica, DynError> {
-    let route = plan
-        .pack
-        .as_ref()
-        .ok_or("this load is not served by a backend pack")?;
+    let route = &plan.pack;
     let pack = route.pack();
     let name = route.pack_name();
     let model = &plan.loader.manifest.project_name;
@@ -107,9 +104,13 @@ pub(super) async fn load_pack_replica(
         },
     )?;
     // A pack that takes the runtime's device allocator draws from the device
-    // pool under its own id; any other pack takes nothing from that pool.
+    // pool under its own id, and so does the KV of a pack that takes its KV
+    // memory from the engine, unless the model's KV is elastic and lives in
+    // a pool of its own. Any other pack takes nothing from that pool.
     let prepared = PreparedBackend::from(backend);
-    let prepared = if takes_device_pool(route.pack()) {
+    let draws_from_pool =
+        takes_device_pool(pack) || (takes_engine_kv(pack) && route.kv.live_resize.is_none());
+    let prepared = if draws_from_pool {
         prepared.with_pack_pool(PoolBackend::named(&route.pack().backend))
     } else {
         prepared.without_device_pool()
@@ -316,6 +317,15 @@ pub(super) fn takes_device_pool(pack: &PackManifest) -> bool {
     pack.execution_mode == ExecutionMode::Native
         && pack.accelerator_profile != AcceleratorProfile::Cpu
         && pack.capabilities.governed_device_allocator
+}
+
+/// Whether `pack` takes its KV memory from the engine's device memory: a
+/// native pack on an accelerator whose manifest says so
+/// (`kv_mode: shared_pool`). The pack's host gives it the pools.
+pub(super) fn takes_engine_kv(pack: &PackManifest) -> bool {
+    pack.execution_mode == ExecutionMode::Native
+        && pack.accelerator_profile != AcceleratorProfile::Cpu
+        && pack.kv_mode == Some(KvMode::SharedPool)
 }
 
 /// Choose the devices of one replica from what its pack is built for.

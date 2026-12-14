@@ -2,12 +2,10 @@
 //! engines on it.
 
 use crate::native::kv_native::NativeKvHost;
-use crate::native::{
-    load_native_backend_pack, native_pack_engine, ActiveNativePack, NativeOptions,
-};
+use crate::native::{load_native_backend_pack, native_pack_engine, ActiveNativePack};
 use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::model::{InstalledPack, NativeBackendPackIdentity};
+use kapsl_engine_core::runtime::model::InstalledPack;
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_pack_manifest::{ExecutionMode, KvMode, PackManifest, BACKEND_DEVICE_ALLOCATION};
 use std::path::Path;
@@ -101,9 +99,8 @@ impl NativePackHost {
         Arc::new(Self::default())
     }
 
-    /// The host of this process. The llama.cpp and ONNX routes load their
-    /// packs on it, so a process that installs it as its [`PackHost`] loads
-    /// each library once whichever way a model reaches it.
+    /// The host of this process, which the engine installs as its
+    /// [`PackHost`] so that each library is loaded once.
     pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<NativePackHost>> = OnceLock::new();
         Arc::clone(SHARED.get_or_init(Self::new))
@@ -136,24 +133,6 @@ impl NativePackHost {
         let pack = load_native_backend_pack(manifest, root)?;
         active.push(Arc::clone(&pack));
         Ok(pack)
-    }
-
-    /// The loaded pack `identity` names, if it was activated.
-    pub(super) fn active_pack(
-        &self,
-        identity: &NativeBackendPackIdentity,
-    ) -> Option<Arc<ActiveNativePack>> {
-        let identity = (
-            identity.backend.as_str(),
-            identity.profile.as_str(),
-            identity.pack_version.as_str(),
-        );
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .find(|pack| pack.manifest.identity() == identity)
-            .cloned()
     }
 
     /// The loaded pack of an installed backend contract v1 pack.
@@ -202,7 +181,7 @@ impl PackHost for NativePackHost {
             device_id,
             replica.model_id,
             replica.replica_id,
-            NativeOptions::Settings(&settings),
+            &settings,
             kv,
         )
     }

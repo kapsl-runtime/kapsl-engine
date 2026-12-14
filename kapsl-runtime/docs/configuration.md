@@ -455,14 +455,11 @@ The package field `metadata.serving.backend` selects a deployment target (see
 [Model Packaging](model-packaging.md#serving-backend-policy) for the values and
 `kapsl backend-plan`). `--serving-backend` on `kapsl run` (or `serving_backend`
 in `POST /api/models/start`) chooses for that load instead and is checked
-against the same rules. A value other than `auto` and `llama_cpp` names a
-backend by the ID or an alias of its signed pack, such as `vllm` or `sglang`;
+against the same rules. A value other than `auto` names a backend by the ID
+or an alias of its signed pack, such as `llama-cpp`, `vllm` or `sglang`;
 `--pack-setting <key>=<value>` (or `pack_settings` in the start API) then sets
 that pack's settings for the load on top of the package's
 `metadata.serving.<backend id>`.
-A built-in SafeTensors decision needs a binary built
-with the `native` feature; otherwise the load is rejected before ONNX Runtime
-is constructed.
 
 ### vLLM
 

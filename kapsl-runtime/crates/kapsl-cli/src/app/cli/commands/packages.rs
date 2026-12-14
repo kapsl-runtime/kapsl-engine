@@ -7,7 +7,7 @@ use clap::{ArgGroup, ValueEnum};
 use kapsl_backend_host::BundleRequest;
 use kapsl_packaging::OAuthProvider;
 
-use super::{parse_serving_backend, ServingBackendArg};
+use super::ServingBackendArg;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]
@@ -51,7 +51,7 @@ pub(crate) struct BuildCommandArgs {
     /// Backend to serve the package with: auto, llama_cpp, vllm, sglang, or
     /// another backend by pack id.
     /// Stored as metadata.serving.backend; omitted for legacy behavior.
-    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
     /// Override the version string embedded in the package

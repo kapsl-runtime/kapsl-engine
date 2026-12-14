@@ -4,17 +4,11 @@
 use crate::runtime::memory::{
     MemoryAdmissionFailure, MemoryDomain, MemoryLease, MemoryOwner, ModelPriorityLease,
 };
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::backend::create_runtime_backend_for_device;
 use crate::runtime::model::backend::estimated_model_memory;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::MemoryReport;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_hal::device::DeviceInfo;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -74,77 +68,6 @@ pub(in crate::runtime::model) fn isolated_worker_memory_report(
         }
     }
     Ok(MemoryReport { allocations })
-}
-
-/// What an in-process load of a GGUF model would plan for the devices an
-/// isolated worker uses: the backend's own `planned_memory` (weights, compute
-/// buffers and, with llama.cpp-owned KV, the KV), from a backend built the way the
-/// in-process load builds it and never loaded. One backend per CUDA device; a
-/// worker with no CUDA domain (a CPU host) is planned once on the host. Run 9
-/// (check m): the file-size estimate held 882,685,496 B for a model whose
-/// in-process plan asked for 2,030,401,376 B.
-/// `Err(reason)` for other kinds, or when a backend cannot be built or planned
-/// (the caller then keeps the estimate and says why: planning must never block
-/// isolation).
-#[cfg(feature = "gpu-device-pool")]
-pub(in crate::runtime::model) fn planned_gguf_report_for_worker(
-    manifest: &Manifest,
-    domains: &[MemoryDomain],
-    device_info: &DeviceInfo,
-    resources: &RuntimeResources,
-    model_id: u32,
-    replica_id: u32,
-    model_file_path: &Path,
-) -> Result<MemoryReport, String> {
-    if !EngineKind::resolve(manifest).is_gguf() {
-        return Err("not a GGUF model: the worker keeps the file-size estimate".to_string());
-    }
-    let mut targets: Vec<(&'static str, usize)> = domains
-        .iter()
-        .filter_map(|domain| match domain {
-            MemoryDomain::Cuda { device_id } => Some(("cuda", *device_id)),
-            _ => None,
-        })
-        .collect();
-    if targets.is_empty() {
-        targets.push(("cpu", 0));
-    }
-    let mut merged = MemoryReport {
-        allocations: Vec::new(),
-    };
-    for (provider, device_id) in targets {
-        let planned = create_runtime_backend_for_device(
-            manifest,
-            device_id,
-            device_info,
-            resources,
-            model_id,
-            replica_id,
-        )
-        .and_then(|backend| {
-            backend
-                .planned_memory(model_file_path)
-                .map_err(|error| error.to_string())
-        });
-        match planned {
-            Ok(report) => merged.allocations.extend(report.allocations),
-            Err(error) => {
-                let reason = format!("planning on {provider}:{device_id} failed ({error})");
-                log::warn!(
-                    "[memory-authority] could not plan the isolated worker of model {model_id} replica {replica_id} from its backend: {reason}; using the file-size estimate"
-                );
-                return Err(reason);
-            }
-        }
-    }
-    if merged.allocations.is_empty() {
-        let reason = "the backend planned nothing".to_string();
-        log::warn!(
-            "[memory-authority] the isolated worker of model {model_id} replica {replica_id} got an empty plan from its backend; using the file-size estimate"
-        );
-        return Err(reason);
-    }
-    Ok(merged)
 }
 
 /// The parent's reservation for an isolated worker from a backend's in-process

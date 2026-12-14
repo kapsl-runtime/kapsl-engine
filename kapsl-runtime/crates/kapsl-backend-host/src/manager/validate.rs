@@ -215,18 +215,7 @@ impl BackendManager {
             )));
         }
         match (pack.backend.as_str(), pack.kv_mode.as_deref()) {
-            ("llama-cpp", Some("native" | "shared_pool")) => {}
-            ("llama-cpp", None) => {
-                return Err(BackendManagerError::new(
-                    "llama.cpp backend packs must sign an explicit kv_mode",
-                ));
-            }
-            ("llama-cpp", Some(kv_mode)) => {
-                return Err(BackendManagerError::new(format!(
-                    "unsupported backend KV mode `{kv_mode}` for llama-cpp"
-                )));
-            }
-            // Any backend contract v1 pack may say how its KV memory is provided.
+            // A backend contract v1 pack may say how its KV memory is provided.
             (_, Some("native" | "shared_pool")) if pack.adapter_abi.is_some() => {}
             (backend, Some(kv_mode)) => {
                 return Err(BackendManagerError::new(format!(

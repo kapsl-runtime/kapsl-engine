@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 
-use super::{parse_serving_backend, ServingBackendArg};
+use super::ServingBackendArg;
 use kapsl_backend_host::{
     BackendEnsureRequest, BackendInstallRequest, BackendPlanRequest, BackendPruneRequest,
 };
@@ -27,7 +27,7 @@ pub(crate) struct BackendPlanCommandArgs {
     /// Plan for this backend instead of the package's
     /// metadata.serving.backend, as `kapsl run --serving-backend` would load
     /// it: auto, llama_cpp, vllm, sglang, or another backend by pack id.
-    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
@@ -79,7 +79,7 @@ pub(crate) struct BackendEnsureCommandArgs {
     /// Prepare this backend instead of each package's
     /// metadata.serving.backend, as `kapsl run --serving-backend` would load
     /// them: auto, llama_cpp, vllm, sglang, or another backend by pack id.
-    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
@@ -106,7 +106,7 @@ pub(crate) struct BackendInstallCommandArgs {
 /// Read the backend `kapsl backend install` installs. `auto` chooses a
 /// backend for each model, so it names none to install.
 fn parse_installed_backend(value: &str) -> Result<ServingBackendArg, String> {
-    match parse_serving_backend(value)? {
+    match ServingBackendArg::parse(value)? {
         BackendRequest::Auto => {
             Err("`auto` chooses a backend for each model; name the backend to install".to_string())
         }

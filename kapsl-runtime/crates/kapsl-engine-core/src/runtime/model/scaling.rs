@@ -35,21 +35,19 @@ impl ModelRuntime {
         let plan = self
             .plan_scale_up_replica(base_model_id, replica_id, unique_id, model_path)
             .await?;
-        if let Some(route) = plan.pack_route() {
-            let running = self
-                .models
-                .pool(base_model_id)
-                .map_or(0, |pool| pool.size());
-            let reached =
-                pack_replica_limit(route.pack()).filter(|&limit| running >= limit as usize);
-            if let Some(limit) = reached {
-                return Err(format!(
-                    "backend pack {} runs at most {limit} replica(s) of a model, and model \
-                     {base_model_id} has {running}",
-                    route.pack_name()
-                )
-                .into());
-            }
+        let route = plan.pack_route();
+        let running = self
+            .models
+            .pool(base_model_id)
+            .map_or(0, |pool| pool.size());
+        let reached = pack_replica_limit(route.pack()).filter(|&limit| running >= limit as usize);
+        if let Some(limit) = reached {
+            return Err(format!(
+                "backend pack {} runs at most {limit} replica(s) of a model, and model \
+                 {base_model_id} has {running}",
+                route.pack_name()
+            )
+            .into());
         }
         #[cfg(feature = "gpu-device-pool")]
         {
@@ -212,139 +210,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-
-    mod replica_options {
-        use crate::runtime::model::load_plan::{
-            ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
-        };
-        use crate::runtime::model::manager::ModelManager;
-        use crate::runtime::model::{
-            ModelRuntime, NoBackendPacks, ResolvedServingBackend, ServingBackendPolicy,
-            ServingBackendSource,
-        };
-        use crate::runtime::resources::RuntimeResources;
-        use kapsl_core::ModelRegistry;
-        use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
-        use std::path::PathBuf;
-        use std::sync::Arc;
-
-        const MODEL_ID: u32 = 3;
-
-        fn cpu_host() -> DeviceInfo {
-            DeviceInfo {
-                cpu_cores: 4,
-                total_memory: 8 * 1024 * 1024 * 1024,
-                os_type: "linux".to_string(),
-                os_release: "test".to_string(),
-                has_cuda: false,
-                has_metal: false,
-                has_rocm: false,
-                has_directml: false,
-                devices: vec![Device {
-                    id: 0,
-                    name: "test-cpu".to_string(),
-                    backend: DeviceBackend::Cpu,
-                    memory_mb: 0,
-                    compute_units: 4,
-                    pci_bus_id: None,
-                    partition_id: None,
-                    driver_version: None,
-                    cuda_version: None,
-                    compute_capability: None,
-                    utilization_gpu_pct: None,
-                    temperature_c: None,
-                    supports_fp16: false,
-                    supports_int8: false,
-                }],
-            }
-        }
-
-        /// A runtime whose defaults name no serving backend, and a raw GGUF
-        /// model file, which names none either.
-        fn runtime_and_model() -> (ModelRuntime, PathBuf) {
-            let device_info = Arc::new(cpu_host());
-            let planner = Arc::new(ModelLoadPlanner::new(
-                device_info.clone(),
-                ModelLoadDefaults {
-                    batch_size: 1,
-                    scheduler_queue_size: 1,
-                    scheduler_max_micro_batch: 1,
-                    scheduler_queue_delay_ms: 0,
-                    options: ModelLoadOptions::new("data-parallel", 1),
-                },
-            ));
-            let resources =
-                RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared()).unwrap();
-            let models = ModelManager::new(Arc::new(ModelRegistry::new()));
-            let metrics =
-                kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(prometheus::Registry::new()));
-            let runtime = ModelRuntime::new(planner, resources, models, metrics);
-
-            let dir = std::env::temp_dir().join(format!(
-                "kapsl-replica-options-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let model = dir.join("model.gguf");
-            std::fs::write(&model, b"GGUF").unwrap();
-            (runtime, model)
-        }
-
-        /// A replica asks for the engine its model was loaded with, not the
-        /// runtime's default: the first load asked for vLLM, which a GGUF model
-        /// cannot have, so the replica's plan is refused the same way.
-        #[tokio::test]
-        async fn a_scale_up_replica_plans_with_its_models_load_options() {
-            let (runtime, model) = runtime_and_model();
-
-            let plan = runtime
-                .plan_scale_up_replica(MODEL_ID, 1, 1001, &model)
-                .await
-                .expect("a replica of a command-line model takes the runtime defaults");
-            assert_eq!(plan.serving_backend.source, ServingBackendSource::Package);
-            assert_eq!(
-                plan.serving_backend.selected,
-                ResolvedServingBackend::Builtin
-            );
-
-            runtime.models().remember_load_options(
-                MODEL_ID,
-                ModelLoadOptions::new("data-parallel", 1).with_serving_backend(Some(
-                    crate::runtime::model::BackendRequest::Pack("vllm".to_string()),
-                )),
-            );
-            let error = runtime
-                .plan_scale_up_replica(MODEL_ID, 2, 1002, &model)
-                .await
-                .err()
-                .expect("the replica must ask for vLLM too")
-                .to_string();
-            assert!(
-                error.contains("the requested serving backend `vllm`"),
-                "{error}"
-            );
-
-            // An engine the model can have: the replica gets it.
-            runtime.models().remember_load_options(
-                MODEL_ID,
-                ModelLoadOptions::new("data-parallel", 1)
-                    .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp.into())),
-            );
-            let plan = runtime
-                .plan_scale_up_replica(MODEL_ID, 3, 1003, &model)
-                .await
-                .expect("a replica on llama.cpp");
-            assert_eq!(
-                plan.serving_backend.source,
-                ServingBackendSource::LoadRequest
-            );
-            assert_eq!(
-                plan.serving_backend.selected,
-                ResolvedServingBackend::LlamaCpp
-            );
-        }
-    }
 
     /// On a single-threaded runtime nothing else runs while a task blocks its
     /// thread, so a ticker that keeps advancing proves the work left it.

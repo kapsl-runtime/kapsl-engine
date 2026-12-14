@@ -123,66 +123,22 @@ async fn failed_start(name: &str, request: serde_json::Value) -> String {
     body["error"].as_str().expect("error message").to_string()
 }
 
-/// Any backend id is a request for the backend pack that declares it. This
-/// runtime has no pack index to find one in, and the load says so.
+/// Every model is served by a backend pack. This runtime has no pack index
+/// to find one in, so a start fails and says so, whatever backend or pack
+/// settings it asks for: nothing is served in-process instead.
 #[tokio::test]
-async fn a_requested_backend_pack_needs_a_pack_index() {
-    let error = failed_start(
-        "start-pack-backend",
+async fn a_start_without_backend_packs_fails_and_says_so() {
+    for request in [
+        serde_json::json!({}),
         serde_json::json!({"serving_backend": "tensorrt"}),
-    )
-    .await;
-    assert!(
-        error.contains("the requested serving backend `tensorrt` is served by a backend pack"),
-        "{error}"
-    );
-}
-
-/// Pack settings are for a backend pack chosen from the pack manifests: a
-/// load that no such pack serves does not drop them silently.
-#[tokio::test]
-async fn pack_settings_are_refused_for_a_load_no_backend_pack_serves() {
-    let error = failed_start(
-        "start-pack-settings",
+        serde_json::json!({"serving_backend": "llama_cpp"}),
+        serde_json::json!({"serving_backend": "vllm"}),
         serde_json::json!({"pack_settings": {"threads": 4}}),
-    )
-    .await;
-    assert!(
-        error.contains("`threads` was given as a pack setting"),
-        "{error}"
-    );
-}
-
-/// The request decides instead of the package, and is held to the model's
-/// contract: a GGUF model cannot be served by vLLM, and the error says the
-/// request asked for it.
-#[tokio::test]
-async fn a_requested_serving_backend_is_checked_against_the_model() {
-    let (runtime, model) = runtime_and_model("start-requested-backend");
-    let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
-        model_runtime: runtime.clone(),
-    });
-
-    let response = local_request()
-        .method("POST")
-        .path("/api/models/start?wait=true")
-        .json(&serde_json::json!({
-            "model_path": model.to_string_lossy(),
-            "serving_backend": "vllm",
-        }))
-        .reply(&routes)
-        .await;
-
-    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("JSON reply");
-    assert_eq!(
-        response.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{body}"
-    );
-    assert_eq!(body["status"], "failed", "{body}");
-    let error = body["error"].as_str().expect("error message");
-    assert!(
-        error.contains("the requested serving backend `vllm`"),
-        "{error}"
-    );
+    ] {
+        let error = failed_start("start-without-packs", request.clone()).await;
+        assert!(
+            error.contains("this engine has no backend packs to serve model `model`"),
+            "{request}: {error}"
+        );
+    }
 }

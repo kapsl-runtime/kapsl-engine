@@ -143,7 +143,7 @@ pub(crate) struct Args {
     /// another backend by pack id. It must suit the model (vllm and sglang
     /// need a safetensors causal-lm package and a CUDA build). Models added
     /// later with `kapsl add-model` or POST /api/models/start take their own.
-    #[arg(long, value_name = "BACKEND", value_parser = super::parse_serving_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = super::ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<super::ServingBackendArg>,
 
     /// Set one setting of the backend pack that serves the models given

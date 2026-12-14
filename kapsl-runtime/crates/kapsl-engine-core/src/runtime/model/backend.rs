@@ -1,12 +1,8 @@
 use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::load_plan::llama_cpp_kv_is_elastic;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{EngineError, EngineHandle};
-use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
@@ -102,55 +98,6 @@ fn estimated_model_memory(model_path: &Path) -> Result<EstimatedModelMemory, Str
     Ok(EstimatedModelMemory {
         session_bytes: serialized.saturating_mul(5).saturating_div(4),
         workspace_bytes: (serialized / 4).max(256 * 1024 * 1024),
-    })
-}
-
-/// Build the backend for one device from the model's signed llama.cpp pack.
-/// Every other model is served by a backend pack the load plan chose.
-pub(super) fn create_runtime_backend_for_device(
-    manifest: &Manifest,
-    device_id: usize,
-    device_info: &DeviceInfo,
-    resources: &RuntimeResources,
-    model_id: u32,
-    replica_id: u32,
-) -> Result<PreparedBackend, String> {
-    let engine_kind = EngineKind::resolve(manifest);
-
-    if engine_kind.is_gguf() {
-        if let Some(backend) = resources.backend_packs().create_llama_cpp_engine(
-            manifest,
-            device_info,
-            resources,
-            device_id,
-            model_id,
-            replica_id,
-        )? {
-            let backend = PreparedBackend::from(backend);
-            // A model with its own elastic KV pool keeps its blocks and their
-            // table there, and takes nothing from the device pool.
-            #[cfg(feature = "gpu-device-pool")]
-            if llama_cpp_kv_is_elastic(engine_kind, manifest) {
-                return Ok(backend.without_device_pool());
-            }
-            return Ok(backend);
-        }
-    }
-
-    // Kapsl has no backend of its own: every model runs on a signed backend
-    // pack.
-    Err(if engine_kind.is_gguf() {
-        format!(
-            "no signed llama.cpp pack serves GGUF model `{}`: the packs are published for \
-             linux-x86_64, linux-aarch64, macos-aarch64 and windows-x86_64",
-            manifest.project_name
-        )
-    } else {
-        format!(
-            "model `{}` ({}) has no backend in Kapsl",
-            manifest.project_name,
-            engine_kind.label()
-        )
     })
 }
 

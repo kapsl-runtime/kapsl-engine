@@ -194,22 +194,6 @@ fn release(pool: &ElasticKvPool) {
     unsafe { pool.release_after_fence() }.unwrap();
 }
 
-fn manifest(serving: &str) -> Manifest {
-    Manifest {
-        project_name: "test-model".to_string(),
-        framework: "gguf".to_string(),
-        version: "1.0.0".to_string(),
-        created_at: String::new(),
-        model_file: "model.gguf".to_string(),
-        format: Some("gguf".to_string()),
-        model_type: None,
-        task: None,
-        metadata: Some(serde_yaml::from_str(serving).unwrap()),
-        hardware_requirements: kapsl_core::HardwareRequirements::default(),
-        cron_jobs: Vec::new(),
-    }
-}
-
 #[test]
 fn a_new_pool_maps_and_charges_only_its_floor() {
     let fixture = Fixture::new(512 * MIB);
@@ -608,60 +592,6 @@ fn geometry_is_checked_and_rounded_to_the_device_granularity() {
 }
 
 #[test]
-fn live_resize_is_read_from_the_backend_serving_settings() {
-    let policy = |serving: &str| ElasticKvPolicy::from_manifest(&manifest(serving), "llama_cpp");
-    assert_eq!(policy("serving:\n  backend: llama_cpp\n"), Ok(None));
-    assert_eq!(policy("other: 1\n"), Ok(None));
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize: true\n"),
-        Ok(Some(ElasticKvPolicy::default()))
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize: false\n"),
-        Ok(None)
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 15\n"),
-        Ok(Some(ElasticKvPolicy {
-            shrink_idle: Duration::from_secs(15)
-        }))
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize:\n      enabled: false\n"),
-        Ok(None)
-    );
-    for (serving, expected) in [
-        (
-            "serving:\n  llama_cpp:\n    live_resizes: true\n",
-            "metadata.serving.llama_cpp.live_resizes is not supported",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize: 5\n",
-            "must be a boolean or an object",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 0\n",
-            "must be a positive integer",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 3601\n",
-            "must not exceed 3600",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      grow_utilization_percent: 80\n",
-            "expected enabled or shrink_idle_seconds",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      enabled: false\n      shrink_idle_seconds: 5\n",
-            "when enabled is false",
-        ),
-    ] {
-        let error = policy(serving).unwrap_err();
-        assert!(error.contains(expected), "{serving}: {error}");
-    }
-}
-
-#[test]
 fn room_held_for_a_request_is_mapped_before_it_starts() {
     let fixture = Fixture::new(512 * MIB);
     let pool = fixture.pool(1024, 4);
@@ -783,59 +713,4 @@ fn a_request_plan_gives_its_pooled_kv_claim_to_the_pool() {
 
     drop(room);
     release(&pool);
-}
-
-#[test]
-fn live_resize_is_read_from_the_engine_s_own_key_first() {
-    let read = |serving: &str| ElasticKvPolicy::read(&manifest(serving), "llama_cpp");
-    assert_eq!(
-        read("serving:\n  kv:\n    live_resize: true\n"),
-        Ok(Some((ElasticKvPolicy::default(), ElasticKvSource::Engine)))
-    );
-    // Of the switch's thresholds only the idle time applies to this pool.
-    assert_eq!(
-        read(
-            "serving:\n  kv:\n    live_resize:\n      shrink_idle_seconds: 15\n      \
-             maximum_concurrency: 8\n      grow_utilization_percent: 70\n"
-        ),
-        Ok(Some((
-            ElasticKvPolicy {
-                shrink_idle: Duration::from_secs(15)
-            },
-            ElasticKvSource::Engine
-        )))
-    );
-    assert_eq!(read("serving:\n  kv:\n    live_resize: false\n"), Ok(None));
-    assert_eq!(
-        read("serving:\n  llama_cpp:\n    live_resize: true\n"),
-        Ok(Some((
-            ElasticKvPolicy::default(),
-            ElasticKvSource::BackendSection
-        )))
-    );
-    // Both spellings in one package are refused, whatever they say.
-    for both in [
-        "serving:\n  kv:\n    live_resize: true\n  llama_cpp:\n    live_resize: true\n",
-        "serving:\n  kv:\n    live_resize: false\n  llama_cpp:\n    live_resize: true\n",
-    ] {
-        assert_eq!(
-            read(both),
-            Err(
-                "metadata.serving.kv.live_resize and metadata.serving.llama_cpp.live_resize are \
-                 both set; keep metadata.serving.kv.live_resize"
-                    .to_string()
-            )
-        );
-    }
-    assert_eq!(
-        read("serving:\n  kv:\n    live_resize: 5\n"),
-        Err("metadata.serving.kv.live_resize must be a boolean or an object".to_string())
-    );
-    assert_eq!(
-        ElasticKvPolicy::from_manifest(
-            &manifest("serving:\n  kv:\n    live_resize: true\n"),
-            "llama_cpp"
-        ),
-        Ok(Some(ElasticKvPolicy::default()))
-    );
 }

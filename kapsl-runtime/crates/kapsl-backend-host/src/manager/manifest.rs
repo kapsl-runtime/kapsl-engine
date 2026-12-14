@@ -149,8 +149,9 @@ pub(crate) struct BackendPackManifest {
     #[serde(default)]
     pub(crate) minimum_driver: Option<String>,
     pub(crate) execution_mode: BackendExecutionMode,
-    /// KV allocation authority for llama.cpp packs. Omitted by non-llama
-    /// backends and legacy native-KV records.
+    /// How a backend contract v1 pack's KV memory is provided: `native`
+    /// (the pack's own) or `shared_pool` (the engine's). Omitted by packs
+    /// that do not say.
     #[serde(default)]
     pub(crate) kv_mode: Option<String>,
     /// Model contracts this signed pack can execute. Empty lists are accepted

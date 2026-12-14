@@ -267,8 +267,15 @@ jobs:
               for pack in index["packs"]
               if pack["backend"] == "llama-cpp" and pack["profile"] == "cpu"
           ]
-          if len(packs) != 1 or packs[0].get("kv_mode") != "native":
-              raise SystemExit("signed index does not contain exactly one native-KV llama-cpp/cpu pack")
+          if (
+              len(packs) != 1
+              or packs[0].get("adapter_abi") != "kapsl-backend-v1"
+              or packs[0].get("kv_mode") != "native"
+          ):
+              raise SystemExit(
+                  "signed index does not contain exactly one backend contract v1 "
+                  "llama-cpp/cpu pack with native KV"
+              )
           PY
 
       - name: Run installed versus bundled llama.cpp CPU pack parity

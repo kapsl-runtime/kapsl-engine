@@ -2,9 +2,9 @@
 //! is the physical pool; loading, initialization, callbacks and dispatch are
 //! the production host path. No CUDA driver, GPU or performance gates.
 use crate::native::{
-    allocator, load_native_backend_pack, pack_capabilities_from_abi, tests,
+    allocator, describe_backend, load_native_backend_pack, pack_capabilities_from_abi, tests,
     validate_native_backend_api, validate_native_backend_descriptor, ActiveNativePack,
-    NativeOptions, NativePackInstance, NativePackedEngine,
+    NativePackInstance, NativePackedEngine,
 };
 use allocator::tests::FakePool;
 use futures::StreamExt;
@@ -66,12 +66,11 @@ fn engine_with_options(
     NativePackInstance::initialize_with_host(
         pack(),
         &model(mode),
-        "cuda",
         host,
         0,
         owner.0,
         owner.1,
-        NativeOptions::Route(options),
+        options,
     )
     .map(|instance| NativePackedEngine { instance })
 }
@@ -128,12 +127,11 @@ async fn packaged_assets_reach_the_adapter_after_source_and_extraction_cleanup()
     let instance = NativePackInstance::initialize_with_host(
         pack(),
         &loader.manifest,
-        "cuda",
         pool.host(7, 2, 2048),
         0,
         7,
         2,
-        NativeOptions::Route(&serde_json::Map::new()),
+        &serde_json::Map::new(),
     )
     .unwrap();
     drop(loader);
@@ -153,7 +151,7 @@ async fn packaged_assets_reach_the_adapter_after_source_and_extraction_cleanup()
 }
 
 #[test]
-fn opaque_adapter_options_cross_the_loaded_native_boundary() {
+fn a_packs_settings_cross_the_loaded_native_boundary_as_they_are() {
     let pool = Arc::new(FakePool::default());
     let options = serde_json::json!({
         "vendor_config": { "strategy": "paged", "shape": [2, 4], "enabled": true },
@@ -165,47 +163,17 @@ fn opaque_adapter_options_cross_the_loaded_native_boundary() {
         .instance
         .call_json_report(engine.instance.pack.api.model_info.unwrap())
         .unwrap();
-    let received = &received["options"];
-    for (key, value) in options.as_object().unwrap() {
-        assert_eq!(&received[key], value);
-    }
-    assert_eq!(received["provider"], "cuda");
-    assert_eq!(received["descriptor"]["backend"], "fake-native");
-    assert_eq!(
-        received["pack_root"],
-        serde_json::json!(engine.instance.pack.root)
-    );
-    assert!(received.get("onnx_tuning").is_none());
-}
-
-#[test]
-fn adapter_options_cannot_override_engine_owned_configuration() {
-    let pool = Arc::new(FakePool::default());
-    for key in [
-        "provider",
-        "accelerator_profile",
-        "pack_version",
-        "descriptor",
-        "pack_root",
-        "entrypoint",
-    ] {
-        let options = serde_json::Map::from_iter([(key.into(), serde_json::json!("override"))]);
-        let error = engine_with_options(&pool, (7, 2), "initialize-allocates", &options)
-            .err()
-            .expect("engine-owned configuration must reject overrides");
-        assert!(
-            error.contains(&format!("adapter option `{key}` conflicts")),
-            "{error}"
-        );
-        assert_eq!(pool.bytes((7, 2)), 0);
-    }
+    // The engine adds nothing of its own: a pack refuses a setting it does
+    // not declare.
+    assert_eq!(received["options"], options);
 }
 
 #[tokio::test]
 async fn loaded_adapter_exercises_reporting_batching_streaming_and_reload() {
     let pool = Arc::new(FakePool::default());
     let mut engine = engine(&pool, (7, 2), "normal").unwrap();
-    assert_eq!(engine.instance.pack.descriptor["backend"], "fake-native");
+    let descriptor = describe_backend(&engine.instance.pack.api).unwrap();
+    assert_eq!(descriptor["backend"], "fake-native");
     assert!(engine.infer(&request()).is_err());
     assert_eq!(
         engine
@@ -541,7 +509,7 @@ fn advertised_capabilities_and_required_functions_are_audited_against_loaded_tab
         "tasks",
         "governed_device_memory",
     ] {
-        let mut descriptor = pack.descriptor.clone();
+        let mut descriptor = describe_backend(&pack.api).unwrap();
         descriptor[field] = serde_json::Value::Null;
         assert!(
             validate_native_backend_descriptor(&pack.manifest, &pack.api, &descriptor).is_err(),

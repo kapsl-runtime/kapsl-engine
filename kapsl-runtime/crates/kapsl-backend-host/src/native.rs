@@ -5,11 +5,9 @@
 //! runtime-owned device allocator through `KapslBackendHostV1`. ORT is the
 //! first consumer, but no ORT-specific type crosses this boundary.
 
-use super::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::model::NativeBackendPackIdentity;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,9 +53,6 @@ struct KapslBackendApiPrefixV1 {
 struct ActiveNativePack {
     manifest: NativePackManifest,
     api: KapslBackendApiV1,
-    descriptor: serde_json::Value,
-    root: PathBuf,
-    entrypoint: PathBuf,
     #[allow(dead_code)]
     library: libloading::Library,
 }
@@ -136,25 +131,6 @@ unsafe fn copy_native_backend_api(
     Ok(unsafe { pointer.read() })
 }
 
-/// Load the pack a backend-specific route selected, on the host those routes
-/// share.
-pub(crate) fn activate_native_backend_pack(
-    manifest: &BackendPackManifest,
-    root: &Path,
-) -> Result<(), String> {
-    if manifest.execution_mode != BackendExecutionMode::Native {
-        return Err(format!(
-            "backend pack {}/{} is {}, not an in-process native pack",
-            manifest.backend,
-            manifest.profile,
-            manifest.execution_mode.as_str()
-        ));
-    }
-    NativePackHost::shared()
-        .activate(&NativePackManifest::from(manifest), root)
-        .map(drop)
-}
-
 fn load_native_backend_pack(
     manifest: &NativePackManifest,
     root: &Path,
@@ -204,9 +180,6 @@ fn load_native_backend_pack(
     Ok(Arc::new(ActiveNativePack {
         manifest: manifest.clone(),
         api,
-        descriptor,
-        root,
-        entrypoint,
         library,
     }))
 }
@@ -395,39 +368,9 @@ fn describe_backend(api: &KapslBackendApiV1) -> Result<serde_json::Value, String
     Ok(descriptor)
 }
 
-/// The engine of a replica on the pack a backend-specific route activated.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_native_backend_pack_engine(
-    identity: &NativeBackendPackIdentity,
-    manifest: &Manifest,
-    resources: &RuntimeResources,
-    device_id: usize,
-    model_id: u32,
-    replica_id: u32,
-    adapter_options: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Box<dyn Engine>, String> {
-    let pack = NativePackHost::shared()
-        .active_pack(identity)
-        .ok_or_else(|| {
-            format!(
-                "selected signed native backend pack {}/{} version {} is not active",
-                identity.backend, identity.profile, identity.pack_version
-            )
-        })?;
-    native_pack_engine(
-        pack,
-        manifest,
-        resources,
-        device_id,
-        model_id,
-        replica_id,
-        NativeOptions::Route(adapter_options),
-        None,
-    )
-}
-
-/// The engine of one replica on a loaded pack, with the engine-owned KV
-/// pools of a pack that takes its KV memory from the engine.
+/// The engine of one replica on a loaded pack, given the pack's
+/// `settings`, with the engine-owned KV pools of a pack that takes its KV
+/// memory from the engine.
 #[allow(clippy::too_many_arguments)]
 fn native_pack_engine(
     pack: Arc<ActiveNativePack>,
@@ -436,7 +379,7 @@ fn native_pack_engine(
     device_id: usize,
     model_id: u32,
     replica_id: u32,
-    options: NativeOptions<'_>,
+    settings: &serde_json::Map<String, serde_json::Value>,
     kv: Option<kv_native::NativeKvHost>,
 ) -> Result<Box<dyn Engine>, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
@@ -451,7 +394,7 @@ fn native_pack_engine(
         device_id,
         model_id,
         replica_id,
-        options,
+        settings,
         kv,
     )?;
     Ok(Box::new(NativePackedEngine { instance }))

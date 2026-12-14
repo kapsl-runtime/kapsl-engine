@@ -169,7 +169,6 @@ impl NativeBackendHost {
         replica_id: u32,
         require_governed: bool,
         require_scoped: bool,
-        labelled_by_pack_id: bool,
     ) -> Result<Self, String> {
         let device_id = u32::try_from(device_id).map_err(|_| "device ID exceeds native ABI")?;
         if !require_governed {
@@ -201,11 +200,9 @@ impl NativeBackendHost {
             let pool = resources.memory().gpu_device_pool(device_id as usize)?;
             let allocator = Arc::new(GpuAllocator {
                 pool,
-                backend: if labelled_by_pack_id {
-                    PoolBackend::named(backend)
-                } else {
-                    pool_backend(backend)
-                },
+                // The pack's allocations carry its pack id, under which the
+                // engine admits its model.
+                backend: PoolBackend::named(backend),
                 model_id,
                 replica_id,
             });
@@ -220,7 +217,7 @@ impl NativeBackendHost {
         }
         #[cfg(not(feature = "gpu-device-pool"))]
         {
-            let _ = (backend, host_memory, labelled_by_pack_id);
+            let _ = (backend, host_memory);
             Err("native pack requires governed device memory, but this runtime was built without GPU pool authority".into())
         }
     }
@@ -1017,20 +1014,7 @@ use kapsl_engine_core::runtime::memory::gpu_pool::{
     GpuAllocationLease, GpuDevicePool, GpuRegionRequest,
 };
 #[cfg(feature = "gpu-device-pool")]
-use kapsl_engine_core::runtime::memory::{
-    GGUF_POOL_BACKEND, NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
-};
-#[cfg(feature = "gpu-device-pool")]
 use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
-
-#[cfg(feature = "gpu-device-pool")]
-fn pool_backend(backend: &str) -> PoolBackend {
-    match backend.trim().to_ascii_lowercase().as_str() {
-        "onnx" | "ort" | "onnxruntime" => ONNX_POOL_BACKEND,
-        "llama.cpp" | "llama_cpp" | "llama-cpp" => GGUF_POOL_BACKEND,
-        _ => NATIVE_POOL_BACKEND,
-    }
-}
 
 #[cfg(feature = "gpu-device-pool")]
 struct GpuAllocator {

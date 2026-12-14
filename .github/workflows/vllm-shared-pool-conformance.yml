@@ -1187,7 +1187,6 @@ jobs:
           KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
           KAPSL_VLLM_MEMORY_MODE=exact \
           KAPSL_VLLM_BRIDGE_MODE=wire \
-          KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=0 \
           KAPSL_GGUF_DISABLE_SHARED_KV=0 \
           KAPSL_GPU_DEVICE_POOL_MODE=auto \
           "$RUNTIME_BINARY" run "$FIXED_PACKAGE" \

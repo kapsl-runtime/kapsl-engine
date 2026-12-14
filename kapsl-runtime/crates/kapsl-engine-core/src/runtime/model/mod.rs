@@ -30,13 +30,12 @@ pub mod load_plan;
 mod manager;
 mod model_path;
 mod pack_replica;
+mod package_manifest;
 mod package_preflight;
 mod reclaim;
 mod replica;
 pub mod request_profile;
 mod scaling;
-mod serving_backend;
-mod serving_policy;
 
 pub(crate) use activity::*;
 pub use autoscaler::*;
@@ -49,9 +48,9 @@ pub use idle_unload::*;
 pub(crate) use lifecycle::*;
 pub use manager::*;
 pub use model_path::*;
+pub use package_manifest::*;
 pub use reclaim::*;
 use replica::*;
-pub use serving_policy::*;
 
 /// Worker-only values translated from CLI arguments at the application edge.
 ///
@@ -318,9 +317,7 @@ impl ModelRuntime {
             std::env::current_dir().unwrap_or_default()
         );
 
-        let serving_pack = plan
-            .pack_route()
-            .map(|route| Arc::new(route.pack().clone()));
+        let serving_pack = Arc::new(plan.pack_route().pack().clone());
         let LoadedReplica {
             scheduler,
             swap_handles,

@@ -49,12 +49,13 @@ available as `POST /api/engine/push` and `/api/engine/pull`.
 
 ## Serving backend policy
 
-`metadata.serving.backend` is a deployment-time policy: `auto`, `llama_cpp`,
-or the ID of a backend pack such as `vllm` or `sglang`. Without it, or with
-`auto`, Kapsl picks by the model's format: ONNX Runtime for ONNX, llama.cpp
-for GGUF, and for SafeTensors the signed pack that fits the model and the
-host. There is no `onnx` value: ONNX Runtime is the only engine for ONNX packages, so the
-policy never changes how they are served. ONNX packages
+Every model is served by a signed backend pack. `metadata.serving.backend`
+is a deployment-time policy: `auto`, or the ID or an alias of a backend pack
+such as `onnx`, `llama-cpp`, `vllm` or `sglang`. Without it, or with `auto`,
+Kapsl picks the pack whose manifest fits the model's format, model type and
+task and the host: the `onnx` pack for ONNX, the `llama-cpp` pack for GGUF,
+and for SafeTensors whichever pack fits. `llama_cpp` and `llama.cpp`, as
+0.3.2 packages write it, are aliases of the `llama-cpp` pack. ONNX packages
 may instead pin a signed-pack backend ID at `metadata.serving.backend_pack`
 (omitted or `auto` means capability-based selection; an unsupported pin is an
 error and never falls back):
@@ -72,7 +73,7 @@ metadata:
 # A GGUF package that must use llama.cpp
 kapsl build ./model.gguf \
   --format gguf --model-type causal-lm --task generate \
-  --serving-backend llama_cpp
+  --serving-backend llama-cpp
 
 # Portable policy: whichever signed pack serves SafeTensors generation on
 # the host that runs it
@@ -83,11 +84,16 @@ kapsl build ./model.safetensors \
 
 | Policy | Package and host | Selected target |
 |--------|------------------|-----------------|
-| omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx` pack. The package's preferred and then fallback providers choose its CPU, CUDA or TensorRT build, in that order; without them, the best build the host runs. TensorRT only when the package names it |
-| omitted or `auto` | GGUF | llama.cpp |
-| `llama_cpp` | GGUF | llama.cpp; other formats are rejected |
+| omitted or `auto` | ONNX | ONNX Runtime from the signed `onnx` pack. TensorRT only when the package names it |
+| omitted or `auto` | GGUF | llama.cpp from the signed `llama-cpp` pack |
 | omitted or `auto` | SafeTensors | The signed pack whose manifest fits the model's format, model type and task and the host; between backends the pack's `priority` decides. Rejected when none fits |
-| a pack ID such as `vllm` or `sglang` | any | That backend's pack; rejected with the reason when its manifest does not fit the model or the host |
+| a pack ID or alias such as `llama-cpp`, `vllm` or `sglang` | any | That backend's pack; rejected with the reason when its manifest does not fit the model or the host |
+
+Where the chosen backend has several builds (CPU, CUDA, TensorRT), the
+package's preferred and then fallback providers choose among the ones the
+host runs, in that order; without them, the best build the host runs. A
+Kapsl build without GPU support, or a host without a usable CUDA device,
+runs the CPU build.
 
 A load can choose instead of the package, for example for a pulled package
 that names no backend: `kapsl run`, `kapsl add-model`, `kapsl backend-plan`
@@ -97,8 +103,8 @@ package's policy (a requested `auto` included) and is checked against the
 same table; `metadata.serving.backend_pack` still applies. An idle reload or
 a scaled-out replica keeps the request.
 
-A value outside the table names a backend by the ID, or an alias, that its
-signed pack declares. The pack's manifest is checked against the model's
+A named backend is matched against the ID and the aliases that signed packs
+declare. The pack's manifest is checked against the model's
 format, model type and task and against the host, and the load is refused
 with the reason when they do not fit. Settings for that pack are an object
 under `metadata.serving.<backend id>`; `kapsl run --pack-setting

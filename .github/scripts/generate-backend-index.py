@@ -276,10 +276,6 @@ def validate_standard_native_contract(template: dict[str, Any], source: pathlib.
         raise SystemExit(
             f"{source}: scoped_device_allocator requires governed_device_allocator"
         )
-    if template["accelerator_profile"] != "cpu" and not capabilities["governed_device_allocator"]:
-        raise SystemExit(
-            f"{source}: standard native accelerator packs must use the governed allocator"
-        )
 
     accelerator = template.get("accelerator_requirements")
     if not isinstance(accelerator, dict):
@@ -329,6 +325,23 @@ def validate_standard_native_contract(template: dict[str, Any], source: pathlib.
     ):
         raise SystemExit(
             f"{source}: standard native packs must declare device allocation behavior"
+        )
+    # A native accelerator pack's device memory comes from the host's governed
+    # allocator, or the pack allocates it itself and says so.
+    owns_device_memory = behavior["device_allocation"] == "backend"
+    if (
+        template["accelerator_profile"] != "cpu"
+        and not capabilities["governed_device_allocator"]
+        and not owns_device_memory
+    ):
+        raise SystemExit(
+            f"{source}: standard native accelerator packs must use the governed allocator "
+            'or declare memory_behavior.device_allocation "backend"'
+        )
+    if capabilities["governed_device_allocator"] and owns_device_memory:
+        raise SystemExit(
+            f"{source}: a pack that uses the governed allocator does not allocate its "
+            "device memory itself"
         )
     if behavior["synchronize_before_free"] and not capabilities[
         "governed_device_allocator"

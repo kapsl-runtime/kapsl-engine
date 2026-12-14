@@ -122,7 +122,6 @@ jobs:
           KAPSL_GPU_TEST_POOL_BYTES: ${{ inputs.pool_bytes }}
           KAPSL_GPU_TEST_CUDA_VISIBLE_DEVICES: ${{ inputs.cuda_visible_devices }}
           KAPSL_GPU_TEST_OUTPUT_DIR: ${{ runner.temp }}/lazy-llama-integration-${{ github.run_id }}-${{ github.run_attempt }}
-          KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV: "0"
           KAPSL_BACKEND_INDEX_URL: ${{ inputs.backend_index_url }}
           KAPSL_BACKEND_PUBLIC_KEYS: ${{ inputs.backend_public_keys }}
           KAPSL_BACKEND_CACHE_DIR: ${{ runner.temp }}/lazy-llama-integration-cache-${{ github.run_id }}-${{ github.run_attempt }}

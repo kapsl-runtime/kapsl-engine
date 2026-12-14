@@ -11,14 +11,10 @@ use crate::bundle::{
 };
 use crate::pack_route::routed_pack;
 use crate::{
-    llama_cpp_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
-    safe_extract_tar_gz, sha256_file, unique_nonce, BackendIndex, BackendManager,
+    process_path_lock, safe_extract_tar_gz, sha256_file, unique_nonce, BackendIndex, BackendManager,
 };
 use fs2::FileExt;
-use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration,
-};
+use kapsl_engine_core::runtime::model::inspect_serving_manifest;
 use kapsl_engine_core::runtime::release::runtime_release_version;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
@@ -154,7 +150,6 @@ fn validate_extracted_bundle(
         .into());
     }
     let target = target_for_bundle_host(&manifest.target, device_info)?;
-    let packs_published = packs_published_for(&target.platform);
 
     let index_path = root.join(BUNDLE_INDEX_PATH);
     let signature_path = root.join(BUNDLE_INDEX_SIGNATURE_PATH);
@@ -220,28 +215,10 @@ fn validate_extracted_bundle(
         // ordinary startup planner.
         let embedded_manifest = inspect_serving_manifest(&path)?;
         // A bundle records the package's own decision: no load request here.
-        // A model that no route of the serving policy keeps needs the backend
-        // pack the bundle's index chooses for it on this host.
-        if let Some(routed) = routed_pack(manager, &target, &embedded_manifest, None)? {
-            required_backend_ids.insert(routed.identity());
-            models.push(path);
-            continue;
-        }
-        validate_model_contract(&embedded_manifest)?;
-        validate_serving_backend_declaration(&embedded_manifest)?;
-        resolve_serving_backend(&embedded_manifest, None)?;
-        let kind = kapsl_core::EngineKind::resolve(&embedded_manifest);
-        if kind.is_gguf() && !packs_published {
-            return Err(packs_unpublished(&embedded_manifest, &target.platform).into());
-        }
-        if packs_published {
-            if let Some(profile) =
-                llama_cpp_pack_profile_for_target(&embedded_manifest, target.accelerator)
-            {
-                required_backend_ids
-                    .insert(("llama-cpp".to_string(), profile.profile().to_string()));
-            }
-        }
+        // The model needs the backend pack the bundle's index chooses for it
+        // on this host.
+        let routed = routed_pack(manager, &target, &embedded_manifest, None)?;
+        required_backend_ids.insert(routed.identity());
         models.push(path);
     }
     if backend_ids != required_backend_ids {

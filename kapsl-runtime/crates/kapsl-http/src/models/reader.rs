@@ -87,8 +87,8 @@ pub(crate) fn build_model_reader_routes(
             /// Why the model's last load failed, for example a startup model
             /// that did not fit. `null` once it has loaded.
             load_error: Option<String>,
-            /// The backend pack that serves the model; `null` for a model on
-            /// one of the serving policy's routes.
+            /// The backend pack that serves the model; `null` for a model
+            /// that is not loaded.
             backend_pack: Option<ServingPack>,
         }
 
@@ -281,7 +281,7 @@ pub(crate) fn build_model_reader_routes(
                     /// loaded.
                     load_error: Option<String>,
                     /// The backend pack that serves the model; `null` for a
-                    /// model on one of the serving policy's routes.
+                    /// model that is not loaded.
                     backend_pack: Option<ServingPack>,
                 }
 
