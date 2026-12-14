@@ -747,7 +747,8 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
          fake-native/cpu does not provide"
     );
 
-    // A native pack for an accelerator allocates from the device pool.
+    // A pack for an accelerator, planned for a host that has one, on a host
+    // where placement finds none.
     let gpu = ScriptedCatalog::new(vec![pack("fake-native", "native", "cuda", |_| {})]);
     let gpu_info = host(1);
     let gpu_planner = self::planner(&gpu_info, Some((gpu.clone(), "linux-x86_64-cuda")));
@@ -756,12 +757,53 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
         .unwrap();
     assert_eq!(
         load(plan).await,
-        "backend pack fake-native/cuda takes its device memory from the engine's device pool, \
-         which a model on a backend pack cannot use"
+        "backend pack fake-native/cuda needs 1 CUDA device(s) for model 7, and placement \
+         selected 0"
     );
 
     assert!(catalog.ensured.lock().unwrap().is_empty() && gpu.ensured.lock().unwrap().is_empty());
     assert!(native.asked.lock().unwrap().is_empty());
+}
+
+// With the device pool built in, the admission asks the CUDA driver, which a
+// test host does not have.
+#[cfg(not(feature = "gpu-device-pool"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_pack_for_an_accelerator_is_built_on_its_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    // Its manifest takes the runtime's device allocator, as the contract
+    // asks of a native pack for an accelerator.
+    let catalog = ScriptedCatalog::new(vec![pack("fake-native", "native", "cuda", |_| {})]);
+    let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cuda")));
+    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let native = ScriptedHost::new(ExecutionMode::Native);
+    resources.install_pack_host(native.clone()).unwrap();
+    let mut manifest = fake_model(json!({ "backend": "fake-native" }));
+    manifest["hardware_requirements"] = json!({ "preferred_provider": "cuda" });
+    let model = package(dir.path(), manifest);
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    // The engine is built and its memory plan is admitted. This host has
+    // no CUDA memory authority, so the admission stops the load there.
+    let loaded = load_replica(
+        plan,
+        ReplicaLoadRole::Primary,
+        &device_info,
+        resources.clone(),
+        &metrics(),
+    )
+    .await;
+    assert!(loaded.is_err());
+
+    assert_eq!(*catalog.ensured.lock().unwrap(), ["fake-native/cuda"]);
+    let asked = native.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].device_ids, [0]);
+    assert_eq!(native.events()[0], "plan");
+    assert!(!native.events().contains(&"load"));
 }
 
 #[test]
@@ -770,8 +812,6 @@ fn a_pack_for_an_accelerator_gets_its_devices_from_the_packages_placement() {
     let device_info = host(4);
     let catalog = ScriptedCatalog::new(vec![
         pack("fake-managed", "managed", "cuda", |_| {}),
-        // A native pack that brings its own device memory does not exist
-        // under the contract, so this one is only placed, never loaded.
         pack("fake-native", "native", "cuda", |_| {}),
     ]);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));

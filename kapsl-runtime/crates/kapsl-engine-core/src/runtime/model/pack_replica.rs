@@ -76,15 +76,6 @@ pub(super) async fn load_pack_replica(
             }
         }
     }
-    // Such a pack allocates from the device pool, where a model is admitted
-    // by its backend family, and a pack has none.
-    if pack.capabilities.governed_device_allocator {
-        return Err(format!(
-            "backend pack {name} takes its device memory from the engine's device pool, which \
-             a model on a backend pack cannot use"
-        )
-        .into());
-    }
     let host = resources.pack_host(mode).ok_or_else(|| {
         format!(
             "backend pack {name} is a {} pack, and this engine runs no {} packs",
@@ -169,12 +160,6 @@ pub(super) fn pack_replica_limit(pack: &PackManifest) -> Option<u32> {
         .map(NonZeroU32::get)
 }
 
-/// Choose the devices of one replica from what its pack is built for.
-///
-/// A pack built for the CPU runs on the CPU whatever the package prefers. A
-/// pack built for an accelerator gets CUDA devices from the package's
-/// placement: one per rank for a managed pack, which runs its own ranks, and
-/// one for a native pack. Replicas take the devices in turn.
 /// Whether `pack` draws its device memory from the runtime's device pool: a
 /// native pack on an accelerator that takes the runtime's device allocator.
 /// A managed pack runs in its own process and never does.
@@ -184,6 +169,12 @@ pub(super) fn takes_device_pool(pack: &PackManifest) -> bool {
         && pack.capabilities.governed_device_allocator
 }
 
+/// Choose the devices of one replica from what its pack is built for.
+///
+/// A pack built for the CPU runs on the CPU whatever the package prefers. A
+/// pack built for an accelerator gets CUDA devices from the package's
+/// placement: one per rank for a managed pack, which runs its own ranks, and
+/// one for a native pack. Replicas take the devices in turn.
 fn place_pack_replica(
     plan: &ModelLoadPlan,
     role: ReplicaLoadRole,
