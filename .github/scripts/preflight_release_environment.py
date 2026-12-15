@@ -26,29 +26,6 @@ def require(environ, names):
             raise PreflightError(f"Required release setting {name} is empty.")
 
 
-def validate_gpu(environ):
-    require(environ, (
-        "GCP_GPU_PROJECT_ID", "GCP_GPU_ZONE", "GCP_GPU_RUNNER_IMAGE",
-        "GCP_WORKLOAD_IDENTITY_PROVIDER", "GCP_GPU_PROVISIONER_SERVICE_ACCOUNT",
-        "GPU_RUNNER_GITHUB_APP_ID",
-    ))
-    if not environ.get("GPU_RUNNER_GITHUB_APP_PRIVATE_KEY", "").strip():
-        raise PreflightError(
-            "GPU_RUNNER_GITHUB_APP_PRIVATE_KEY is empty in gcp-gpu-conformance; "
-            "check the environment secret and the caller's secrets: inherit."
-        )
-    for name, default in (("GPU_RUNNER_GITHUB_APP_ID", ""), ("GCP_GPU_RUNNER_GROUP_ID", "1")):
-        if not re.fullmatch(r"[1-9][0-9]*", environ.get(name) or default):
-            raise PreflightError(f"{name} must be a positive integer.")
-    if (environ.get("GCP_GPU_EXTERNAL_IP") or "true") not in ("true", "false"):
-        raise PreflightError("GCP_GPU_EXTERNAL_IP must be true or false.")
-    image = environ["GCP_GPU_RUNNER_IMAGE"].removeprefix(
-        "https://www.googleapis.com/compute/v1/"
-    )
-    if not re.fullmatch(r"projects/[a-z][a-z0-9-]+/global/images/[a-z][a-z0-9-]+", image):
-        raise PreflightError("GCP_GPU_RUNNER_IMAGE must identify an immutable image, not a family.")
-
-
 def validate_signing(environ):
     require(environ, (
         "KAPSL_BACKEND_SIGNING_KEY_B64", "KAPSL_BACKEND_PUBLIC_KEYS",
@@ -110,15 +87,12 @@ def validate_vllm_integration(environ, lock=VLLM_INTEGRATION_LOCK):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--signing", action="store_true")
     parser.add_argument("--vllm-integration", action="store_true")
     args = parser.parse_args()
-    if not args.gpu and not args.signing and not args.vllm_integration:
-        parser.error("select --gpu, --signing or --vllm-integration")
+    if not args.signing and not args.vllm_integration:
+        parser.error("select --signing or --vllm-integration")
     try:
-        if args.gpu:
-            validate_gpu(os.environ)
         if args.signing:
             validate_signing(os.environ)
         if args.vllm_integration:
