@@ -1,12 +1,15 @@
 # Ephemeral GCP GPU conformance runners
 
-The stable release GPU conformance job runs on a fresh Google Compute Engine VM
-that exists for one GitHub Actions job and is deleted afterwards. No permanent
-self-hosted runner is needed.
+> Releases no longer use this. Since 0.3.2 the GPU tests are run by hand, on a
+> beta built from the same commit, before the stable tag is pushed. No release
+> workflow starts a Google Cloud machine.
+
+The GPU conformance job runs on a fresh Google Compute Engine VM that exists for
+one GitHub Actions job and is deleted afterwards. No permanent self-hosted
+runner is needed.
 
 ```text
-official vMAJOR.MINOR.PATCH release tag
-  -> release-runtime-installers.yml calls gpu-device-pool-integration.yml
+a release workflow calls gpu-device-pool-integration.yml
   -> GitHub OIDC authenticates to a narrow GCP provisioner account
   -> a GitHub App creates a repository-scoped JIT runner registration
   -> one g2-standard-12 VM (one NVIDIA L4, 24 GiB) starts
@@ -233,12 +236,9 @@ rejected.
 
 ## 8. Run conformance
 
-There is no manual GPU trigger. After the `develop` to `main` release pull
-request is merged, pushing the stable `vMAJOR.MINOR.PATCH` tag starts
-`release-runtime-installers.yml`, which calls the GPU workflow once. The beta
-installer workflow does not. Before the release builds,
-`release-infrastructure-preflight.yml` checks the GitHub App, the zones, the
-image and the subnet read-only.
+`gpu-device-pool-integration.yml` has no manual trigger, and no workflow calls
+it at present. It accepts only an official stable release tag and the CUDA
+artifact that the calling run built.
 
 The preparation job waits until the exact runner is online before releasing
 the conformance job, so the job never waits silently in the self-hosted
@@ -301,56 +301,8 @@ gh variable set GCP_GPU_ZONES --repo kapsl-runtime/kapsl-engine --env gcp-gpu-co
   --body 'us-central1-c,us-central1-a,europe-west1-b,europe-west1-c'
 ```
 
-If every zone is exhausted, in order of preference:
-
-1. Add or change zones as above, then re-run only the failed jobs; the run
-   reuses its artifacts.
-2. Wait and re-run the failed jobs later.
-3. Qualify that run's CUDA artifact by hand and waive the automated job for
-   that run only.
-
-### Waiving the GCP job for one run
-
-1. Download the run's `runtime-cuda-linux-x86_64` artifact on a GPU host and
-   cover what the automated job covers (see
-   [Run conformance](#8-run-conformance)). Record the artifact digest the
-   artifacts API reports
-   (`gh api repos/kapsl-runtime/kapsl-engine/actions/runs/<run>/artifacts --jq '.artifacts[] | {name, digest}'`)
-   and check that the downloaded zip has the same SHA-256.
-2. Post the results in this repository (an issue or pull request comment).
-3. Merge `.github/stable-gpu-gate-waiver.json` into `main`:
-
-   ```json
-   {
-     "schema_version": 1,
-     "release_tag": "v1.2.3",
-     "run_id": 46080324165,
-     "candidate": {
-       "artifact": "runtime-cuda-linux-x86_64",
-       "digest": "sha256:<64 hex digits>"
-     },
-     "reason": "Why the automated job could not run.",
-     "manual_qualification": {
-       "performed_on": "2026-11-28",
-       "hardware": "1x RTX 3090 24 GB, driver 595",
-       "evidence": "https://github.com/kapsl-runtime/kapsl-engine/..."
-     }
-   }
-   ```
-
-4. Re-run the failed jobs of that release run. The GCP job is tried again. If
-   it still fails, `release-conformance-gate` reads the waiver from `main`, and
-   `stable_gpu_gate_waiver.py` accepts it only when the tag, the run ID and the
-   digest of that run's CUDA artifact all match. The run then publishes the
-   qualified artifacts.
-
-- The waiver is read when the gate runs, not from the tag, so no rebuild is
-  needed, and it can only publish the exact artifact that was qualified.
-- Only the GPU job can be waived; the infrastructure preflight and CPU parity
-  must still pass.
-- Anything malformed or mismatched keeps publication blocked.
-- The run still ends as failed, because the GCP job failed. The gate's warning
-  names the waiver, so the record stays in the run.
+If every zone is exhausted, add or change zones as above, or wait, and then
+re-run only the failed jobs; the run reuses its artifacts.
 
 ## References
 

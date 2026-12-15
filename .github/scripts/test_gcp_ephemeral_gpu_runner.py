@@ -138,14 +138,6 @@ class StableGpuReleasePolicyTests(unittest.TestCase):
         self.assertIn("PROVISIONING_MODEL: STANDARD", dispatcher)
         self.assertNotIn("runs-on: [self-hosted, linux, x64, gpu]", dispatcher)
 
-        self.assertIn("stable-release-gpu-conformance:", stable_release)
-        self.assertIn("./.github/workflows/gpu-device-pool-integration.yml", stable_release)
-        self.assertIn("is_stable_release:", stable_release)
-        self.assertIn(
-            "if: needs.prepare-version.outputs.is_stable_release == 'true'",
-            stable_release,
-        )
-        self.assertIn("release_tag: ${{ github.ref_name }}", stable_release)
         for workflow in (dispatcher, conformance):
             self.assertIn(
                 "--vllm-integration-lock .github/vllm-integration.lock", workflow
@@ -153,7 +145,9 @@ class StableGpuReleasePolicyTests(unittest.TestCase):
         for workflow in (dispatcher, conformance, stable_release, beta_release):
             self.assertNotIn("KAPSL_VLLM_SDK_REF", workflow)
             self.assertNotIn("sdk_ref", workflow)
-        self.assertNotIn("gpu-device-pool-integration.yml", beta_release)
+        # GPU tests are run by hand before a release; no release workflow starts one.
+        for workflow in (stable_release, beta_release):
+            self.assertNotIn("gpu-device-pool-integration.yml", workflow)
 
     def test_cpu_performance_parity_is_not_a_pull_request_gate(self) -> None:
         root = MODULE_PATH.parent.parent
@@ -188,55 +182,13 @@ class StableGpuReleasePolicyTests(unittest.TestCase):
         self.assertIn("./.github/workflows/ort-cpu-conformance.yml", release)
         self.assertNotIn("ort-cpu-conformance.yml", beta)
 
-    def test_stable_gpu_caller_grants_oidc_for_setup_and_teardown_only(self) -> None:
-        workflows = MODULE_PATH.parent.parent / "workflows"
-        release = (workflows / "release-runtime-installers.yml").read_text(
-            encoding="utf-8"
-        )
-        dispatcher = (workflows / "gpu-device-pool-integration.yml").read_text(
-            encoding="utf-8"
-        )
-
-        def job_permissions(workflow: str, job: str) -> dict[str, str]:
-            block = re.search(
-                rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [\w-]+:|\Z)", workflow
-            )
-            self.assertIsNotNone(block, job)
-            permissions = re.search(
-                r"(?m)^    permissions:\n((?:      [\w-]+: \w+\n)+)",
-                block.group(1),
-            )
-            self.assertIsNotNone(permissions, job)
-            return dict(re.findall(r"([\w-]+): (\w+)", permissions.group(1)))
-
-        caller = job_permissions(release, "stable-release-gpu-conformance")
-        self.assertEqual(
-            caller, {"actions": "read", "contents": "read", "id-token": "write"}
-        )
-        for job in ("prepare-vllm-gcp-runner", "cleanup-vllm-gcp-runner"):
-            with self.subTest(job=job):
-                requested = job_permissions(dispatcher, job)
-                self.assertEqual(requested["id-token"], "write")
-                for permission, level in requested.items():
-                    self.assertEqual(caller.get(permission), level)
-        preflight = job_permissions(release, "stable-release-infrastructure-preflight")
-        self.assertEqual(preflight, {"contents": "read", "id-token": "write"})
-        # OIDC is limited to authentication preflight and GPU setup/teardown.
-        self.assertEqual(release.count("id-token: write"), 2)
-
     def test_github_app_key_is_owned_by_the_protected_environment(self) -> None:
         workflows = MODULE_PATH.parent.parent / "workflows"
         dispatcher = (workflows / "gpu-device-pool-integration.yml").read_text(
             encoding="utf-8"
         )
-        release = (workflows / "release-runtime-installers.yml").read_text(
-            encoding="utf-8"
-        )
         call_contract = dispatcher.split("  workflow_call:\n", 1)[1].split(
             "\npermissions:\n", 1
-        )[0]
-        caller = release.split("  stable-release-gpu-conformance:\n", 1)[1].split(
-            "\n  release-conformance-gate:\n", 1
         )[0]
 
         app_key_contract = call_contract.split(
@@ -244,8 +196,6 @@ class StableGpuReleasePolicyTests(unittest.TestCase):
         )[1].split("\n\n", 1)[0]
         self.assertIn("required: false", app_key_contract)
         self.assertNotIn("required: true", app_key_contract)
-        self.assertIn("secrets: inherit", caller)
-        self.assertNotIn("GPU_RUNNER_GITHUB_APP_PRIVATE_KEY:", caller)
         for job in ("prepare-vllm-gcp-runner", "cleanup-vllm-gcp-runner"):
             with self.subTest(job=job):
                 block = re.search(
@@ -262,18 +212,6 @@ class StableGpuReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             dispatcher.count("secrets.GPU_RUNNER_GITHUB_APP_PRIVATE_KEY"), 2
         )
-
-    def test_release_publication_waits_for_conformance_and_teardown(self) -> None:
-        release = (
-            MODULE_PATH.parent.parent / "workflows" / "release-runtime-installers.yml"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("release-conformance-gate:", release)
-        self.assertIn("if: always()", release)
-        self.assertIn("stable-release-cpu-conformance", release)
-        self.assertIn("stable-release-gpu-conformance", release)
-        self.assertIn("GPU_CONFORMANCE_AND_TEARDOWN_RESULT", release)
-        self.assertEqual(release.count("release-conformance-gate]"), 2)
 
     def test_pull_request_workflows_cancel_obsolete_runs_per_pr(self) -> None:
         workflows = MODULE_PATH.parent.parent / "workflows"

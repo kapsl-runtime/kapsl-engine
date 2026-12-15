@@ -419,7 +419,7 @@ metadata:
 `live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
 the runtime-owned KV pool, on Linux (see [Backend Packs](backend-packs.md)).
 CPU models and pooled tasks (embed, rerank, classify) ignore it with a
-warning. It has not yet been verified on a GPU.
+warning.
 
 ### Serving backend policy
 
@@ -656,8 +656,12 @@ metadata:
 - `kv_pool_bytes` applies to the opaque pool only and is refused here.
 
 The elastic tier needs SGLang's multi-head attention pool with page size 1 and
-16-bit KV, which the adapter checks at startup. It has not yet been verified
-on a GPU end to end.
+16-bit KV, which the adapter checks at startup.
+
+Known limit: the pool grows only when the running requests fill it. Requests
+that wait in SGLang's own queue do not count, and one that waits for more than
+30 seconds fails with HTTP 504. Leave `live_resize` off for a model under heavy
+load.
 
 ### External KV participants
 
