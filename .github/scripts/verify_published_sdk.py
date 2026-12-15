@@ -25,7 +25,7 @@ EXPECTED_VERSIONS = {
     "kapsl-loader": "0.4.0",
     "kapsl-managed-abi": "0.1.1",
     "kapsl-monitor": "0.4.0",
-    "kapsl-pack-manifest": "0.1.0",
+    "kapsl-pack-manifest": "0.2.0",
     "kapsl-rag": "0.4.0",
     "kapsl-rag-sdk": "0.4.0",
     "kapsl-scheduler": "0.6.0",

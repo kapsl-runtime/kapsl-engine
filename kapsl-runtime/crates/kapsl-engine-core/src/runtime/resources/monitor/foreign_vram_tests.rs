@@ -1,6 +1,5 @@
 use super::{
-    aggregate_foreign_vram, compute_apps_show_mps, is_own_process, parse_uuid_index,
-    MAX_PROCESS_TREE_DEPTH,
+    aggregate_foreign_vram, compute_apps_show_mps, is_own_process, MAX_PROCESS_TREE_DEPTH,
 };
 use std::collections::HashMap;
 
@@ -19,15 +18,6 @@ fn parents(pairs: &[(u32, u32)]) -> impl FnMut(u32) -> Option<u32> {
 
 fn uuid_index(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
     pairs.iter().map(|(u, i)| ((*u).to_string(), *i)).collect()
-}
-
-#[test]
-fn parses_uuid_index_csv() {
-    let csv = "GPU-aaa, 0\nGPU-bbb, 1";
-    let map = parse_uuid_index(csv);
-    assert_eq!(map.get("GPU-aaa").copied(), Some(0));
-    assert_eq!(map.get("GPU-bbb").copied(), Some(1));
-    assert_eq!(map.len(), 2);
 }
 
 #[test]

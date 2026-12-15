@@ -1,6 +1,8 @@
 //! The host of managed backend packs: it starts the adapter of each replica
 //! and gives the runtime an engine that talks to it.
 
+#[cfg(target_os = "linux")]
+use super::container::{model_mounts, ContainerGpus, ContainerLauncher, Docker};
 use super::engine::ManagedPackEngine;
 use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
@@ -9,16 +11,20 @@ use super::launch::Launch;
 use super::launcher::AdapterLauncher;
 use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
+#[cfg(target_os = "linux")]
+use super::session::blocking;
 use super::supervisor::Supervision;
 use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
 use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+#[cfg(target_os = "linux")]
+use kapsl_engine_core::runtime::resources::{gpu_identities, GpuIdentity};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
-use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
+use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, Container, ExecutionMode};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,7 +32,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// Runs every managed pack of this engine: one adapter process per replica.
+/// Runs every managed pack of this engine: one adapter per replica, as a
+/// process of this system or in a container.
 ///
 /// The host knows no backend. What it starts, with which devices and
 /// settings, comes from the pack's signed manifest and from the runtime. An
@@ -34,7 +41,10 @@ use std::time::Duration;
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
+    /// Starts the adapters that run as processes of this system.
     launcher: Arc<dyn AdapterLauncher>,
+    #[cfg(target_os = "linux")]
+    containers: ContainerHost,
     replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
@@ -44,6 +54,15 @@ pub struct ManagedPackHost {
     /// Wakes the supervisors of the host's replicas when the KV control
     /// plane turns a reservation away for lack of mapped memory.
     kv_demand_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// What the adapters that run in containers need of this machine.
+#[cfg(target_os = "linux")]
+struct ContainerHost {
+    docker: Docker,
+    gpus: fn() -> Vec<GpuIdentity>,
+    /// The engine's state directory, if it has one.
+    state_dir: Option<PathBuf>,
 }
 
 impl Drop for ManagedPackHost {
@@ -97,7 +116,13 @@ impl ManagedPackHost {
         supervision: Supervision,
     ) -> Result<PreparedManagedPackHost, String> {
         let process = std::process::id();
-        let runtime_root = match state_dir {
+        // Adapters start in directories of their own and containers have their
+        // own root, so a relative path would mean something else to them.
+        let state_dir = state_dir
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|error| format!("resolve the engine's state directory: {error}"))?;
+        let runtime_root = match &state_dir {
             Some(state_dir) => state_dir.join("managed-packs").join(process.to_string()),
             None => std::env::temp_dir().join(format!("kapsl-managed-packs-{process}")),
         };
@@ -116,6 +141,12 @@ impl ManagedPackHost {
         let host = Arc::new(Self {
             runtime_root,
             launcher: Arc::new(ProcessLauncher),
+            #[cfg(target_os = "linux")]
+            containers: ContainerHost {
+                docker: Docker::default(),
+                gpus: gpu_identities,
+                state_dir,
+            },
             replicas: Arc::default(),
             starts: Arc::default(),
             supervision,
@@ -185,6 +216,48 @@ impl ManagedPackHost {
                 tokio::time::sleep(KV_DEMAND_SUPERVISION_GAP).await;
             }
         }));
+    }
+
+    /// Starts the adapter of a replica in the container its pack asks for.
+    #[cfg(target_os = "linux")]
+    fn container_launcher(
+        &self,
+        container: &Container,
+        replica: &PackReplicaRequest<'_>,
+    ) -> Result<Arc<dyn AdapterLauncher>, String> {
+        let gpus = match replica.pack.manifest.accelerator_profile {
+            AcceleratorProfile::Cpu => None,
+            AcceleratorProfile::Cuda | AcceleratorProfile::Tensorrt => Some(ContainerGpus::find(
+                replica.device_ids,
+                &blocking(self.containers.gpus),
+            )?),
+        };
+        let mut labels = vec![
+            ("ai.kapsl.engine-pid", std::process::id().to_string()),
+            ("ai.kapsl.model", replica.model_id.to_string()),
+            ("ai.kapsl.replica", replica.replica_id.to_string()),
+        ];
+        if let Some(state_dir) = &self.containers.state_dir {
+            labels.push(("ai.kapsl.state-dir", state_dir.display().to_string()));
+        }
+        Ok(Arc::new(ContainerLauncher {
+            docker: self.containers.docker.clone(),
+            image: container.image.clone(),
+            shm_bytes: container.shm_bytes,
+            pack_root: replica.pack.root.clone(),
+            model: model_mounts(replica.model_path, &replica.manifest.model_file),
+            gpus,
+            labels,
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn container_launcher(
+        &self,
+        _container: &Container,
+        _replica: &PackReplicaRequest<'_>,
+    ) -> Result<Arc<dyn AdapterLauncher>, String> {
+        Err("it runs in a container, which Kapsl supports on Linux only".to_string())
     }
 
     fn register(&self, replica: &Arc<ManagedReplica>) {
@@ -304,6 +377,12 @@ impl PackHost for ManagedPackHost {
         } else {
             None
         };
+        let launcher = match &manifest.container {
+            Some(container) => self
+                .container_launcher(container, &replica)
+                .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
+            None => Arc::clone(&self.launcher),
+        };
         private_directory(&self.runtime_root)?;
         let directory = self
             .runtime_root
@@ -342,7 +421,7 @@ impl PackHost for ManagedPackHost {
             replica_id,
         );
         let launch = Launch {
-            launcher: Arc::clone(&self.launcher),
+            launcher,
             spec,
             manifest: manifest.clone(),
             initialize: Initialize {

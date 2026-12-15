@@ -16,6 +16,7 @@
 //! drops the hold when the adapter has answered the command completely, or
 //! when the channel closes, and not when the caller stops waiting.
 
+use super::device_numbers::DeviceNumbers;
 use kapsl_managed_abi::{
     read_frame, write_frame, AdapterMessage, Command, Envelope, Failure, InstanceIdentity, Method,
     Output, Response, StreamProgress,
@@ -131,16 +132,19 @@ struct State {
 
 struct Shared {
     owner: InstanceIdentity,
+    /// Every message is converted, so both sides only see their own ids.
+    devices: DeviceNumbers,
     state: Mutex<State>,
 }
 
 impl Shared {
     /// Hand one answer to the caller that waits for it. An error is a
     /// protocol violation, which closes the channel.
-    fn deliver(&self, message: AdapterMessage) -> Result<(), String> {
+    fn deliver(&self, mut message: AdapterMessage) -> Result<(), String> {
         if message.owner != self.owner {
             return Err("the adapter answered for another process, model or replica".to_string());
         }
+        self.devices.to_engine(&mut message.body)?;
         let id = message.id;
         let mut state = self.state.lock();
         // A command that is answered completely leaves the table here. Its
@@ -298,11 +302,13 @@ pub(crate) struct ManagedChannel {
 
 impl ManagedChannel {
     /// Connect to an adapter: `answers` is its standard output and `commands`
-    /// its standard input. Every message carries `owner`.
+    /// its standard input. Every message carries `owner`. `devices` says how
+    /// the adapter numbers its devices.
     pub(crate) fn start(
         owner: InstanceIdentity,
         answers: impl Read + Send + 'static,
         commands: impl Write + Send + 'static,
+        devices: DeviceNumbers,
     ) -> io::Result<Self> {
         owner
             .validate()
@@ -310,6 +316,7 @@ impl ManagedChannel {
         let name = format!("kapsl-adapter-{}-{}", owner.model_id, owner.replica_id);
         let shared = Arc::new(Shared {
             owner,
+            devices,
             state: Mutex::new(State::default()),
         });
         let reader_shared = Arc::clone(&shared);
@@ -429,9 +436,13 @@ impl ManagedChannel {
     /// because the answer can come at once.
     fn send(
         &self,
-        command: Command,
+        mut command: Command,
         pending: impl FnOnce(Command) -> Pending,
     ) -> Result<u64, ChannelError> {
+        self.shared
+            .devices
+            .to_adapter(&mut command)
+            .map_err(ChannelError::Invalid)?;
         command.validate().map_err(ChannelError::Invalid)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let message = Envelope::new(self.shared.owner.clone(), id, command);

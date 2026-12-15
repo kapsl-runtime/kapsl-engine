@@ -14,12 +14,14 @@ use std::sync::Arc;
 
 mod cpu_threads;
 mod cuda_versions;
+mod gpu_identity;
 mod gpu_sampler;
 mod monitor;
 mod pack_hosts;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
+pub use gpu_identity::{gpu_identities, GpuIdentity};
 pub use gpu_sampler::*;
 pub use monitor::*;
 pub use pack_hosts::*;
