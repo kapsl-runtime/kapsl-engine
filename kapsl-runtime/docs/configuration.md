@@ -686,10 +686,10 @@ kapsl run \
 `--kv-shared-pool-profile` (repeatable) is the allowlist for `shared_pool`
 participants: adapter ID, adapter version, backend version, and compatibility
 profile of a conformance-tested adapter. Add only tuples whose attention
-write/read probes passed; for vLLM that is the opt-in **vLLM Shared-Pool
-Conformance** GPU workflow, which emits the allowlist value only when every
-gate passes. A registration with another tuple is rejected before any device
-memory is allocated. With an empty allowlist, opaque `kv_connected`
+write/read probes passed; for vLLM, run the connector's
+`kapsl-vllm-flash-attn-probe` with `--allowlist-output FILE`, which writes the
+allowlist value only when every check passes. A registration with another tuple
+is rejected before any device memory is allocated. With an empty allowlist, opaque `kv_connected`
 participants still work and every external `shared_pool` registration is
 rejected. `--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
 a participant may ask for less, never more.
