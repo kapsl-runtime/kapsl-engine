@@ -363,6 +363,36 @@ fn a_reservation_needs_a_request_in_flight_on_this_replica() {
 }
 
 #[test]
+fn requests_that_overlap_reserve_each_under_its_own_id() {
+    let host = host_of(pools());
+    let pool = made_pool(&host);
+    let table = table(&host);
+    let id = pool.pool_id;
+
+    let first = host.begin_requests(&[(21, None)]);
+    let second = host.begin_requests(&[(22, None)]);
+    for (request_id, slot) in [(21, 0), (22, 1), (21, 0)] {
+        assert_eq!(
+            reserve(table, id, &request(request_id, request_id, slot, 1)),
+            (KAPSL_KV_STATUS_OK, 1)
+        );
+    }
+
+    drop(first);
+    assert_eq!(
+        reserve(table, id, &request(21, 21, 0, 1)).0,
+        KAPSL_KV_STATUS_INVALID_ARGUMENT,
+        "the first request is over"
+    );
+    assert_eq!(
+        reserve(table, id, &request(22, 22, 1, 1)),
+        (KAPSL_KV_STATUS_OK, 1),
+        "the second request goes on"
+    );
+    drop(second);
+}
+
+#[test]
 fn a_reservation_asks_for_an_upload_only_when_the_pack_does() {
     let pools = pools();
     let made = Arc::clone(&pools.made);

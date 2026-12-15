@@ -169,9 +169,11 @@ for profile, accelerator, kv_mode in (
         "execution_providers": [accelerator],
         "implicit_cpu_fallback": False,
     }
+    # Requests run side by side in both builds; the engine would otherwise
+    # serve them one after the other.
+    assert capabilities["concurrent_inference"] is True
     if profile == "cpu":
         assert template["tasks"] == ["classify", "embed", "generate", "rerank"]
-        assert capabilities["concurrent_inference"] is True
         assert capabilities["kv_participation"] is False
         assert template["memory_behavior"]["device_allocation"] == "none"
     else:
@@ -179,7 +181,6 @@ for profile, accelerator, kv_mode in (
         # allocates itself.
         assert template["tasks"] == ["generate"]
         assert template["model_types"] == ["causal-lm"]
-        assert capabilities["concurrent_inference"] is False
         assert capabilities["kv_participation"] is True
         assert template["memory_behavior"]["device_allocation"] == "backend"
     assert not (root / "include").exists()
