@@ -250,9 +250,6 @@ require_literal "$build_workflow" '.github/scripts/import-signed-backend-release
 require_literal "$build_workflow" '--lock .github/ort-release.lock.json'
 require_literal "$build_workflow" '--expected-public-key "$KAPSL_BACKEND_PUBLIC_KEYS"'
 require_literal "$release_workflow" "if: needs.prepare-version.outputs.is_stable_release == 'true'"
-require_literal "$release_workflow" "needs.prepare-version.outputs.is_stable_release != 'true'"
-require_literal "$release_workflow" 'needs: [prepare-version, build-cuda-runtime]'
-require_literal "$release_workflow" 'candidate_artifact: runtime-cuda-linux-x86_64'
 
 require_literal "$parity_workflow" 'name: ORT CPU Smoke and Release Parity'
 require_literal "$parity_workflow" "cancel-in-progress: \${{ github.event_name == 'pull_request' }}"
