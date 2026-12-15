@@ -85,9 +85,8 @@ graph TB
 | `kapsl-backends` | SDK crate for backend implementations and provider selection |
 | `kapsl-hal` | SDK crate for hardware detection and device management |
 | `kapsl-scheduler` | SDK crate for request prioritization, batching, and routing |
-| `kapsl-transport` | SDK crate for transport abstractions |
-| `kapsl-ipc` | SDK crate for Unix socket and TCP protocol servers |
-| `kapsl-shm` | SDK crate for shared-memory transport primitives |
+| `kapsl-communication` | SDK crate for the native transports: Unix socket, named pipe and TCP protocol servers, shared memory, and their clients (it replaced `kapsl-transport`, `kapsl-ipc` and `kapsl-shm`) |
+| `kapsl-grpc` | SDK crate for the gRPC service and server |
 | `kapsl-pyo3` | SDK crate for the Python package, exported as `kapsl_sdk` |
 | `kapsl-monitor` | SDK crate for Prometheus metrics and instrumentation |
 | `kapsl-core` | SDK crate for core types, model registry, and package loading |
@@ -644,9 +643,16 @@ curl http://localhost:9095/api/health
   "status": "healthy",
   "total_models": 3,
   "healthy_models": 3,
-  "unhealthy_models": 0
+  "unhealthy_models": 0,
+  "failed_models": 0
 }
 ```
+
+`status` is `degraded` when `unhealthy_models` is not zero. `unhealthy_models`
+counts models whose worker pool is unhealthy plus the `failed_models`: models
+that stay registered after a failed load (they show a `load_error` in
+`/api/models`) and cannot serve until they are started again. A stopped or
+idle-unloaded model counts as healthy.
 
 ---
 
@@ -675,7 +681,7 @@ Each GPU worker has a dedicated `WorkQueue` with capacity set by `--scheduler-qu
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest waiting request is dropped (receives an overload error) and the new request is enqueued. |
 
-High-priority (latency-critical) requests are routed to a dedicated high-priority queue and dispatched immediately; throughput-class requests enter the low-priority queue and can be micro-batched up to `--scheduler-max-micro-batch` size within `--scheduler-queue-delay-ms`.
+High-priority (latency-critical) requests are routed to a dedicated high-priority queue and dispatched first; throughput-class requests enter the low-priority queue. A backend that coalesces requests batches from both queues, up to `--scheduler-max-micro-batch` requests within `--scheduler-queue-delay-ms` (or its own policy's delay); every other backend gets each request on its own. An explicit `metadata.priority` (or the OpenAI routes' `X-Kapsl-Priority` header) other than 0 always picks the throughput queue. An explicit 0 picks the latency-critical queue only when the caller may raise its priority (`ApiCaller::may_raise_priority`: an admin role token, an API key with admin access or the `priority:latency` scope, or a loopback client while API authentication is disabled); for other callers it counts as absent. Without an explicit priority, in order, a deadline under 250 ms is latency-critical, a call with more than 4 items is throughput (streamed or not), a streamed response is latency-critical, and a generation of more than 1024 tokens is throughput; anything else is latency-critical (`kapsl_engine_core::runtime::serving::request_priority`). The native transports choose a queue before the engine sees the request; the engine keeps a throughput choice and checks a latency-critical one the same way (`native_priority`). Admission then limits each caller with its own API credential to `KAPSL_LATENCY_SLOTS_PER_CALLER` latency-critical requests in flight (default 16, 0 = no limit) and serves the rest as throughput (`serving::admission`). The protocol adapters get the caller from `kapsl-auth` (`AuthorizedAccess::caller`, `NativeAccess::authorize`) and pass it to `InferenceService::priority_for_request`, whose `AdmittedPriority` the inference methods hold for the life of the request or stream.
 
 The policy is set programmatically via `Scheduler::with_queue_overflow_policy`; a CLI flag is planned for a future release.
 
@@ -810,7 +816,7 @@ Outputs a table:
 **Error**:
 
 ```
-Error: Address already in use (os error 48)
+error: Address already in use (os error 48)
 ```
 
 **Solution**:

@@ -1,163 +1,120 @@
 # Extensions & RAG
 
-Extensions are installable connectors that plug external data sources into the runtime's retrieval-augmented generation (RAG) pipeline. Once installed, an extension can sync documents from a source (S3, Azure Blob, local filesystem, etc.) into a vector store that the runtime uses to augment inference requests.
-
-## How it works
+Extensions are connectors that sync documents from an external source into
+the runtime's retrieval-augmented generation (RAG) store. Inference requests
+can then ask for retrieved context to be added to their prompt.
 
 ```
-Data source (S3 / Azure / local)
-    │  sync
-    ▼
-Extension connector (sidecar or Wasm)
-    │  indexes
-    ▼
-Vector store (kapsl-rag)
-    │  retrieval
-    ▼
-Model inference (augmented prompt)
+Data source ──sync──▶ Connector (sidecar or Wasm) ──▶ RAG store ──retrieval──▶ Inference prompt
 ```
 
-1. An extension connector pulls documents from a data source.
-2. The runtime indexes the documents into its vector store.
-3. On inference, the runtime retrieves relevant document chunks and injects them into the request.
+All extension routes need the `writer` role; RAG queries and inference need
+`reader` ([routes](http-api.md#routes)). Storage locations and the marketplace
+URL are in [Configuration](configuration.md#storage-registry-and-extensions).
 
-## Browse the marketplace
+## Install
 
 ```bash
+# Search the marketplace (optional marketplace_url overrides the configured one)
 curl "http://127.0.0.1:9095/api/extensions/marketplace?q=s3" \
   -H "Authorization: Bearer <writer-token>"
-```
 
-## Install an extension
-
-### From the marketplace
-
-```bash
+# Install from the marketplace
 curl -X POST http://127.0.0.1:9095/api/extensions/install \
   -H "Authorization: Bearer <writer-token>" \
   -H "Content-Type: application/json" \
   -d '{"extension_id": "connector.s3"}'
-```
 
-### From a local directory (admin / developer mode)
-
-Use the web dashboard with **Developer Features** enabled, or via API:
-
-```bash
+# Install from a local directory
 curl -X POST http://127.0.0.1:9095/api/extensions/install \
-  -H "Authorization: Bearer <admin-token>" \
+  -H "Authorization: Bearer <writer-token>" \
   -H "Content-Type: application/json" \
-  -d '{"local_path": "/path/to/extension-dir"}'
+  -d '{"path": "/path/to/extension-dir"}'
 ```
 
-The directory must contain a `rag-extension.toml` manifest.
+The install body takes `extension_id` (with an optional `marketplace_url`) or
+`path`. Marketplace archives are checked against the catalog's SHA-256 pin. In
+the dashboard, local installs sit behind the admin-only **Developer Features**
+toggle.
 
-## List installed extensions
+`GET /api/extensions` lists installed extensions, and
+`POST /api/extensions/:id/uninstall` removes one.
 
-```bash
-curl http://127.0.0.1:9095/api/extensions \
-  -H "Authorization: Bearer <writer-token>"
-```
+## Configure, launch, and sync
 
-## Configure an extension
+Configuration is stored per workspace. A connector must be configured, then
+launched for that workspace, before it can sync:
 
 ```bash
 curl -X POST http://127.0.0.1:9095/api/extensions/connector.s3/config \
   -H "Authorization: Bearer <writer-token>" \
   -H "Content-Type: application/json" \
-  -d '{
-    "workspace_id": "my-workspace",
-    "config": {
-      "bucket": "my-bucket",
-      "region": "us-east-1",
-      "prefix": "docs/"
-    }
-  }'
-```
+  -d '{"workspace_id": "my-workspace", "config": {"bucket": "my-bucket", "region": "us-east-1", "prefix": "docs/"}}'
 
-## Start a connector
-
-```bash
 curl -X POST http://127.0.0.1:9095/api/extensions/connector.s3/launch \
-  -H "Authorization: Bearer <writer-token>"
-```
+  -H "Authorization: Bearer <writer-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"workspace_id": "my-workspace"}'
 
-## Trigger a sync
-
-```bash
 curl -X POST http://127.0.0.1:9095/api/extensions/connector.s3/sync \
   -H "Authorization: Bearer <writer-token>" \
   -H "Content-Type: application/json" \
   -d '{"workspace_id": "my-workspace"}'
 ```
 
+`GET /api/extensions/:id/config?workspace_id=` returns the stored
+configuration. Launching a connector that is already running for the workspace,
+or syncing one that is not running, returns `409`. The sync body also accepts
+optional `source_id`, `cursor`, and `tenant_id`.
+
 ## Query augmented inference
 
-Once documents are synced, include a `rag` block in your inference request:
+Add a `rag` object to an inference request. It works only for `string` inputs,
+whose `data` is the UTF-8 prompt bytes:
 
 ```bash
 curl -X POST http://127.0.0.1:9095/api/models/0/infer \
   -H "Authorization: Bearer <reader-token>" \
   -H "Content-Type: application/json" \
   -d '{
-    "input": {
-      "shape": [1, 32],
-      "dtype": "string",
-      "data": [72, 101, 108, 108, 111]
-    },
-    "rag": {
-      "workspace_id": "my-workspace",
-      "top_k": 4,
-      "min_score": 0.1,
-      "max_context_tokens": 768
-    }
+    "input": {"shape": [1, 5], "dtype": "string", "data": [72, 101, 108, 108, 111]},
+    "rag": {"workspace_id": "my-workspace", "top_k": 4, "min_score": 0.1, "max_context_tokens": 768}
   }'
 ```
 
-Or query the RAG store directly without inference:
+| Field | Default | Description |
+|-------|---------|-------------|
+| `workspace_id` | required | Workspace to search |
+| `enabled` | `true` | `false` skips retrieval |
+| `top_k` | `4` | Chunks to retrieve |
+| `min_score` | none | Minimum similarity score |
+| `max_context_tokens` | `768` | Context budget added to the prompt |
+| `max_chunks`, `max_per_source` | none | Limits on the chunks used |
+| `source_id`, `source_ids`, `tenant_id` | none | Filters |
 
-```bash
-curl -X POST http://127.0.0.1:9095/api/rag/query \
-  -H "Authorization: Bearer <reader-token>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "workspace_id": "my-workspace",
-    "query": "What is the refund policy?",
-    "top_k": 4
-  }'
-```
+Retrieved chunks are inserted as a `[Retrieved Context]` block before the
+prompt, or inside the last user turn of a Gemma-style chat prompt. To search
+without inference, use [`POST /api/rag/query`](http-api.md#rag-query).
 
-## Uninstall an extension
+## Extension manifest
 
-```bash
-curl -X POST http://127.0.0.1:9095/api/extensions/connector.s3/uninstall \
-  -H "Authorization: Bearer <writer-token>"
-```
-
-## Extension manifest format
-
-Custom extensions must include a `rag-extension.toml`:
+An extension directory holds `rag-extension.toml` (or `rag-extension.json`)
+next to its entrypoint:
 
 ```toml
-[extension]
 id = "connector.my-source"
 name = "My Data Source"
 version = "1.0.0"
 description = "Syncs documents from My Data Source"
-runtime = "sidecar"   # or "wasm"
-
-[[capabilities]]
-type = "sync"
-
-[[auth]]
-method = "api-key"
+runtime = "sidecar"          # or "wasm"
+entrypoint = "connector"     # default: connector, or connector.wasm for wasm
+capabilities = ["sync"]      # sync, on-demand, prompt-transform
+auth = ["api-key"]           # see below
+permissions = []
 ```
 
-## Environment variables
-
-| Variable | Description |
-|----------|-------------|
-| `KAPSL_EXTENSIONS_ROOT` | Directory where extensions are installed |
-| `KAPSL_EXT_CONFIG_ROOT` | Directory for extension configuration files |
-| `KAPSL_RAG_STORAGE_ROOT` | Directory for the vector store data |
-| `KAPSL_EXTENSION_MARKETPLACE_URL` | Override the marketplace endpoint |
+`id`, `name`, `version`, `runtime`, `capabilities`, `auth`, and `permissions`
+are required; `description`, `entrypoint`, and `config_schema` are optional.
+`auth` values are `none`, `api-key`, `o-auth-device-code`,
+`o-auth-authorization-code`, `aws-access-key`, and `aws-assume-role` (the OAuth
+spellings are what the manifest parser accepts).

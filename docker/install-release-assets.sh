@@ -22,7 +22,7 @@ esac
 
 case "$accelerator" in
     cpu) ;;
-    cuda | tensorrt)
+    cuda)
         if [ "$platform" != "linux-x86_64" ]; then
             echo "${accelerator} images are supported only on Linux x86_64." >&2
             exit 1
@@ -76,16 +76,12 @@ case "$accelerator" in
     cpu)
         runtime_asset="kapsl-${KAPSL_VERSION}-${platform}.tar.gz"
         ;;
-    cuda | tensorrt)
-        # One self-contained archive supplies both the CUDA-compiled GGUF
-        # runtime and the ONNX CUDA provider, matching the GPU image model.
+    cuda)
+        # The CUDA runtime. llama.cpp and ONNX Runtime, CUDA and TensorRT
+        # builds alike, come from signed backend packs on first use.
         runtime_asset="kapsl-${KAPSL_VERSION}-${platform}-cuda12.tar.gz"
         ;;
 esac
 extract_asset "$runtime_asset"
-
-if [ "$accelerator" = "tensorrt" ]; then
-    extract_asset "kapsl-provider-tensorrt10-${KAPSL_VERSION}-${platform}.tar.gz"
-fi
 
 chmod +x "${install_dir}/kapsl"

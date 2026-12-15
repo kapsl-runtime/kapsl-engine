@@ -1,0 +1,69 @@
+[package]
+name = "kapsl-engine-core"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "The runtime of kapsl-engine: model lifecycle, memory authority, KV control and serving"
+license = "Apache-2.0"
+# The build script reads the `kapsl` package's manifest for the engine version.
+publish = false
+
+[features]
+default = []
+
+# Makes the constructors and probes that this crate's own tests use available
+# to the tests of the crates built on it. For tests only.
+test-util = []
+
+# Runtime-owned CUDA memory: the device pool, the memory authority's CUDA
+# domain and the CUDA side of the backend packs.
+gpu-device-pool = [
+    "dep:cudarc",
+    # cudarc 0.12 only publishes bindings through CUDA 12.6. Pin that stable
+    # driver API instead of rejecting newer, backward-compatible toolkits at
+    # build time (the conformance image currently carries CUDA 13.0).
+    "cudarc/cuda-12060",
+    "kapsl-hal/cuda",
+    # Probe CUDA devices through NVML. `nvidia-smi` takes 1.4-1.8 s on Cloud
+    # Run L4, past the 800 ms probe timeout, which reported has_cuda=false.
+    # NVML failure falls back to the nvidia-smi probe.
+    "kapsl-hal/nvml",
+]
+
+[dependencies]
+kapsl-core = "=0.4.0"
+kapsl-hal = "=0.3.4"
+nvml-wrapper = "0.10"
+nvml-wrapper-sys = "0.8"
+kapsl-engine-api = "0.3.0"
+kapsl-scheduler = "0.5.1"
+kapsl-communication = "0.6.1"
+kapsl-monitor = "0.3.1"
+# Default features off: the engine uses only helpers that need neither
+# llama.cpp nor ONNX Runtime. Both run only from signed backend packs.
+kapsl-llm = { version = "0.4.1", default-features = false }
+kapsl-kv-abi = "0.6.3"
+kapsl-auth = { path = "../kapsl-auth" }
+prometheus = "0.14"
+parking_lot = "0.12"
+tokio = { version = "1.0", features = ["full"] }
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures = "0.3"
+serde_yaml = "0.9"
+async-trait = "0.1"
+sysinfo = "0.30"
+flate2 = "1.0"
+tar = "0.4"
+base64 = "0.22"
+ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
+rand = "0.8"
+dirs = "6.0.0"
+cudarc = { version = "0.12", optional = true }
+libc = "0.2"
+tempfile = "3.10"
+
+[dev-dependencies]
+# `ApiCaller::for_tests`, for the serving tests' callers.
+kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }

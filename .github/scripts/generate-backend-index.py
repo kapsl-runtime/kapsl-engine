@@ -43,9 +43,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def sign(key: pathlib.Path, message: bytes) -> str:
-    with tempfile.NamedTemporaryFile() as source:
-        source.write(message)
-        source.flush()
+    # A closed file in a private directory: Windows cannot open a
+    # NamedTemporaryFile a second time, and OpenSSL 3.0 signs Ed25519 input
+    # only from a file whose size it can read, not from stdin.
+    with tempfile.TemporaryDirectory() as directory:
+        source = pathlib.Path(directory) / "message"
+        source.write_bytes(message)
         completed = subprocess.run(
             [
                 "openssl",
@@ -55,7 +58,7 @@ def sign(key: pathlib.Path, message: bytes) -> str:
                 "-inkey",
                 str(key),
                 "-in",
-                source.name,
+                str(source),
             ],
             check=True,
             capture_output=True,

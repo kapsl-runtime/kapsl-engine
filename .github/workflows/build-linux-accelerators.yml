@@ -1,4 +1,4 @@
-name: Build Linux accelerator artifacts (host only)
+name: Build the CUDA runtime and backend packs (host only)
 
 on:
   workflow_call:
@@ -23,6 +23,13 @@ on:
       KAPSL_BACKEND_PUBLIC_KEYS:
         required: true
       KAPSL_BACKEND_SIGNING_KEY_B64:
+        required: false
+      # Re-sign the macOS packs' dylibs with the Developer ID that signs kapsl.
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
         required: false
 
 permissions:
@@ -84,24 +91,56 @@ jobs:
         if: matrix.component != 'vllm' && matrix.component != 'sglang'
         uses: ./.github/actions/setup-rust
 
-      - name: Cache engine and native backend dependencies
-        if: matrix.component == 'engine' || startsWith(matrix.component, 'llama-')
+      - name: Cache engine dependencies
+        if: matrix.component == 'engine'
         uses: ./.github/actions/cache-rust-build
         with:
           key: release-linux-x86_64-cuda1263-ubuntu2204-${{ matrix.component }}
           workspaces: kapsl-runtime -> ${{ matrix.target }}
 
-      - name: Build kapsl with statically compiled GGUF CUDA
+      - name: Resolve certified llama.cpp integrations commit
+        if: startsWith(matrix.component, 'llama-')
+        id: llama-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/llama-cpp-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_LLAMA_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified llama.cpp adapter
+        if: startsWith(matrix.component, 'llama-')
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.llama-integrations.outputs.ref }}
+          path: kapsl-integrations-llama
+
+      - name: Verify certified llama.cpp integrations checkout
+        if: startsWith(matrix.component, 'llama-')
+        run: .github/scripts/verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama "$KAPSL_LLAMA_INTEGRATIONS_REF"
+
+      - name: Install certified llama.cpp packaging toolchain
+        if: startsWith(matrix.component, 'llama-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-llama/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      # The target stays outside the integrations checkout, which must remain
+      # clean, under the per-profile engine target root that later runs restore.
+      - name: Cache llama.cpp backend dependencies
+        if: startsWith(matrix.component, 'llama-')
+        uses: ./.github/actions/cache-rust-build
+        with:
+          key: release-linux-x86_64-cuda1263-ubuntu2204-${{ matrix.component }}
+          workspaces: kapsl-integrations-llama -> ../kapsl-runtime/${{ matrix.target }}
+
+      - name: Build the CUDA runtime
         if: matrix.component == 'engine'
         run: cargo build --manifest-path kapsl-runtime/Cargo.toml --locked -p kapsl --release --no-default-features --features cuda
-
-      - name: Collect ONNX Runtime sidecars
-        if: matrix.component == 'engine' && !inputs.cache_only
-        run: .github/scripts/collect-ort-sidecars.sh
-
-      - name: Collect TensorRT 10 user-space runtime
-        if: matrix.component == 'engine' && !inputs.cache_only
-        run: .github/scripts/collect-linux-tensorrt-runtime.sh
 
       - name: Package CUDA runtime bundle
         if: matrix.component == 'engine' && !inputs.cache_only
@@ -114,7 +153,7 @@ jobs:
           KAPSL_LLAMA_TARGET_ROOT: ${{ github.workspace }}/kapsl-runtime/target-llama
           KAPSL_LLAMA_BUILD_ONLY: ${{ inputs.cache_only }}
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
-        run: .github/scripts/package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/package-llama-cpp-backend-packs.sh
 
       - name: Resolve certified vLLM integrations commit
         if: matrix.component == 'vllm'
@@ -207,7 +246,7 @@ jobs:
 
       - name: Package certified ORT CPU adapter
         if: matrix.component == 'ort-cpu'
-        run: .github/scripts/package-linux-ort-cpu-backend.sh
+        run: .github/scripts/package-ort-cpu-backend.sh
 
       - name: Upload independently retryable build component
         if: '!inputs.cache_only'
@@ -220,10 +259,245 @@ jobs:
           retention-days: ${{ inputs.stable_release && 7 || 1 }}
           overwrite: true
 
+  # The ONNX Runtime CUDA and TensorRT packs of a beta. They run on the host, not
+  # in the CUDA container: the pinned integrations tooling collects the CUDA and
+  # cuDNN libraries from a digest-pinned NVIDIA image with Docker. A stable build
+  # imports the signed packs of the governed ORT release instead (see assemble).
+  ort-gpu:
+    name: Build ONNX Runtime ${{ matrix.profile }} pack
+    needs: prepare
+    if: '!inputs.cache_only && !inputs.stable_release'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [cuda12, tensorrt10]
+    env:
+      KAPSL_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ORT GPU packaging tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends patchelf
+
+      - name: Resolve certified ORT integrations commit
+        id: ort-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/ort-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_ORT_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified ORT adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.ort-integrations.outputs.ref }}
+          path: kapsl-integrations-ort
+
+      - name: Install certified ORT packaging toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-ort/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Package the ONNX Runtime ${{ matrix.profile }} pack
+        env:
+          KAPSL_ORT_PACK_PROFILE: ${{ matrix.profile }}
+        run: .github/scripts/package-linux-ort-accelerator-backends.sh
+
+      - name: Upload independently retryable build component
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-ort-${{ matrix.profile }}-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # The CPU packs of a beta for the platforms other than linux-x86_64 (built
+  # by the ort-cpu and llama-cpu components), each built natively on its own
+  # runner: ONNX Runtime everywhere, llama.cpp where `llama` is true. Like
+  # ort-gpu, a stable build does not run this job.
+  # GGUF and ONNX run only from packs, so stable and beta both ship the CPU
+  # packs of every platform the installers serve.
+  cpu-packs:
+    name: Build CPU backend packs (${{ matrix.platform }})
+    needs: prepare
+    if: '!inputs.cache_only'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+            llama: true
+          - platform: macos-aarch64
+            runner: macos-latest
+            llama: true
+          - platform: windows-x86_64
+            runner: windows-latest
+            llama: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      KAPSL_VERSION: ${{ needs.prepare.outputs.version }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      # The packaging scripts run under Git Bash, and the integrations
+      # checkout must match its commit byte for byte.
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install rustup if the runner image has none
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Resolve certified ORT integrations commit
+        id: ort-integrations
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/ort-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_ORT_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified ORT adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.ort-integrations.outputs.ref }}
+          path: kapsl-integrations-ort
+
+      - name: Install certified ORT packaging toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-ort/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      # kapsl is signed with the hardened runtime, which loads only libraries
+      # signed by the same team.
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        uses: ./.github/actions/import-apple-signing
+        with:
+          certificate: ${{ env.APPLE_CERTIFICATE }}
+          password: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
+
+      - name: Package the ONNX Runtime CPU pack
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ] \
+            && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            export KAPSL_ORT_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"
+          fi
+          .github/scripts/package-ort-cpu-backend.sh
+
+      - name: Upload the ONNX Runtime CPU pack
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-ort-cpu-${{ matrix.platform }}-${{ github.sha }}
+          path: dist/kapsl-backend-onnx-cpu-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+      - name: Install llama.cpp build tools
+        if: matrix.llama && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang cmake file libclang-dev patchelf
+
+      - name: Resolve certified llama.cpp integrations commit
+        if: matrix.llama
+        id: llama-integrations
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/llama-cpp-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_LLAMA_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified llama.cpp adapter
+        if: matrix.llama
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.llama-integrations.outputs.ref }}
+          path: kapsl-integrations-llama
+
+      - name: Verify certified llama.cpp integrations checkout
+        if: matrix.llama
+        run: .github/scripts/verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama "$KAPSL_LLAMA_INTEGRATIONS_REF"
+
+      - name: Install certified llama.cpp packaging toolchain
+        if: matrix.llama
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-llama/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Package the llama.cpp CPU pack
+        if: matrix.llama
+        env:
+          KAPSL_LLAMA_PACK_PROFILE: cpu
+          CMAKE_POSITION_INDEPENDENT_CODE: "ON"
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ] \
+            && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            export KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"
+          fi
+          .github/scripts/package-llama-cpp-backend-packs.sh
+
+      - name: Upload the llama.cpp CPU pack
+        if: matrix.llama
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-cuda-llama-cpu-${{ matrix.platform }}-${{ github.sha }}
+          path: dist/kapsl-backend-llama-cpp-cpu-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
   assemble:
     name: Assemble and sign the CUDA release candidate
-    needs: [prepare, components]
-    if: '!inputs.cache_only'
+    needs: [prepare, components, ort-gpu, cpu-packs]
+    # ort-gpu runs for betas only (stable imports the signed ORT GPU packs),
+    # so a stable build goes on without it.
+    if: >-
+      !cancelled() && !inputs.cache_only
+      && needs.components.result == 'success'
+      && needs.cpu-packs.result == 'success'
+      && (needs.ort-gpu.result == 'success'
+      || (inputs.stable_release && needs.ort-gpu.result == 'skipped'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:

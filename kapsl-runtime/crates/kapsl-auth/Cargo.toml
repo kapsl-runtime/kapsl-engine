@@ -1,0 +1,22 @@
+[package]
+name = "kapsl-auth"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "API authentication, authorization and access management for kapsl-engine"
+license = "Apache-2.0"
+
+[features]
+# Makes the auth state and its store file public, and lets a test build an
+# `AuthService` over a state written by hand. For tests only.
+test-util = []
+
+[dependencies]
+base64 = "0.22"
+log = "0.4"
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tracing = "0.1"

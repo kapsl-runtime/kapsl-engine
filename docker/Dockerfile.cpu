@@ -1,5 +1,6 @@
 # Kapsl Runtime — CPU-only image
-# Installs the pre-built kapsl binary from downloads.kapsl.net
+# The pre-built kapsl runtime. llama.cpp and ONNX Runtime come from signed
+# backend packs, installed on first use.
 
 FROM ubuntu:24.04
 
@@ -17,11 +18,7 @@ RUN set -eux; \
     KAPSL_VERSION="${KAPSL_VERSION}" \
         sh /tmp/install-release-assets.sh cpu; \
     rm /tmp/install-release-assets.sh; \
-    kapsl --version; \
-    test ! -e /usr/local/bin/libonnxruntime_providers_cuda.so; \
-    test ! -e /usr/local/bin/libonnxruntime_providers_tensorrt.so; \
-    test ! -e /usr/local/bin/kapsl-provider-cuda12.json; \
-    test ! -e /usr/local/bin/kapsl-provider-tensorrt10.json
+    kapsl --version
 
 RUN mkdir -p /models /data
 ENV KAPSL_MODEL_DIR=/models

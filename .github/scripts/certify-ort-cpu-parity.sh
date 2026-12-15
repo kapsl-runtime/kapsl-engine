@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Signed onnx/cpu pack conformance.
+#
+# Kapsl serves ONNX models only through signed ONNX Runtime packs. This script
+# installs the locally packaged, test-signed pack from an offline bundle, then
+# has the pinned integrations harness start the model again and again through
+# two pack routes: the baseline with installed packs only
+# (KAPSL_LAZY_BACKENDS=0), the candidate with the default activation. Both
+# must activate the pack and return identical tensors; the performance mode
+# also compares their throughput, latency, memory and startup.
 set -euo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -20,29 +29,61 @@ case "$conformance_mode" in
     ;;
 esac
 
-if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-  echo "ORT CPU parity is currently certified only on Linux x86_64." >&2
+# The PR smoke runs on every platform with an ORT CPU pack (Windows under Git
+# Bash); performance parity is certified on Linux x86_64 only.
+host_os="${RUNNER_OS:-$(uname -s)}"
+host_arch="${RUNNER_ARCH:-$(uname -m)}"
+case "$host_os-$host_arch" in
+  Linux-X64 | Linux-x86_64) platform=linux-x86_64 ;;
+  Linux-ARM64 | Linux-aarch64) platform=linux-aarch64 ;;
+  macOS-ARM64 | Darwin-arm64) platform=macos-aarch64 ;;
+  Windows-X64 | MINGW64_NT*-x86_64 | MSYS_NT*-x86_64) platform=windows-x86_64 ;;
+  *)
+    echo "ORT CPU conformance runs on linux-x86_64, linux-aarch64, macos-aarch64 or windows-x86_64, not $host_os $host_arch." >&2
+    exit 1
+    ;;
+esac
+if [ "$conformance_mode" = performance ] && [ "$platform" != linux-x86_64 ]; then
+  echo "ORT CPU performance parity is certified only on Linux x86_64." >&2
   exit 1
 fi
+python_bin="${KAPSL_PYTHON:-python3}"
+if [ "$platform" = windows-x86_64 ] && [ -z "${KAPSL_PYTHON:-}" ]; then
+  python_bin=python
+fi
+# Kapsl and Python on Windows take C:/... paths, which Git Bash also accepts.
+native_path() {
+  if [ "$platform" = windows-x86_64 ]; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+sha256_of() {
+  "$python_bin" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
 
-repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-integrations_repo_dir="${KAPSL_ORT_INTEGRATIONS_REPO_DIR:-$repo_root/kapsl-integrations-ort}"
-model_repo_dir="${KAPSL_ORT_PARITY_MODEL_REPO_DIR:-$repo_root/kapsl-sdk-ort-model}"
-artifacts_dir="${KAPSL_ORT_PARITY_ARTIFACTS_DIR:-$repo_root/dist}"
-evidence_dir="${KAPSL_ORT_PARITY_EVIDENCE_DIR:-$artifacts_dir/ort-cpu-$conformance_mode}"
+repo_root="$(native_path "$(cd "$(dirname "$0")/../.." && pwd)")"
+integrations_repo_dir="$(native_path "${KAPSL_ORT_INTEGRATIONS_REPO_DIR:-$repo_root/kapsl-integrations-ort}")"
+model_repo_dir="$(native_path "${KAPSL_ORT_PARITY_MODEL_REPO_DIR:-$repo_root/kapsl-sdk-ort-model}")"
+artifacts_dir="$(native_path "${KAPSL_ORT_PARITY_ARTIFACTS_DIR:-$repo_root/dist}")"
+evidence_dir="$(native_path "${KAPSL_ORT_PARITY_EVIDENCE_DIR:-$artifacts_dir/ort-cpu-$conformance_mode}")"
 index_path="$artifacts_dir/backend-index.json"
-archive_name="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+archive_name="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-${platform}.tar.gz"
 archive_path="$artifacts_dir/$archive_name"
-parity_harness="$KAPSL_ORT_PARITY_HARNESS"
+parity_harness="$(native_path "$KAPSL_ORT_PARITY_HARNESS")"
 source_model="$model_repo_dir/$KAPSL_ORT_PARITY_MODEL_PATH"
 engine_binary="$repo_root/kapsl-runtime/target/release/kapsl"
-work_root="$(mktemp -d)"
+if [ "$platform" = windows-x86_64 ]; then
+  engine_binary="$engine_binary.exe"
+fi
+work_root="$(native_path "$(mktemp -d)")"
 cleanup() {
   rm -rf "$work_root"
 }
 trap cleanup EXIT INT TERM
 
-for command_name in cargo git python3 sha256sum; do
+for command_name in cargo git "$python_bin"; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "$command_name is required for ORT CPU parity certification." >&2
     exit 1
@@ -83,12 +124,12 @@ if [ "$(realpath "$parity_harness")" != "$(realpath "$expected_parity_harness")"
   echo "ORT parity harness is not the locked integrations checkout entrypoint." >&2
   exit 1
 fi
-actual_harness_sha256="$(sha256sum "$parity_harness" | awk '{ print $1 }')"
+actual_harness_sha256="$(sha256_of "$parity_harness")"
 if [ "$actual_harness_sha256" != "$KAPSL_ORT_PARITY_HARNESS_SHA256" ]; then
   echo "Pinned ORT parity harness digest is $actual_harness_sha256, expected $KAPSL_ORT_PARITY_HARNESS_SHA256" >&2
   exit 1
 fi
-actual_model_sha256="$(sha256sum "$source_model" | awk '{ print $1 }')"
+actual_model_sha256="$(sha256_of "$source_model")"
 if [ "$actual_model_sha256" != "$KAPSL_ORT_PARITY_MODEL_SHA256" ]; then
   echo "Pinned ORT parity model digest is $actual_model_sha256, expected $KAPSL_ORT_PARITY_MODEL_SHA256" >&2
   exit 1
@@ -111,39 +152,38 @@ mkdir -p "$model_input_dir"
 model_copy="$model_input_dir/identity_logits.onnx"
 cp "$source_model" "$model_copy"
 model_package="$work_root/identity-logits.aimod"
+# No stdin: `kapsl build` asks for missing metadata when stdin is a terminal.
 "$engine_binary" build "$model_copy" \
   --output "$model_package" \
   --project-name ort-cpu-parity \
   --format onnx \
   --model-type opaque \
   --task forward \
-  --version 1.0.0
-model_package_sha256="$(sha256sum "$model_package" | awk '{ print $1 }')"
+  --version 1.0.0 </dev/null
+model_package_sha256="$(sha256_of "$model_package")"
 
 bundle_path="$work_root/ort-cpu-parity.kapsl-bundle"
 KAPSL_BACKEND_CACHE_DIR="$work_root/bundle-builder-backends" \
 KAPSL_BACKEND_INDEX_PATH="$index_path" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-KAPSL_LAZY_ONNX_PACKS=1 \
   "$engine_binary" bundle "$model_package" \
     --output "$bundle_path" \
-    --target linux-x86_64-cpu \
+    --target "$platform-cpu" \
     --backend-artifacts-dir "$artifacts_dir"
 
-candidate_backend_cache="$work_root/candidate-backends"
-candidate_bundle_cache="$work_root/candidate-bundles"
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
-KAPSL_BUNDLE_CACHE_DIR="$candidate_bundle_cache" \
+# `backend ensure` installs the bundle's pack and caches its signed index, so
+# both routes find everything they need without a network.
+backend_cache="$work_root/backends"
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
+KAPSL_BUNDLE_CACHE_DIR="$work_root/ensure-bundles" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-KAPSL_GENERIC_NATIVE_PACKS=1 \
-KAPSL_LAZY_ONNX_PACKS=1 \
   "$engine_binary" backend ensure "$bundle_path" --offline \
     >"$work_root/backend-ensure.log" 2>&1
-KAPSL_BACKEND_CACHE_DIR="$candidate_backend_cache" \
+KAPSL_BACKEND_CACHE_DIR="$backend_cache" \
 KAPSL_BACKEND_PUBLIC_KEYS="$KAPSL_ORT_PARITY_PUBLIC_KEY" \
   "$engine_binary" backend list --json >"$work_root/backend-list.json"
 
-python3 - "$work_root/backend-list.json" <<'PY'
+"$python_bin" - "$work_root/backend-list.json" <<'PY'
 import json
 import pathlib
 import sys
@@ -158,10 +198,9 @@ if len(matches) != 1:
     raise SystemExit("offline bundle did not install exactly one valid onnx/cpu pack")
 PY
 
-baseline_backend_cache="$work_root/baseline-backends"
 shared_model_cache="$work_root/model-cache"
 config_path="$work_root/ort-cpu-parity.json"
-python3 - \
+"$python_bin" - \
   "$config_path" \
   "$engine_binary" \
   "$repo_root" \
@@ -170,8 +209,7 @@ python3 - \
   "$engine_ref" \
   "$KAPSL_ORT_INTEGRATIONS_REF" \
   "$KAPSL_ORT_PARITY_PUBLIC_KEY" \
-  "$baseline_backend_cache" \
-  "$candidate_backend_cache" \
+  "$backend_cache" \
   "$shared_model_cache" \
   "$conformance_mode" <<'PY'
 import json
@@ -187,8 +225,7 @@ import sys
     engine_ref,
     integrations_ref,
     public_key,
-    baseline_backend_cache,
-    candidate_backend_cache,
+    backend_cache,
     shared_model_cache,
     conformance_mode,
 ) = sys.argv[1:]
@@ -273,14 +310,21 @@ command = [
     "--metrics-port",
     "19095",
     "--socket",
-    "{output_dir}/kapsl.sock",
+    # Kapsl's native transport is a named pipe on Windows.
+    r"\\.\pipe\kapsl-ort-cpu-conformance" if sys.platform == "win32" else "{output_dir}/kapsl.sock",
     "--offline",
 ]
 common_env = {
+    "KAPSL_BACKEND_CACHE_DIR": backend_cache,
     "KAPSL_BACKEND_PUBLIC_KEYS": public_key,
     "KAPSL_MODEL_CACHE_DIR": shared_model_cache,
     "RUST_LOG": "warn,kapsl=debug,kapsl_backends=info",
 }
+pack_markers = [
+    "Activated signed native backend pack onnx/cpu",
+    "Selected signed native backend route onnx/cpu",
+    "Activating signed backend route onnx/cpu",
+]
 config = {
     "schema_version": 1,
     "suite_id": f"ort-cpu-forward-{conformance_mode}",
@@ -306,10 +350,11 @@ config = {
     "workload": workload,
     "gates": gates,
     "sequence": sequence,
+    # The pinned harness tells its variants apart by KAPSL_GENERIC_NATIVE_PACKS
+    # (0 for the baseline, 1 for the candidate). Kapsl no longer reads it.
     "allowed_variant_env_differences": [
-        "KAPSL_BACKEND_CACHE_DIR",
         "KAPSL_GENERIC_NATIVE_PACKS",
-        "KAPSL_LAZY_ONNX_PACKS",
+        "KAPSL_LAZY_BACKENDS",
     ],
     "baseline": {
         "base_url": "http://127.0.0.1:19095",
@@ -317,19 +362,11 @@ config = {
         "cwd": repo_root,
         "env": {
             **common_env,
-            "KAPSL_BACKEND_CACHE_DIR": baseline_backend_cache,
             "KAPSL_GENERIC_NATIVE_PACKS": "0",
-            "KAPSL_LAZY_ONNX_PACKS": "0",
+            "KAPSL_LAZY_BACKENDS": "0",
         },
-        "required_log_markers": [
-            "Using embedded ORT rollback for model `ort-cpu-parity`",
-            "Activating embedded ORT rollback route for model `ort-cpu-parity`",
-        ],
-        "forbidden_log_markers": [
-            "Activated signed native backend pack onnx/cpu",
-            "Selected signed native backend route onnx/cpu",
-            "Activating signed backend route onnx/cpu",
-        ],
+        "required_log_markers": pack_markers,
+        "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
     "candidate": {
         "base_url": "http://127.0.0.1:19095",
@@ -337,26 +374,18 @@ config = {
         "cwd": repo_root,
         "env": {
             **common_env,
-            "KAPSL_BACKEND_CACHE_DIR": candidate_backend_cache,
             "KAPSL_GENERIC_NATIVE_PACKS": "1",
-            "KAPSL_LAZY_ONNX_PACKS": "1",
+            "KAPSL_LAZY_BACKENDS": "1",
         },
-        "required_log_markers": [
-            "Activated signed native backend pack onnx/cpu",
-            "Selected signed native backend route onnx/cpu",
-            "Activating signed backend route onnx/cpu",
-        ],
-        "forbidden_log_markers": [
-            "Using embedded ORT rollback",
-            "Activating embedded ORT rollback route",
-        ],
+        "required_log_markers": pack_markers,
+        "forbidden_log_markers": ["Downloading Kapsl backend"],
     },
 }
 pathlib.Path(config_path).write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 PY
 
 certification_status=0
-PYTHONDONTWRITEBYTECODE=1 python3 "$parity_harness" certify \
+PYTHONDONTWRITEBYTECODE=1 "$python_bin" "$parity_harness" certify \
   --config "$config_path" \
   --output-dir "$evidence_dir" || certification_status=$?
 
@@ -368,7 +397,7 @@ cp "$config_path" "$evidence_dir/certification-config.json"
 
 if [ "$conformance_mode" = "smoke" ]; then
   smoke_validation_status=0
-  python3 - \
+  "$python_bin" - \
     "$evidence_dir" \
     "$evidence_dir/smoke-validation.json" \
     "$certification_status" <<'PY' || smoke_validation_status=$?
@@ -393,12 +422,12 @@ except (OSError, json.JSONDecodeError) as error:
 if report.get("suite_id") != "ort-cpu-forward-smoke":
     failures.append("conformance report is not the PR correctness-smoke suite")
 if not report.get("process_identity", {}).get("verified", False):
-    failures.append("baseline and packaged routes did not use one owned process identity")
+    failures.append("baseline and candidate routes did not use one owned process identity")
 correctness = report.get("correctness", {})
 if not correctness or any(
     not result.get("passed", False) for result in correctness.values()
 ):
-    failures.append("embedded and packaged ORT outputs were not equivalent")
+    failures.append("installed-only and default pack routes returned different outputs")
 captures = report.get("captures", {})
 if captures.get("baseline_sessions") != 2 or captures.get("candidate_sessions") != 2:
     failures.append("smoke did not complete the balanced load/unload lifecycle")
@@ -447,7 +476,7 @@ PY
   certification_status=$smoke_validation_status
 fi
 
-python3 - \
+"$python_bin" - \
   "$evidence_dir/certification-inputs.json" \
   "$engine_ref" \
   "$KAPSL_ORT_INTEGRATIONS_REF" \
@@ -457,7 +486,7 @@ python3 - \
   "$KAPSL_ORT_PARITY_MODEL_PATH" \
   "$KAPSL_ORT_PARITY_MODEL_SHA256" \
   "$model_package_sha256" \
-  "$(sha256sum "$archive_path" | awk '{ print $1 }')" <<'PY'
+  "$(sha256_of "$archive_path")" <<'PY'
 import json
 import pathlib
 import sys

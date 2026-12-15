@@ -1,15 +1,48 @@
 //! Translation from CLI and environment input into immutable runtime configuration.
 
-use super::*;
+use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
+use crate::app::config::constants::{
+    ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
+    FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
+    MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV, RECLAIM_ON_PRESSURE_ENV,
+    TCP_AUTH_TOKEN_ENV,
+};
+use crate::app::config::model_loading::ModelLoadingConfig;
+use crate::app::config::performance::apply_performance_profile;
+use crate::app::terminal::print_startup_banner;
+use crate::DynError;
 use clap::ArgMatches;
+use kapsl_auth::{ApiRoleTokenConfig, AuthService};
+use kapsl_backend_host::{
+    configure_llama_cpp_backend_packs, configure_onnx_backend_packs, expand_run_bundles,
+};
+use kapsl_engine_core::runtime::config::{
+    env_flag, optional_env_var, resolve_runtime_state_layout, RuntimeStateLayout,
+};
+use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
+use kapsl_engine_core::runtime::kv::KvControlConfig;
+use kapsl_engine_core::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
+use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
+use kapsl_engine_core::runtime::serving::{
+    parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode, DEFAULT_LATENCY_SLOTS_PER_CALLER,
+};
+use kapsl_hal::device::DeviceInfo;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
 pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) model_paths: Vec<PathBuf>,
     pub(crate) offline: bool,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) state_layout: RuntimeStateLayout,
-    pub(crate) auth_state: Arc<RwLock<ApiAuthState>>,
+    pub(crate) auth: AuthService,
     pub(crate) log_sensitive_ids: bool,
+    pub(crate) allow_client_force_cpu: bool,
+    /// Latency-critical requests one caller with its own API credential may
+    /// have in flight; 0 means no limit.
+    pub(crate) latency_slots_per_caller: usize,
     pub(crate) http_bind_addr: IpAddr,
     pub(crate) http_port: u16,
     #[cfg(feature = "mcp-server")]
@@ -24,6 +57,11 @@ pub(crate) struct ResolvedRuntimeConfig {
     /// Idle unloading policy. The default keeps every model loaded until it
     /// is stopped explicitly.
     pub(crate) idle_unload: IdleUnloadConfig,
+    /// What may be released when memory is short.
+    pub(crate) reclaim: MemoryReclaimConfig,
+    /// Stop when any startup model fails to load. The default keeps serving
+    /// the models that loaded.
+    pub(crate) startup_fail_fast: bool,
     worker: bool,
     worker_model_id: Option<u32>,
     startup_summary: RuntimeStartupSummary,
@@ -138,7 +176,7 @@ impl ResolvedRuntimeConfig {
                 "Idle reload enabled: a model stopped for being idle is loaded again by the next request for it"
             );
         }
-        log_auth_configuration(&self.auth_state);
+        log_auth_configuration(&self.auth);
         if !self.log_sensitive_ids {
             log::info!(
                 "Request identifiers are redacted in logs (set {}=1 to disable redaction); session identifiers are never logged",
@@ -183,10 +221,13 @@ pub(crate) fn resolve_runtime_config(
     propagate_kv_compression_bits(args.kv_compression_bits);
 
     let state_layout = resolve_runtime_state_layout(args.state_dir.as_deref());
-    let auth_state = Arc::new(RwLock::new(ApiAuthState::from_store_path(
-        state_layout.auth_store_path.clone(),
-    )));
+    let auth =
+        AuthService::from_store_path(state_layout.auth_store_path.clone(), role_tokens_from_env());
     let log_sensitive_ids = env_flag(LOG_SENSITIVE_IDS_ENV);
+    let allow_client_force_cpu = env_flag(ALLOW_CLIENT_FORCE_CPU_ENV);
+    let latency_slots_per_caller = resolve_latency_slots_per_caller(
+        std::env::var(LATENCY_SLOTS_PER_CALLER_ENV).ok().as_deref(),
+    )?;
     let http_bind_addr = parse_bind_ip(&args.http_bind, IpAddr::from([127, 0, 0, 1]), "http_bind");
     #[cfg(feature = "mcp-server")]
     let mcp_allowed_hosts = std::env::var("KAPSL_MCP_ALLOWED_HOSTS")
@@ -207,16 +248,10 @@ pub(crate) fn resolve_runtime_config(
         tcp_bind: args.bind.clone(),
         tcp_port: args.port,
         tcp_auth_token: optional_env_var(TCP_AUTH_TOKEN_ENV),
-        shm_size_bytes: args
-            .shm_size_mb
-            .or_else(|| {
-                std::env::var("KAPSL_SHM_SIZE_MB")
-                    .ok()
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(256)
-            * 1024
-            * 1024,
+        shm_size_bytes: resolve_shm_size_bytes(
+            args.shm_size_mb,
+            std::env::var("KAPSL_SHM_SIZE_MB").ok().as_deref(),
+        ),
     };
     let kv_control = KvControlConfig {
         socket_path: args.kv_control_socket.clone(),
@@ -236,6 +271,16 @@ pub(crate) fn resolve_runtime_config(
         )?,
         reload_on_request: args.idle_reload || env_flag(IDLE_RELOAD_ENV),
     };
+    let reclaim = MemoryReclaimConfig {
+        equal_weight_idle_floor: resolve_reclaim_idle_floor(
+            args.reclaim_idle_floor_seconds,
+            std::env::var(RECLAIM_IDLE_FLOOR_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+        )?,
+        on_pressure: args.reclaim_on_pressure || env_flag(RECLAIM_ON_PRESSURE_ENV),
+    };
+    let startup_fail_fast = args.fail_fast || env_flag(FAIL_FAST_ENV);
     let startup_summary = RuntimeStartupSummary {
         state_dir: args.state_dir.clone(),
         performance_profile: args.performance_profile,
@@ -251,8 +296,10 @@ pub(crate) fn resolve_runtime_config(
         offline: args.offline,
         state_dir: args.state_dir,
         state_layout,
-        auth_state,
+        auth,
         log_sensitive_ids,
+        allow_client_force_cpu,
+        latency_slots_per_caller,
         http_bind_addr,
         http_port: args.metrics_port,
         #[cfg(feature = "mcp-server")]
@@ -269,10 +316,40 @@ pub(crate) fn resolve_runtime_config(
         kv_control,
         model_loading,
         idle_unload,
+        reclaim,
+        startup_fail_fast,
         worker: args.worker,
         worker_model_id: args.worker_model_id,
         startup_summary,
     })
+}
+
+/// Shared-memory pool size in MiB when neither `--shm-size-mb` nor
+/// `KAPSL_SHM_SIZE_MB` sets one.
+const DEFAULT_SHM_SIZE_MB: usize = 256;
+
+/// Resolve the shared-memory pool size in bytes. The CLI flag wins over the
+/// environment; an unset or unparsable environment value falls back to
+/// [`DEFAULT_SHM_SIZE_MB`].
+fn resolve_shm_size_bytes(flag_mb: Option<usize>, env_value: Option<&str>) -> usize {
+    flag_mb
+        .or_else(|| env_value.and_then(|value| value.trim().parse::<usize>().ok()))
+        .unwrap_or(DEFAULT_SHM_SIZE_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Resolve how many latency-critical requests one caller with its own API
+/// credential may have in flight: a whole number, 0 for no limit, and
+/// [`DEFAULT_LATENCY_SLOTS_PER_CALLER`] when unset.
+fn resolve_latency_slots_per_caller(env_value: Option<&str>) -> Result<usize, String> {
+    match env_value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER),
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            format!(
+                "{LATENCY_SLOTS_PER_CALLER_ENV} must be a whole number (0 for no limit), got {raw:?}"
+            )
+        }),
+    }
 }
 
 /// Resolve the opt-in idle unload timeout. The CLI flag wins over the
@@ -286,6 +363,25 @@ fn resolve_idle_unload(
         (None, None | Some("")) => return Ok(None),
         (None, Some(raw)) => raw.parse::<u64>().map_err(|_| {
             format!("{IDLE_UNLOAD_SECONDS_ENV} must be a whole number of seconds, got {raw:?}")
+        })?,
+    };
+    Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+}
+
+/// Resolve how long a model must be idle before it may be unloaded for
+/// another model of the same priority weight. The flag wins over the
+/// environment; 0 from either allows only lower weights.
+fn resolve_reclaim_idle_floor(
+    flag_seconds: Option<u64>,
+    env_value: Option<&str>,
+) -> Result<Option<Duration>, String> {
+    let seconds = match (flag_seconds, env_value.map(str::trim)) {
+        (Some(seconds), _) => seconds,
+        (None, None | Some("")) => return Ok(Some(DEFAULT_RECLAIM_IDLE_FLOOR)),
+        (None, Some(raw)) => raw.parse::<u64>().map_err(|_| {
+            format!(
+                "{RECLAIM_IDLE_FLOOR_SECONDS_ENV} must be a whole number of seconds, got {raw:?}"
+            )
         })?,
     };
     Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
@@ -348,8 +444,18 @@ fn propagate_kv_compression_bits(bits: Option<u8>) {
     }
 }
 
-fn log_auth_configuration(auth_state: &RwLock<ApiAuthState>) {
-    let auth_status = auth_state.read().status_response();
+/// The role tokens the operator set in the environment. The runtime accepts
+/// them; the client commands present them when `--auth-token` is not given.
+pub(crate) fn role_tokens_from_env() -> ApiRoleTokenConfig {
+    ApiRoleTokenConfig {
+        reader_token: optional_env_var(API_READER_TOKEN_ENV),
+        writer_token: optional_env_var(API_WRITER_TOKEN_ENV),
+        admin_token: optional_env_var(API_ADMIN_TOKEN_ENV),
+    }
+}
+
+fn log_auth_configuration(auth: &AuthService) {
+    let auth_status = auth.status();
     if auth_status.auth_enabled {
         log::info!("API authentication is enabled for /api routes.");
         log::info!("   - Auth store: {}", auth_status.store_path);
@@ -428,6 +534,49 @@ mod tests {
         }
         let error = resolve_model_idle_timeouts(&[], Some("1=60,x")).unwrap_err();
         assert!(error.contains(MODEL_IDLE_UNLOAD_SECONDS_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_reclaim_idle_floor_defaults_to_five_minutes_and_zero_turns_it_off() {
+        assert_eq!(
+            resolve_reclaim_idle_floor(None, None),
+            Ok(Some(Duration::from_secs(300)))
+        );
+        assert_eq!(
+            resolve_reclaim_idle_floor(None, Some(" 60 ")),
+            Ok(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(resolve_reclaim_idle_floor(Some(0), Some("60")), Ok(None));
+        assert_eq!(resolve_reclaim_idle_floor(None, Some("0")), Ok(None));
+        let error = resolve_reclaim_idle_floor(None, Some("5m")).unwrap_err();
+        assert!(error.contains(RECLAIM_IDLE_FLOOR_SECONDS_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_latency_budget_defaults_to_sixteen_and_zero_turns_it_off() {
+        assert_eq!(
+            resolve_latency_slots_per_caller(None),
+            Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER)
+        );
+        assert_eq!(DEFAULT_LATENCY_SLOTS_PER_CALLER, 16);
+        assert_eq!(
+            resolve_latency_slots_per_caller(Some(" ")),
+            Ok(DEFAULT_LATENCY_SLOTS_PER_CALLER)
+        );
+        assert_eq!(resolve_latency_slots_per_caller(Some(" 4 ")), Ok(4));
+        assert_eq!(resolve_latency_slots_per_caller(Some("0")), Ok(0));
+        let error = resolve_latency_slots_per_caller(Some("-1")).unwrap_err();
+        assert!(error.contains(LATENCY_SLOTS_PER_CALLER_ENV), "{error}");
+        assert!(resolve_latency_slots_per_caller(Some("many")).is_err());
+    }
+
+    #[test]
+    fn shm_size_flag_wins_then_environment_then_default() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(resolve_shm_size_bytes(None, None), 256 * MIB);
+        assert_eq!(resolve_shm_size_bytes(None, Some(" 512 ")), 512 * MIB);
+        assert_eq!(resolve_shm_size_bytes(Some(64), Some("512")), 64 * MIB);
+        assert_eq!(resolve_shm_size_bytes(None, Some("lots")), 256 * MIB);
     }
 
     #[test]

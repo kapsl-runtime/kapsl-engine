@@ -15,17 +15,16 @@ curl -fsSL https://downloads.kapsl.net/install-beta.sh | sh
 kapsl run model.aimod
 ```
 
-Managed vLLM and Linux x86_64 ONNX CPU/CUDA 12/TensorRT 10 and llama.cpp
-CPU/CUDA 12 profiles use the signed lazy cache. The ORT CPU candidate is built
-from an exact out-of-tree integrations commit and is distinguished from the
-legacy accelerator bundles by its signed standard-ABI marker. The managed-vLLM
-pack builds its connector from the exact `kapsl-integrations` commit in
-`.github/vllm-integration.lock`. Embedded ORT
-remains the default CPU rollback during parity certification. Provider
+Every model runs on a signed backend pack from the verified lazy cache: ONNX
+Runtime and llama.cpp packs (CPU on Linux x86_64 and arm64, macOS arm64 and
+Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
+the managed vLLM and SGLang packs. Kapsl compiles in neither ONNX Runtime nor
+llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
+commit and is distinguished from the legacy accelerator bundles by its signed
+standard-ABI marker. The managed-vLLM pack builds its connector from the exact
+`kapsl-integrations` commit in `.github/vllm-integration.lock`. Provider
 fallback remains package-controlled, and TensorRT is selected only when the
-model contract explicitly permits it. The portable core lazily loads llama.cpp
-CPU; the certified eager CUDA shared-KV profile remains the default during
-CUDA pack certification.
+model contract explicitly permits it.
 
 For a no-network host, prepare one verified bundle on a connected machine and
 run it directly after transfer:
@@ -49,8 +48,15 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 ## Repository Layout
 
 - `kapsl-runtime/`: main Rust workspace for the runtime binary
-- `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, HTTP API, and runtime entry point
+- `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
+- `kapsl-runtime/crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving) that the executable is built on
+- `kapsl-runtime/crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
+- `kapsl-runtime/crates/kapsl-backend-host/`: the host of signed backend packs: pack management, the native pack host, the llama.cpp and ONNX pack routes, and offline bundles
+- `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard
+- `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
 - `kapsl-runtime/crates/kapsl-mcp/`: optional backend-neutral MCP Streamable HTTP adapter
+- `kapsl-runtime/crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
+- `kapsl-runtime/crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, the loading spinner, terminal detection
 - `kapsl-runtime/ui/`: embedded web dashboard assets
 - `kapsl-runtime/docs/`: runtime-specific user and API docs
 - `kapsl-runtime/patches/`: active third-party crate patches used only by this workspace
@@ -69,9 +75,8 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 Reusable Rust libraries, client bindings, transports, schedulers, backend abstractions,
 RAG primitives, and Python packaging belong in `kapsl-sdk`.
 
-The [GPU memory pool design](docs/gpu-memory-pool-design.md) describes a common
-per-device allocation interface over local, IPC, and VMM backing regions and tracks
-the initial region registry and snapshot implementation.
+The [GPU memory pool design](docs/gpu-memory-pool-design.md) describes the
+per-device pool over local, IPC, and VMM backing regions.
 
 The optional MCP adapter is a northbound runtime protocol and remains in this
 repository. It calls the same governed inference service as HTTP and native

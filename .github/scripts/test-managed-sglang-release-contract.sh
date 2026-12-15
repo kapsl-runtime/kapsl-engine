@@ -10,11 +10,11 @@ bootstrap=".github/scripts/bootstrap-sglang-backend.sh"
 packager=".github/scripts/package-linux-sglang-backend.sh"
 checkout_verifier=".github/scripts/verify-sglang-integration-checkout.sh"
 wheel_verifier=".github/scripts/verify-managed-sglang-adapter-wheel.py"
-runtime="kapsl-runtime/crates/kapsl-cli/src/runtime/managed/sglang.rs"
-manager="kapsl-runtime/crates/kapsl-cli/src/backend/manager.rs"
+runtime="kapsl-runtime/crates/kapsl-managed-servers/src/sglang.rs"
+runtime_release="kapsl-runtime/crates/kapsl-engine-core/src/runtime/release.rs"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
 build_inputs=".github/scripts/release_build_inputs.py"
-adapter_version="0.2.0"
+adapter_version="0.3.0"
 sglang_version="0.5.23"
 torch_version="2.14.1"
 torchvision_version="0.29.2"
@@ -102,7 +102,7 @@ fi
 
 require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_ADAPTER_VERSION: &str = \"$adapter_version\";"
 require_literal "$runtime" "pub(crate) const MANAGED_SGLANG_BACKEND_VERSION: &str = \"$sglang_version\";"
-require_literal "$manager" "pub(crate) const MANAGED_SGLANG_PACK_PROFILE: &str = \"$pack_profile\";"
+require_literal "$runtime_release" "pub const MANAGED_SGLANG_PACK_PROFILE: &str = \"$pack_profile\";"
 
 require_literal "$packager" ': "${KAPSL_SGLANG_INTEGRATIONS_REF:?'
 require_literal "$packager" 'verify-sglang-integration-checkout.sh "$integrations_dir" "$integrations_ref"'

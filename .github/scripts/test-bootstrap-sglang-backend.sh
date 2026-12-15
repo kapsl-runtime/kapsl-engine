@@ -20,7 +20,7 @@ cat > "$bootstrap_root/python/bin/python3.12" <<'EOF'
 set -euo pipefail
 if [ "$#" -eq 0 ]; then
   cat >/dev/null
-  printf '%s\n' '{"adapter":"0.2.0","sglang":"0.5.23"}'
+  printf '%s\n' '{"adapter":"0.3.0","sglang":"0.5.23"}'
   exit 0
 fi
 if [ "${1:-}" = "-" ]; then
@@ -45,8 +45,8 @@ cat > "$bootstrap_root/installed-manifest.json" <<'EOF'
   "torchaudio": "2.11.0",
   "cuda_runtime": "13.0",
   "sglang": "0.5.23",
-  "adapter_distribution": "0.2.0",
-  "adapter": "0.2.0",
+  "adapter_distribution": "0.3.0",
+  "adapter": "0.3.0",
   "kv_abi": {"major": 1, "minor": 5},
   "participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG"
 }
@@ -90,7 +90,7 @@ test -x "$target_root/bin/python3.12"
 test -f "$target_root/kapsl-sglang-backend.json"
 test ! -e "$target_root/old-installation"
 grep -qF '"sglang": "0.5.23"' "$target_root/kapsl-sglang-backend.json"
-grep -qF '"adapter": "0.2.0"' "$target_root/kapsl-sglang-backend.json"
+grep -qF '"adapter": "0.3.0"' "$target_root/kapsl-sglang-backend.json"
 grep -qF '"kv_abi": {"major": 1, "minor": 5}' "$target_root/kapsl-sglang-backend.json"
 grep -qF '"participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG"' "$target_root/kapsl-sglang-backend.json"
 

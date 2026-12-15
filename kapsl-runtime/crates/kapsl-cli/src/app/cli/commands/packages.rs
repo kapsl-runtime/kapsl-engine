@@ -4,17 +4,22 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, ValueEnum};
 
-use crate::backend::ServingBackendPolicy;
+use kapsl_backend_host::BundleRequest;
+use kapsl_packaging::OAuthProvider;
+
+use super::ServingBackendArg;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Build Options")]
 pub(crate) struct BuildCommandArgs {
-    /// Build context: a model directory (containing kapsl.yaml) or a bare model file (.onnx, .gguf).
+    /// Build context: a model directory (optionally with a metadata.json) or a bare model file
+    /// (.onnx, .gguf).
     /// When omitted, the current directory is used as the context.
     #[arg(value_name = "CONTEXT")]
     pub(crate) context: Option<PathBuf>,
 
-    /// Explicit path to the source model file — use when the file lives outside the context directory
+    /// Model file to package when the context holds more than one. It must be inside the context
+    /// directory; a relative path is looked up in the context first.
     #[arg(long, value_name = "PATH")]
     pub(crate) model: Option<PathBuf>,
 
@@ -46,7 +51,7 @@ pub(crate) struct BuildCommandArgs {
     /// Deployment backend policy: auto, llama_cpp, vllm, or sglang.
     /// Stored as metadata.serving.backend; omitted for legacy behavior.
     #[arg(long, value_enum, value_name = "BACKEND")]
-    pub(crate) serving_backend: Option<ServingBackendPolicy>,
+    pub(crate) serving_backend: Option<ServingBackendArg>,
 
     /// Override the version string embedded in the package
     #[arg(long)]
@@ -77,10 +82,22 @@ pub(crate) struct BundleCommandArgs {
     pub(crate) backend_artifacts_dir: Option<PathBuf>,
 }
 
+impl From<BundleCommandArgs> for BundleRequest {
+    fn from(args: BundleCommandArgs) -> Self {
+        Self {
+            model: args.model,
+            output: args.output,
+            target: args.target,
+            backend_artifacts_dir: args.backend_artifacts_dir,
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Push Options")]
 pub(crate) struct PushCommandArgs {
-    /// Destination in the registry. Format: <repo>/<model>:<label>  (e.g. acme/gpt2:prod)
+    /// Destination in the registry. Format: [<repo>/]<model>[:<label>]  (e.g. acme/gpt2:prod).
+    /// The repo defaults to the official `kapsl` library and the label to `latest`.
     #[arg(value_name = "TARGET")]
     pub(crate) target: String,
 
@@ -111,7 +128,8 @@ pub(crate) struct PushCommandArgs {
     )
 )]
 pub(crate) struct PullCommandArgs {
-    /// Package to download. Format: <repo>/<model>:<label>  (e.g. acme/gpt2:prod)
+    /// Package to download. Format: [<repo>/]<model>[:<label>]  (e.g. qwen3-4b or acme/gpt2:prod).
+    /// The repo defaults to the official `kapsl` library and the label to `latest`.
     #[arg(value_name = "TARGET")]
     pub(crate) target: Option<String>,
 
@@ -140,8 +158,8 @@ pub(crate) struct LoginCommandArgs {
     pub(crate) remote_url: Option<String>,
 
     /// OAuth provider to use
-    #[arg(long, value_enum, default_value_t = OAuthProvider::GitHub)]
-    pub(crate) provider: OAuthProvider,
+    #[arg(long, value_enum, default_value_t = OAuthProviderArg::GitHub)]
+    pub(crate) provider: OAuthProviderArg,
 
     /// Local callback host for browser redirect
     #[arg(long, value_name = "HOST", default_value = "127.0.0.1")]
@@ -168,19 +186,21 @@ pub(crate) struct LoginCommandArgs {
     pub(crate) device_code: bool,
 }
 
+/// The values `--provider` accepts: the command-line form of the packaging
+/// feature's `OAuthProvider`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum OAuthProvider {
+pub(crate) enum OAuthProviderArg {
     #[value(name = "github", alias = "git-hub")]
     GitHub,
     #[value(name = "google")]
     Google,
 }
 
-impl OAuthProvider {
-    pub(crate) fn route_segment(self) -> &'static str {
-        match self {
-            Self::GitHub => "github",
-            Self::Google => "google",
+impl From<OAuthProviderArg> for OAuthProvider {
+    fn from(value: OAuthProviderArg) -> Self {
+        match value {
+            OAuthProviderArg::GitHub => Self::GitHub,
+            OAuthProviderArg::Google => Self::Google,
         }
     }
 }

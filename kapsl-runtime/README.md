@@ -13,13 +13,21 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 ## Layout
 
 - `Cargo.toml`: runtime workspace manifest
-- `crates/kapsl-cli/`: CLI, server orchestration, HTTP API, auth, metrics, RAG wiring, and runtime entry point
+- `crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
+- `crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving)
+- `crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
+- `crates/kapsl-backend-host/`: the host of signed backend packs: pack management, native pack host, pack routes, offline bundles
+- `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, RAG and extension services, embedded dashboard
+- `crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
+- `crates/kapsl-mcp/`: optional MCP Streamable HTTP adapter
+- `crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
+- `crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, loading spinner, terminal detection
 - `docs/`: runtime API and operations docs
 - `ui/`: embedded web dashboard assets
 - `patches/`: active third-party patches used by this workspace
 
 Shared Rust crates such as `kapsl-core`, `kapsl-backends`, `kapsl-llm`,
-`kapsl-scheduler`, `kapsl-ipc`, and `kapsl-shm` live in `kapsl-sdk`.
+`kapsl-scheduler`, and `kapsl-communication` live in `kapsl-sdk`.
 
 ## Building
 
