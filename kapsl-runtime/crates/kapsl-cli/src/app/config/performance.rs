@@ -1,7 +1,9 @@
 //! Resolution of CLI performance profiles.
 
-use super::*;
-use clap::{parser::ValueSource, ArgMatches};
+use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
+use clap::parser::ValueSource;
+use clap::ArgMatches;
+use kapsl_engine_core::runtime::config::auto_tune_policy;
 
 fn arg_user_supplied(matches: &ArgMatches, arg: &str) -> bool {
     !matches!(

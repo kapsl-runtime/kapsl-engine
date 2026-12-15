@@ -1,4 +1,7 @@
-use super::*;
+use crate::app::cli::{Args, PerformanceProfile};
+use kapsl_engine_core::runtime::config::resolve_runtime_state_layout;
+use kapsl_engine_core::runtime::env::DEFAULT_AUTH_STORE_FILENAME;
+use std::path::PathBuf;
 
 #[test]
 fn test_state_dir_namespaces_runtime_state_paths() {
@@ -32,9 +35,13 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         state_dir: Some(state_dir.clone()),
         topology: "data-parallel".to_string(),
         tp_degree: 1,
+        serving_backend: None,
         idle_unload_seconds: None,
         idle_unload_model: Vec::new(),
         idle_reload: false,
+        fail_fast: false,
+        reclaim_idle_floor_seconds: None,
+        reclaim_on_pressure: false,
         worker: false,
         worker_model_id: None,
         onnx_memory_pattern: None,
@@ -43,6 +50,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         onnx_bucket_dim_granularity: None,
         onnx_bucket_max_dims: None,
         onnx_peak_concurrency_hint: None,
+        onnx_intra_op_threads: None,
         onnx_model_tuning: Vec::new(),
         shm_size_mb: None,
         kv_compression_bits: Some(3_u8),

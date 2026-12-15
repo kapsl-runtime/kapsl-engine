@@ -1,7 +1,7 @@
 //! Presentation for `--help`: clap's styles and the epilogue shown
 //! after the generated option list.
 
-use crate::app::Ansi;
+use kapsl_terminal::Ansi;
 
 pub(crate) fn kapsl_help_styles() -> clap::builder::Styles {
     use clap::builder::styling::{AnsiColor, Effects};
@@ -38,6 +38,20 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
         &["kapsl list"],
     ),
     (
+        "# Chat with a loaded model, or answer one prompt and exit",
+        &[
+            "kapsl chat qwen3-4b",
+            "kapsl chat qwen3-4b \"Why is the sky blue?\"",
+        ],
+    ),
+    (
+        "# Try an embedding, rerank or classification model",
+        &[
+            "kapsl try bge-small \"a cat\" \"a kitten\" \"a car\"",
+            "kapsl try bge-reranker --query \"what is a panda?\" \"hi\" \"The giant panda is a bear.\"",
+        ],
+    ),
+    (
         "# Remove a loaded model (the package file is kept)",
         &["kapsl remove-model 2"],
     ),
@@ -47,6 +61,10 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
             "kapsl build ./models/gpt-llm",
             "kapsl build ./model.onnx --output ./model.aimod",
         ],
+    ),
+    (
+        "# Pull a model from the official Kapsl library (same as kapsl/qwen3-4b:latest)",
+        &["kapsl pull qwen3-4b --destination-dir ./models"],
     ),
     (
         "# Push / pull packages to/from a remote registry",
@@ -60,11 +78,8 @@ const HELP_EXAMPLES: &[(&str, &[&str])] = &[
         &["kapsl login", "kapsl login --device-code"],
     ),
     (
-        "# Add optional Windows GPU acceleration",
-        &[
-            "kapsl provider install cuda12",
-            "kapsl provider install tensorrt10",
-        ],
+        "# Install a backend before the first model needs it",
+        &["kapsl backend install llama-cpp", "kapsl backend install onnx"],
     ),
 ];
 
@@ -77,10 +92,6 @@ const HELP_ENV_VARS: &[(&str, &str)] = &[
     ("KAPSL_REMOTE_TOKEN", "Bearer token for push/pull"),
     ("KAPSL_OFFLINE", "Disable lazy-backend network access"),
     ("KAPSL_BACKEND_CACHE_DIR", "Lazy backend cache root"),
-    (
-        "KAPSL_GENERIC_NATIVE_PACKS",
-        "Set 0 only for explicit embedded ORT rollback",
-    ),
     (
         "KAPSL_TCP_AUTH_TOKEN",
         "Required native-inference token for non-loopback TCP",

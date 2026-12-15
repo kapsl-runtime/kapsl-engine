@@ -295,24 +295,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.73.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
-dependencies = [
- "bitflags 2.13.1",
- "cexpr",
- "clang-sys",
- "log",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex",
- "syn 3.0.3",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -482,18 +464,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d262e149917187838d5b42777c8253bcb64500067342904e7d429499a6f277e"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
-]
-
-[[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom",
 ]
 
 [[package]]
@@ -531,17 +502,6 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "windows-link",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
-dependencies = [
- "glob",
- "libc",
- "libloading",
 ]
 
 [[package]]
@@ -583,15 +543,6 @@ name = "clap_lex"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
-
-[[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
 
 [[package]]
 name = "cobs"
@@ -1260,26 +1211,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enumflags2"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
-dependencies = [
- "enumflags2_derive",
-]
-
-[[package]]
-name = "enumflags2_derive"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "env_filter"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1410,15 +1341,6 @@ name = "find-msvc-tools"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b73573e6edcd2af0cdf47bd6cb58f0b3839491263c314eaad1ccf24430e1de"
-
-[[package]]
-name = "find_cuda_helper"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f9e65c593dd01ac77daad909ea4ad17f0d6d1776193fc8ea766356177abdad"
-dependencies = [
- "glob",
-]
 
 [[package]]
 name = "fixedbitset"
@@ -1656,12 +1578,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
 name = "h2"
 version = "0.3.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1784,12 +1700,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hmac-sha256"
-version = "1.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec9d92d097f4749b64e8cc33d924d9f40a2d4eb91402b458014b781f5733d60f"
 
 [[package]]
 name = "hnsw_rs"
@@ -2262,16 +2172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.3",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2284,63 +2184,53 @@ dependencies = [
 
 [[package]]
 name = "kapsl"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
- "async-channel",
  "async-trait",
- "base64 0.22.1",
- "blake3",
- "cc",
  "clap",
- "cudarc",
- "dirs",
- "ed25519-dalek",
- "flate2",
- "fs2",
  "futures",
- "hyper 0.14.32",
- "image",
+ "kapsl-auth",
  "kapsl-backend-abi",
- "kapsl-backends",
+ "kapsl-backend-host",
  "kapsl-communication",
  "kapsl-core",
  "kapsl-engine-api",
+ "kapsl-engine-core",
  "kapsl-grpc",
  "kapsl-hal",
- "kapsl-kv-abi",
- "kapsl-llm",
- "kapsl-loader",
+ "kapsl-http",
+ "kapsl-managed-servers",
  "kapsl-mcp",
  "kapsl-monitor",
- "kapsl-native-test-adapter",
- "kapsl-rag",
- "kapsl-rag-sdk",
+ "kapsl-packaging",
  "kapsl-scheduler",
- "libc",
- "libloading",
+ "kapsl-terminal",
  "log",
- "mime_guess",
- "nvml-wrapper",
- "nvml-wrapper-sys",
- "ort",
  "parking_lot",
  "prometheus",
- "rand 0.8.7",
- "rust-embed",
- "semver",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
- "sysinfo",
- "tar",
  "tempfile",
- "tokenizers 0.20.4",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "ureq",
  "warp",
+]
+
+[[package]]
+name = "kapsl-auth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
@@ -2350,56 +2240,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
 
 [[package]]
-name = "kapsl-backend-llama-cpp"
+name = "kapsl-backend-host"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "cudarc",
+ "ed25519-dalek",
+ "flate2",
+ "fs2",
  "futures",
  "kapsl-backend-abi",
- "kapsl-engine-api",
- "kapsl-llama-cpp-sys-2",
- "kapsl-llm",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "kapsl-backends"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71edafdee551b4c68bce5bc3e31f045793a79146a7484485dda6e04bcdce878d"
-dependencies = [
- "async-stream",
- "async-trait",
- "cudarc",
- "futures",
- "half",
- "image",
  "kapsl-core",
  "kapsl-engine-api",
+ "kapsl-engine-core",
  "kapsl-hal",
- "kapsl-kernels",
- "kapsl-llama-cpp-2",
  "kapsl-llm",
  "kapsl-loader",
- "libc",
+ "kapsl-native-test-adapter",
+ "libloading",
  "log",
- "lru",
- "ndarray",
- "ort",
- "rand 0.8.7",
- "rustfft",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "kapsl-communication"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c57d8c000615024e44b60711783bdc555461b010d325063cd21b64a7870eeb"
+checksum = "dd6c3c514b7c5e949eebbd4ca372586473144fc9c53d3ee80226c0eaf921a27a"
 dependencies = [
  "async-trait",
  "bincode",
@@ -2415,9 +2292,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-core"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4328c2d4b6cec499618ecce62fdc852c6c1ee3f7b67f78fc573e0acfbf6b4192"
+checksum = "fb6079bcb5edf997896d9bbcb1e61b9c6141f62f2d87f774a22365e1f22b12de"
 dependencies = [
  "flate2",
  "fs2",
@@ -2449,10 +2326,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapsl-engine-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "cudarc",
+ "dirs",
+ "flate2",
+ "futures",
+ "kapsl-auth",
+ "kapsl-communication",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-hal",
+ "kapsl-kv-abi",
+ "kapsl-llm",
+ "kapsl-monitor",
+ "kapsl-scheduler",
+ "libc",
+ "log",
+ "nvml-wrapper",
+ "nvml-wrapper-sys",
+ "parking_lot",
+ "prometheus",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "kapsl-grpc"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b69fddae193507761852d4a130fc62ec2e63c6b3514198b702924477c9e6db1f"
+checksum = "2845272bc22000328ceafbd9098b48260e32ec30a76829c3c324cc5604e3b9bb"
 dependencies = [
  "async-trait",
  "futures",
@@ -2488,78 +2401,74 @@ dependencies = [
 ]
 
 [[package]]
-name = "kapsl-kernels"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "956c26c7c13744da76d0013777a27c4ec9043b492826a0368cd46eab549b993a"
+name = "kapsl-http"
+version = "0.1.0"
 dependencies = [
- "cudarc",
- "half",
+ "async-trait",
+ "base64 0.22.1",
+ "dirs",
+ "flate2",
+ "futures",
+ "image",
+ "kapsl-auth",
+ "kapsl-backend-abi",
+ "kapsl-backend-host",
+ "kapsl-communication",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-engine-core",
  "kapsl-hal",
+ "kapsl-llm",
+ "kapsl-managed-servers",
+ "kapsl-monitor",
+ "kapsl-rag",
+ "kapsl-rag-sdk",
+ "kapsl-scheduler",
  "log",
- "rayon",
+ "mime_guess",
+ "parking_lot",
+ "prometheus",
+ "rand 0.8.7",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokenizers 0.20.4",
+ "tokio",
+ "tracing",
+ "ureq",
+ "warp",
 ]
 
 [[package]]
 name = "kapsl-kv-abi"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b68530c8c09f2d69e74d907604d2138092af172a77db5465f545a077e6a3f30"
+checksum = "5e1f401e65c07fb323c06eaa0ceb17fff07993d811af3a2ac8b907e4e184c94f"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
 ]
 
 [[package]]
-name = "kapsl-llama-cpp-2"
-version = "0.1.146-kapsl.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67ef128bd24f1b50606f81f4dd1d9b17cf5ca344407566563a4527777e1523ac"
-dependencies = [
- "encoding_rs",
- "enumflags2",
- "kapsl-llama-cpp-sys-2",
- "thiserror 2.0.20",
- "tracing",
- "tracing-core",
-]
-
-[[package]]
-name = "kapsl-llama-cpp-sys-2"
-version = "0.1.146-kapsl.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d254c52efc2def11444bb4ef0725ea2a7fbcc02e6148d7fea1d67fe13aafe2"
-dependencies = [
- "bindgen",
- "cc",
- "cmake",
- "find_cuda_helper",
- "glob",
- "walkdir",
-]
-
-[[package]]
 name = "kapsl-llm"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcb70c4231caa9ecd63541beb6429e2b796bbae811b0e21691701b4b4a931b5c"
+checksum = "0fb9a547aac61b0009c6af8e1755c91eb2597b195c25507b0d9eccdfa6356dd2"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "cudarc",
  "futures",
  "half",
  "kapsl-core",
  "kapsl-engine-api",
  "kapsl-hal",
  "kapsl-kv-abi",
- "kapsl-llama-cpp-2",
- "kapsl-llama-cpp-sys-2",
- "kapsl-loader",
  "log",
  "ndarray",
- "ort",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2572,9 +2481,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-loader"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3faf2b31d3f1db60b946bfac8f9e284a9732a0939fc8d25d02b3b678125a6de0"
+checksum = "bec33e3d4192278ad5b8b2d1e937651d642abc341350bc7c627e695ea74189b8"
 dependencies = [
  "half",
  "log",
@@ -2583,6 +2492,33 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "kapsl-managed-servers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hyper 0.14.32",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-engine-core",
+ "kapsl-hal",
+ "kapsl-kv-abi",
+ "kapsl-monitor",
+ "libc",
+ "log",
+ "parking_lot",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -2622,6 +2558,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapsl-packaging"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "kapsl-auth",
+ "kapsl-core",
+ "kapsl-engine-core",
+ "kapsl-terminal",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tar",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "kapsl-rag"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2657,9 +2611,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-scheduler"
-version = "0.3.1"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "122b53d4652de415ca98663c33e5d16679acafcf27a2303e2ff1b8dd1a21e6d8"
+checksum = "c9ce6049c5e6b29038ca40083f637ddfaa2fd663e6ed894cb037a90cb8e34fae"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2673,6 +2627,13 @@ dependencies = [
  "rayon",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "kapsl-terminal"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
@@ -2767,21 +2728,6 @@ name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
-
-[[package]]
-name = "lru"
-version = "0.19.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
-dependencies = [
- "hashbrown 0.17.1",
-]
-
-[[package]]
-name = "lzma-rust2"
-version = "0.15.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e20f57f9918e5bd7bc58c22cdd70a6afc7375d4dd9683af5f2b34bd3d2bba619"
 
 [[package]]
 name = "mach2"
@@ -3236,31 +3182,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "ort"
-version = "2.0.0-rc.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a5df903c0d2c07b56950f1058104ab0c8557159f2741782223704de9be73c3c"
-dependencies = [
- "half",
- "ndarray",
- "ort-sys",
- "smallvec",
- "tracing",
- "ureq",
-]
-
-[[package]]
-name = "ort-sys"
-version = "2.0.0-rc.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06503bb33f294c5f1ba484011e053bfa6ae227074bdb841e9863492dc5960d4b"
-dependencies = [
- "hmac-sha256",
- "lzma-rust2",
- "ureq",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3435,15 +3356,6 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "primal-check"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc0d895b311e3af9902528fbb8f928688abbd95872819320517cc24ca6b2bd08"
-dependencies = [
- "num-integer",
 ]
 
 [[package]]
@@ -4036,20 +3948,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustfft"
-version = "6.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21db5f9893e91f41798c88680037dba611ca6674703c1a18601b01a72c8adb89"
-dependencies = [
- "num-complex",
- "num-integer",
- "num-traits",
- "primal-check",
- "strength_reduce",
- "transpose",
-]
-
-[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4274,9 +4172,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4452,17 +4350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "socks"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0c3dbbd9ae980613c6dd8e28a9407b50509d3803b57624d5dfe8315218cd58b"
-dependencies = [
- "byteorder",
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4524,12 +4411,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "strength_reduce"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
 
 [[package]]
 name = "strsim"
@@ -5096,16 +4977,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "transpose"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad61aed86bc3faea4300c7aee358b4c6d0c8d6ccc36524c96e4c92ccf26e77e"
-dependencies = [
- "num-integer",
- "strength_reduce",
-]
-
-[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5216,7 +5087,6 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
- "socks",
  "ureq-proto",
  "utf-8",
  "webpki-root-certs",

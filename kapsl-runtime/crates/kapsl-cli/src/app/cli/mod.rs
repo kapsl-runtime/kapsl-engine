@@ -2,9 +2,8 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::backend::BackendPlanCommandArgs;
-
 mod commands;
+mod format;
 mod help;
 mod invocation;
 mod run;
@@ -56,12 +55,14 @@ pub(crate) enum KapslCommand {
     Login(LoginCommandArgs),
     /// Manage extensions in a running Kapsl Engine
     Extension(ExtensionCommandArgs),
-    /// Install optional hardware acceleration support
-    Provider(ProviderCommandArgs),
     /// Hot-load a model into an already-running runtime (no restart required)
     AddModel(AddModelCommandArgs),
     /// List models loaded in a running Kapsl Engine
     List(ListCommandArgs),
+    /// Chat with a model in a running Kapsl Engine, or answer one prompt
+    Chat(ChatCommandArgs),
+    /// Send inputs to an embedding, rerank or classification model in a running Kapsl Engine
+    Try(TryCommandArgs),
     /// Stop, unload, and unregister a model from a running Kapsl Engine
     RemoveModel(RemoveModelCommandArgs),
 }

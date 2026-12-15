@@ -45,21 +45,50 @@ EOF
 chmod +x "${fake_bin}/nvidia-smi"
 
 # --- fixture payloads -------------------------------------------------------
+# make_bundle <asset> <marker> <current|legacy-cpu|legacy-cuda> [yes|no]
+# A current bundle (0.3.2 and later) holds only kapsl. A legacy one also carries
+# ONNX Runtime, and a legacy CUDA archive its CUDA provider and the provider
+# marker. The fourth argument says whether the fixture runtime has
+# `kapsl backend install` (older ones do not).
 make_bundle() {
     bundle_asset="$1"
     marker="$2"
-    accelerator="$3"
+    layout="$3"
+    backend_install="${4:-yes}"
     payload="${test_root}/payload-${marker}"
     rm -rf "${payload}"
     mkdir -p "${payload}"
-    cat > "${payload}/kapsl" <<EOF
-#!/bin/sh
-echo "${marker}"
+    echo '#!/bin/sh' > "${payload}/kapsl"
+    if [ "${backend_install}" = "yes" ]; then
+        # Stand in for `kapsl backend install`: record each request next to
+        # the binary instead of fetching a pack.
+        cat >> "${payload}/kapsl" <<'EOF'
+if [ "${1:-}" = "backend" ] && [ "${2:-}" = "install" ]; then
+    [ "${3:-}" = "--help" ] && exit 0
+    if [ -n "${FIXTURE_BACKEND_INSTALL_FAILS:-}" ]; then
+        echo "fixture pack signature mismatch" >&2
+        exit 1
+    fi
+    echo "$*" >> "$(dirname "$0")/backend-install.log"
+    exit 0
+fi
 EOF
+    else
+        cat >> "${payload}/kapsl" <<'EOF'
+if [ "${1:-}" = "backend" ]; then
+    echo "error: unrecognized subcommand '${2:-}'" >&2
+    exit 2
+fi
+EOF
+    fi
+    echo "echo \"${marker}\"" >> "${payload}/kapsl"
     chmod +x "${payload}/kapsl"
-    echo "core sidecar" > "${payload}/libonnxruntime.so.1"
-    if [ "${accelerator}" = "cuda" ]; then
-        echo '# vllm-v1-packed-cuda-ipc/flash-attn' >> "${payload}/kapsl"
+    case "${layout}" in
+        legacy-cpu | legacy-cuda)
+            echo "core sidecar" > "${payload}/libonnxruntime.so.1"
+            ;;
+    esac
+    if [ "${layout}" = "legacy-cuda" ]; then
         echo '{}' > "${payload}/kapsl-provider-cuda12.json"
         echo "cuda provider" > "${payload}/libonnxruntime_providers_cuda.so"
         echo "cudnn" > "${payload}/libcudnn.so.9"
@@ -69,48 +98,17 @@ EOF
 
 portable_asset="kapsl-${version}-linux-x86_64.tar.gz"
 cuda_asset="kapsl-${version}-linux-x86_64-cuda12.tar.gz"
-make_bundle "${portable_asset}" "portable" cpu
-make_bundle "${cuda_asset}" "cuda12" cuda
+arm_asset="kapsl-${version}-linux-aarch64.tar.gz"
+make_bundle "${portable_asset}" "portable" current
+make_bundle "${cuda_asset}" "cuda12" current
+make_bundle "${arm_asset}" "arm-portable" current
 
-make_vllm_pack() {
-    destination="$1"
-    backend_asset="kapsl-backend-vllm-${version}-linux-x86_64.tar.gz"
-    backend_payload="${test_root}/payload-vllm"
-    rm -rf "${backend_payload}"
-    mkdir -p "${backend_payload}/backends/vllm-bootstrap"
-    cat > "${backend_payload}/backends/vllm-bootstrap/bootstrap.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-bootstrap_root="$1"
-target_root="$2"
-mkdir -p "$target_root/bin"
-cp "$bootstrap_root/fake-python" "$target_root/bin/python"
-chmod 755 "$target_root/bin/python"
-printf 'fixture managed backend\n' > "$target_root/kapsl-vllm-backend.json"
-EOF
-    cat > "${backend_payload}/backends/vllm-bootstrap/fake-python" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod 755 \
-        "${backend_payload}/backends/vllm-bootstrap/bootstrap.sh" \
-        "${backend_payload}/backends/vllm-bootstrap/fake-python"
-    tar -czf "${destination}/${backend_asset}" -C "${backend_payload}" .
-    (cd "${destination}" && sha256sum "${backend_asset}" > "${backend_asset}.sha256")
-}
-
-make_vllm_pack "${asset_dir}"
-
-for provider in cuda12 tensorrt10; do
-    provider_payload="${test_root}/payload-provider-${provider}"
-    mkdir -p "${provider_payload}"
-    echo '{}' > "${provider_payload}/kapsl-provider-${provider}.json"
-    if [ "${provider}" = "cuda12" ]; then
-        echo "legacy cuda provider" > "${provider_payload}/libonnxruntime_providers_cuda.so"
-    fi
-    tar -czf "${asset_dir}/kapsl-provider-${provider}-${version}-linux-x86_64.tar.gz" \
-        -C "${provider_payload}" .
-done
+# Only releases before 0.3.2 publish a TensorRT provider pack.
+provider_payload="${test_root}/payload-provider-tensorrt10"
+mkdir -p "${provider_payload}"
+echo '{}' > "${provider_payload}/kapsl-provider-tensorrt10.json"
+tar -czf "${asset_dir}/kapsl-provider-tensorrt10-${version}-linux-x86_64.tar.gz" \
+    -C "${provider_payload}" .
 
 cat > "${asset_dir}/kapsl-${version}-linux-x86_64" <<'EOF'
 #!/bin/sh
@@ -122,8 +120,6 @@ cp "${installer_dir}/install.sh" "${release_dir}/install.sh"
 cp "${installer_dir}/install.sh" "${release_dir}/install-beta-base.sh"
 cp "${asset_dir}/${portable_asset}" "${beta_asset_dir}/${portable_asset}"
 cp "${asset_dir}/${cuda_asset}" "${beta_asset_dir}/${cuda_asset}"
-cp "${asset_dir}/kapsl-backend-vllm-${version}-linux-x86_64.tar.gz" "${beta_asset_dir}/"
-cp "${asset_dir}/kapsl-backend-vllm-${version}-linux-x86_64.tar.gz.sha256" "${beta_asset_dir}/"
 
 # --- fixture server ---------------------------------------------------------
 python3 -m http.server 18081 \
@@ -231,41 +227,50 @@ expect_file() {
     fi
 }
 
+# A current install holds kapsl and nothing else of the release's.
+expect_only_kapsl() {
+    extra="$(ls -A "${install_dir}" | grep -vxF -e kapsl -e backend-install.log || true)"
+    if [ -n "${extra}" ]; then
+        fail "expected only kapsl to be installed; also found: $(echo "${extra}" | tr '\n' ' ')"
+    fi
+}
+
+# The fixture runtime logs each `kapsl backend install` request it receives.
+expect_backend_install() {
+    if ! grep -qxF "$1" "${install_dir}/backend-install.log" 2>/dev/null; then
+        fail "expected the installer to run 'kapsl $1'"
+    fi
+}
+
+reject_backend_install() {
+    if [ -e "${install_dir}/backend-install.log" ]; then
+        fail "expected no 'kapsl backend install'; got $(tr '\n' ';' < "${install_dir}/backend-install.log")"
+    fi
+}
+
 # --- cases ------------------------------------------------------------------
-echo "case: CUDA installs one merged GGUF + ONNX bundle"
+echo "case: CUDA installs the CUDA build alone; its packs come on first use"
 run_install "cuda" cuda
 expect_status 0
 expect_binary "cuda12"
-expect_file "kapsl-provider-cuda12.json"
-expect_file "libonnxruntime_providers_cuda.so"
-expect_file "libcudnn.so.9"
-if [ -e "${install_dir}/backends/vllm/bin/python" ]; then
-    fail "default CUDA install eagerly installed managed vLLM"
-fi
-expect_log "GGUF models: CUDA compiled"
-expect_log "ONNX models: CUDA execution provider installed"
+expect_only_kapsl
+expect_log "signed llama.cpp and ONNX Runtime CUDA packs, verified and installed on first use"
+reject_log "CUDA compiled"
 expect_log "installed on first eligible run"
-reject_log "legacy split"
+reject_backend_install
 
-echo "case: direct CUDA wrapper selects the same merged bundle"
+echo "case: direct CUDA wrapper selects the same CUDA build"
 run_cuda_wrapper "cuda-wrapper" "${installer_dir}/install-cuda.sh"
 expect_status 0
 expect_binary "cuda12"
-expect_file "kapsl-provider-cuda12.json"
-expect_file "libonnxruntime_providers_cuda.so"
-if [ -e "${install_dir}/backends/vllm/bin/python" ]; then
-    fail "direct CUDA wrapper eagerly installed managed vLLM"
-fi
+expect_only_kapsl
+reject_backend_install
 
-echo "case: beta CUDA wrapper selects the merged beta bundle"
+echo "case: beta CUDA wrapper selects the beta CUDA build"
 run_cuda_wrapper "beta-cuda-wrapper" "${installer_dir}/install-beta-cuda.sh"
 expect_status 0
 expect_binary "cuda12"
-expect_file "kapsl-provider-cuda12.json"
-expect_file "libonnxruntime_providers_cuda.so"
-if [ -e "${install_dir}/backends/vllm/bin/python" ]; then
-    fail "beta CUDA wrapper eagerly installed managed vLLM"
-fi
+reject_backend_install
 
 echo "case: generic beta wrapper selects portable runtime without an NVIDIA driver"
 run_cuda_wrapper "beta-wrapper-cpu" "${installer_dir}/install-beta.sh"
@@ -284,69 +289,181 @@ chmod +x "${fake_bin}/nvidia-smi"
 run_cuda_wrapper "beta-wrapper-cuda" "${installer_dir}/install-beta.sh"
 expect_status 0
 expect_binary "cuda12"
-expect_file "kapsl-provider-cuda12.json"
 
-echo "case: managed-vLLM eager compatibility prefetch remains explicit"
+echo "case: vllm prefetch goes through kapsl backend install"
 run_install "cuda-prefetch" cuda vllm
 expect_status 0
-expect_file "backends/vllm/bin/python"
-expect_file "backends/vllm/kapsl-vllm-backend.json"
+expect_backend_install "backend install vllm --target linux-x86_64-cuda"
+if grep -qvF "backend install vllm " "${install_dir}/backend-install.log" 2>/dev/null; then
+    fail "a vllm prefetch also asked for another backend"
+fi
 expect_log "managed vLLM backend installed"
 
-echo "case: TensorRT adds only its provider to the merged CUDA bundle"
+echo "case: llama-cpp and onnx prefetch goes through kapsl backend install"
+run_install "cpu-prefetch-packs" cpu "llama-cpp, onnx"
+expect_status 0
+expect_binary "portable"
+expect_backend_install "backend install llama-cpp --target linux-x86_64-cpu"
+expect_backend_install "backend install onnx --target linux-x86_64-cpu"
+
+echo "case: all prefetches managed vLLM and every signed pack on CUDA"
+run_install "cuda-prefetch-all" cuda all
+expect_status 0
+expect_backend_install "backend install vllm --target linux-x86_64-cuda"
+expect_log "managed vLLM backend installed"
+expect_backend_install "backend install llama-cpp --target linux-x86_64-cuda"
+expect_backend_install "backend install onnx --target linux-x86_64-cuda"
+expect_backend_install "backend install sglang --target linux-x86_64-cuda"
+
+echo "case: all on a CPU install skips the CUDA-only servers"
+run_install "cpu-prefetch-all" cpu all
+expect_status 0
+expect_backend_install "backend install llama-cpp --target linux-x86_64-cpu"
+expect_backend_install "backend install onnx --target linux-x86_64-cpu"
+if grep -qF "sglang" "${install_dir}/backend-install.log" 2>/dev/null; then
+    fail "all on a CPU install asked for sglang"
+fi
+if grep -qF "vllm" "${install_dir}/backend-install.log" 2>/dev/null; then
+    fail "all on a CPU install asked for vllm"
+fi
+
+echo "case: a TensorRT install fetches the TensorRT ONNX pack, not a provider pack"
 run_install "tensorrt" tensorrt
 expect_status 0
 expect_binary "cuda12"
-expect_file "kapsl-provider-cuda12.json"
-expect_file "libonnxruntime_providers_cuda.so"
-expect_file "kapsl-provider-tensorrt10.json"
-if [ -e "${install_dir}/backends/vllm/bin/python" ]; then
-    fail "TensorRT install eagerly installed managed vLLM"
+expect_only_kapsl
+expect_backend_install "backend install onnx --target linux-x86_64-tensorrt"
+reject_log "provider pack"
+
+echo "case: a TensorRT install asks for the TensorRT ONNX pack and SGLang"
+run_install "tensorrt-prefetch-onnx" tensorrt "onnx,sglang"
+expect_status 0
+expect_backend_install "backend install onnx --target linux-x86_64-tensorrt"
+expect_backend_install "backend install sglang --target linux-x86_64-tensorrt"
+if grep -qF "llama-cpp" "${install_dir}/backend-install.log" 2>/dev/null; then
+    fail "an onnx,sglang prefetch also asked for llama-cpp"
 fi
-reject_log "legacy split"
+if grep -qF "vllm" "${install_dir}/backend-install.log" 2>/dev/null; then
+    fail "an onnx,sglang prefetch also asked for vllm"
+fi
 
-echo "case: CPU and the default install remain portable"
-run_install "cpu" cpu
-expect_status 0
-expect_binary "portable"
-reject_log "CUDA compiled"
-run_install "default" -
-expect_status 0
-expect_binary "portable"
-reject_log "CUDA compiled"
+echo "case: vllm or sglang named on a CPU install fails before downloading"
+for backend in vllm sglang; do
+    run_install "cpu-prefetch-${backend}" cpu "${backend}"
+    if [ "${install_status}" -eq 0 ]; then
+        fail "a ${backend} prefetch on a CPU install unexpectedly succeeded"
+    fi
+    expect_log "vllm and sglang run on CUDA only"
+    if [ -e "${install_dir}/kapsl" ]; then
+        fail "a ${backend} prefetch on a CPU install installed a runtime"
+    fi
+done
 
-echo "case: an older split CUDA release remains installable"
-cp "${asset_dir}/${cuda_asset}" "${test_root}/merged-cuda.tar.gz"
-make_bundle "${cuda_asset}" "legacy-cuda12" cpu
+echo "case: an unknown backend prefetch fails before downloading"
+run_install "prefetch-invalid" cpu "llama-cpp,triton"
+if [ "${install_status}" -eq 0 ]; then
+    fail "an unknown backend prefetch unexpectedly succeeded"
+fi
+expect_log "Unsupported backend prefetch 'triton'"
+if [ -e "${install_dir}/kapsl" ]; then
+    fail "an unknown backend prefetch installed a runtime"
+fi
+
+echo "case: a failed pack prefetch fails the install"
+export FIXTURE_BACKEND_INSTALL_FAILS=1
+run_install "prefetch-fails" cpu llama-cpp
+unset FIXTURE_BACKEND_INSTALL_FAILS
+if [ "${install_status}" -eq 0 ]; then
+    fail "a failed pack prefetch unexpectedly succeeded"
+fi
+expect_log "fixture pack signature mismatch"
+
+echo "case: llama-cpp and onnx packs are prefetched on linux-aarch64 too"
+cp "${fake_bin}/uname" "${test_root}/uname-x86_64"
+cat > "${fake_bin}/uname" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    -m) echo aarch64 ;;
+    *) echo Linux ;;
+esac
+EOF
+run_install "arm-prefetch" cpu "llama-cpp,onnx"
+cp "${test_root}/uname-x86_64" "${fake_bin}/uname"
+expect_status 0
+expect_binary "arm-portable"
+expect_backend_install "backend install llama-cpp --target linux-aarch64-cpu"
+expect_backend_install "backend install onnx --target linux-aarch64-cpu"
+
+echo "case: an older runtime without backend install"
+cp "${asset_dir}/${portable_asset}" "${test_root}/current-portable.tar.gz"
+make_bundle "${portable_asset}" "old-portable" legacy-cpu no
+run_install "old-prefetch" cpu llama-cpp
+if [ "${install_status}" -eq 0 ]; then
+    fail "a named prefetch on a runtime without backend install unexpectedly succeeded"
+fi
+expect_log "has no 'kapsl backend install' command"
+run_install "old-prefetch-all" cpu all
+expect_status 0
+expect_binary "old-portable"
+expect_log "it fetches the llama-cpp pack on first use"
+expect_log "it fetches the onnx pack on first use"
+cp "${test_root}/current-portable.tar.gz" "${asset_dir}/${portable_asset}"
+cp "${asset_dir}/${cuda_asset}" "${test_root}/current-cuda.tar.gz"
+make_bundle "${cuda_asset}" "old-cuda12" legacy-cuda no
+run_install "old-prefetch-vllm" cuda vllm
+if [ "${install_status}" -eq 0 ]; then
+    fail "a named vllm prefetch on a runtime without backend install unexpectedly succeeded"
+fi
+expect_log "so the vllm pack cannot be prefetched"
+run_install "old-prefetch-cuda-all" cuda all
+expect_status 0
+expect_binary "old-cuda12"
+expect_log "it fetches the vllm pack on first use"
+expect_log "it fetches the sglang pack on first use"
+expect_log "managed vLLM will be verified and installed on first eligible run"
+cp "${test_root}/current-cuda.tar.gz" "${asset_dir}/${cuda_asset}"
+
+echo "case: a CUDA release before 0.3.2 keeps its built-in engines and TensorRT provider pack"
+cp "${asset_dir}/${cuda_asset}" "${test_root}/current-cuda.tar.gz"
+make_bundle "${cuda_asset}" "legacy-cuda12" legacy-cuda
 run_install "legacy-cuda" cuda
 expect_status 0
 expect_binary "legacy-cuda12"
 expect_file "kapsl-provider-cuda12.json"
 expect_file "libonnxruntime_providers_cuda.so"
-expect_log "legacy split ONNX CUDA provider pack"
-cp "${test_root}/merged-cuda.tar.gz" "${asset_dir}/${cuda_asset}"
+expect_log "GGUF models: CUDA compiled"
+expect_log "ONNX models: CUDA execution provider installed"
+reject_backend_install
+run_install "legacy-tensorrt" tensorrt
+expect_status 0
+expect_binary "legacy-cuda12"
+expect_file "kapsl-provider-tensorrt10.json"
+expect_log "Installing Kapsl tensorrt10 provider pack"
+reject_backend_install
+cp "${test_root}/current-cuda.tar.gz" "${asset_dir}/${cuda_asset}"
 
-echo "case: missing managed-vLLM pack fails closed"
-backend_asset="kapsl-backend-vllm-${version}-linux-x86_64.tar.gz"
-mv "${asset_dir}/${backend_asset}" "${test_root}/held-vllm.tar.gz"
-run_install "vllm-missing" cuda vllm
-if [ "${install_status}" -eq 0 ]; then
-    fail "missing managed-vLLM pack unexpectedly succeeded"
-fi
-if [ -e "${install_dir}/backends/vllm/bin/python" ]; then
-    fail "missing managed-vLLM pack installed a backend"
-fi
-mv "${test_root}/held-vllm.tar.gz" "${asset_dir}/${backend_asset}"
+echo "case: CPU and the default install remain portable"
+run_install "cpu" cpu
+expect_status 0
+expect_binary "portable"
+expect_only_kapsl
+reject_log "CUDA compiled"
+reject_backend_install
+run_install "default" -
+expect_status 0
+expect_binary "portable"
+reject_log "CUDA compiled"
+reject_backend_install
 
-echo "case: corrupt managed-vLLM pack fails checksum validation"
-cp "${asset_dir}/${backend_asset}" "${test_root}/valid-vllm.tar.gz"
-printf 'corrupt' > "${asset_dir}/${backend_asset}"
-run_install "vllm-corrupt" cuda vllm
+echo "case: a vllm pack that fails verification fails the install"
+export FIXTURE_BACKEND_INSTALL_FAILS=1
+run_install "vllm-fails" cuda vllm
+unset FIXTURE_BACKEND_INSTALL_FAILS
 if [ "${install_status}" -eq 0 ]; then
-    fail "corrupt managed-vLLM pack unexpectedly succeeded"
+    fail "a failed vllm pack install unexpectedly succeeded"
 fi
-expect_log "Managed-vLLM backend checksum mismatch"
-cp "${test_root}/valid-vllm.tar.gz" "${asset_dir}/${backend_asset}"
+expect_log "fixture pack signature mismatch"
+reject_log "managed vLLM backend installed"
 
 echo "case: missing CUDA bundle fails instead of silently installing CPU"
 mv "${asset_dir}/${cuda_asset}" "${test_root}/held-cuda.tar.gz"
@@ -376,6 +493,35 @@ run_install "cpu-no-bundle" cpu
 expect_status 0
 expect_binary "single-exe"
 mv "${test_root}/held-portable.tar.gz" "${asset_dir}/${portable_asset}"
+
+echo "case: the release check covers every asset install.sh downloaded"
+checked="${test_root}/checked-assets"
+"${script_dir}/verify-installer-assets.sh" \
+    --version "${version}" --platform linux-x86_64 --list > "${checked}"
+covered="${test_root}/covered-assets"
+cp "${checked}" "${covered}"
+"${script_dir}/verify-installer-assets.sh" \
+    --version "${version}" --platform linux-aarch64 --list >> "${covered}"
+# One download is not required of a release: the TensorRT provider pack, which
+# only releases before 0.3.2 have.
+echo "kapsl-provider-tensorrt10-${version}-linux-x86_64.tar.gz" >> "${covered}"
+requested="${test_root}/requested-assets"
+sed -n 's#.*"GET /runtime/\(beta/\)\{0,1\}v'"${version}"'/\([^ ]*\) HTTP.*#\2#p' "${server_log}" \
+    | sort -u > "${requested}"
+log_file="${requested}"
+if [ ! -s "${requested}" ]; then
+    fail "the fixture server recorded no asset downloads"
+fi
+while IFS= read -r asset; do
+    if ! grep -Fxq "${asset}" "${covered}"; then
+        fail "install.sh downloaded '${asset}', which verify-installer-assets.sh does not check"
+    fi
+done < "${requested}"
+while IFS= read -r asset; do
+    if ! grep -Fxq "${asset}" "${requested}"; then
+        fail "the release check requires '${asset}', which no case downloaded"
+    fi
+done < "${checked}"
 
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} install.sh case(s) failed." >&2

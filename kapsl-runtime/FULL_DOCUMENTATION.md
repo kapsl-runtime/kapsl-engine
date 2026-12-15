@@ -21,7 +21,15 @@ Core capabilities:
 Top-level runtime paths:
 
 - `kapsl-runtime/Cargo.toml`: workspace manifest.
-- `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI and HTTP server.
+- `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI, startup, and the gRPC, MCP and native transport adapters.
+- `kapsl-runtime/crates/kapsl-engine-core`: the runtime (model lifecycle, memory, serving).
+- `kapsl-runtime/crates/kapsl-managed-servers`: vLLM and SGLang run as supervised child servers.
+- `kapsl-runtime/crates/kapsl-backend-host`: signed backend packs, the native pack host and offline bundles.
+- `kapsl-runtime/crates/kapsl-http`: HTTP server (REST and OpenAI-compatible API, dashboard).
+- `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.
+- `kapsl-runtime/crates/kapsl-mcp`: optional MCP adapter.
+- `kapsl-runtime/crates/kapsl-packaging`: building, pushing and pulling `.aimod` packages, and registry login.
+- `kapsl-runtime/crates/kapsl-terminal`: terminal styling and the loading spinner for the command line.
 - `kapsl-runtime/ui`: web dashboard static files.
 - `kapsl-runtime/docs`: runtime-specific documentation.
 - `kapsl-runtime/patches`: active third-party patches used by this workspace.
@@ -32,9 +40,8 @@ Shared Rust crates live in the separate `kapsl-sdk` repository:
 - `kapsl-engine-api`: shared engine/request/response types.
 - `kapsl-backends`: backend selection and provider factory.
 - `kapsl-scheduler`: scheduler queues and priority routing.
-- `kapsl-ipc`: socket/TCP protocol server.
-- `kapsl-shm`: shared memory transport primitives.
-- `kapsl-transport`: common transport abstractions.
+- `kapsl-communication`: native transports (socket/TCP protocol servers, shared memory, their clients). It replaced `kapsl-transport`, `kapsl-ipc` and `kapsl-shm`.
+- `kapsl-grpc`: gRPC service and server.
 - `kapsl-pyo3`: Python extension package (`kapsl_sdk`).
 - `kapsl-llm`: LLM backend and RAG prompt composition.
 - `kapsl-rag`: extension runtime, doc store, vector store.
@@ -114,6 +121,9 @@ Key run flags:
 - `--idle-unload-seconds <SECONDS>` (default off): stop a model after it has served no inference requests for this long, freeing its memory for other work on the same GPU. The model stays registered as inactive. Also read from `KAPSL_IDLE_UNLOAD_SECONDS`; `0` turns it off. See [Idle model unloading](docs/configuration.md#idle-model-unloading).
 - `--idle-unload-model <MODEL_ID>=<SECONDS>` (repeatable): idle timeout for one model, overriding `--idle-unload-seconds`; `0` keeps that model loaded. Also read from `KAPSL_MODEL_IDLE_UNLOAD_SECONDS` as comma-separated entries.
 - `--idle-reload` (default off): load a model that was stopped for being idle again when the next request for it arrives. If its memory is in use, for example by a training job, the request fails with HTTP 503 and can be retried. Also read from `KAPSL_IDLE_RELOAD`.
+- `--fail-fast` (default off): stop the runtime when any model given at startup fails to load. Without it Kapsl serves the models that loaded and lists a failed one as `inactive` in `GET /api/models`, with the reason in `load_error`; it still exits when no model loads. Also read from `KAPSL_FAIL_FAST`.
+- `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
+- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
 ONNX runtime tuning flags:
 
@@ -135,7 +145,7 @@ The scheduler uses an internal `WorkQueue` per GPU worker with a fixed capacity 
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest queued request is evicted (and receives an overload error); the new request is enqueued. |
 
-The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue and may be micro-batched.
+The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
 
 Performance profile tuning (applies only when related flags are not explicitly passed):
 
@@ -650,15 +660,15 @@ Server pressure env vars:
 - `KAPSL_SERVER_PRESSURE_MEMORY_CONSERVE_PCT`: memory usage % above which runtime enters conserve pressure state.
 - `KAPSL_SERVER_PRESSURE_MEMORY_EMERGENCY_PCT`: memory usage % above which runtime enters emergency pressure state.
 - `KAPSL_SERVER_PRESSURE_GPU_UTIL_CONSERVE_PCT`: GPU utilization % threshold for conserve state.
-- `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT`: GPU utilization % threshold for emergency state.
+- `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT`: GPU utilization % threshold for emergency state. Unset by default: a busy GPU alone is not an emergency.
 - `KAPSL_SERVER_PRESSURE_GPU_MEM_CONSERVE_PCT`: GPU memory usage % threshold for conserve state.
 - `KAPSL_SERVER_PRESSURE_GPU_MEM_EMERGENCY_PCT`: GPU memory usage % threshold for emergency state.
 - `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`: max new tokens allowed per request in conserve state.
 - `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS`: max new tokens allowed per request in emergency state.
 
-Physical CUDA pool env vars (stable shared-KV CUDA profile):
+Physical CUDA pool env vars (CUDA build):
 
-- `KAPSL_GPU_DEVICE_POOL_MODE[_<id>]`: `auto`, `fixed`, or `off`. The stable `gguf-cuda-shared-kv` profile defaults to automatic sizing; other profiles remain off unless explicitly enabled.
+- `KAPSL_GPU_DEVICE_POOL_MODE[_<id>]`: `auto`, `fixed`, or `off`. Unset, a device that a pooled startup model uses gets automatic sizing.
 - `KAPSL_GPU_DEVICE_POOL_BYTES[_<id>]`: exact positive backing size and implicit fixed-mode override; accepts byte, `k`, `m`, and `g` suffixes.
 - `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_<id>]`: automatic-mode room retained for scratch, native-KV fallback, and later models; zero is valid.
 - `CUDA_DEVICE_MEMORY_LIMIT[_<id>]` / `KAPSL_GPU_MEMORY_LIMIT_MB`: strict automatic-sizing and admission ceiling.
@@ -679,7 +689,7 @@ backing capacity.
 
 GPU co-tenancy env vars:
 
-- `KAPSL_COTENANCY_GUARD` (`1`/`true`/`on`, default off): probe each monitor tick (via `nvidia-smi --query-compute-apps`) for other processes using the GPU — e.g. a training job sharing the card. When enabled:
+- `KAPSL_COTENANCY_GUARD` (`1`/`true`/`on`, default off): probe each monitor tick (via `nvidia-smi --query-compute-apps`) for other processes using the GPU — e.g. a training job sharing the card. Kapsl's own process and its descendants (managed vLLM servers and their workers) are not counted; a process whose parent cannot be read, such as one `nvidia-smi` reports from another PID namespace, is. When enabled:
   - The live KV block ceiling shrinks by the co-tenant's VRAM footprint (plus a safety reserve of 10% of the budget, 512 MiB minimum), so the scheduler admits fewer concurrent sequences instead of racing the neighbor into an OOM. The ceiling shrinks immediately but recovers gradually (a quarter of the gap per 2 s tick) so batch width doesn't flap with the trainer's allocation sawtooth. Excess requests queue and are subject to the normal `KAPSL_SCHEDULER_QUEUE_OVERFLOW_POLICY` ingress rejection.
   - Co-tenant bytes are excluded from the GPU-memory pressure ratio, so a neighbor's usage no longer trips conserve/emergency and truncates request outputs — co-tenant pressure is answered with lower concurrency, not shorter answers.
   - The auto-scaler suppresses queue-depth scale-ups while a co-tenant is squeezing the ceiling, since a new replica on the same starved device would thrash.
@@ -705,9 +715,15 @@ CPU memory governance:
   request-transient reservations share the complementary half, preventing a
   full logical KV cache from overcommitting host memory. Reservations are
   released with the model, replica, or request lease. Model loads are serialized
-  for a before/after process-RSS sample; reconciliation can raise (but never
-  lower) the conservative model reservation. This is accounting only: Kapsl
-  does not reserve a second physical CPU arena.
+  for a before/after sample of the process memory the kernel cannot drop
+  (anonymous and shared-memory pages; RSS where Linux `/proc` does not report
+  the split); reconciliation can raise (but never lower) the conservative model
+  reservation. File-backed pages of a mapped model file are page cache and are
+  covered by the model's planned weights: llama.cpp keeps a GGUF mapped after
+  repacking its weights for the CPU, so counting RSS charged them twice. The
+  admission authority observes the same measure; `/api/system/stats` still
+  reports RSS. This is accounting only: Kapsl does not reserve a second
+  physical CPU arena.
 
 Provider memory governance:
 
@@ -735,10 +751,8 @@ manager, and non-CUDA providers use accounting adapters. Physical allocations
 shared by replicas are charged once while each replica keeps its own ownership
 reference.
 
-When a CUDA pool is materialized, the native and `gguf-native` paths allocate
-weights, scratch/workspace, block tables, request buffers, and KV blocks from
-typed views over that pool. ONNX CUDA/TensorRT sessions use the pool through the
-ORT environment allocator. Compatible rank-4 autoregressive ONNX graphs also
+When a CUDA pool is materialized, ONNX CUDA/TensorRT sessions use the pool
+through the ORT environment allocator. Compatible rank-4 autoregressive ONNX graphs also
 retain authoritative `present.*` KV OrtValues on CUDA and bind them directly as
 the next step's `past_key_values.*`; an unsupported graph, disabled/fallback
 allocator, isolated worker, or binding failure uses the host KV implementation.
@@ -754,9 +768,9 @@ The runtime monitors system resource utilization and adjusts inference behavior 
 | --- | --- |
 | `Normal` | No constraints applied. |
 | `Conserve` | Token generation is capped to `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`. |
-| `Emergency` | Token generation is capped to `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS`. |
+| `Emergency` | Token generation is capped to `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS` (default 128) and throughput requests are rejected with `429`. |
 
-Thresholds are configured via env vars (see Section 12). The runtime evaluates pressure state continuously using `evaluate_runtime_pressure_state()`.
+Thresholds are configured via env vars (see Section 12). Memory decides the emergency state; GPU utilization reaches it only with `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT` set. The runtime evaluates pressure state continuously using `evaluate_authority_pressure_state()`.
 
 ## 14. LLM Shared KV Cache
 

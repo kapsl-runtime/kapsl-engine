@@ -1,6 +1,9 @@
 //! Commands that manage models through a running runtime's HTTP API.
 
-use std::path::PathBuf;
+use super::runtime_client::RuntimeConnectionArgs;
+use super::ServingBackendArg;
+use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Add-Model Options")]
@@ -9,21 +12,8 @@ pub(crate) struct AddModelCommandArgs {
     #[arg(short, long, required = true, value_name = "PATH")]
     pub(crate) model: Vec<PathBuf>,
 
-    /// HTTP port of the running runtime's API server
-    #[arg(long, default_value_t = 9095, value_name = "PORT")]
-    pub(crate) http_port: u16,
-
-    /// Hostname or IP of the running runtime's API server
-    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
-    pub(crate) http_host: String,
-
-    /// Full base URL of the running runtime (overrides --http-host / --http-port)
-    #[arg(long, value_name = "URL")]
-    pub(crate) http_url: Option<String>,
-
-    /// Bearer token if the runtime has API authentication enabled
-    #[arg(long, value_name = "TOKEN")]
-    pub(crate) auth_token: Option<String>,
+    #[command(flatten)]
+    pub(crate) connection: RuntimeConnectionArgs,
 
     /// Parallelism topology for the new model(s) — same values as `kapsl run --topology`
     #[arg(long, default_value = "data-parallel", value_name = "TOPOLOGY")]
@@ -48,26 +38,37 @@ pub(crate) struct AddModelCommandArgs {
     /// runtime has a default timeout. Omit to use the runtime's setting.
     #[arg(long, value_name = "SECONDS")]
     pub(crate) idle_unload_seconds: Option<u64>,
+
+    /// Engine to serve the new model(s) with, in place of the package's
+    /// metadata.serving.backend: auto, llama_cpp, vllm, or sglang. vllm and
+    /// sglang also need the runtime to have started with such a model.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<ServingBackendArg>,
+}
+
+impl AddModelCommandArgs {
+    /// The body of POST /api/models/start for one model.
+    pub(crate) fn start_request(&self, model_path: &Path) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "model_path": model_path.to_string_lossy(),
+            "topology": self.topology,
+            "tp_degree": self.tp_degree,
+        });
+        if let Some(seconds) = self.idle_unload_seconds {
+            payload["idle_unload_seconds"] = seconds.into();
+        }
+        if let Some(backend) = self.serving_backend {
+            payload["serving_backend"] = ServingBackendPolicy::from(backend).as_str().into();
+        }
+        payload
+    }
 }
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "List Options")]
 pub(crate) struct ListCommandArgs {
-    /// HTTP port of the running runtime's API server
-    #[arg(long, default_value_t = 9095, value_name = "PORT")]
-    pub(crate) http_port: u16,
-
-    /// Hostname or IP of the running runtime's API server
-    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
-    pub(crate) http_host: String,
-
-    /// Full base URL of the running runtime (overrides --http-host / --http-port)
-    #[arg(long, value_name = "URL")]
-    pub(crate) http_url: Option<String>,
-
-    /// Bearer token if the runtime has API authentication enabled
-    #[arg(long, value_name = "TOKEN")]
-    pub(crate) auth_token: Option<String>,
+    #[command(flatten)]
+    pub(crate) connection: RuntimeConnectionArgs,
 
     /// Print the complete API response as JSON instead of a table
     #[arg(long)]
@@ -79,27 +80,21 @@ pub(crate) struct ListCommandArgs {
 }
 
 #[derive(clap::Args, Debug)]
-#[command(next_help_heading = "Remove-Model Options")]
+// remove-model needs an admin token; its --auth-token help says so.
+#[command(
+    next_help_heading = "Remove-Model Options",
+    mut_arg("auth_token", |arg| arg.help(
+        "Admin bearer token if the runtime has API authentication enabled \
+         (default: $KAPSL_API_TOKEN_ADMIN)"
+    ))
+)]
 pub(crate) struct RemoveModelCommandArgs {
     /// ID of the model to remove (shown by `kapsl list`)
     #[arg(value_name = "MODEL_ID")]
     pub(crate) model_id: u32,
 
-    /// HTTP port of the running runtime's API server
-    #[arg(long, default_value_t = 9095, value_name = "PORT")]
-    pub(crate) http_port: u16,
-
-    /// Hostname or IP of the running runtime's API server
-    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
-    pub(crate) http_host: String,
-
-    /// Full base URL of the running runtime (overrides --http-host / --http-port)
-    #[arg(long, value_name = "URL")]
-    pub(crate) http_url: Option<String>,
-
-    /// Admin bearer token if the runtime has API authentication enabled
-    #[arg(long, value_name = "TOKEN")]
-    pub(crate) auth_token: Option<String>,
+    #[command(flatten)]
+    pub(crate) connection: RuntimeConnectionArgs,
 
     /// HTTP request timeout (ms)
     #[arg(long, default_value_t = 30000, value_name = "MS")]

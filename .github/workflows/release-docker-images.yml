@@ -94,8 +94,10 @@ jobs:
             runner: ubuntu-latest
             suffix: cuda
             platforms: linux/amd64
+          # TensorRT comes from the onnx/tensorrt10 pack, so this tag is the
+          # CUDA image, kept for those who already pull it.
           - variant: tensorrt
-            dockerfile: docker/Dockerfile.tensorrt
+            dockerfile: docker/Dockerfile.cuda
             runner: ubuntu-latest
             suffix: tensorrt
             platforms: linux/amd64

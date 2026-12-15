@@ -12,6 +12,16 @@ import re
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?")
 # The exact kapsl-integrations commit the managed-vLLM connector is built from.
 VLLM_INTEGRATION_LOCK = Path(".github/vllm-integration.lock")
+# The ONNX Runtime GPU packs a beta builds in the workflow's host-only ort-gpu
+# job (outside the CUDA container matrix). Stable imports them instead.
+ORT_GPU_PROFILES = ("cuda12", "tensorrt10")
+# The platforms whose ONNX Runtime CPU pack every release builds natively in
+# the cpu-packs job. On linux-x86_64 a beta builds it in the ort-cpu matrix
+# component and stable imports it with the signed ORT release.
+ORT_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
+# The platforms whose llama.cpp CPU pack the same job builds; linux-x86_64 is
+# the llama-cpu matrix component.
+LLAMA_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
 
 
 def flag(environ, name):
@@ -40,12 +50,22 @@ def components(stable, cache_only=False):
     ]
     if not cache_only:
         result.append({"component": "vllm", "target": "", "profile": ""})
+        # The stable GPU gate qualifies the signed SGLang pack of the exact
+        # candidate (certify-managed-sglang-pack.sh), so stable ships it too.
+        result.append({"component": "sglang", "target": "", "profile": ""})
         if not stable:
-            # Managed SGLang ships in betas until a stable release has
-            # qualified it on a GPU through the release gate.
-            result.append({"component": "sglang", "target": "", "profile": ""})
             result.append({"component": "ort-cpu", "target": "", "profile": ""})
     return result
+
+
+def assembled_components(stable):
+    """Every build part the assembly expects: the matrix plus the other jobs' packs."""
+    names = [item["component"] for item in components(stable)]
+    if not stable:
+        names += [f"ort-{profile}" for profile in ORT_GPU_PROFILES]
+    names += [f"ort-cpu-{platform}" for platform in ORT_CPU_PLATFORMS]
+    names += [f"llama-cpu-{platform}" for platform in LLAMA_CPU_PLATFORMS]
+    return names
 
 
 def plan(environ, manifest, vllm_lock):
@@ -82,7 +102,7 @@ def plan(environ, manifest, vllm_lock):
 def assemble(root, output, version, commit, stable):
     if not VERSION.fullmatch(version) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Invalid release version or source commit")
-    expected = {f"build-cuda-{item['component']}-{commit}" for item in components(stable)}
+    expected = {f"build-cuda-{name}-{commit}" for name in assembled_components(stable)}
     if {path.name for path in root.iterdir()} != expected:
         raise ValueError("Downloaded component set does not match the release plan")
     if output.exists() and (output.is_symlink() or any(output.iterdir())):

@@ -16,7 +16,7 @@ fi
 
 integrations_dir="${KAPSL_SGLANG_INTEGRATIONS_DIR:-kapsl-integrations-sglang}"
 integrations_ref="$KAPSL_SGLANG_INTEGRATIONS_REF"
-adapter_version="0.2.0"
+adapter_version="0.3.0"
 kv_abi_major="1"
 kv_abi_minor="5"
 participant_config_env="KAPSL_KV_PARTICIPANT_CONFIG"

@@ -5,11 +5,12 @@ lock_file=".github/scripts/managed-vllm-cu130.lock"
 bootstrap=".github/scripts/bootstrap-vllm-backend.sh"
 packager=".github/scripts/package-linux-vllm-backend.sh"
 index_generator=".github/scripts/generate-backend-index.py"
-runtime="kapsl-runtime/crates/kapsl-cli/src/runtime/managed/mod.rs"
+runtime="kapsl-runtime/crates/kapsl-managed-servers/src/lib.rs"
+runtime_environment="kapsl-runtime/crates/kapsl-managed-servers/src/environment.rs"
 integration_verifier=".github/scripts/verify-vllm-integration-checkout.sh"
 integration_lock=".github/vllm-integration.lock"
 wheel_verifier=".github/scripts/verify-managed-vllm-connector-wheel.py"
-connector_version="0.7.2"
+connector_version="0.7.3"
 planner_schema_version="1"
 kv_abi_major="1"
 kv_abi_minor="5"
@@ -43,7 +44,7 @@ require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vl
 require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";'
 require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MAJOR: u64 = $kv_abi_major;"
 require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MINOR: u64 = $kv_abi_minor;"
-require_literal "$runtime" "planner_schema_version: $planner_schema_version,"
+require_literal "$runtime_environment" "planner_schema_version: $planner_schema_version,"
 require_literal "$packager" '--constraint "$requirements_lock"'
 require_literal "$bootstrap" '--constraint "$requirements_lock"'
 require_literal "$packager" ': "${KAPSL_VLLM_INTEGRATIONS_REF:?'
@@ -77,9 +78,9 @@ require_literal "$wheel_verifier" '"planner_entry_point": "kapsl_vllm_connector.
 require_literal "$index_generator" 'kapsl-backend-index-v1\0'
 require_literal "$index_generator" 'kapsl-backend-artifact-v1\0'
 require_literal "$rust_sdk_verifier" '"kapsl-engine-api": "0.3.1"'
-require_literal "$rust_sdk_verifier" '"kapsl-communication": "0.5.0"'
-require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.2"'
-require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.3.10"'
+require_literal "$rust_sdk_verifier" '"kapsl-communication": "0.6.1"'
+require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.3"'
+require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.4.1"'
 require_literal "$rust_sdk_verifier" 'package.get("source") != CRATES_IO'
 
 for workflow in \
@@ -162,7 +163,6 @@ if grep -Eq 'KAPSL_VLLM_SDK_REF|sdk_ref|KAPSL_VLLM_INTEGRATIONS_REF:-|vars\.KAPS
   .github/workflows/build-linux-accelerators.yml \
   .github/workflows/release-runtime-installers.yml \
   .github/workflows/beta-runtime-installers.yml \
-  .github/workflows/release-infrastructure-preflight.yml \
   .github/workflows/gpu-device-pool-integration.yml \
   .github/workflows/vllm-shared-pool-conformance.yml; then
   echo "Managed-vLLM release paths must take the connector commit only from $integration_lock." >&2

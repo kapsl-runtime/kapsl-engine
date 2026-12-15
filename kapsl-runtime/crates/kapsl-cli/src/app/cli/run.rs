@@ -138,6 +138,14 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     pub(crate) tp_degree: usize,
 
+    /// Engine to serve the models given here with, in place of the
+    /// package's metadata.serving.backend: auto, llama_cpp, vllm, or sglang.
+    /// It must suit the model (vllm and sglang need a safetensors causal-lm
+    /// package and a CUDA build). Models added later with `kapsl add-model`
+    /// or POST /api/models/start take their own.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    pub(crate) serving_backend: Option<super::ServingBackendArg>,
+
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the
     /// same GPU can use it. Off by default; 0 also turns it off. A stopped
@@ -160,6 +168,31 @@ pub(crate) struct Args {
     /// KAPSL_IDLE_RELOAD.
     #[arg(long)]
     pub(crate) idle_reload: bool,
+
+    /// Stop the runtime when any model given on the command line fails to
+    /// load. Without it the runtime serves the models that did load, and
+    /// lists a failed one as inactive with the reason in GET /api/models; it
+    /// can be started again with POST /api/models/start. The runtime always
+    /// stops when no model loads. Also read from KAPSL_FAIL_FAST.
+    #[arg(long)]
+    pub(crate) fail_fast: bool,
+
+    /// When a model cannot load, or a managed vLLM KV pool cannot grow, for
+    /// lack of memory, Kapsl first trims idle KV pools, then unloads idle
+    /// models with a lower priority weight. A model with the same weight is
+    /// unloaded only once it has been idle this many seconds; a higher
+    /// weight never is. Default 300; 0 allows only lower weights. Also read
+    /// from KAPSL_RECLAIM_IDLE_FLOOR_SECONDS.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) reclaim_idle_floor_seconds: Option<u64>,
+
+    /// Release memory when a GPU is above 92% of its budget, or a process
+    /// outside Kapsl (for example a training job) squeezes it: trim idle KV
+    /// pools, then unload idle models, lowest priority weight first, until
+    /// use is back at 85%. Off by default. Also read from
+    /// KAPSL_RECLAIM_ON_PRESSURE.
+    #[arg(long)]
+    pub(crate) reclaim_on_pressure: bool,
 
     /// Run as isolated worker process (internal)
     #[arg(long, hide = true)]
@@ -200,15 +233,22 @@ pub(crate) struct Args {
     #[arg(long, value_name = "N")]
     pub(crate) onnx_peak_concurrency_hint: Option<u32>,
 
-    /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB)
-    #[arg(long, value_name = "MIB", default_value = "256")]
+    /// Intra-op threads of each ONNX Runtime session (env: KAPSL_ORT_INTRA_OP_THREADS).
+    /// Default: ONNX Runtime's own, one thread per physical core.
+    #[arg(long, value_name = "N")]
+    pub(crate) onnx_intra_op_threads: Option<usize>,
+
+    /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB).
+    /// Default: 256.
+    #[arg(long, value_name = "MIB")]
     pub(crate) shm_size_mb: Option<usize>,
 
     /// Per-model ONNX tuning overrides. Repeat the flag for each model.
     /// Format: `<model_id|*>:key=value[,key=value...]`
     /// Use `*` to apply to all ONNX models.
     /// Keys: memory_pattern, disable_cpu_mem_arena, session_buckets,
-    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency
+    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency,
+    ///       intra_op_threads
     /// Example: --onnx-model-tuning 1:memory_pattern=false,session_buckets=8
     #[arg(long, value_name = "SPEC")]
     pub(crate) onnx_model_tuning: Vec<String>,

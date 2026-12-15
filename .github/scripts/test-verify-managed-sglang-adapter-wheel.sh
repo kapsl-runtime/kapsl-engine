@@ -18,9 +18,11 @@ import zipfile
 path = sys.argv[1]
 fields = {
     "name": "kapsl-sglang-adapter",
-    "version": "0.2.0",
-    "adapter": "0.2.0",
+    "version": "0.3.0",
+    "adapter": "0.3.0",
     "abi": '{"major": 1, "minor": 5}',
+    "pool_abi": '{"major": 1, "minor": 6}',
+    "profile": "sglang-v1-striped-cuda-vmm/mha-nhd-token",
     "pins": '("0.5.23",)',
     "env": "KAPSL_KV_PARTICIPANT_CONFIG",
     "plugin": "kapsl_sglang_adapter.hooks:activate",
@@ -44,7 +46,16 @@ with zipfile.ZipFile(path, "w") as wheel:
         "[sglang.srt.plugins]\n"
         f"kapsl_kv = {fields['plugin']}\n",
     )
-    wheel.writestr(f"{package}/__init__.py", f'ADAPTER_VERSION = "{fields["adapter"]}"\n')
+    wheel.writestr(f"{package}/__init__.py", "from ._version import ADAPTER_VERSION\n")
+    wheel.writestr(f"{package}/_version.py", f'ADAPTER_VERSION = "{fields["adapter"]}"\n')
+    wheel.writestr(
+        f"{package}/pool_contract.py",
+        f"STRIPED_POOL_ABI_VERSION: dict[str, int] = {fields['pool_abi']}\n",
+    )
+    wheel.writestr(
+        f"{package}/shared_pool.py",
+        f'SHARED_POOL_PROFILE_ID = "{fields["profile"]}"\n',
+    )
     wheel.writestr(
         f"{package}/contract.py",
         f"ABI_VERSION: dict[str, int] = {fields['abi']}\n",
@@ -65,7 +76,7 @@ PY
 verify() { # wheel
   .github/scripts/verify-managed-sglang-adapter-wheel.py \
     --wheel "$1" \
-    --adapter-version 0.2.0 \
+    --adapter-version 0.3.0 \
     --sglang-version 0.5.23 \
     --kv-abi-major 1 \
     --kv-abi-minor 5
@@ -86,6 +97,8 @@ expect_rejected other-distribution name=kapsl-vllm-connector
 expect_rejected other-version version=0.1.0
 expect_rejected other-adapter-constant adapter=0.1.0
 expect_rejected other-kv-abi 'abi={"major": 1, "minor": 4}'
+expect_rejected other-shared-pool-abi 'pool_abi={"major": 1, "minor": 5}'
+expect_rejected other-shared-pool-profile profile=sglang-v1-cuda-vmm/other
 expect_rejected unpinned-sglang 'pins=("0.5.20",)'
 expect_rejected other-config-env env=KAPSL_SGLANG_CONFIG
 expect_rejected no-plugin plugin=other.module:activate

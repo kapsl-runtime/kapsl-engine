@@ -102,7 +102,7 @@ class ReleaseAssetWaitTests(unittest.TestCase):
         ], KAPSL_WAIT_ATTEMPTS="2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("sleep"), [["30"]])
-        self.assertEqual(len(self.calls("curl")), 10)
+        self.assertEqual(len(self.calls("curl")), 6)
         self.assertEqual(len(self.calls("gh")), 2)
         self.assertIn("head_sha=" + SHA, self.calls("gh")[0])
         self.assertIn("event=push", self.calls("gh")[0])
@@ -138,7 +138,7 @@ class ReleaseAssetWaitTests(unittest.TestCase):
             installer_run(id=100, conclusion="failure"),
         ]])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.calls("curl")), 10)
+        self.assertEqual(len(self.calls("curl")), 6)
 
     def test_github_api_error_fails_closed(self):
         result = self.run_waiter([[]], MOCK_GH_FAILURE="true")
@@ -150,13 +150,13 @@ class ReleaseAssetWaitTests(unittest.TestCase):
         result = self.run_waiter([[installer_run()]], MOCK_ASSETS_READY="false")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release assets are not complete", result.stdout)
-        self.assertEqual(len(self.calls("curl")), 10)
+        self.assertEqual(len(self.calls("curl")), 6)
 
     def test_manual_existing_release_does_not_require_an_installer_run(self):
         result = self.run_waiter([[]], KAPSL_INSTALLER_RUN_SHA="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("gh"), [])
-        self.assertEqual(len(self.calls("curl")), 10)
+        self.assertEqual(len(self.calls("curl")), 6)
 
     def test_workflow_is_called_only_after_publication_without_parent_polling(self):
         workflow = (ROOT / ".github/workflows/release-docker-images.yml").read_text()
@@ -174,7 +174,16 @@ class ReleaseAssetWaitTests(unittest.TestCase):
             "  stable-release-cpu-conformance:\n", 1
         )[0]
         self.assertIn("needs: [prepare-version, upload-release-assets, upload-r2]", caller)
-        self.assertIn("if: needs.prepare-version.outputs.is_release == 'true'", caller)
+        # A waived GPU job fails an ancestor, so the condition names the results
+        # publication requires instead of relying on the default success().
+        condition = caller.split("    if: >-\n", 1)[1].split("    permissions:\n", 1)[0]
+        for clause in (
+            "!cancelled()",
+            "needs.prepare-version.outputs.is_release == 'true'",
+            "needs.upload-release-assets.result == 'success'",
+            "needs.upload-r2.result == 'success'",
+        ):
+            self.assertIn(clause, condition)
         self.assertIn("packages: write", caller)
         self.assertIn("uses: ./.github/workflows/release-docker-images.yml", caller)
 

@@ -1,0 +1,368 @@
+use crate::runtime::memory::{MemorySnapshot, MemorySnapshotRow};
+use crate::runtime::model::manager::ModelManager;
+use crate::runtime::resources::RuntimeResources;
+use kapsl_core::{ModelInfo, ModelStatus};
+
+pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
+    snapshot
+        .rows
+        .iter()
+        .filter(|row| row.owner.model_id == model_id)
+        .map(MemorySnapshotRow::used_bytes)
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Stop every runtime replica for one logical model and retain its registry
+/// entries and package path so it can be started again.
+///
+/// Callers must hold the model's lifecycle lock. Both the stop and remove HTTP
+/// paths delegate here so pool teardown, KV detachment, and registry status
+/// transitions cannot drift apart.
+pub(crate) fn stop_model_and_replicas(
+    base_model_id: u32,
+    models: &ModelManager,
+    resources: &RuntimeResources,
+) -> Result<Vec<ModelInfo>, String> {
+    let replicas = models.registry().list_replicas(base_model_id);
+
+    // A managed child imports Kapsl-owned CUDA IPC memory. Prove that its
+    // complete process group has exited and retire the participant before
+    // removing scheduler/engine handles that release ordinary model authority.
+    // If the fence fails, preserve the existing runtime and its charges.
+    for deployment in resources.managed_servers() {
+        match deployment.shutdown_model(base_model_id) {
+            Ok(count) if count > 0 => log::info!(
+                "Stopped {} managed {} runtime(s) for model {}",
+                count,
+                deployment.name(),
+                base_model_id
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "managed {} teardown for model {} did not complete: {}",
+                    deployment.name(),
+                    base_model_id,
+                    error
+                ));
+            }
+        }
+    }
+
+    for replica in &replicas {
+        if let Err(error) = models
+            .registry()
+            .set_status(replica.id, ModelStatus::Stopping)
+        {
+            log::warn!(
+                "Failed to set model {} replica {} to Stopping: {}",
+                base_model_id,
+                replica.replica_id,
+                error
+            );
+        }
+    }
+
+    if let Some(pool) = models.pool(base_model_id) {
+        for replica in &replicas {
+            if !pool.remove_replica(replica.replica_id) {
+                log::debug!(
+                    "Replica {} for model {} was not present while stopping",
+                    replica.replica_id,
+                    base_model_id
+                );
+            }
+        }
+    }
+
+    models.stop_runtime(base_model_id);
+    resources.kv().detach_engine_for_model(base_model_id);
+
+    for replica in &replicas {
+        if let Err(error) = models
+            .registry()
+            .set_status(replica.id, ModelStatus::Inactive)
+        {
+            log::warn!(
+                "Failed to set model {} replica {} to Inactive: {}",
+                base_model_id,
+                replica.replica_id,
+                error
+            );
+        }
+    }
+
+    Ok(replicas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::memory::{
+        MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryLease,
+        MemoryOwner, MemoryPlan, ModelPriorityLease,
+    };
+    use crate::runtime::model::manager::MemoryReclaimConfig;
+    use crate::runtime::model::reclaim::{reclaim_for_admission, AdmissionReclaim};
+    use crate::runtime::model::NoBackendPacks;
+    use kapsl_core::ModelRegistry;
+    use kapsl_engine_api::{
+        BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
+    };
+    use kapsl_hal::device::DeviceInfo;
+    use kapsl_scheduler::{ReplicaPool, Scheduler};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct LeasedTestEngine {
+        lease: std::sync::Mutex<Option<MemoryLease>>,
+        priority: std::sync::Mutex<Option<ModelPriorityLease>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for LeasedTestEngine {
+        async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+            Ok(request.input.clone())
+        }
+
+        fn infer_stream(&self, request: &InferenceRequest) -> kapsl_engine_api::EngineStream {
+            let packet = request.input.clone();
+            Box::pin(futures::stream::once(async move { Ok(packet) }))
+        }
+
+        fn unload(&mut self) {
+            self.lease.get_mut().unwrap().take();
+            self.priority.get_mut().unwrap().take();
+        }
+
+        fn metrics(&self) -> EngineMetrics {
+            EngineMetrics::default()
+        }
+
+        fn health_check(&self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    fn test_device_info() -> DeviceInfo {
+        DeviceInfo {
+            cpu_cores: 1,
+            total_memory: 1024,
+            os_type: "test".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: false,
+            has_metal: false,
+            has_rocm: false,
+            has_directml: false,
+            devices: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_transitions_primary_and_autoscaled_replicas_together() {
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "onnx".to_string(),
+            "cpu".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+        registry.register(ModelInfo::new_replica(
+            1001,
+            1,
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "onnx".to_string(),
+            "cpu".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+
+        let models = ModelManager::new(registry.clone());
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
+        models.install_loaded(7, PathBuf::from("/tmp/model.aimod"), pool, Vec::new());
+        let resources = RuntimeResources::new(&test_device_info(), NoBackendPacks::shared())
+            .expect("runtime resources");
+        let _lifecycle_guard = models.lock_lifecycle(7).await;
+
+        let stopped = stop_model_and_replicas(7, &models, &resources).unwrap();
+        let mut stopped_ids: Vec<_> = stopped.into_iter().map(|model| model.id).collect();
+        stopped_ids.sort_unstable();
+
+        assert_eq!(stopped_ids, vec![7, 1001]);
+        assert_eq!(registry.count_active_replicas(7), 0);
+        assert_eq!(registry.get(7).unwrap().status, ModelStatus::Inactive);
+        assert_eq!(registry.get(1001).unwrap().status, ModelStatus::Inactive);
+        assert!(!models.contains_pool(7));
+        assert_eq!(
+            models.model_path(7),
+            Some(PathBuf::from("/tmp/model.aimod"))
+        );
+    }
+
+    /// Load a model that holds `bytes` of host memory at priority `weight`.
+    fn install_host_model(
+        models: &ModelManager,
+        resources: &RuntimeResources,
+        model_id: u32,
+        weight: u32,
+        bytes: usize,
+    ) {
+        models.registry().register(ModelInfo::new(
+            model_id,
+            format!("model-{model_id}"),
+            "1".to_string(),
+            "onnx".to_string(),
+            "cpu".to_string(),
+            "basic".to_string(),
+            format!("/tmp/model-{model_id}.aimod"),
+        ));
+        let owner = MemoryOwner::new(model_id, 0);
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
+            MemoryDomain::Host,
+            owner,
+            MemoryAllocationClass::PersistentWeights,
+            bytes,
+        ));
+        let lease = resources.memory().admit(&plan).expect("lease");
+        let priority = resources.priority().register(owner, weight);
+        let engine: EngineHandle = Arc::new(LeasedTestEngine {
+            lease: std::sync::Mutex::new(Some(lease)),
+            priority: std::sync::Mutex::new(Some(priority)),
+        });
+        let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
+        let pool = ReplicaPool::new();
+        pool.add_replica(0, scheduler);
+        models.install_loaded(
+            model_id,
+            PathBuf::from(format!("/tmp/model-{model_id}.aimod")),
+            Arc::new(pool),
+            Vec::new(),
+        );
+    }
+
+    fn host_available(resources: &RuntimeResources) -> usize {
+        resources
+            .memory()
+            .snapshot()
+            .domain(&MemoryDomain::Host)
+            .expect("host domain")
+            .available_bytes
+    }
+
+    fn refused_load(model_id: u32, weight: u32, bytes: usize) -> MemoryAdmissionFailure {
+        let owner = MemoryOwner::new(model_id, 0);
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
+            MemoryDomain::Host,
+            owner,
+            MemoryAllocationClass::PersistentWeights,
+            bytes,
+        ));
+        MemoryAdmissionFailure::new(owner, weight, &plan, "synthetic pressure")
+    }
+
+    fn host_fixture() -> (Arc<ModelManager>, Arc<RuntimeResources>, usize) {
+        let device_info = DeviceInfo {
+            total_memory: 64 * 1024 * 1024,
+            ..test_device_info()
+        };
+        let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared())
+            .expect("runtime resources");
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let room = host_available(&resources);
+        (models, resources, room)
+    }
+
+    #[tokio::test]
+    async fn a_refused_load_unloads_an_idle_lower_weight_model_that_covers_it() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+
+        assert!(!models.contains_pool(1));
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Inactive
+        );
+        // Marked like an idle unload, so `--idle-reload` can bring it back.
+        assert!(models.is_idle_unloaded(1));
+        assert!(resources
+            .memory()
+            .snapshot()
+            .rows
+            .iter()
+            .all(|row| row.owner.model_id != 1));
+        assert!(host_available(&resources) >= room * 3 / 4);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_released_when_everything_allowed_would_not_be_enough() {
+        let (models, resources, room) = host_fixture();
+        // Weights may take at most half of host memory, so keep the two
+        // models under that.
+        install_host_model(&models, &resources, 1, 1, room / 8);
+        install_host_model(&models, &resources, 2, 9, room / 4);
+
+        // Model 1 may go, but freeing it leaves the load short; model 2 has
+        // a higher weight than the load and must not go.
+        let failure = refused_load(9, 5, room * 7 / 8);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+        assert!(models.contains_pool(2));
+    }
+
+    #[tokio::test]
+    async fn an_equal_weight_model_goes_only_once_idle_past_the_floor() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 5, room / 2);
+        let failure = refused_load(9, 5, room * 3 / 4);
+
+        // Just loaded: idle for less than the 5-minute default floor.
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+
+        models.configure_reclaim(MemoryReclaimConfig {
+            equal_weight_idle_floor: Some(Duration::ZERO),
+            ..MemoryReclaimConfig::default()
+        });
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        assert!(!models.contains_pool(1));
+    }
+
+    #[tokio::test]
+    async fn a_load_that_fits_already_releases_nothing() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 4);
+        let failure = refused_load(9, 5, room / 2);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::NothingShort
+        );
+        assert!(models.contains_pool(1));
+    }
+}

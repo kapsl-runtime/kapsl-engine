@@ -1,0 +1,35 @@
+name: Import Apple signing certificate
+description: >-
+  Import the Developer ID certificate into a temporary keychain so codesign and
+  productsign can use it. Callers run this only when the certificate, its
+  password and the team ID are all set.
+
+inputs:
+  certificate:
+    description: The base64-encoded .p12 certificate (APPLE_CERTIFICATE).
+    required: true
+  password:
+    description: The certificate password (APPLE_CERTIFICATE_PASSWORD).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Import the certificate into a temporary keychain
+      shell: bash
+      env:
+        APPLE_CERTIFICATE: ${{ inputs.certificate }}
+        APPLE_CERTIFICATE_PASSWORD: ${{ inputs.password }}
+      run: |
+        set -euo pipefail
+        KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
+        KEYCHAIN_PASSWORD="$(openssl rand -base64 16)"
+        certificate="$RUNNER_TEMP/cert.p12"
+        trap 'rm -f "$certificate"' EXIT
+        echo "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
+        security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+        security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        security import "$certificate" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
+        security list-keychain -d user -s "$KEYCHAIN_PATH"
+        security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"

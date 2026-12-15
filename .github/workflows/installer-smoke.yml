@@ -5,10 +5,15 @@ on:
     paths:
       - "installers/**"
       - ".github/scripts/test-install-script.sh"
+      - ".github/scripts/test-install-ps1.ps1"
+      - ".github/scripts/package-portable-runtime.sh"
+      - ".github/scripts/package-windows-portable-runtime.ps1"
+      - ".github/scripts/verify-installer-assets.sh"
       - ".github/scripts/package-linux-cuda-runtime.sh"
       - ".github/scripts/test-package-linux-cuda-runtime.sh"
-      - ".github/scripts/package-linux-onnx-backend-packs.sh"
-      - ".github/scripts/package-linux-ort-cpu-backend.sh"
+      - ".github/scripts/package-ort-cpu-backend.sh"
+      - ".github/scripts/sign-macos-pack-libraries.sh"
+      - ".github/actions/import-apple-signing/**"
       - ".github/scripts/package-linux-ort-accelerator-backends.sh"
       - ".github/scripts/import-signed-backend-release.py"
       - ".github/scripts/test_import_signed_backend_release.py"
@@ -17,19 +22,17 @@ on:
       - ".github/ort-release.lock.json"
       - ".github/ort-cpu-parity.lock.json"
       - ".github/scripts/certify-ort-cpu-parity.sh"
-      - ".github/scripts/collect-linux-tensorrt-runtime.sh"
-      - ".github/scripts/onnx-backend-pack-entrypoint.c"
-      - ".github/scripts/test-package-linux-onnx-backend-packs.sh"
-      - ".github/scripts/test-package-linux-ort-cpu-backend.sh"
+      - ".github/scripts/test-package-ort-cpu-backend.sh"
       - ".github/scripts/test-package-linux-ort-accelerator-backends.sh"
       - ".github/scripts/test-verify-ort-integration-checkout.sh"
       - ".github/scripts/test-onnx-backend-release-contract.sh"
       - ".github/licenses/ONNX-RUNTIME-LICENSE"
-      - ".github/scripts/package-linux-llama-cpp-backend-packs.sh"
-      - ".github/scripts/test-package-linux-llama-cpp-backend-packs.sh"
+      - ".github/scripts/package-llama-cpp-backend-packs.sh"
+      - ".github/scripts/test-package-llama-cpp-backend-packs.sh"
       - ".github/scripts/test-llama-cpp-backend-release-contract.sh"
-      - ".github/scripts/benchmark-llama-cpp-backend-pack.py"
-      - ".github/scripts/certify-llama-cpp-backend-pack-performance.sh"
+      - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
+      - ".github/scripts/test-verify-llama-cpp-integration-checkout.sh"
+      - ".github/llama-cpp-integration.lock"
       - ".github/llama-cpp-cpu-parity.lock.json"
       - ".github/scripts/certify-llama-cpp-cpu-parity.sh"
       - ".github/scripts/llama_cpp_cpu_parity.py"
@@ -42,11 +45,18 @@ on:
       - "kapsl-runtime/Cargo.lock"
       - "kapsl-runtime/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-cli/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-engine-core/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-backend-host/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-http/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-managed-servers/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-packaging/Cargo.toml"
+      - "kapsl-runtime/crates/kapsl-terminal/Cargo.toml"
       - "kapsl-runtime/crates/kapsl-cli/src/app/cli/commands/backends.rs"
       - "kapsl-runtime/crates/kapsl-cli/src/app/cli/commands/packages.rs"
-      - "kapsl-runtime/crates/kapsl-cli/src/backend/bundle.rs"
-      - "kapsl-runtime/crates/kapsl-cli/src/backend/manager.rs"
-      - "kapsl-runtime/crates/kapsl-backend-llama-cpp/**"
+      - "kapsl-runtime/crates/kapsl-backend-host/src/bundle.rs"
+      - "kapsl-runtime/crates/kapsl-backend-host/src/bundle/**"
+      - "kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
+      - "kapsl-runtime/crates/kapsl-backend-host/src/manager/**"
       - ".github/scripts/bootstrap-vllm-backend.sh"
       - ".github/scripts/package-linux-vllm-backend.sh"
       - ".github/scripts/verify-vllm-integration-checkout.sh"
@@ -64,7 +74,12 @@ on:
       - ".github/scripts/verify-sglang-integration-checkout.sh"
       - ".github/scripts/test-managed-sglang-release-contract.sh"
       - ".github/sglang-integration.lock"
-      - "kapsl-runtime/crates/kapsl-cli/src/runtime/managed/sglang.rs"
+      - "kapsl-runtime/crates/kapsl-managed-servers/src/lib.rs"
+      - "kapsl-runtime/crates/kapsl-managed-servers/src/sglang.rs"
+      - "kapsl-runtime/crates/kapsl-engine-core/src/runtime/release.rs"
+      - ".github/scripts/certify-managed-sglang-pack.sh"
+      - ".github/scripts/managed_sglang_gpu_conformance.py"
+      - ".github/scripts/test_managed_sglang_gpu_conformance.py"
       - ".github/scripts/managed_vllm_gpu_conformance.py"
       - ".github/scripts/test_managed_vllm_gpu_conformance.py"
       - ".github/scripts/managed_vllm_scaling_conformance.py"
@@ -78,7 +93,6 @@ on:
       - ".github/workflows/release-runtime-installers.yml"
       - ".github/workflows/beta-runtime-installers.yml"
       - ".github/workflows/build-linux-accelerators.yml"
-      - ".github/workflows/release-infrastructure-preflight.yml"
       - ".github/workflows/release-build-cache.yml"
       - ".github/actions/cache-rust-build/**"
       - ".github/scripts/release_build_inputs.py"
@@ -88,8 +102,6 @@ on:
       - ".github/scripts/gcp_ephemeral_gpu_runner.py"
       - ".github/scripts/github_jit_runner.py"
       - ".github/scripts/validate_stable_gpu_release.py"
-      - ".github/scripts/stable_gpu_gate_waiver.py"
-      - ".github/stable-gpu-gate-waiver.json"
       - ".github/scripts/test_gcp_ephemeral_gpu_runner.py"
       - ".github/scripts/test_github_jit_runner.py"
       - ".github/scripts/validate_model_package_backend.py"
@@ -183,6 +195,24 @@ jobs:
               raise SystemExit(f"Public download verification failed for {len(failures)} object(s)")
           PY
 
+  install-ps1:
+    name: Test install.ps1
+    if: github.event_name != 'workflow_dispatch' || inputs.public_release_version == ''
+    # The fixture runtimes are Windows console programs, and install.ps1 edits
+    # the user's PATH, which only a throwaway runner should see.
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test the Windows installer against a fixture release
+        shell: pwsh
+        run: .github/scripts/test-install-ps1.ps1
+
   install-script:
     name: Test install.sh
     if: github.event_name != 'workflow_dispatch' || inputs.public_release_version == ''
@@ -204,23 +234,24 @@ jobs:
           sh -n installers/install-beta-cuda.sh
           sh -n installers/install-beta.sh
           sh -n .github/scripts/test-install-script.sh
+          bash -n .github/scripts/package-portable-runtime.sh
+          bash -n .github/scripts/verify-installer-assets.sh
           bash -n .github/scripts/package-linux-cuda-runtime.sh
           bash -n .github/scripts/test-package-linux-cuda-runtime.sh
-          bash -n .github/scripts/package-linux-onnx-backend-packs.sh
-          bash -n .github/scripts/package-linux-ort-cpu-backend.sh
+          bash -n .github/scripts/package-ort-cpu-backend.sh
+          bash -n .github/scripts/sign-macos-pack-libraries.sh
           bash -n .github/scripts/package-linux-ort-accelerator-backends.sh
           bash -n .github/scripts/verify-ort-integration-checkout.sh
           bash -n .github/scripts/certify-ort-cpu-parity.sh
-          bash -n .github/scripts/collect-linux-tensorrt-runtime.sh
-          bash -n .github/scripts/test-package-linux-onnx-backend-packs.sh
-          bash -n .github/scripts/test-package-linux-ort-cpu-backend.sh
+          bash -n .github/scripts/test-package-ort-cpu-backend.sh
           bash -n .github/scripts/test-package-linux-ort-accelerator-backends.sh
           bash -n .github/scripts/test-verify-ort-integration-checkout.sh
           bash -n .github/scripts/test-onnx-backend-release-contract.sh
-          bash -n .github/scripts/package-linux-llama-cpp-backend-packs.sh
-          bash -n .github/scripts/test-package-linux-llama-cpp-backend-packs.sh
+          bash -n .github/scripts/package-llama-cpp-backend-packs.sh
+          bash -n .github/scripts/test-package-llama-cpp-backend-packs.sh
           bash -n .github/scripts/test-llama-cpp-backend-release-contract.sh
-          bash -n .github/scripts/certify-llama-cpp-backend-pack-performance.sh
+          bash -n .github/scripts/verify-llama-cpp-integration-checkout.sh
+          bash -n .github/scripts/test-verify-llama-cpp-integration-checkout.sh
           bash -n .github/scripts/bootstrap-vllm-backend.sh
           bash -n .github/scripts/package-linux-vllm-backend.sh
           bash -n .github/scripts/test-bootstrap-vllm-backend.sh
@@ -234,14 +265,16 @@ jobs:
           bash -n .github/scripts/verify-sglang-integration-checkout.sh
           bash -n .github/scripts/test-verify-managed-sglang-adapter-wheel.sh
           bash -n .github/scripts/test-managed-sglang-release-contract.sh
+          bash -n .github/scripts/certify-managed-sglang-pack.sh
           bash -n .github/scripts/test-generate-backend-index.sh
           bash -n .github/scripts/verify-public-backend-release.sh
           python3 -m py_compile .github/scripts/generate-backend-index.py
           python3 -m py_compile .github/scripts/import-signed-backend-release.py
           python3 -m py_compile .github/scripts/test_import_signed_backend_release.py
-          python3 -m py_compile .github/scripts/benchmark-llama-cpp-backend-pack.py
           python3 -m py_compile .github/scripts/verify-managed-vllm-connector-wheel.py
           python3 -m py_compile .github/scripts/verify-managed-sglang-adapter-wheel.py
+          python3 -m py_compile .github/scripts/managed_sglang_gpu_conformance.py
+          python3 -m py_compile .github/scripts/test_managed_sglang_gpu_conformance.py
           python3 -m py_compile .github/scripts/managed_vllm_gpu_conformance.py
           python3 -m py_compile .github/scripts/test_managed_vllm_gpu_conformance.py
           python3 -m py_compile .github/scripts/managed_vllm_bridge_benchmark.py
@@ -258,10 +291,6 @@ jobs:
           python3 -m py_compile .github/scripts/validate_model_package_backend.py
           python3 -m py_compile .github/scripts/test_validate_model_package_backend.py
 
-      - name: Test llama.cpp performance threshold math
-        if: ${{ !cancelled() }}
-        run: .github/scripts/benchmark-llama-cpp-backend-pack.py self-test
-
       - name: Test merged accelerator selection and compatibility
         if: ${{ !cancelled() }}
         run: .github/scripts/test-install-script.sh
@@ -272,7 +301,7 @@ jobs:
 
       - name: Test certified ORT CPU release handoff
         if: ${{ !cancelled() }}
-        run: .github/scripts/test-package-linux-ort-cpu-backend.sh
+        run: .github/scripts/test-package-ort-cpu-backend.sh
 
       - name: Test certified ORT accelerator release handoff
         if: ${{ !cancelled() }}
@@ -286,10 +315,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: .github/scripts/test-verify-ort-integration-checkout.sh
 
-      - name: Test legacy ONNX accelerator packs
-        if: ${{ !cancelled() }}
-        run: .github/scripts/test-package-linux-onnx-backend-packs.sh
-
       - name: Test ONNX backend release contract
         if: ${{ !cancelled() }}
         run: .github/scripts/test-onnx-backend-release-contract.sh
@@ -300,11 +325,15 @@ jobs:
 
       - name: Test native llama.cpp backend packs
         if: ${{ !cancelled() }}
-        run: .github/scripts/test-package-linux-llama-cpp-backend-packs.sh
+        run: .github/scripts/test-package-llama-cpp-backend-packs.sh
 
       - name: Test llama.cpp backend release contract
         if: ${{ !cancelled() }}
         run: .github/scripts/test-llama-cpp-backend-release-contract.sh
+
+      - name: Test exact llama.cpp integrations checkout verification
+        if: ${{ !cancelled() }}
+        run: .github/scripts/test-verify-llama-cpp-integration-checkout.sh
 
       - name: Test llama.cpp CPU parity helper
         if: ${{ !cancelled() }}
@@ -334,6 +363,10 @@ jobs:
 
       - name: Test managed-SGLang release pins
         run: .github/scripts/test-managed-sglang-release-contract.sh
+
+      - name: Test managed-SGLang signed-pack qualification probe
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_managed_sglang_gpu_conformance.py
 
       - name: Test managed-vLLM GPU conformance evidence parser
         if: ${{ !cancelled() }}

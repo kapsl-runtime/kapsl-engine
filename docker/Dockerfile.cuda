@@ -1,45 +1,28 @@
 # Kapsl Runtime — CUDA image
-# CUDA 12 + cuDNN runtime with one Kapsl GGUF + ONNX CUDA bundle.
+# CUDA 12 + cuDNN runtime with the Kapsl CUDA runtime. llama.cpp and ONNX
+# Runtime (CUDA and TensorRT) come from signed backend packs, installed on
+# first use. The tensorrt image tag is built from this file too.
 
 FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    binutils curl ca-certificates ffmpeg \
+    curl ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-# Install the pre-built GGUF + ONNX CUDA runtime from the matching GitHub
-# Release, pinned to KAPSL_VERSION so this layer cache-busts per release.
-#
-# The provider pack unpacks next to the binary, but ONNX Runtime reaches
-# libonnxruntime_providers_shared.so through dlopen() on the bare file name, and
-# /usr/local/bin is not a loader search path. Registering it with ldconfig is
-# what makes the CUDA provider resolvable; without it the provider fails to
-# register and the engine quietly serves every request from the CPU while still
-# holding the GPU. ldd cannot catch that regression, because the bridge is not a
-# DT_NEEDED of the provider, so assert the loader can find it by name.
+# Install the pre-built CUDA runtime from the matching GitHub Release, pinned
+# to KAPSL_VERSION so this layer cache-busts per release.
 COPY docker/install-release-assets.sh /tmp/install-release-assets.sh
 ARG KAPSL_VERSION
-# libcuda is mounted by the NVIDIA container runtime, so validate the binary's
-# dependency without executing it while BuildKit is constructing the image.
+# The CUDA build loads the NVIDIA driver, which the container runtime mounts,
+# only when it needs it, so it runs here without one; its driver bindings name
+# the entry points they load, which tells it apart from the CPU build.
 RUN set -eux; \
     test -n "${KAPSL_VERSION}"; \
     KAPSL_VERSION="${KAPSL_VERSION}" \
         sh /tmp/install-release-assets.sh cuda; \
     rm /tmp/install-release-assets.sh; \
-    readelf -d /usr/local/bin/kapsl | grep -q 'libcuda.so.1'; \
-    test -f /usr/local/bin/kapsl-provider-cuda12.json; \
-    test -f /usr/local/bin/libonnxruntime_providers_cuda.so; \
-    if ldd /usr/local/bin/kapsl | grep -v 'libcuda\.so\.1' | grep -q 'not found'; then \
-        ldd /usr/local/bin/kapsl; \
-        exit 1; \
-    fi; \
-    echo "/usr/local/bin" > /etc/ld.so.conf.d/kapsl-runtime.conf; \
-    ldconfig; \
-    if ldd /usr/local/bin/libonnxruntime_providers_cuda.so | grep -q "not found"; then \
-        ldd /usr/local/bin/libonnxruntime_providers_cuda.so; \
-        exit 1; \
-    fi; \
-    ldconfig -p | grep -q "libonnxruntime_providers_shared.so"
+    grep -aFq 'cuMemAddressReserve' /usr/local/bin/kapsl; \
+    kapsl --version
 
 RUN mkdir -p /models /data
 ENV KAPSL_MODEL_DIR=/models

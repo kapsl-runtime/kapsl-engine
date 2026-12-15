@@ -74,7 +74,7 @@ jobs:
       EXPECTED_TORCHAUDIO_VERSION: "2.11.0+cu130"
       EXPECTED_TORCHCODEC_VERSION: "0.16.0+cu130"
       EXPECTED_VLLM_VERSION: "0.26.1rc1.dev1130+g2ec6f0d71"
-      EXPECTED_CONNECTOR_VERSION: "0.7.2"
+      EXPECTED_CONNECTOR_VERSION: "0.7.3"
       EXPECTED_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-ipc/flash-attn"
       EXPECTED_ELASTIC_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
       EXPECTED_PLANNER_SCHEMA_VERSION: "1"
@@ -279,7 +279,7 @@ jobs:
         working-directory: kapsl-integrations-vllm/integrations/vllm
         run: $VENV_DIR/bin/python -m unittest discover -s tests -v
 
-      - name: Verify pinned vLLM refuses retirement of a live tail block
+      - name: Verify pinned vLLM drains a live tail block and returns a cancelled one
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -287,10 +287,7 @@ jobs:
           import json
           import sys
 
-          from kapsl_vllm_connector.shared_pool import (
-              SharedPoolTailBusyError,
-              VllmElasticBlockPool,
-          )
+          from kapsl_vllm_connector.shared_pool import VllmElasticBlockPool
           from vllm.v1.core.block_pool import BlockPool
 
           pool = BlockPool(
@@ -301,26 +298,58 @@ jobs:
           elastic = VllmElasticBlockPool(initial_blocks=4, maximum_blocks=8)
           elastic.bind(pool)
           elastic.apply(8)
-          pool.blocks[7].ref_cnt = 1
-          rejected = False
-          try:
-              elastic.apply(4)
-          except SharedPoolTailBusyError:
-              # Connector 0.7.1 reports a referenced tail with its own error
-              # type, raised before the block pool is touched.
-              rejected = True
-          if not rejected or elastic.current_blocks != 8 or pool.num_gpu_blocks != 8:
-              raise SystemExit("pinned vLLM live-tail retirement did not fail closed")
-          pool.blocks[7].ref_cnt = 0
-          elastic.apply(4)
-          if elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
-              raise SystemExit("pinned vLLM free-tail retirement did not commit")
+
+
+          def hold_last_block():
+              # Allocate every free block, then free all but block 7, so a request
+              # holds exactly one tail block.
+              held = pool.get_new_blocks(pool.get_num_free_blocks())
+              tail = pool.blocks[7]
+              if not any(block is tail for block in held):
+                  raise SystemExit("pinned vLLM did not hand out the tail block")
+              pool.free_blocks([block for block in held if block is not tail])
+              return tail
+
+
+          # Connector 0.7.3 drains a tail a request still holds: the free tail blocks
+          # leave the free queue at once and the held block stays with its request.
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          if (
+              elastic.current_blocks != 8
+              or pool.num_gpu_blocks != 8
+              or elastic.draining_blocks != 1
+              or pool.get_num_free_blocks() != 3
+          ):
+              raise SystemExit("pinned vLLM live-tail drain did not hold the tail back")
+          # vLLM frees the held block through BlockPool.free_blocks, and the connector
+          # takes it back out of the free queue in the same call.
+          pool.free_blocks([tail])
+          if elastic.draining_blocks != 0 or pool.get_num_free_blocks() != 3:
+              raise SystemExit("pinned vLLM freed tail block was not drained")
+          if not elastic.retire(4) or elastic.current_blocks != 4 or pool.num_gpu_blocks != 4:
+              raise SystemExit("pinned vLLM drained-tail retirement did not commit")
+
+          # A cancelled drain gives the tail back: the drained blocks at once, the held
+          # block when its request frees it.
+          elastic.apply(8)
+          tail = hold_last_block()
+          if elastic.retire(4):
+              raise SystemExit("pinned vLLM retired a tail block a request still holds")
+          elastic.cancel_retire()
+          if elastic.current_blocks != 8 or pool.get_num_free_blocks() != 6:
+              raise SystemExit("pinned vLLM cancelled drain did not return the drained tail")
+          pool.free_blocks([tail])
+          if pool.get_num_free_blocks() != 7 or pool.num_gpu_blocks != 8:
+              raise SystemExit("pinned vLLM cancelled drain did not return the held block")
           with open(sys.argv[1], "w", encoding="utf-8") as output:
               json.dump(
                   {
                       "status": "passed",
-                      "live_tail_rejected": True,
-                      "free_tail_retired": True,
+                      "live_tail_drained": True,
+                      "drained_tail_retired": True,
+                      "cancelled_drain_returned": True,
                   },
                   output,
                   indent=2,
@@ -529,6 +558,98 @@ jobs:
           {
             echo "FIXED_PACKAGE=$fixed_package"
             echo "LLAMA_PACKAGE=$llama_package"
+          } >> "$GITHUB_ENV"
+
+      - name: Download the exact CUDA release candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.candidate_artifact }}
+          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Kapsl serves llama.cpp only from its signed pack, so the mixed gate
+      # below runs the exact llama.cpp CUDA pack this release publishes: an
+      # offline bundle of the gate's llama.cpp package carries it, `backend
+      # ensure` installs it, and the mixed runtime starts offline from that
+      # cache. vLLM keeps the certified environment KAPSL_VLLM_PYTHON names.
+      - name: Install the candidate's signed llama.cpp pack
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_cache="$RUNNER_TEMP/kapsl-llama-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pack_work="$RUNNER_TEMP/kapsl-llama-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          version="${RELEASE_TAG#v}"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The pack accepts exactly this release, so the runtime built here
+          # must be it.
+          "$RUNTIME_BINARY" --version > "$OUTPUT_DIR/runtime-under-test-version.txt"
+          grep -Eq "(^|[[:space:]])$version([[:space:]]|$)" \
+            "$OUTPUT_DIR/runtime-under-test-version.txt" || {
+            echo "The runtime under test is not $version, so the candidate's packs cannot load in it." >&2
+            exit 1
+          }
+          test -s "$candidate_artifacts/backend-index.json"
+          test -s "$candidate_artifacts/backend-index.json.sig"
+          python3 - "$candidate_artifacts" "$version" "$OUTPUT_DIR/candidate-llama-pack.json" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          artifacts, version, output = sys.argv[1:]
+          index = json.loads(pathlib.Path(artifacts, "backend-index.json").read_text(encoding="utf-8"))
+          if index.get("schema_version") != 1 or index.get("runtime_version") != version:
+              raise SystemExit("candidate backend index does not target the stable runtime")
+          packs = [
+              pack for pack in index.get("packs", [])
+              if pack.get("backend") == "llama-cpp" and pack.get("profile") == "cuda12"
+              and pack.get("platform") == "linux-x86_64"
+          ]
+          if len(packs) != 1:
+              raise SystemExit(f"expected one llama-cpp/cuda12 pack, found {len(packs)}")
+          pack = packs[0]
+          if pack.get("execution_mode") != "native":
+              raise SystemExit("candidate llama.cpp pack is not an in-process native pack")
+          if pack.get("compatible_kapsl") != f"={version}":
+              raise SystemExit("candidate llama.cpp pack does not exactly target this runtime")
+          archive = pathlib.Path(artifacts, pack["artifact"].rsplit("/", 1)[-1])
+          digest = hashlib.sha256()
+          with archive.open("rb") as handle:
+              for block in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(block)
+          if digest.hexdigest() != pack.get("sha256"):
+              raise SystemExit(f"{archive.name} does not match the sha256 the index signed")
+          report = {key: pack.get(key) for key in ("profile", "pack_version", "sha256", "installed_bytes")}
+          report.update(runtime_version=version, archive=archive.name)
+          pathlib.Path(output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print("candidate llama.cpp pack:", json.dumps(report, sort_keys=True))
+          PY
+          mkdir -p "$pack_work"
+          bundle="$pack_work/llama-gate.kapsl-bundle"
+          KAPSL_BACKEND_INDEX_PATH="$candidate_artifacts/backend-index.json" \
+          KAPSL_BACKEND_CACHE_DIR="$pack_work/bundle-build-cache" \
+            "$RUNTIME_BINARY" bundle "$LLAMA_PACKAGE" \
+              --target linux-x86_64-cuda \
+              --backend-artifacts-dir "$candidate_artifacts" \
+              --output "$bundle" \
+            >"$OUTPUT_DIR/llama-pack-bundle.log" 2>&1 \
+            || { tail -n 40 "$OUTPUT_DIR/llama-pack-bundle.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+          KAPSL_BUNDLE_CACHE_DIR="$pack_work/ensure-bundles" \
+            "$RUNTIME_BINARY" backend ensure "$bundle" --offline \
+            >"$OUTPUT_DIR/llama-pack-ensure.log" 2>&1 \
+            || { tail -n 80 "$OUTPUT_DIR/llama-pack-ensure.log" >&2; exit 1; }
+          KAPSL_BACKEND_CACHE_DIR="$pack_cache" \
+            "$RUNTIME_BINARY" backend list --json >"$OUTPUT_DIR/installed-llama-pack.json"
+          jq -e '[.[] | select(.valid) | "\(.backend)/\(.profile)"] == ["llama-cpp/cuda12"]' \
+            "$OUTPUT_DIR/installed-llama-pack.json" >/dev/null \
+            || { cat "$OUTPUT_DIR/installed-llama-pack.json" >&2; exit 1; }
+          rm -rf "$pack_work"
+          {
+            echo "LLAMA_PACK_CACHE_DIR=$pack_cache"
+            echo "PACK_INDEX_PATH=$candidate_artifacts/backend-index.json"
           } >> "$GITHUB_ENV"
 
       - name: Start the exact elastic managed-vLLM runtime
@@ -1156,6 +1277,9 @@ jobs:
             printf '%s %s\n' "$device" "$used" >> "$OUTPUT_DIR/nvml-before-mixed.txt"
           done
           KAPSL_VLLM_PYTHON="$VENV_DIR/bin/python" \
+          KAPSL_BACKEND_INDEX_PATH="$PACK_INDEX_PATH" \
+          KAPSL_BACKEND_CACHE_DIR="$LLAMA_PACK_CACHE_DIR" \
+          KAPSL_OFFLINE=1 \
           KAPSL_VLLM_MEMORY_MODE=exact \
           KAPSL_VLLM_BRIDGE_MODE=wire \
           KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=0 \
@@ -1334,12 +1458,6 @@ jobs:
             fi
           fi
 
-      - name: Download the exact CUDA release candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.candidate_artifact }}
-          path: ${{ runner.temp }}/kapsl-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: Verify the immutable ORT bridge candidate
         shell: bash
         env:
@@ -1389,7 +1507,12 @@ jobs:
           if index.get("schema_version") != 1 or index.get("runtime_version") != version_text:
               raise SystemExit("candidate backend index does not target the stable runtime")
           expected_profiles = lock.get("profiles")
-          packs = [pack for pack in index.get("packs", []) if pack.get("backend") == "onnx"]
+          # The index also lists the other platforms' ONNX CPU packs; the lock
+          # names the linux-x86_64 packs.
+          packs = [
+              pack for pack in index.get("packs", [])
+              if pack.get("backend") == "onnx" and pack.get("platform") == "linux-x86_64"
+          ]
           actual_profiles = sorted(pack.get("profile") for pack in packs)
           if actual_profiles != sorted(expected_profiles):
               raise SystemExit(
@@ -1536,20 +1659,14 @@ jobs:
           cuda_bundle="$ORT_BRIDGE_WORK_DIR/ort-bridge-cuda12.kapsl-bundle"
           tensorrt_bundle="$ORT_BRIDGE_WORK_DIR/ort-bridge-tensorrt10.kapsl-bundle"
           bundle_cache="$ORT_BRIDGE_WORK_DIR/bundle-build-backends"
-          KAPSL_GENERIC_NATIVE_PACKS=1 \
           KAPSL_LAZY_BACKENDS=1 \
-          KAPSL_LAZY_ONNX_PACKS=1 \
-          KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
           KAPSL_BACKEND_INDEX_PATH="$CANDIDATE_ARTIFACTS_DIR/backend-index.json" \
           KAPSL_BACKEND_CACHE_DIR="$bundle_cache" \
             "$CANDIDATE_RUNTIME_BINARY" bundle "$cuda_aimod" "$LLAMA_PACKAGE" \
               --target linux-x86_64-cuda \
               --backend-artifacts-dir "$CANDIDATE_ARTIFACTS_DIR" \
               --output "$cuda_bundle"
-          KAPSL_GENERIC_NATIVE_PACKS=1 \
           KAPSL_LAZY_BACKENDS=1 \
-          KAPSL_LAZY_ONNX_PACKS=1 \
-          KAPSL_LAZY_LLAMA_CPP_PACKS=1 \
           KAPSL_BACKEND_INDEX_PATH="$CANDIDATE_ARTIFACTS_DIR/backend-index.json" \
           KAPSL_BACKEND_CACHE_DIR="$bundle_cache" \
             "$CANDIDATE_RUNTIME_BINARY" bundle "$tensorrt_aimod" "$LLAMA_PACKAGE" \
@@ -1593,7 +1710,6 @@ jobs:
           KAPSL_GPU_TEST_BINARY="$CANDIDATE_RUNTIME_BINARY" \
           KAPSL_GPU_TEST_BUNDLE="$ORT_CUDA_BUNDLE" \
           KAPSL_GPU_TEST_ORT_REQUEST="$ORT_QUALIFICATION_REQUEST" \
-          KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
           KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
           KAPSL_GPU_TEST_ORT_PROFILE=cuda12 \
           KAPSL_GPU_TEST_ORT_PACK_VERSION="$ORT_PACK_VERSION" \
@@ -1618,7 +1734,6 @@ jobs:
           KAPSL_GPU_TEST_BUNDLE="$ORT_TENSORRT_BUNDLE" \
           KAPSL_GPU_TEST_ORT_REQUEST="$ORT_QUALIFICATION_REQUEST" \
           KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE="$ORT_BRIDGE_EVIDENCE_DIR/cuda12/onnx-inference-initial.json" \
-          KAPSL_GPU_TEST_REQUIRE_SIGNED_ORT_PACK=1 \
           KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1 \
           KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10 \
           KAPSL_GPU_TEST_ORT_PACK_VERSION="$ORT_PACK_VERSION" \
@@ -1630,14 +1745,35 @@ jobs:
           KAPSL_GPU_TEST_OUTPUT_DIR="$ORT_BRIDGE_EVIDENCE_DIR/tensorrt10" \
             engine/.github/scripts/test-gpu-device-pool-integration.sh
 
-      - name: Remove signed ORT qualification scratch
+      - name: Qualify the exact signed managed-SGLang pack
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # The candidate runtime installs the sglang/cu130 pack from its own offline bundle, serves the
+          # conformance model through it, and compares greedy outputs with plain SGLang from that same
+          # installed environment. The script unsets CUDA_LAUNCH_BLOCKING: serialized launches make
+          # SGLang's CUDA-graph capture several times slower, and users do not run with it.
+          KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY" \
+          KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR" \
+          KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR" \
+          KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack" \
+          KAPSL_SGLANG_QUAL_WORK_DIR="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          KAPSL_SGLANG_QUAL_PORT=19097 \
+          KAPSL_SGLANG_QUAL_BASELINE_PORT=19098 \
+            engine/.github/scripts/certify-managed-sglang-pack.sh
+
+      - name: Remove signed pack qualification scratch
         if: always()
         shell: bash
         run: |
           candidate_artifacts="$RUNNER_TEMP/kapsl-release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           candidate_root="$RUNNER_TEMP/kapsl-release-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bridge_work="$RUNNER_TEMP/kapsl-ort-bridge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work"
+          sglang_work="$RUNNER_TEMP/kapsl-sglang-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          llama_pack="$RUNNER_TEMP/kapsl-llama-pack-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          llama_pack_work="$RUNNER_TEMP/kapsl-llama-pack-work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf "$candidate_artifacts" "$candidate_root" "$bridge_work" "$sglang_work" \
+            "$llama_pack" "$llama_pack_work"
 
       - name: Upload conformance evidence
         if: always() && env.OUTPUT_DIR != ''
@@ -1651,4 +1787,5 @@ jobs:
             ${{ env.OUTPUT_DIR }}/*.sha256
             ${{ env.OUTPUT_DIR }}/wheels/*.whl
             ${{ env.OUTPUT_DIR }}/ort-bridge/**
+            ${{ env.OUTPUT_DIR }}/sglang-pack/**
           if-no-files-found: error

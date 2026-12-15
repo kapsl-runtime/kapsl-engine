@@ -10,13 +10,66 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 integrations_dir="$test_root/integrations"
-build_script="$integrations_dir/integrations/ort/packaging/build_accelerator_packs.sh"
-mkdir -p "$(dirname "$build_script")"
+packaging="$integrations_dir/integrations/ort/packaging"
+build_script="$packaging/build_accelerator_packs.sh"
+mkdir -p "$packaging"
+
+# The CUDA collector stand-in: what the pinned image yields, plus its record.
+cat > "$packaging/collect_cuda_runtime.sh" <<'COLLECT'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 2 ]
+[ "${KAPSL_CUDA_IMAGE_CLEANUP:-}" = 1 ]
+[ ! -e "$1" ] && [ ! -e "$2" ]
+mkdir -p "$1"
+for name in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcudnn.so.9 libz.so.1; do
+  printf 'fixture %s\n' "$name" > "$1/$name"
+done
+printf 'NVIDIA license\n' > "$1/NVIDIA-CONTAINER-LICENSE"
+printf 'zlib license\n' > "$1/ZLIB-COPYRIGHT"
+printf '{"schema_version": 1}\n' > "$2"
+COLLECT
+chmod +x "$packaging/collect_cuda_runtime.sh"
+
+cat > "$packaging/fetch_tensorrt_runtime.py" <<'FETCH'
+import argparse
+import pathlib
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--runtime-dir", type=pathlib.Path, required=True)
+parser.add_argument("--license-dir", type=pathlib.Path, required=True)
+parser.add_argument("--provenance", type=pathlib.Path, required=True)
+args = parser.parse_args()
+for path in (args.runtime_dir, args.license_dir, args.provenance):
+    assert not path.exists(), path
+args.runtime_dir.mkdir(parents=True)
+args.license_dir.mkdir(parents=True)
+(args.runtime_dir / "libnvinfer.so.10").write_text("fixture nvinfer\n")
+(args.license_dir / "LICENSE.txt").write_text("TensorRT license\n")
+args.provenance.write_text('{"schema_version": 1}\n')
+FETCH
+
 cat > "$build_script" <<'BUILD'
 #!/usr/bin/env bash
 set -euo pipefail
 : "${KAPSL_VERSION:?}"
 : "${KAPSL_ORT_PACK_OUTPUT_DIR:?}"
+: "${KAPSL_ORT_PACK_BUILD_DIR:?}"
+# One profile per call, built from the collected inputs, consumed, unsigned.
+[ "${KAPSL_ORT_PACK_CONSUME_INPUT_LIBRARIES:-}" = 1 ]
+[ -z "${KAPSL_BACKEND_SIGNING_KEY:-}" ] && [ -z "${KAPSL_NVIDIA_LICENSE_FILE:-}" ]
+test -f "$KAPSL_CUDA_RUNTIME_ROOT/libcudnn.so.9"
+test -f "$KAPSL_CUDA_RUNTIME_ROOT/NVIDIA-CONTAINER-LICENSE"
+test -f "$KAPSL_CUDA_RUNTIME_PROVENANCE"
+case "$KAPSL_ORT_PACK_PROFILES" in
+  cuda12) [ -z "${KAPSL_TENSORRT_RUNTIME_DIR:-}" ] ;;
+  tensorrt10)
+    test -f "$KAPSL_TENSORRT_RUNTIME_DIR/libnvinfer.so.10"
+    test -f "$KAPSL_TENSORRT_LICENSE_DIR/LICENSE.txt"
+    test -f "$KAPSL_TENSORRT_RUNTIME_PROVENANCE"
+    ;;
+  *) exit 1 ;;
+esac
 repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 source_ref="$(git -C "$repo_root" rev-parse HEAD)"
 SOURCE_REF="$source_ref" python3 - <<'PY'
@@ -36,7 +89,10 @@ profiles = {
     "cuda12": ("cuda", False),
     "tensorrt10": ("tensorrt", True),
 }
+selected = os.environ["KAPSL_ORT_PACK_PROFILES"]
 for profile, (accelerator, include_tensorrt) in profiles.items():
+    if profile != selected:
+        continue
     libraries = {
         "libkapsl_backend_ort.so": b"fixture adapter\n",
         "libonnxruntime.so.1": b"fixture runtime\n",
@@ -164,6 +220,8 @@ for profile, (accelerator, include_tensorrt) in profiles.items():
     )
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     (output_dir / f"{name}.sha256").write_text(f"{digest}  {name}\n")
+    if os.environ.get("FIXTURE_SIGN"):
+        (output_dir / f"{name}.sig").write_text("ed25519:fixture\n")
 PY
 BUILD
 chmod +x "$build_script"
@@ -175,15 +233,14 @@ git -C "$integrations_dir" add .
 git -C "$integrations_dir" commit -qm fixture
 integrations_ref="$(git -C "$integrations_dir" rev-parse HEAD)"
 output_dir="$test_root/dist"
-cuda_root="$test_root/cuda"
-tensorrt_root="$test_root/tensorrt"
-tensorrt_licenses="$test_root/tensorrt-licenses"
-mkdir -p "$cuda_root" "$tensorrt_root" "$tensorrt_licenses" "$test_root/runner"
-printf 'NVIDIA license\n' > "$cuda_root/NVIDIA-CONTAINER-LICENSE"
-printf 'TensorRT runtime\n' > "$tensorrt_root/libnvinfer.so.10"
-printf 'TensorRT license\n' > "$tensorrt_licenses/LICENSE.txt"
+mkdir -p "$test_root/runner" "$test_root/bin"
+# The real collector runs Docker; the stand-in above does not, but the
+# packager still requires the command.
+printf '#!/bin/sh\nexit 0\n' > "$test_root/bin/docker"
+chmod +x "$test_root/bin/docker"
 
 run_packager() {
+  PATH="$test_root/bin:$PATH" \
   RUNNER_OS=Linux \
   RUNNER_ARCH=X64 \
   RUNNER_TEMP="$test_root/runner" \
@@ -191,20 +248,22 @@ run_packager() {
   KAPSL_ORT_INTEGRATIONS_DIR="$integrations_dir" \
   KAPSL_ORT_INTEGRATIONS_REF="$integrations_ref" \
   KAPSL_ORT_RELEASE_OUTPUT_DIR="$output_dir" \
-  KAPSL_CUDA_RUNTIME_ROOT="$cuda_root" \
-  KAPSL_TENSORRT_RUNTIME_DIR="$tensorrt_root" \
-  KAPSL_TENSORRT_LICENSE_DIR="$tensorrt_licenses" \
+  KAPSL_ORT_PACK_PROFILE="$1" \
+  KAPSL_NVIDIA_LICENSE_FILE=/not/the/collected/license \
     "$packager"
 }
 
-run_packager
 for profile in cuda12 tensorrt10; do
+  run_packager "$profile"
   artifact="kapsl-backend-onnx-${profile}-1.2.3-linux-x86_64.tar.gz"
   test -s "$output_dir/$artifact"
   test -s "$output_dir/$artifact.manifest.json"
   test -s "$output_dir/$artifact.sha256"
   test ! -e "$output_dir/$artifact.sig"
 done
+# Inputs and build trees are removed, and the integrations checkout stays clean.
+test -z "$(ls -A "$test_root/runner")"
+test -z "$(git -C "$integrations_dir" status --porcelain=v1 --untracked-files=all --ignored=matching)"
 
 openssl genpkey -algorithm ED25519 -out "$test_root/key.pem" >/dev/null 2>&1
 public_key="$(openssl pkey -in "$test_root/key.pem" -pubout -outform DER \
@@ -229,14 +288,25 @@ assert all(pack["memory_behavior"]["synchronize_before_free"] for pack in packs.
 assert packs[("onnx", "tensorrt10")]["accelerator_requirements"]["execution_providers"][0] == "tensorrt"
 PY
 
-if run_packager >/dev/null 2>&1; then
-  echo "ORT accelerator packager unexpectedly overwrote release outputs" >&2
+if run_packager cuda12 >/dev/null 2>&1; then
+  echo "ORT GPU packager unexpectedly overwrote release outputs" >&2
   exit 1
 fi
 rm -rf "$output_dir"
-if FIXTURE_BAD_ADAPTER=1 run_packager >/dev/null 2>&1; then
-  echo "ORT accelerator packager accepted an invalid adapter ABI" >&2
+for profile in cpu cuda11 ""; do
+  if run_packager "$profile" >/dev/null 2>&1; then
+    echo "ORT GPU packager accepted the profile '$profile'" >&2
+    exit 1
+  fi
+done
+if FIXTURE_BAD_ADAPTER=1 run_packager tensorrt10 >/dev/null 2>&1; then
+  echo "ORT GPU packager accepted an invalid adapter ABI" >&2
+  exit 1
+fi
+rm -rf "$output_dir"
+if FIXTURE_SIGN=1 run_packager cuda12 >/dev/null 2>&1; then
+  echo "ORT GPU packager accepted a pack the integrations build signed" >&2
   exit 1
 fi
 
-echo "Linux ORT accelerator release handoff tests passed."
+echo "Linux ORT GPU pack handoff tests passed."

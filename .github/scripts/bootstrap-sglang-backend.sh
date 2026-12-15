@@ -73,8 +73,8 @@ expected = {
     "torchaudio": "2.11.0",
     "cuda_runtime": "13.0",
     "sglang": "0.5.23",
-    "adapter_distribution": "0.2.0",
-    "adapter": "0.2.0",
+    "adapter_distribution": "0.3.0",
+    "adapter": "0.3.0",
     "kv_abi": {"major": 1, "minor": 5},
     "participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG",
 }
@@ -100,7 +100,7 @@ PY
   "torchvision==0.29.2" \
   "torchaudio==2.11.0" \
   "sglang==0.5.23" \
-  "kapsl-sglang-adapter==0.2.0"
+  "kapsl-sglang-adapter==0.3.0"
 "$staging_python" -m pip check
 
 # Importing the adapter does not import SGLang; torch is imported only for
@@ -125,6 +125,8 @@ actual = {
     "cuda_runtime": str(torch.version.cuda),
     "participant_config_env": adapter.PARTICIPANT_CONFIG_ENV,
     "pinned_sglang": "0.5.23" in adapter.PINNED_SGLANG_VERSIONS,
+    "shared_pool_profile": adapter.SHARED_POOL_PROFILE_ID,
+    "shared_pool_kv_abi": dict(adapter.SHARED_POOL_ABI_VERSION),
 }
 expected = {
     "python": "3.12.3",
@@ -132,12 +134,14 @@ expected = {
     "torchvision": "0.29.2",
     "torchaudio": "2.11.0",
     "sglang": "0.5.23",
-    "adapter_distribution": "0.2.0",
-    "adapter": "0.2.0",
+    "adapter_distribution": "0.3.0",
+    "adapter": "0.3.0",
     "kv_abi": {"major": 1, "minor": 5},
     "cuda_runtime": "13.0",
     "participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG",
     "pinned_sglang": True,
+    "shared_pool_profile": "sglang-v1-striped-cuda-vmm/mha-nhd-token",
+    "shared_pool_kv_abi": {"major": 1, "minor": 6},
 }
 if actual != expected:
     raise SystemExit(f"managed-SGLang bundle mismatch: {actual!r} != {expected!r}")

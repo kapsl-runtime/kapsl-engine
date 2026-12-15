@@ -1,61 +1,41 @@
 # MCP Server
 
 `kapsl-runtime` can expose a Model Context Protocol (MCP) Streamable HTTP
-endpoint. MCP is a northbound protocol adapter: requests still enter the normal
-Kapsl scheduler, runtime-pressure policy, and memory governor before reaching a
-backend.
+endpoint. Requests go through the same scheduler, memory-pressure policy, and
+inference service as HTTP and native requests; the adapter does no backend
+selection of its own.
 
-The adapter is disabled at compile time and runtime by default. Build it with:
+MCP needs a build with the `mcp-server` feature and is off unless an MCP port
+is given:
 
 ```bash
 cargo build -p kapsl --features mcp-server
-```
-
-Start a listener by passing an MCP port:
-
-```bash
 kapsl run model.aimod --mcp-port 9097
 ```
 
-The endpoint is `http://127.0.0.1:9097/mcp`. It uses the HTTP API's
-`--http-bind` address and exposure policy. A non-loopback bind requires
-`KAPSL_ALLOW_INSECURE_HTTP=1` and should sit behind a TLS-terminating reverse
-proxy. Set `KAPSL_MCP_ALLOWED_HOSTS` to a comma-separated list of additional
-reverse-proxy authorities. The MCP transport validates `Host` headers to
-prevent DNS-rebinding attacks.
+The endpoint is `http://127.0.0.1:9097/mcp`. It listens on the HTTP API's
+`--http-bind` address with the same exposure rule: a non-loopback bind requires
+`KAPSL_ALLOW_INSECURE_HTTP=1` and belongs behind a TLS-terminating reverse
+proxy. The transport validates `Host` headers against DNS rebinding; add
+reverse-proxy authorities with `KAPSL_MCP_ALLOWED_HOSTS` (comma-separated).
 
 ## Tools
 
-- `kapsl_list_models` lists models that are registered and have a live replica
-  pool.
-- `kapsl_infer` accepts a numeric `model_id` and a backend-neutral tensor or
-  media inference envelope. It submits the resulting request through the same
-  `InferenceService` used by the native and HTTP ingress paths.
+- `kapsl_list_models` lists registered models that have a live replica pool.
+- `kapsl_infer` takes a numeric `model_id` and a tensor or media inference
+  envelope, as in the [HTTP API](http-api.md#inference).
 
 A `session_id` in the `kapsl_infer` envelope is scoped to the credential that
-authorized the request, exactly as on the HTTP and gRPC paths: the same API key
-and session ID reach the same internal session from every protocol, and two
-keys can never share one. Without authentication, loopback clients share a
-single local namespace.
+authorized the request, as over HTTP and gRPC: the same API key and session ID
+reach the same session from every protocol, and two keys never share one.
+Without authentication, loopback clients share one local namespace.
 
 ## Authorization
 
-Every MCP HTTP request uses the same bearer tokens, API keys, reader role, and
-`api:read` scope policy as the HTTP inference routes. When authentication is
-disabled, only loopback clients are accepted. Credentials are supplied using
-the standard HTTP header:
-
-```text
-Authorization: Bearer <api-key>
-```
-
-Login, HTTP routes, gRPC, and MCP all use the engine's shared policy evaluator.
-For MCP, that evaluator also issues the caller's principal (a hash of the
-credential, never the credential itself); the adapter carries it to the tool
-call without inspecting it, and the engine uses it to scope sessions.
-MCP request completion events use the process-wide logging subscriber;
-see [Logging](logging.md) for JSON output and audit filters.
-
-The adapter performs no backend selection and imports no backend-specific
-crate. Backend removal or replacement therefore does not change the MCP
-protocol boundary.
+Every MCP request needs the same credential as the HTTP inference routes
+(`Authorization: Bearer <token>`, reader role, `api:read` scope). With
+authentication disabled, only loopback clients are accepted. The shared auth
+module issues the caller's principal (a hash of the credential, never the
+credential itself), which scopes sessions. See
+[Authentication](authentication.md); completed requests are logged as
+described in [Logging](logging.md).
