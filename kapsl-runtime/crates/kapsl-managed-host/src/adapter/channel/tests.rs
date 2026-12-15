@@ -2,7 +2,8 @@
 
 use super::*;
 use kapsl_engine_api::{
-    BinaryTensorPacket, EngineMetrics, InferenceRequest, MemoryReport, TensorDtype,
+    BinaryTensorPacket, EngineMetrics, InferenceRequest, MemoryAllocationClass, MemoryDomain,
+    MemoryReport, TensorDtype,
 };
 use kapsl_managed_abi::{Admission, ErrorCode, HostMessage, Input, Request};
 use std::io::{PipeReader, PipeWriter};
@@ -44,15 +45,89 @@ fn owner() -> InstanceIdentity {
 }
 
 fn connected() -> (ManagedChannel, Adapter) {
+    connected_with(DeviceNumbers::Engine)
+}
+
+fn connected_with(devices: DeviceNumbers) -> (ManagedChannel, Adapter) {
     let (answers_out, answers_in) = std::io::pipe().unwrap();
     let (commands_out, commands_in) = std::io::pipe().unwrap();
-    let channel = ManagedChannel::start(owner(), answers_out, commands_in).unwrap();
+    let channel = ManagedChannel::start(owner(), answers_out, commands_in, devices).unwrap();
     let adapter = Adapter {
         commands: BufReader::new(commands_out),
         answers: answers_in,
         owner: owner(),
     };
     (channel, adapter)
+}
+
+fn device_memory(device_id: usize) -> MemoryReport {
+    MemoryReport::single(
+        "weights",
+        MemoryDomain::Cuda { device_id },
+        MemoryAllocationClass::PersistentWeights,
+        64,
+    )
+}
+
+#[test]
+fn device_ids_are_converted_in_both_directions() {
+    let (channel, mut adapter) = connected_with(DeviceNumbers::FromZero(vec![3]));
+    std::thread::scope(|scope| {
+        let load = scope.spawn(|| {
+            channel.call(
+                Command::Load {
+                    model_path: "/model".to_string(),
+                    admission: Admission {
+                        grant_id: "grant".to_string(),
+                        request_ids: Vec::new(),
+                        limits: device_memory(3),
+                    },
+                },
+                WAIT,
+            )
+        });
+        let command = adapter.next();
+        assert!(matches!(
+            &command.body,
+            Command::Load { admission, .. } if admission.limits == device_memory(0)
+        ));
+        adapter.answer(command.id, Response::Ack);
+        load.join().unwrap().unwrap();
+
+        let report = scope.spawn(|| channel.call(Command::ActualMemory, WAIT));
+        let command = adapter.next();
+        adapter.answer(
+            command.id,
+            Response::Memory {
+                report: device_memory(0),
+            },
+        );
+        assert!(matches!(
+            report.join().unwrap().unwrap(),
+            Response::Memory { report } if report == device_memory(3)
+        ));
+    });
+}
+
+#[test]
+fn memory_on_a_device_the_adapter_does_not_have_closes_the_connection() {
+    let (channel, mut adapter) = connected_with(DeviceNumbers::FromZero(vec![3]));
+    std::thread::scope(|scope| {
+        let report = scope.spawn(|| channel.call(Command::ActualMemory, WAIT));
+        let command = adapter.next();
+        adapter.answer(
+            command.id,
+            Response::Memory {
+                report: device_memory(1),
+            },
+        );
+        assert!(matches!(
+            report.join().unwrap(),
+            Err(ChannelError::Closed(_))
+        ));
+    });
+    let reason = channel.closed_reason().unwrap();
+    assert!(reason.contains("memory on CUDA device 1"), "{reason}");
 }
 
 fn healthy() -> Response {

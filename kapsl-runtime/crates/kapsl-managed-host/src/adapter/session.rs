@@ -66,6 +66,7 @@ impl AdapterSession {
             adapter,
             answers,
             commands,
+            devices,
         } = launcher.launch(spec).map_err(|error| {
             format!(
                 "start the adapter of {label} ({}): {error}",
@@ -73,7 +74,7 @@ impl AdapterSession {
             )
         })?;
         // From here on an error drops `adapter`, which stops it.
-        let channel = ManagedChannel::start(owner, answers, commands)
+        let channel = ManagedChannel::start(owner, answers, commands, devices)
             .map_err(|error| format!("connect to the adapter of {label}: {error}"))?;
         let descriptor = match blocking(|| channel.call(Command::Describe, CONTROL_DEADLINE)) {
             Ok(Response::Descriptor { descriptor }) => descriptor,
