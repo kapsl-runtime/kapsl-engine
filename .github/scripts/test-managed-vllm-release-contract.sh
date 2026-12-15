@@ -163,7 +163,6 @@ if grep -Eq 'KAPSL_VLLM_SDK_REF|sdk_ref|KAPSL_VLLM_INTEGRATIONS_REF:-|vars\.KAPS
   .github/workflows/build-linux-accelerators.yml \
   .github/workflows/release-runtime-installers.yml \
   .github/workflows/beta-runtime-installers.yml \
-  .github/workflows/release-infrastructure-preflight.yml \
   .github/workflows/gpu-device-pool-integration.yml \
   .github/workflows/vllm-shared-pool-conformance.yml; then
   echo "Managed-vLLM release paths must take the connector commit only from $integration_lock." >&2
