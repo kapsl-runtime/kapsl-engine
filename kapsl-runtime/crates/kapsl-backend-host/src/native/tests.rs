@@ -249,11 +249,31 @@ fn a_pack_refusal_of_a_bad_request_is_invalid_input_with_its_message() {
 }
 
 #[test]
+fn a_kapsl_llm_refusal_passed_on_unchanged_is_invalid_input() {
+    // the llama.cpp pack sends kapsl-llm's error text as it is
+    let error = status_engine_error(
+        KAPSL_STATUS_BACKEND_ERROR,
+        "Invalid input: prompt has 2348 tokens, exceeding ctx_per_seq=2048".to_string(),
+    );
+    match &error {
+        EngineError::InvalidInput { message, .. } => {
+            assert_eq!(
+                message,
+                "prompt has 2348 tokens, exceeding ctx_per_seq=2048"
+            )
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
 fn other_pack_failures_stay_backend_errors() {
     for message in [
         "Backend error: LLM execution error: CUDA out of memory",
         "Backend error: LLM execution error: Invalid input: ",
         "Backend error: something Invalid input: elsewhere",
+        "Invalid input: ",
+        "decode failed: Invalid input: later in the text",
         "native backend returned status 3 without an error message",
     ] {
         assert!(
