@@ -100,8 +100,8 @@ pub(super) struct ReplicaState {
     /// The loaded model's standing with the KV control plane, for a replica
     /// whose backend may register there.
     pub(super) kv_gate: Option<KvGate>,
-    /// Adapters that were started and never served, and whose process
-    /// groups could not be proven gone.
+    /// Adapters that were started and never served, and that could not be
+    /// proven gone.
     pub(super) orphans: Vec<Arc<AdapterSession>>,
 }
 
@@ -483,9 +483,9 @@ impl ManagedReplica {
     }
 
     /// Stop the replica for good: unload the model, shut the adapter down
-    /// and stop its process group.
+    /// and stop everything it started.
     ///
-    /// Returns whether every process group of the replica is proven gone
+    /// Returns whether every adapter of the replica is proven gone
     /// and what its backend registered with the engine's KV control plane is
     /// retired; only then is the replica's memory known to be free. Stopping
     /// a stopped replica tries again what did not succeed before.

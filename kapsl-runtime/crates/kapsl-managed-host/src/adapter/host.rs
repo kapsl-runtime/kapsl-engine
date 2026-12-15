@@ -6,7 +6,8 @@ use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
 use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
-use super::process::{AdapterProcessSpec, STOP_GRACE};
+use super::launcher::AdapterLauncher;
+use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
@@ -33,6 +34,7 @@ use std::time::Duration;
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
+    launcher: Arc<dyn AdapterLauncher>,
     replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
@@ -113,6 +115,7 @@ impl ManagedPackHost {
         };
         let host = Arc::new(Self {
             runtime_root,
+            launcher: Arc::new(ProcessLauncher),
             replicas: Arc::default(),
             starts: Arc::default(),
             supervision,
@@ -339,6 +342,7 @@ impl PackHost for ManagedPackHost {
             replica_id,
         );
         let launch = Launch {
+            launcher: Arc::clone(&self.launcher),
             spec,
             manifest: manifest.clone(),
             initialize: Initialize {

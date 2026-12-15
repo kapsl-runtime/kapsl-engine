@@ -5,7 +5,8 @@
 //! that every protocol method is a call with a deadline.
 
 use super::channel::{ChannelError, ManagedChannel};
-use super::process::{AdapterProcess, AdapterProcessSpec};
+use super::launcher::{AdapterLauncher, LaunchedAdapter, RunningAdapter};
+use super::process::AdapterProcessSpec;
 use kapsl_engine_api::{
     BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology,
     MemoryReport,
@@ -47,7 +48,7 @@ pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
 /// A running adapter that described itself as its signed manifest does.
 pub(crate) struct AdapterSession {
     label: String,
-    process: AdapterProcess,
+    adapter: Box<dyn RunningAdapter>,
     channel: ManagedChannel,
     descriptor: Descriptor,
 }
@@ -55,18 +56,23 @@ pub(crate) struct AdapterSession {
 impl AdapterSession {
     /// Start the pack's adapter and check what it says it is.
     pub(crate) fn start(
+        launcher: &dyn AdapterLauncher,
         spec: &AdapterProcessSpec,
         owner: InstanceIdentity,
         manifest: &PackManifest,
     ) -> Result<Self, String> {
         let label = spec.label.clone();
-        let (process, answers, commands) = AdapterProcess::spawn(spec).map_err(|error| {
+        let LaunchedAdapter {
+            adapter,
+            answers,
+            commands,
+        } = launcher.launch(spec).map_err(|error| {
             format!(
                 "start the adapter of {label} ({}): {error}",
                 spec.entrypoint.display()
             )
         })?;
-        // From here on an error drops `process`, which stops the adapter.
+        // From here on an error drops `adapter`, which stops it.
         let channel = ManagedChannel::start(owner, answers, commands)
             .map_err(|error| format!("connect to the adapter of {label}: {error}"))?;
         let descriptor = match blocking(|| channel.call(Command::Describe, CONTROL_DEADLINE)) {
@@ -84,7 +90,7 @@ impl AdapterSession {
         })?;
         Ok(Self {
             label,
-            process,
+            adapter,
             channel,
             descriptor,
         })
@@ -100,7 +106,7 @@ impl AdapterSession {
 
     /// The adapter's exit status, if it has exited.
     pub(crate) fn exit_status(&self) -> io::Result<Option<ExitStatus>> {
-        self.process.try_wait()
+        self.adapter.try_wait()
     }
 
     /// The engine's error for a command that did not get its answer.
@@ -296,15 +302,15 @@ impl AdapterSession {
         self.ask(Command::Unload, UNLOAD_DEADLINE).map(|_| ())
     }
 
-    /// Ask the adapter to shut down, then stop its whole process group.
+    /// Ask the adapter to shut down, then stop it and everything it started.
     ///
-    /// Returns whether the group is proven gone. `false` means a process may
+    /// Returns whether all of it is proven gone. `false` means something may
     /// still hold the replica's memory.
     pub(crate) fn stop(&self) -> bool {
-        let running = matches!(self.process.try_wait(), Ok(None));
+        let running = matches!(self.adapter.try_wait(), Ok(None));
         if running && self.channel.closed_reason().is_none() {
             // An adapter that answers releases what it owns and exits by
-            // itself. Stopping the group below covers one that does not.
+            // itself. Stopping it below covers one that does not.
             if let Err(error) = blocking(|| self.channel.call(Command::Shutdown, SHUTDOWN_DEADLINE))
             {
                 log::warn!(
@@ -313,7 +319,7 @@ impl AdapterSession {
                 );
             }
         }
-        self.process.stop()
+        self.adapter.stop()
     }
 
     fn model_path(&self, model_path: &Path) -> Result<String, EngineError> {
