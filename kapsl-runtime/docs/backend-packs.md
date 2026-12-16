@@ -35,16 +35,16 @@ build the host runs.
 | `vllm/cu130-flash-attn` | vLLM, as a managed pack |
 | `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
-Beta releases also publish `onnx/cpu` and `llama-cpp/cpu` for Linux aarch64,
-macOS on Apple silicon, and Windows x86_64, each built natively on that
-platform. The macOS packs run on macOS 13.4 or later, and the macOS llama.cpp
+Stable (since 0.3.2) and beta releases also publish `onnx/cpu` and
+`llama-cpp/cpu` for Linux aarch64, macOS on Apple silicon, and Windows x86_64,
+each built natively on that platform. The macOS packs run on macOS 13.4 or later, and the macOS llama.cpp
 pack runs on the CPU only (no Metal). The Windows packs need the Visual C++
 runtime, as Kapsl itself does.
 
-Stable releases ship the three ONNX packs named in
-`.github/ort-release.lock.json`; beta releases build them, and the other
-platforms' `onnx/cpu` packs, from `.github/ort-integration.lock`. The
-llama.cpp, vLLM connector, and SGLang packs
+Stable releases ship the three Linux x86_64 ONNX packs named in
+`.github/ort-release.lock.json`; beta releases build them from
+`.github/ort-integration.lock`, and both channels build the other platforms'
+`onnx/cpu` packs from it. The llama.cpp, vLLM connector, and SGLang packs
 are built from the `kapsl-integrations` commits in
 `.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`, and
 `.github/sglang-integration.lock`.

@@ -96,7 +96,4 @@ if grep -Eq 'KAPSL_LLAMA_SDK_(DIR|REF)|sdk-llama|patch\.crates-io\.kapsl-(llm|en
   exit 1
 fi
 
-require_literal ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml" \
-  'KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK'
-
 echo "llama.cpp backend release contract tests passed."

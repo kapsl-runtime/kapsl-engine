@@ -1,3 +1,4 @@
+use crate::paths::display_path;
 use crate::runtime::model::load_plan::ModelLoadPlan;
 use crate::runtime::model::pack_replica::load_pack_replica;
 use crate::runtime::resources::RuntimeResources;
@@ -77,7 +78,7 @@ pub(super) fn model_info_for_plan(
     // The registry's path is the persisted runtime asset, whose directory also
     // contains package-side tokenizer/config files. ModelManager separately
     // retains `absolute_path` for lifecycle reloads and autoscaling.
-    let path = plan.model_file_path.to_string_lossy().to_string();
+    let path = display_path(&plan.model_file_path);
     let device = selected_provider.to_string();
 
     let model_info = match role {
