@@ -294,6 +294,13 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
     coordinator
         .activate(&registration.participant_id, receipt.participant_epoch)
         .unwrap();
+    // A pool registered without a provisional grant shows no grant.
+    assert_eq!(
+        coordinator
+            .managed_kv_grant_snapshot("kapsl-model-7")
+            .unwrap(),
+        None
+    );
 
     let initial = coordinator
         .managed_vllm_kv_snapshot("kapsl-model-7")

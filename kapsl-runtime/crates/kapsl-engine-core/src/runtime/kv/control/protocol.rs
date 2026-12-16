@@ -113,6 +113,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 )));
             }
             let owner = existing.owner;
+            let grant = existing.grant.clone();
             let participant_epoch = self.next_participant_epoch.fetch_add(1, Ordering::Relaxed);
             let receipt = KvRegistrationReceipt::opaque(
                 registration.participant_id.clone(),
@@ -127,6 +128,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     shared_pools: None,
                     shared_activation: None,
                     resize: None,
+                    grant,
                     unmet_demand: None,
                     last_growth: None,
                 },
@@ -134,7 +136,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
             return Ok(receipt);
         }
 
-        let (owner, precharged, minimum_block_count, stripe_count) =
+        let (owner, precharged, minimum_block_count, stripe_count, grant) =
             if let Some(proof) = registration.provisioning_grant.as_ref() {
                 let record = state.provisional_grants.get(&proof.token).ok_or_else(|| {
                     KvContractError::invalid_request(
@@ -157,6 +159,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     Some(lease),
                     Some(record.minimum_block_count),
                     record.stripe_count,
+                    Some(record.snapshot.clone()),
                 )
             } else {
                 let slot = self.next_participant_slot.fetch_add(1, Ordering::Relaxed);
@@ -164,7 +167,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     MemoryOwner::external_kv(slot).ok_or_else(|| KvContractError::Internal {
                         message: "external KV participant owner space exhausted".to_string(),
                     })?;
-                (owner, None, None, None)
+                (owner, None, None, None, None)
             };
         let participant_epoch = self.next_participant_epoch.fetch_add(1, Ordering::Relaxed);
         // Declared before the final state guard so it drops after it.
@@ -234,6 +237,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     active: false,
                 }),
                 resize: None,
+                grant,
                 unmet_demand: None,
                 last_growth: None,
             },

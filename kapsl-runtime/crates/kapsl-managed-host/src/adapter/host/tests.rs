@@ -302,6 +302,60 @@ impl Fixture {
             .join(std::process::id().to_string())
     }
 
+    /// The labels of a series of the fixture's replica, then `more`.
+    fn replica_labels(&self, more: &[&str]) -> Vec<String> {
+        let mut labels = vec![
+            self.pack.manifest.backend.clone(),
+            "demo".to_string(),
+            REPLICA.to_string(),
+        ];
+        labels.extend(more.iter().map(|label| (*label).to_string()));
+        labels
+    }
+
+    /// How many requests the replica relayed to its adapter like this.
+    fn relayed(&self, mode: &str, stream: &str) -> u64 {
+        let labels = self.replica_labels(&[mode, stream]);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.metrics
+            .managed_backend
+            .bridge_requests_total
+            .with_label_values(&labels)
+            .get()
+    }
+
+    /// How many of them the replica cancelled because their callers
+    /// stopped waiting.
+    fn cancelled(&self, mode: &str) -> u64 {
+        let labels = self.replica_labels(&[mode]);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.metrics
+            .managed_backend
+            .bridge_cancellations_total
+            .with_label_values(&labels)
+            .get()
+    }
+
+    /// The replica's adapter of the moment, counted from 0. `None` when
+    /// the replica has no such series.
+    fn restart_generation(&self) -> Option<i64> {
+        use prometheus::core::Collector as _;
+        use prometheus::Encoder as _;
+        let families = self.metrics.managed_backend.restart_generation.collect();
+        let mut text = Vec::new();
+        for family in &families {
+            // The encoder refuses a family without series: one whose series
+            // were all removed has nothing to show.
+            let _ = prometheus::TextEncoder::new().encode(std::slice::from_ref(family), &mut text);
+        }
+        let replica = format!("replica=\"{REPLICA}\"");
+        String::from_utf8(text)
+            .unwrap()
+            .lines()
+            .find(|line| !line.starts_with('#') && line.contains(&replica))
+            .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+    }
+
     fn adapter_log(&self) -> String {
         std::fs::read_to_string(
             self.runtime_root()
@@ -616,6 +670,9 @@ async fn a_stream_delivers_its_chunks_and_a_dropped_stream_is_cancelled() {
         matches!(&last, Some(Err(EngineError::Cancelled { .. }))),
         "{last:?}"
     );
+    // Both were cancelled for their callers.
+    assert_eq!(fixture.relayed("tensor", "true"), 3);
+    assert_eq!(fixture.cancelled("tensor"), 2);
 }
 
 #[tokio::test]
@@ -661,6 +718,11 @@ async fn openai_requests_pass_through_unchanged() {
         engine.infer_openai_wire_stream(&unary).await,
         Err(EngineError::InvalidInput { .. })
     ));
+    // The replica counts what it relayed, and not what it refused.
+    assert_eq!(fixture.relayed("wire", "false"), 1);
+    assert_eq!(fixture.relayed("wire", "true"), 1);
+    assert_eq!(fixture.relayed("tensor", "false"), 0);
+    assert_eq!(fixture.cancelled("wire"), 0);
 
     // A pack that does not take OpenAI requests is not sent any.
     let fixture = Fixture::with(|manifest| manifest.capabilities.openai_wire = false, |_| {});
@@ -723,6 +785,7 @@ async fn a_request_ends_when_it_is_cancelled_or_its_deadline_passes() {
     );
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(admissions.counts(), (1, 1));
+    assert_eq!(fixture.cancelled("tensor"), 1);
 
     // A request that was cancelled before its dispatch never reaches the
     // adapter.
@@ -732,6 +795,7 @@ async fn a_request_ends_when_it_is_cancelled_or_its_deadline_passes() {
         "{outcome:?}"
     );
     assert_eq!(admissions.counts(), (1, 1));
+    assert_eq!(fixture.relayed("tensor", "false"), 1);
 
     // After the deadline the caller has its error, and the request's memory
     // stays admitted until the adapter has ended the request.
@@ -749,6 +813,8 @@ async fn a_request_ends_when_it_is_cancelled_or_its_deadline_passes() {
     admissions.wait_released(Duration::from_secs(10));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(admissions.counts(), (1, 1));
+    // The deadline cancelled it, not its caller.
+    assert_eq!(fixture.cancelled("tensor"), 1);
 
     // The same for a caller that goes away while its request runs.
     let request = OpenAiWireRequest::new(
@@ -765,6 +831,7 @@ async fn a_request_ends_when_it_is_cancelled_or_its_deadline_passes() {
     .await;
     assert!(abandoned.is_err());
     assert_eq!(admissions.counts().0, 1);
+    assert_eq!(fixture.cancelled("wire"), 1);
     admissions.wait_released(Duration::from_secs(10));
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -866,6 +933,7 @@ async fn an_adapter_that_dies_is_replaced_and_the_model_serves_again() {
         .serving(json!({ "first_start": { "exit_on_infer": true } }))
         .await;
     assert_eq!(start_of(&*engine), 1);
+    assert_eq!(fixture.restart_generation(), Some(0));
 
     // The request the adapter died on fails, and gives its memory back.
     let admissions = Admissions::default();
@@ -888,6 +956,7 @@ async fn an_adapter_that_dies_is_replaced_and_the_model_serves_again() {
 
     wait_until("the model serves again", || engine.health_check().is_ok());
     assert_eq!(start_of(&*engine), 2);
+    assert_eq!(fixture.restart_generation(), Some(1));
     assert_eq!(engine.infer(&tensor(&[1, 2])).unwrap().data, [2, 1]);
     assert_eq!(
         engine.actual_memory().bytes_for_domain(&MemoryDomain::Host),
@@ -897,6 +966,8 @@ async fn an_adapter_that_dies_is_replaced_and_the_model_serves_again() {
     assert!(log.contains("start 1") && log.contains("start 2"), "{log}");
     engine.unload();
     assert!(engine.actual_memory().allocations.is_empty());
+    // A replica that is gone has no series.
+    assert_eq!(fixture.restart_generation(), None);
 }
 
 #[tokio::test]
