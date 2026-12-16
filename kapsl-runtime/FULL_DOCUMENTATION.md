@@ -660,7 +660,7 @@ Server pressure env vars:
 - `KAPSL_SERVER_PRESSURE_MEMORY_CONSERVE_PCT`: memory usage % above which runtime enters conserve pressure state.
 - `KAPSL_SERVER_PRESSURE_MEMORY_EMERGENCY_PCT`: memory usage % above which runtime enters emergency pressure state.
 - `KAPSL_SERVER_PRESSURE_GPU_UTIL_CONSERVE_PCT`: GPU utilization % threshold for conserve state.
-- `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT`: GPU utilization % threshold for emergency state.
+- `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT`: GPU utilization % threshold for emergency state. Unset by default: a busy GPU alone is not an emergency.
 - `KAPSL_SERVER_PRESSURE_GPU_MEM_CONSERVE_PCT`: GPU memory usage % threshold for conserve state.
 - `KAPSL_SERVER_PRESSURE_GPU_MEM_EMERGENCY_PCT`: GPU memory usage % threshold for emergency state.
 - `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`: max new tokens allowed per request in conserve state.
@@ -768,9 +768,9 @@ The runtime monitors system resource utilization and adjusts inference behavior 
 | --- | --- |
 | `Normal` | No constraints applied. |
 | `Conserve` | Token generation is capped to `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`. |
-| `Emergency` | Token generation is capped to `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS`. |
+| `Emergency` | Token generation is capped to `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS` (default 128) and throughput requests are rejected with `429`. |
 
-Thresholds are configured via env vars (see Section 12). The runtime evaluates pressure state continuously using `evaluate_runtime_pressure_state()`.
+Thresholds are configured via env vars (see Section 12). Memory decides the emergency state; GPU utilization reaches it only with `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT` set. The runtime evaluates pressure state continuously using `evaluate_authority_pressure_state()`.
 
 ## 14. LLM Shared KV Cache
 
