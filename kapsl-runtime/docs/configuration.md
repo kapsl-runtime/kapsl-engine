@@ -186,8 +186,8 @@ stopped.
 An idle-stopped model keeps its ID and package path. `kapsl list` shows it as
 `idle`; `GET /api/models` reports it inactive with `idle_unloaded: true`.
 Without `--idle-reload` it answers with the same "not loaded" error as a
-manually stopped model. Start it again with `POST /api/models/start` (same
-`model_id` and `model_path` keep its ID) or `kapsl add-model` (new ID).
+manually stopped model. Start it again with `POST /api/models/start` and its
+`model_id` (it keeps its ID and options) or `kapsl add-model` (new ID).
 
 #### Reloading on the next request
 
@@ -420,7 +420,7 @@ metadata:
 `live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
 the runtime-owned KV pool, on Linux (see [Backend Packs](backend-packs.md)).
 CPU models and pooled tasks (embed, rerank, classify) ignore it with a
-warning. It has not yet been verified on a GPU.
+warning.
 
 ### Serving backend policy
 
@@ -661,8 +661,12 @@ metadata:
 - `kv_pool_bytes` applies to the opaque pool only and is refused here.
 
 The elastic tier needs SGLang's multi-head attention pool with page size 1 and
-16-bit KV, which the adapter checks at startup. It has not yet been verified
-on a GPU end to end.
+16-bit KV, which the adapter checks at startup.
+
+Known limit: the pool grows only when the running requests fill it. Requests
+that wait in SGLang's own queue do not count, and one that waits for more than
+30 seconds fails with HTTP 504. Leave `live_resize` off for a model under heavy
+load.
 
 ### External KV participants
 
@@ -687,10 +691,10 @@ kapsl run \
 `--kv-shared-pool-profile` (repeatable) is the allowlist for `shared_pool`
 participants: adapter ID, adapter version, backend version, and compatibility
 profile of a conformance-tested adapter. Add only tuples whose attention
-write/read probes passed; for vLLM that is the opt-in **vLLM Shared-Pool
-Conformance** GPU workflow, which emits the allowlist value only when every
-gate passes. A registration with another tuple is rejected before any device
-memory is allocated. With an empty allowlist, opaque `kv_connected`
+write/read probes passed; for vLLM, run the connector's
+`kapsl-vllm-flash-attn-probe` with `--allowlist-output FILE`, which writes the
+allowlist value only when every check passes. A registration with another tuple
+is rejected before any device memory is allocated. With an empty allowlist, opaque `kv_connected`
 participants still work and every external `shared_pool` registration is
 rejected. `--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
 a participant may ask for less, never more.
