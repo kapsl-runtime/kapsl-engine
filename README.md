@@ -21,8 +21,9 @@ Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
 the managed vLLM and SGLang packs. Kapsl compiles in neither ONNX Runtime nor
 llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
 commit and is distinguished from the legacy accelerator bundles by its signed
-standard-ABI marker. The managed-vLLM pack builds its connector from the exact
-`kapsl-integrations` commit in `.github/vllm-integration.lock`. Provider
+standard-ABI marker. The managed vLLM and SGLang packs carry the adapters of
+the exact `kapsl-integrations` commits in `.github/vllm-integration.lock` and
+`.github/sglang-integration.lock`. Provider
 fallback remains package-controlled, and TensorRT is selected only when the
 model contract explicitly permits it.
 

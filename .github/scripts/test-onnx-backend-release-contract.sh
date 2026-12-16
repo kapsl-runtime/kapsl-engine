@@ -43,7 +43,12 @@ require_literal "$native_host" 'mod allocator;'
 require_literal "$native_allocator" 'GpuDevicePool'
 require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
-require_literal "$native_instance" '"pack_root": pack.root'
+# A backend contract v1 pack gets its own settings and nothing else.
+require_literal "$native_instance" 'let options_json = serde_json::to_vec(settings)'
+if grep -Fq '"pack_root"' "$native_instance"; then
+  echo "$native_instance must not add engine options to a backend contract v1 pack's settings" >&2
+  exit 1
+fi
 for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
   if [ ! -f "$native_source" ]; then
     echo "$native_source is missing from the native host sources" >&2

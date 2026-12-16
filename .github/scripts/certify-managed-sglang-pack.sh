@@ -151,8 +151,8 @@ if [pack.get("profile") for pack in packs] != [profile]:
 pack = packs[0]
 if pack.get("compatible_kapsl") != f"={version}":
     raise SystemExit(f"SGLang pack targets {pack.get('compatible_kapsl')!r}, not ={version}")
-if pack.get("execution_mode") != "external":
-    raise SystemExit("SGLang pack is not an external managed-server pack")
+if pack.get("execution_mode") != "managed" or pack.get("adapter_abi") != "kapsl-managed-v1":
+    raise SystemExit("SGLang pack is not a backend contract v1 managed pack")
 archive = pathlib.Path(artifacts, pack["artifact"].rsplit("/", 1)[-1])
 digest = hashlib.sha256()
 with archive.open("rb") as handle:

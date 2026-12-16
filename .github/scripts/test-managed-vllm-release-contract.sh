@@ -52,8 +52,24 @@ require_literal "$bootstrap" "\"connector_distribution\": \"$connector_version\"
 require_literal "$bootstrap" "\"planner_schema_version\": $planner_schema_version"
 require_literal "$bootstrap" '"elastic_profile": "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"'
 require_literal "$bootstrap" "\"kv_abi\": {\"major\": $kv_abi_major, \"minor\": $kv_abi_minor}"
-require_literal "$packager" '"profile": "cu130-flash-attn"'
-require_literal "$packager" '"runtime_abi": 1'
+# The pack is the integrations' backend contract v1 adapter: its own
+# pack/package.py states the contract, the packager only adds the bootstrap,
+# and the bootstrap installs the adapter next to the pack's Python.
+require_literal "$packager" 'adapter_crate="kapsl-vllm-adapter"'
+require_literal "$packager" 'pack_script="$integrations_dir/integrations/vllm/adapter/pack/package.py"'
+require_literal "$packager" 'CARGO_TARGET_DIR="$adapter_target" cargo build --locked --release -p "$adapter_crate"'
+require_literal "$packager" '.github/scripts/package-managed-adapter-pack.py'
+require_literal "$packager" '--installed-manifest kapsl-vllm-backend.json'
+require_literal "$packager" 'find python wheels adapter -type f -print0'
+require_literal "$bootstrap" 'adapter_entrypoint="bin/kapsl-vllm-adapter"'
+require_literal "$bootstrap" 'cp -a "$adapter_source/." "$staging_root/"'
+require_literal "$bootstrap" 'cp "${BASH_SOURCE[0]}" "$staging_root/bootstrap.sh"'
+require_literal .github/scripts/package-managed-adapter-pack.py '"installer": {"kind": "bootstrap", "path": BOOTSTRAP}'
+require_literal .github/workflows/build-linux-accelerators.yml 'Install certified managed adapter toolchain'
+if grep -Eq '"execution_mode": "external"|"entrypoint": "bin/python"' "$packager"; then
+  echo "$packager must ship the backend contract v1 adapter, not an external Python pack." >&2
+  exit 1
+fi
 require_literal "$integration_verifier" '^[0-9a-f]{40}$'
 require_literal "$integration_verifier" '--untracked-files=all'
 require_literal "$integration_verifier" '--ignored=matching'

@@ -26,34 +26,38 @@ Packs are published for Linux x86_64:
 | `onnx/cpu` | ONNX models on the CPU |
 | `onnx/cuda12` | ONNX models on the CUDA execution provider |
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
+| `vllm/cu130-flash-attn` | vLLM, as a managed pack |
+| `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
 Where a backend has several builds, the package's `preferred_provider` and then
 its `fallback_providers` choose among the ones this host can run, in that order:
 a package that asks for `cpu` first gets the CPU build on a GPU host. Provider
 names Kapsl does not know are skipped. A package without them gets the best
 build the host runs.
-| `vllm/cu130-flash-attn` | vLLM, as a managed pack |
-| `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
 Stable (since 0.3.2) and beta releases also publish `onnx/cpu` and
 `llama-cpp/cpu` for Linux aarch64, macOS on Apple silicon, and Windows x86_64,
-each built natively on that platform. The macOS packs run on macOS 13.4 or later, and the macOS llama.cpp
-pack runs on the CPU only (no Metal). The Windows packs need the Visual C++
-runtime, as Kapsl itself does.
+each built natively on that platform. The macOS packs run on macOS 13.4 or
+later, and the macOS llama.cpp pack runs on the CPU only (no Metal). The
+Windows packs need the Visual C++ runtime, as Kapsl itself does.
 
 Stable releases ship the three Linux x86_64 ONNX packs named in
 `.github/ort-release.lock.json`; beta releases build them from
 `.github/ort-integration.lock`, and both channels build the other platforms'
-`onnx/cpu` packs from it. The llama.cpp, vLLM connector, and SGLang packs
-are built from the `kapsl-integrations` commits in
-`.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`, and
-`.github/sglang-integration.lock`.
+`onnx/cpu` packs from it. The llama.cpp, vLLM, and SGLang packs are built from
+the `kapsl-integrations` commits in `.github/llama-cpp-integration.lock`,
+`.github/vllm-integration.lock`, and `.github/sglang-integration.lock`: the
+adapter, its pack manifest (formats, tasks, capabilities, settings), and for
+vLLM and SGLang the connector or plugin wheel.
 
 How packs run:
 
 - vLLM and SGLang packs are managed packs: an adapter and a certified Python
-  environment. Kapsl starts the adapter as a supervised child process and
-  talks to it over `kapsl-managed-v1`; the adapter starts the server.
+  environment. The pack's `bootstrap.sh` installs the environment from the
+  pack's offline wheelhouse, checks every pinned version, and puts the adapter
+  next to it (`bin/python`). Kapsl starts the adapter as a supervised child
+  process and talks to it over `kapsl-managed-v1`; the adapter starts the
+  server.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for
