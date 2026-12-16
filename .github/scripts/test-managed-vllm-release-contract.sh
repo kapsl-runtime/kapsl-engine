@@ -38,6 +38,9 @@ require_literal "$bootstrap" '--constraint "$requirements_lock"'
 require_literal "$packager" ': "${KAPSL_VLLM_INTEGRATIONS_REF:?'
 require_literal "$packager" 'verify-vllm-integration-checkout.sh "$integrations_dir" "$integrations_ref"'
 require_literal "$packager" 'connector_root="$integrations_dir/integrations/vllm"'
+# A wheel built in the checkout leaves files there, and the packager then
+# refuses the checkout.
+require_literal "$packager" '"$build_root/connector-source"'
 require_literal "$packager" 'verify-managed-vllm-connector-wheel.py'
 require_literal "$packager" "connector_version=\"$connector_version\""
 require_literal "$packager" "planner_schema_version=\"$planner_schema_version\""

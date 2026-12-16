@@ -95,13 +95,16 @@ bootstrap_python="$payload/python/bin/python"
   --no-cache-dir \
   "setuptools==84.2.1"
 
+# Setuptools writes build/ and *.egg-info next to the sources, so the wheel is
+# built from a copy: the integrations checkout must stay clean.
+cp -RL "$adapter_root" "$build_root/adapter-source"
 "$bootstrap_python" -m pip wheel \
   --disable-pip-version-check \
   --no-cache-dir \
   --no-deps \
   --no-build-isolation \
   --wheel-dir "$payload/wheels" \
-  "$adapter_root"
+  "$build_root/adapter-source"
 
 shopt -s nullglob
 adapter_wheels=("$payload/wheels/kapsl_sglang_adapter-${adapter_version}-"*.whl)

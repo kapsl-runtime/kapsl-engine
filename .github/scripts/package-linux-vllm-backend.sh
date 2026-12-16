@@ -95,13 +95,16 @@ vllm_wheel="$downloads/$vllm_wheel_name"
 curl --fail --location --retry 3 --output "$vllm_wheel" "$vllm_wheel_url"
 printf '%s  %s\n' "$vllm_wheel_sha256" "$vllm_wheel" | sha256sum --check -
 
+# Setuptools writes build/ and *.egg-info next to the sources, so the wheel is
+# built from a copy: the integrations checkout must stay clean.
+cp -RL "$connector_root" "$build_root/connector-source"
 "$bootstrap_python" -m pip wheel \
   --disable-pip-version-check \
   --no-cache-dir \
   --no-deps \
   --no-build-isolation \
   --wheel-dir "$payload/wheels" \
-  "$connector_root"
+  "$build_root/connector-source"
 
 shopt -s nullglob
 connector_wheels=("$payload/wheels/kapsl_vllm_connector-${connector_version}-"*.whl)

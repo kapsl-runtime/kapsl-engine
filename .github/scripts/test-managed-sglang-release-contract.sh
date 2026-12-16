@@ -99,6 +99,9 @@ fi
 
 require_literal "$packager" ': "${KAPSL_SGLANG_INTEGRATIONS_REF:?'
 require_literal "$packager" 'verify-sglang-integration-checkout.sh "$integrations_dir" "$integrations_ref"'
+# A wheel built in the checkout leaves files there, and the packager then
+# refuses the checkout.
+require_literal "$packager" '"$build_root/adapter-source"'
 require_literal "$packager" 'verify-managed-sglang-adapter-wheel.py'
 require_literal "$packager" '--constraint "$requirements_lock"'
 require_literal "$packager" "requirements_lock=\"$lock_file\""
