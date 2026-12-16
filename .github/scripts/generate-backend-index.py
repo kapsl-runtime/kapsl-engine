@@ -338,6 +338,19 @@ def validate_standard_native_contract(template: dict[str, Any], source: pathlib.
         )
 
 
+def validate_managed_contract(template: dict[str, Any], source: pathlib.Path) -> None:
+    """A managed pack is a backend contract v1 pack: an executable that speaks
+    `kapsl-managed-v1`. The engine reads the rest of its contract from the
+    signed entry when it chooses a pack."""
+    if template.get("adapter_abi") != "kapsl-managed-v1":
+        raise SystemExit(f"{source}: managed packs must declare adapter_abi kapsl-managed-v1")
+    validate_contract_values(template.get("formats"), "formats", source)
+    validate_contract_values(
+        template.get("model_types", []), "model_types", source, allow_empty=True
+    )
+    validate_contract_values(template.get("tasks"), "tasks", source)
+
+
 def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:
     if template.get("schema_version") != 1 or template.get("runtime_abi") != 1:
         raise SystemExit(f"{source}: only backend schema/ABI version 1 is publishable")
@@ -354,10 +367,12 @@ def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:
             raise SystemExit(f"{source}: {field} must be a non-empty string")
     if template["accelerator_profile"] not in ("cpu", "cuda", "tensorrt"):
         raise SystemExit(f"{source}: unsupported accelerator_profile")
-    if template.get("execution_mode") not in ("native", "external"):
+    if template.get("execution_mode") not in ("native", "external", "managed"):
         raise SystemExit(f"{source}: unsupported execution_mode")
     adapter_abi = template.get("adapter_abi")
-    if adapter_abi is not None:
+    if template["execution_mode"] == "managed":
+        validate_managed_contract(template, source)
+    elif adapter_abi is not None:
         if template["execution_mode"] != "native":
             raise SystemExit(f"{source}: only native packs may declare adapter_abi")
         if adapter_abi != "kapsl-backend-v1":
@@ -369,7 +384,10 @@ def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:
         "shared_pool",
     ):
         raise SystemExit(f"{source}: unsupported kv_mode for {template.get('backend')}")
-    if template.get("backend") != "llama-cpp" and kv_mode is not None:
+    # Any backend contract v1 pack may say how its KV memory is provided.
+    if template.get("backend") != "llama-cpp" and kv_mode is not None and not (
+        adapter_abi is not None and kv_mode in ("native", "shared_pool")
+    ):
         raise SystemExit(f"{source}: unsupported kv_mode for {template.get('backend')}")
     validate_relative_path(template.get("entrypoint"), "entrypoint", source)
     installed_bytes = template.get("installed_bytes")

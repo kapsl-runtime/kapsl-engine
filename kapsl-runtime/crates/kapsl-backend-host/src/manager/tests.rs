@@ -676,6 +676,17 @@ fn payload_must_repeat_the_signed_adapter_abi() {
     assert!(validate_payload_manifest(&signed, &payload).is_err());
     payload.adapter_abi = signed.adapter_abi.clone();
     assert!(validate_payload_manifest(&signed, &payload).is_ok());
+
+    // `kv_mode` may be left to the signed entry, but not contradicted.
+    signed.kv_mode = Some("shared_pool".to_string());
+    payload.kv_mode = None;
+    assert!(validate_payload_manifest(&signed, &payload).is_ok());
+    payload.kv_mode = Some("shared_pool".to_string());
+    assert!(validate_payload_manifest(&signed, &payload).is_ok());
+    payload.kv_mode = Some("native".to_string());
+    assert!(validate_payload_manifest(&signed, &payload).is_err());
+    signed.kv_mode = None;
+    assert!(validate_payload_manifest(&signed, &payload).is_err());
 }
 
 #[test]

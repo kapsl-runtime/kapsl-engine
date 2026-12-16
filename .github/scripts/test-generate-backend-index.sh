@@ -268,6 +268,64 @@ expect_failure(unreported, "planned, live, and request memory reporting")
 unspecified_allocation = copy.deepcopy(accelerator)
 unspecified_allocation["memory_behavior"]["device_allocation"] = None
 expect_failure(unspecified_allocation, "device allocation behavior")
+
+# A managed pack is a backend contract v1 pack: an executable that speaks
+# kapsl-managed-v1.
+managed = {
+    "schema_version": 1,
+    "backend": "example-managed",
+    "profile": "cu130",
+    "pack_version": "1.0.0",
+    "runtime_abi": 1,
+    "adapter_abi": "kapsl-managed-v1",
+    "compatible_kapsl": "=1.2.3",
+    "platform": "linux-x86_64",
+    "architecture": "x86_64",
+    "accelerator_profile": "cuda",
+    "execution_mode": "managed",
+    "formats": ["safetensors"],
+    "model_types": ["causal-lm"],
+    "tasks": ["generate"],
+    "entrypoint": "bin/adapter",
+    "installed_bytes": 1024,
+    "files": {"bin/adapter": "0" * 64, "LICENSE": "0" * 64},
+    "licenses": [{"name": "Fixture", "path": "LICENSE"}],
+}
+module.validate_template(managed, source)
+# Any contract v1 pack may say how its KV memory is provided.
+module.validate_template({**managed, "kv_mode": "shared_pool"}, source)
+
+
+def expect_template_failure(template, message):
+    try:
+        module.validate_template(template, source)
+    except SystemExit as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"backend template unexpectedly accepted: {message}")
+
+
+unnamed_protocol = copy.deepcopy(managed)
+del unnamed_protocol["adapter_abi"]
+expect_template_failure(unnamed_protocol, "must declare adapter_abi kapsl-managed-v1")
+expect_template_failure(
+    {**managed, "adapter_abi": "kapsl-backend-v1"},
+    "must declare adapter_abi kapsl-managed-v1",
+)
+expect_template_failure({**managed, "formats": []}, "formats must be a non-empty array")
+expect_template_failure({**managed, "kv_mode": "private"}, "unsupported kv_mode")
+external = {
+    key: value
+    for key, value in managed.items()
+    if key not in ("adapter_abi", "formats", "model_types", "tasks")
+}
+external["execution_mode"] = "external"
+module.validate_template(external, source)
+expect_template_failure({**external, "kv_mode": "shared_pool"}, "unsupported kv_mode")
+expect_template_failure(
+    {**external, "adapter_abi": "kapsl-backend-v1"},
+    "only native packs may declare adapter_abi",
+)
 PY
 
 echo "backend index generation tests passed"
