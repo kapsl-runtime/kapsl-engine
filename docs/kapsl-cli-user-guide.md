@@ -166,9 +166,10 @@ kapsl run model.aimod --serving-backend vendor.backend-1 \
 ```
 
 A value that is JSON keeps its type (`8`, `true`, `[1, 2]`), anything else is
-text, and `null` removes a setting of the package. The pack checks the
-settings when it loads the model. A load that is not served by such a pack
-is refused when it is given pack settings.
+text, and `null` removes a setting of the package. The engine refuses
+settings that the pack's settings schema does not accept before it starts
+the backend, and the pack checks them again when it loads the model. A load
+that is not served by such a pack is refused when it is given pack settings.
 
 ```bash
 kapsl backend-plan model.aimod                       # backend, download and memory decision

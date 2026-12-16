@@ -970,3 +970,172 @@ fn the_keys_that_name_the_backend_are_never_a_settings_section() {
     );
     assert_eq!(package_backend_request(&model), Ok(Some(named("backend"))));
 }
+
+/// A settings schema with the keywords the published packs use: references
+/// into `$defs`, `oneOf`, `not` and a closed set of keys.
+fn gamma_settings_schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "n_ctx": { "type": "integer", "minimum": 1 },
+            "flash_attention": { "type": "boolean" },
+            "stop": { "type": "array", "items": { "type": "string" } },
+            "fraction": { "type": "number", "minimum": 0.1, "maximum": 0.9 },
+            "cache": {
+                "oneOf": [{ "$ref": "#/$defs/auto" }, { "$ref": "#/$defs/fixed" }]
+            }
+        },
+        "not": { "required": ["fraction", "cache"] },
+        "$defs": {
+            "auto": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": {
+                    "mode": { "const": "auto" },
+                    "headroom_percent": { "type": "integer", "minimum": 0, "maximum": 100 }
+                }
+            },
+            "fixed": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode", "bytes"],
+                "properties": {
+                    "mode": { "const": "fixed" },
+                    "bytes": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn settings_are_checked_against_the_packs_settings_schema() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = gamma_settings_schema();
+    });
+    let settings = |metadata: &str, overrides: &[&str]| {
+        let overrides: Vec<SettingOverride> =
+            overrides.iter().map(|text| text.parse().unwrap()).collect();
+        PackSettings::for_pack(&package(metadata), &gamma, &overrides)
+    };
+    let refused = |metadata: &str, overrides: &[&str]| {
+        let error = settings(metadata, overrides).unwrap_err();
+        let rest = error
+            .strip_prefix("the settings for backend `gamma` are not valid for pack `gamma/cu12`: ")
+            .unwrap_or_else(|| panic!("{error}"));
+        rest.to_string()
+    };
+
+    // Settings the schema accepts pass unchanged, from the package and from
+    // the operator. So do no settings at all.
+    let accepted = settings(
+        "serving:\n  gamma:\n    n_ctx: 4096\n    stop: [a, b]\n    cache:\n      mode: fixed\n      \
+         bytes: 1024\n",
+        &["flash_attention=true"],
+    )
+    .unwrap();
+    assert_eq!(
+        Value::Object(accepted.into_object()),
+        json!({
+            "n_ctx": 4096,
+            "stop": ["a", "b"],
+            "cache": { "mode": "fixed", "bytes": 1024 },
+            "flash_attention": true
+        })
+    );
+    assert_eq!(settings("", &[]), Ok(PackSettings::default()));
+
+    // A refusal names the setting, as it is written, and what is wrong.
+    let wrong_type = refused("serving:\n  gamma:\n    n_ctx: many\n", &[]);
+    assert!(wrong_type.starts_with("`n_ctx`: "), "{wrong_type}");
+    assert!(wrong_type.contains("integer"), "{wrong_type}");
+    let too_small = refused("", &["n_ctx=0"]);
+    assert!(too_small.starts_with("`n_ctx`: "), "{too_small}");
+    let in_a_list = refused("serving:\n  gamma:\n    stop: [a, 2]\n", &[]);
+    assert!(in_a_list.starts_with("`stop[1]`: "), "{in_a_list}");
+
+    // A key the pack does not know is refused, not passed on.
+    let unknown = refused("", &["threads=4"]);
+    assert!(unknown.contains("threads"), "{unknown}");
+
+    // A setting inside an object is checked through the schema's references.
+    let nested = refused("serving:\n  gamma:\n    cache:\n      mode: fixed\n", &[]);
+    assert!(nested.starts_with("`cache`: "), "{nested}");
+
+    // The operator's overrides are part of what is checked: one may break
+    // the package's settings, and one may repair them.
+    let package_alone = "serving:\n  gamma:\n    fraction: 0.5\n";
+    assert!(settings(package_alone, &[]).is_ok());
+    let both = refused(package_alone, &[r#"cache={"mode":"auto"}"#]);
+    assert!(!both.is_empty());
+    let repaired = [r#"cache={"mode":"auto"}"#, "fraction=null"];
+    assert!(settings(package_alone, &repaired).is_ok());
+    assert!(settings("serving:\n  gamma:\n    n_ctx: 0\n", &["n_ctx=2048"]).is_ok());
+}
+
+#[test]
+fn a_refusal_names_a_few_settings_and_counts_the_rest() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = json!({
+            "type": "object",
+            "additionalProperties": { "type": "integer" }
+        });
+    });
+    let overrides: Vec<SettingOverride> = ["a=x", "b=x", "c=x", "d=x", "e=x", "f=x"]
+        .iter()
+        .map(|text| text.parse().unwrap())
+        .collect();
+    let error = PackSettings::for_pack(&package(""), &gamma, &overrides).unwrap_err();
+    assert!(error.ends_with(" (and 2 more)"), "{error}");
+    assert_eq!(error.matches("; ").count(), 3, "{error}");
+
+    let error = PackSettings::for_pack(&package(""), &gamma, &overrides[..4]).unwrap_err();
+    assert!(!error.contains("more)"), "{error}");
+    for key in ["`a`: ", "`b`: ", "`c`: ", "`d`: "] {
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[test]
+fn a_settings_schema_that_cannot_be_used_refuses_the_load() {
+    let with_schema = |schema: Value| {
+        let gamma = pack("gamma", "cu12", |manifest| {
+            manifest["settings_schema"] = schema;
+        });
+        PackSettings::for_pack(&package(""), &gamma, &[])
+    };
+    let unusable = |schema: Value| {
+        let error = with_schema(schema).unwrap_err();
+        assert!(
+            error.starts_with("the settings schema of backend pack `gamma/cu12` cannot be used: "),
+            "{error}"
+        );
+    };
+
+    // Not a schema.
+    unusable(json!({ "type": 5 }));
+    // A schema that points outside itself. Nothing is fetched or read for it.
+    unusable(json!({ "$ref": "https://schemas.invalid/settings.json" }));
+    unusable(json!({ "$ref": "file:///etc/hostname" }));
+
+    // The contract's draft is the one a schema is read in, whatever it
+    // declares: `prefixItems` is a keyword of draft 2020-12 only.
+    let read_as_2020_12 = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "pair": { "type": "array", "prefixItems": [{ "type": "integer" }] }
+            }
+        });
+    });
+    let with_pair = |text: &str| {
+        let overrides = [text.parse::<SettingOverride>().unwrap()];
+        PackSettings::for_pack(&package(""), &read_as_2020_12, &overrides)
+    };
+    assert!(with_pair("pair=[1]").is_ok());
+    assert!(with_pair(r#"pair=["x"]"#).is_err());
+}
