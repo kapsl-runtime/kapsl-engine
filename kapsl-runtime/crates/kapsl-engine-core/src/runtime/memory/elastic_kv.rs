@@ -27,8 +27,8 @@
 )]
 
 use crate::runtime::memory::{
-    KvGrowthDemand, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority, MemoryClaim,
-    MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
+    KvGrowthDemand, KvServing, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority,
+    MemoryClaim, MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
 };
 use kapsl_core::loader::Manifest;
 use parking_lot::Mutex;
@@ -65,11 +65,60 @@ impl Default for ElasticKvPolicy {
     }
 }
 
+/// Where the elastic-KV switch of a model was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElasticKvSource {
+    /// `metadata.serving.kv.live_resize`, the engine's own key.
+    Engine,
+    /// `metadata.serving.<backend>.live_resize`, as 0.3.2 packages write it.
+    BackendSection,
+}
+
 impl ElasticKvPolicy {
+    /// The policy of `manifest` for a pool of this kind: read from
+    /// `metadata.serving.kv.live_resize`, or from the 0.3.2 spelling
+    /// `metadata.serving.<backend>.live_resize`. `None` when the switch is
+    /// absent or off. A package that sets both is refused.
+    ///
+    /// A pool of this kind maps memory when a sequence needs it, so of the
+    /// switch's thresholds only `shrink_idle_seconds` applies to it.
+    pub fn from_manifest(manifest: &Manifest, backend: &str) -> Result<Option<Self>, String> {
+        Ok(Self::read(manifest, backend)?.map(|(policy, _)| policy))
+    }
+
+    /// [`Self::from_manifest`], with the key the switch was read from.
+    pub fn read(
+        manifest: &Manifest,
+        backend: &str,
+    ) -> Result<Option<(Self, ElasticKvSource)>, String> {
+        let engine = KvServing::declared(manifest)?;
+        let backend_section = Self::from_backend_section(manifest, backend)?;
+        match (engine, backend_section) {
+            (Some(_), Some(_)) => Err(format!(
+                "metadata.serving.kv.live_resize and metadata.serving.{backend}.live_resize are \
+                 both set; keep metadata.serving.kv.live_resize"
+            )),
+            (Some(kv), None) => Ok(kv.live_resize.map(|live_resize| {
+                let policy = Self {
+                    shrink_idle: live_resize.shrink_idle,
+                };
+                (policy, ElasticKvSource::Engine)
+            })),
+            (None, Some(policy)) => {
+                Ok(policy.map(|policy| (policy, ElasticKvSource::BackendSection)))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Read `metadata.serving.<backend>.live_resize` for a backend that has
     /// no other serving setting: `true`, `false`, or an object with `enabled`
-    /// and `shrink_idle_seconds`. `None` when it is absent or off.
-    pub fn from_manifest(manifest: &Manifest, backend: &str) -> Result<Option<Self>, String> {
+    /// and `shrink_idle_seconds`. The outer `None` when the key is absent,
+    /// the inner one when the switch is off.
+    fn from_backend_section(
+        manifest: &Manifest,
+        backend: &str,
+    ) -> Result<Option<Option<Self>>, String> {
         let Some(settings) = manifest
             .metadata
             .as_ref()
@@ -92,7 +141,7 @@ impl ElasticKvPolicy {
                     "{path}.{key} is not supported; expected live_resize"
                 ));
             }
-            policy = Self::parse(value, &format!("{path}.live_resize"))?;
+            policy = Some(Self::parse(value, &format!("{path}.live_resize"))?);
         }
         Ok(policy)
     }

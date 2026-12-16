@@ -3,7 +3,8 @@
 //! A load names a backend or leaves the choice to the engine
 //! ([`BackendRequest`]). [`BackendSelector`] compares the model's contract
 //! with the pack manifests for one host ([`BackendTarget`]) and returns a
-//! [`BackendDecision`]. The pack then gets its [`PackSettings`]. A load
+//! [`BackendDecision`]. The pack then gets its [`PackSettings`], and the
+//! engine reads its own KV settings for the model. A load
 //! planner does all of it through [`PackRouting`] and keeps the result as
 //! the load's [`PackRoute`].
 //!
@@ -11,6 +12,7 @@
 //! the ids and aliases that pack manifests declare.
 
 mod catalog;
+mod kv;
 mod request;
 mod route;
 mod selector;

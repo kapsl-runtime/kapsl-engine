@@ -1,6 +1,7 @@
 //! The settings one load hands to its backend pack.
 
 use super::request::{serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY};
+use crate::runtime::memory::KV_SERVING_KEY;
 use jsonschema::paths::{Location, LocationSegment};
 use kapsl_core::loader::Manifest;
 use kapsl_pack_manifest::PackManifest;
@@ -89,6 +90,15 @@ impl PackSettings {
     }
 }
 
+/// The keys of `metadata.serving` that are the engine's own: two name the
+/// backend, one holds the settings of the engine's KV memory. They are
+/// never a pack's section, whatever a pack is called.
+const ENGINE_KEYS: [&str; 3] = [
+    BACKEND_METADATA_KEY,
+    BACKEND_PACK_METADATA_KEY,
+    KV_SERVING_KEY,
+];
+
 /// How many of a schema's complaints one refusal names.
 const NAMED_PROBLEMS: usize = 4;
 
@@ -159,9 +169,7 @@ fn declared(manifest: &Manifest, pack: &PackManifest) -> Result<Map<String, Valu
     };
     let mut found: Option<(&str, &serde_yaml::Value)> = None;
     for name in pack.names() {
-        // These two keys of `metadata.serving` name the backend. They are
-        // never a pack's section, whatever a pack is called.
-        if name == BACKEND_METADATA_KEY || name == BACKEND_PACK_METADATA_KEY {
+        if ENGINE_KEYS.contains(&name) {
             continue;
         }
         let Some(section) = serving.get(name) else {

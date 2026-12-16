@@ -2,6 +2,7 @@
 //! after it failed.
 
 use super::kv::KvLink;
+use super::kv_resize::ResizePolicy;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
@@ -36,6 +37,9 @@ pub(crate) struct Launch {
     /// Advanced by the KV control plane before it takes KV memory away from
     /// the replica's backend. It lasts over the replica's restarts.
     pub(crate) kv_fence: Option<Arc<ManagedKvReadinessFence>>,
+    /// When the engine resizes the KV pool of the replica's backend: the
+    /// package's thresholds, or the defaults.
+    pub(super) resize_policy: ResizePolicy,
 }
 
 impl Launch {

@@ -8,7 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
-use super::kv_resize::{self, Resize, ResizePolicy, ResizeWatch};
+use super::kv_resize::{self, Resize, ResizeWatch};
 use super::replica::{ManagedReplica, ModelReports, Phase, Sampled, KV_ACTIVATION_POLL};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
 use crate::{
@@ -255,7 +255,7 @@ impl ManagedReplica {
         let resized = kv_resize::step(
             &*coordinator,
             self.participant_base(),
-            &ResizePolicy::default(),
+            &self.launch().resize_policy,
             watch,
         )
         .map_err(|error| format!("the live resize of its backend's KV pool failed: {error}"))?;

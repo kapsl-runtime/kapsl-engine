@@ -54,7 +54,7 @@ impl PackInstance {
             && pack.kv_mode == LlamaCppPackKvMode::SharedPool;
         if live_resize.is_some() && !requires_shared_pool {
             log::warn!(
-                "metadata.serving.llama_cpp.live_resize is set for model {model_id}, but the llama.cpp/{} pack does not take its KV from the runtime's pool; ignored",
+                "elastic KV (live_resize) is set for model {model_id}, but the llama.cpp/{} pack does not take its KV from the runtime's pool; ignored",
                 profile.profile()
             );
         }

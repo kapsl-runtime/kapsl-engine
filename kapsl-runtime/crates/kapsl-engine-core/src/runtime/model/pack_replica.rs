@@ -99,6 +99,7 @@ pub(super) async fn load_pack_replica(
         PackReplicaRequest {
             pack: &installed,
             settings: &route.settings,
+            kv: route.kv,
             manifest: &plan.loader.manifest,
             model_path: &plan.model_file_path,
             model_id: plan.base_model_id,

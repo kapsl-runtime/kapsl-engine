@@ -19,7 +19,7 @@ use crate::{
 use kapsl_engine_core::runtime::kv::{
     ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
 };
-use kapsl_engine_core::runtime::memory::MemoryDomain;
+use kapsl_engine_core::runtime::memory::{KvLiveResize, MemoryDomain};
 use std::time::{Duration, Instant};
 
 /// What a resize step needs of the KV control plane.
@@ -89,6 +89,16 @@ impl Default for ResizePolicy {
             grow_utilization_percent: DEFAULT_KV_GROW_UTILIZATION_PERCENT as u64,
             shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT as u64,
             shrink_idle: Duration::from_secs(DEFAULT_KV_SHRINK_IDLE_SECONDS),
+        }
+    }
+}
+
+impl From<&KvLiveResize> for ResizePolicy {
+    fn from(live_resize: &KvLiveResize) -> Self {
+        Self {
+            grow_utilization_percent: live_resize.grow_utilization_percent,
+            shrink_utilization_percent: live_resize.shrink_utilization_percent,
+            shrink_idle: live_resize.shrink_idle,
         }
     }
 }

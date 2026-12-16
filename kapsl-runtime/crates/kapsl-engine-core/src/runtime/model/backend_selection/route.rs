@@ -1,9 +1,11 @@
 //! Routing one load to the backend pack that serves it.
 
+use super::kv::kv_serving_for;
 use super::{
     backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
     PackCatalog, PackSettings, SettingOverride,
 };
+use crate::runtime::memory::KvServing;
 use crate::runtime::model::serving_policy::{serving_policy_keeps, validate_model_contract};
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
@@ -111,9 +113,11 @@ impl PackRouting {
             .selector
             .select(&candidates, &contract, &request, source)?;
         let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
+        let kv = kv_serving_for(manifest, &decision.selected.manifest, &settings)?;
         Ok(PackRoute {
             decision,
             settings,
+            kv,
             catalog: Arc::clone(&self.catalog),
         })
     }
@@ -125,6 +129,9 @@ impl PackRouting {
 pub struct PackRoute {
     pub decision: BackendDecision,
     pub settings: PackSettings,
+    /// What the engine does with its KV memory for the model. These are
+    /// the engine's settings, not the pack's.
+    pub kv: KvServing,
     /// The catalog the pack was chosen from. It makes the pack ready when
     /// the model loads.
     catalog: Arc<dyn PackCatalog>,
@@ -149,7 +156,9 @@ impl PackRoute {
 
     /// Whether `other` is the same pack with the same settings.
     pub(in crate::runtime::model) fn same_pack_and_settings(&self, other: &Self) -> bool {
-        self.decision.selected == other.decision.selected && self.settings == other.settings
+        self.decision.selected == other.decision.selected
+            && self.settings == other.settings
+            && self.kv == other.kv
     }
 }
 
@@ -159,6 +168,7 @@ impl std::fmt::Debug for PackRoute {
             .debug_struct("PackRoute")
             .field("decision", &self.decision)
             .field("settings", &self.settings)
+            .field("kv", &self.kv)
             .finish_non_exhaustive()
     }
 }

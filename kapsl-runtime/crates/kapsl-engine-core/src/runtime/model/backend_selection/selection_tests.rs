@@ -1139,3 +1139,124 @@ fn a_settings_schema_that_cannot_be_used_refuses_the_load() {
     assert!(with_pair("pair=[1]").is_ok());
     assert!(with_pair(r#"pair=["x"]"#).is_err());
 }
+
+#[test]
+fn the_engine_s_kv_settings_come_from_their_own_section() {
+    use super::kv::kv_serving_for;
+    use crate::runtime::memory::{KvLiveResize, KvServing};
+    use std::time::Duration;
+
+    // `pack` takes its KV memory from the engine.
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["aliases"] = json!(["kv"]);
+    });
+    let read = |metadata: &str, overrides: &[&str]| {
+        let overrides: Vec<SettingOverride> =
+            overrides.iter().map(|text| text.parse().unwrap()).collect();
+        let model = package(metadata);
+        let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
+        kv_serving_for(&model, &gamma, &settings).map(|kv| (kv, settings))
+    };
+    let kv_of = |metadata: &str, overrides: &[&str]| read(metadata, overrides).unwrap().0;
+    let on = |live_resize: KvLiveResize| KvServing {
+        live_resize: Some(live_resize),
+    };
+
+    // `metadata.serving.kv` is the engine's. It is never the settings of a
+    // pack, even of one that is called `kv`.
+    let (kv, settings) = read(
+        "serving:\n  kv:\n    live_resize:\n      maximum_concurrency: 16\n      \
+         shrink_idle_seconds: 30\n",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        kv,
+        on(KvLiveResize {
+            maximum_concurrency: Some(16),
+            shrink_idle: Duration::from_secs(30),
+            ..KvLiveResize::default()
+        })
+    );
+    assert!(settings.is_empty());
+    assert_eq!(kv_of("", &[]), KvServing::default());
+    assert_eq!(
+        kv_of("serving:\n  kv:\n    live_resize: false\n", &[]),
+        KvServing::default()
+    );
+    assert_eq!(
+        read("serving:\n  kv:\n    live_resize: sometimes\n", &[]).unwrap_err(),
+        "metadata.serving.kv.live_resize must be a boolean or an object"
+    );
+
+    // A 0.3.2 package turns elastic KV on in its backend's settings, in one
+    // of two places. An operator's override is such a setting too.
+    assert_eq!(
+        kv_of("serving:\n  gamma:\n    live_resize: true\n", &[]),
+        on(KvLiveResize::default())
+    );
+    assert_eq!(
+        kv_of(
+            "serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize:\n        \
+             enabled: true\n        maximum_concurrency: 8\n        grow_utilization_percent: 70\n",
+            &[]
+        ),
+        on(KvLiveResize {
+            maximum_concurrency: Some(8),
+            grow_utilization_percent: 70,
+            ..KvLiveResize::default()
+        })
+    );
+    assert_eq!(
+        kv_of("", &["live_resize=true"]),
+        on(KvLiveResize::default())
+    );
+    // Off, or not a switch at all: nothing for the engine to do.
+    for metadata in [
+        "serving:\n  gamma:\n    live_resize: false\n",
+        "serving:\n  gamma:\n    live_resize:\n      enabled: false\n",
+        "serving:\n  gamma:\n    live_resize: sometimes\n",
+        "serving:\n  gamma:\n    kv_cache: fixed\n",
+    ] {
+        assert_eq!(kv_of(metadata, &[]), KvServing::default(), "{metadata}");
+    }
+
+    // Both spellings in one package are refused.
+    assert_eq!(
+        read(
+            "serving:\n  kv:\n    live_resize: true\n  gamma:\n    live_resize: true\n",
+            &[]
+        )
+        .unwrap_err(),
+        "metadata.serving.kv.live_resize and the `live_resize` setting of backend `gamma` are \
+         both set; keep metadata.serving.kv.live_resize"
+    );
+    assert_eq!(
+        read(
+            "serving:\n  kv:\n    live_resize: false\n",
+            &[r#"kv_cache={"live_resize":true}"#]
+        )
+        .unwrap_err(),
+        "metadata.serving.kv.live_resize and the `kv_cache.live_resize` setting of backend \
+         `gamma` are both set; keep metadata.serving.kv.live_resize"
+    );
+
+    // A pack that does not take its KV memory from the engine has no pool to
+    // resize: the switch does nothing for it, in either spelling.
+    let plain = pack("plain", "cpu", |manifest| {
+        on_accelerator(manifest, "cpu");
+        manifest["capabilities"]["kv_participation"] = json!(false);
+    });
+    for metadata in [
+        "serving:\n  kv:\n    live_resize: true\n",
+        "serving:\n  plain:\n    live_resize: true\n",
+    ] {
+        let model = package(metadata);
+        let settings = PackSettings::for_pack(&model, &plain, &[]).unwrap();
+        assert_eq!(
+            kv_serving_for(&model, &plain, &settings),
+            Ok(KvServing::default()),
+            "{metadata}"
+        );
+    }
+}

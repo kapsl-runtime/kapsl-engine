@@ -784,3 +784,58 @@ fn a_request_plan_gives_its_pooled_kv_claim_to_the_pool() {
     drop(room);
     release(&pool);
 }
+
+#[test]
+fn live_resize_is_read_from_the_engine_s_own_key_first() {
+    let read = |serving: &str| ElasticKvPolicy::read(&manifest(serving), "llama_cpp");
+    assert_eq!(
+        read("serving:\n  kv:\n    live_resize: true\n"),
+        Ok(Some((ElasticKvPolicy::default(), ElasticKvSource::Engine)))
+    );
+    // Of the switch's thresholds only the idle time applies to this pool.
+    assert_eq!(
+        read(
+            "serving:\n  kv:\n    live_resize:\n      shrink_idle_seconds: 15\n      \
+             maximum_concurrency: 8\n      grow_utilization_percent: 70\n"
+        ),
+        Ok(Some((
+            ElasticKvPolicy {
+                shrink_idle: Duration::from_secs(15)
+            },
+            ElasticKvSource::Engine
+        )))
+    );
+    assert_eq!(read("serving:\n  kv:\n    live_resize: false\n"), Ok(None));
+    assert_eq!(
+        read("serving:\n  llama_cpp:\n    live_resize: true\n"),
+        Ok(Some((
+            ElasticKvPolicy::default(),
+            ElasticKvSource::BackendSection
+        )))
+    );
+    // Both spellings in one package are refused, whatever they say.
+    for both in [
+        "serving:\n  kv:\n    live_resize: true\n  llama_cpp:\n    live_resize: true\n",
+        "serving:\n  kv:\n    live_resize: false\n  llama_cpp:\n    live_resize: true\n",
+    ] {
+        assert_eq!(
+            read(both),
+            Err(
+                "metadata.serving.kv.live_resize and metadata.serving.llama_cpp.live_resize are \
+                 both set; keep metadata.serving.kv.live_resize"
+                    .to_string()
+            )
+        );
+    }
+    assert_eq!(
+        read("serving:\n  kv:\n    live_resize: 5\n"),
+        Err("metadata.serving.kv.live_resize must be a boolean or an object".to_string())
+    );
+    assert_eq!(
+        ElasticKvPolicy::from_manifest(
+            &manifest("serving:\n  kv:\n    live_resize: true\n"),
+            "llama_cpp"
+        ),
+        Ok(Some(ElasticKvPolicy::default()))
+    );
+}
