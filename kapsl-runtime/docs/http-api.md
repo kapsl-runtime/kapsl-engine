@@ -110,7 +110,13 @@ no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. The scaling policy body and its
+`idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
+backend pack that serves a loaded model (`backend`, `profile`, `version`,
+`execution_mode`); it is `null` for a model that is not loaded and for one on
+llama.cpp, ONNX Runtime, vLLM or SGLang, which the
+[serving policy](model-packaging.md#serving-backend-policy) routes. A model
+gets no more replicas than its backend pack's manifest allows
+(`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).
 
 ## Inference

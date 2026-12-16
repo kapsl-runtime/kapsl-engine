@@ -1155,6 +1155,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertIn('--serving-backend "$backend" </dev/null', certifier)
         self.assertIn("--serving-backend fake-managed", certifier)
         self.assertIn("--request-backend fake-managed", certifier)
+        # The engine lists each model on the pack that serves it.
+        self.assertIn("--model neutrality-fake-managed=fake-managed", certifier)
         self.assertNotIn("--metadata-json", certifier)
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("</dev/null", certifier)

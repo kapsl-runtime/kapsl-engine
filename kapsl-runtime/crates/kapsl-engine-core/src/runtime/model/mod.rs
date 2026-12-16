@@ -336,6 +336,9 @@ impl ModelRuntime {
             std::env::current_dir().unwrap_or_default()
         );
 
+        let serving_pack = plan
+            .pack_route()
+            .map(|route| Arc::new(route.pack().clone()));
         let LoadedReplica {
             scheduler,
             swap_handles,
@@ -349,6 +352,7 @@ impl ModelRuntime {
         )
         .await?;
         self.models.registry().upsert(model_info);
+        self.models.set_serving_pack(model_id, serving_pack);
 
         let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);

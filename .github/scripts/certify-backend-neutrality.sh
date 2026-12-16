@@ -254,7 +254,8 @@ env \
 runtime_pid="$!"
 
 base_url="http://127.0.0.1:$port"
-models=(--model neutrality-fake-native --model neutrality-fake-managed)
+# Each model with the pack the engine must list it on.
+models=(--model neutrality-fake-native=fake-native --model neutrality-fake-managed=fake-managed)
 deadline=$((SECONDS + load_timeout))
 until "$python_bin" "$helper" ready --base-url "$base_url" "${models[@]}"; do
   if ! kill -0 "$runtime_pid" 2>/dev/null; then

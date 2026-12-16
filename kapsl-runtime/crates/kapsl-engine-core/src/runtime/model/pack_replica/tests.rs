@@ -7,10 +7,11 @@ use super::*;
 use crate::runtime::model::load_plan::{
     BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
+use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
-    BackendRequest, BackendSelector, BackendTarget, InstalledPack, NoBackendPacks, PackCatalog,
-    PackRouting, PackSelection, ResolvedServingBackend, ServingBackendPolicy,
+    BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, NoBackendPacks,
+    PackCatalog, PackRouting, PackSelection, ResolvedServingBackend, ServingBackendPolicy,
 };
 use crate::runtime::resources::PackHost;
 use futures::stream;
@@ -231,12 +232,16 @@ impl PackHost for ScriptedHost {
         });
         Ok(Box::new(RecordingEngine {
             events: Arc::clone(&self.events),
+            openai_wire: replica.pack.manifest.capabilities.openai_wire,
         }))
     }
 }
 
 struct RecordingEngine {
     events: Arc<Mutex<Vec<&'static str>>>,
+    /// What the pack's manifest declares, as a host of managed packs
+    /// answers for its engines.
+    openai_wire: bool,
 }
 
 impl RecordingEngine {
@@ -288,6 +293,10 @@ impl Engine for RecordingEngine {
 
     fn health_check(&self) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    fn supports_openai_wire(&self) -> bool {
+        self.openai_wire
     }
 }
 
@@ -812,4 +821,105 @@ fn a_pack_for_an_accelerator_gets_its_devices_from_the_packages_placement() {
     let native = model_on("fake-native");
     assert_eq!(place(&native, 0, 2).unwrap(), cuda(&[0]));
     assert_eq!(place(&native, 1, 2).unwrap(), cuda(&[1]));
+}
+
+/// A runtime that loads models on the packs of `catalog`, with a host of
+/// managed packs installed.
+fn runtime_on(
+    device_info: &DeviceInfo,
+    catalog: Arc<ScriptedCatalog>,
+) -> (ModelRuntime, Arc<ModelLoadPlanner>, Arc<ModelManager>) {
+    let planner = Arc::new(planner(device_info, Some((catalog, "linux-x86_64-cpu"))));
+    let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+    resources
+        .install_pack_host(ScriptedHost::new(ExecutionMode::Managed))
+        .unwrap();
+    let models = ModelManager::new(Arc::new(kapsl_core::ModelRegistry::new()));
+    let runtime = ModelRuntime::new(planner.clone(), resources, models.clone(), metrics());
+    (runtime, planner, models)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runtime_knows_the_pack_that_serves_a_model_while_it_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let catalog = ScriptedCatalog::new(vec![
+        pack("fake-managed", "managed", "cpu", |manifest| {
+            manifest["capabilities"]["openai_wire"] = json!(true);
+        }),
+        pack("fake-plain", "managed", "cpu", |_| {}),
+    ]);
+    let (runtime, planner, models) = runtime_on(&device_info, catalog);
+    let load = |model_id: u32, backend: &str| {
+        let model = package(dir.path(), fake_model(json!({ "backend": backend })));
+        let plan = planner
+            .prepare(model_id, model_id, 0, &model, None)
+            .unwrap();
+        (model, plan)
+    };
+
+    assert!(models.serving_pack(MODEL_ID).is_none());
+    assert!(!models.speaks_openai_wire(MODEL_ID));
+
+    let (model, plan) = load(MODEL_ID, "fake-managed");
+    let (pool, handles) = runtime.load_prepared_model(plan).await.unwrap();
+    models.install_loaded(MODEL_ID, model, pool, handles);
+    let serving = models.serving_pack(MODEL_ID).expect("a pack serves it");
+    assert_eq!(
+        (serving.backend.as_str(), serving.profile.as_str()),
+        ("fake-managed", "cpu")
+    );
+    // The pack declares the OpenAI wire, and its engine answers for it
+    // through the engine's own wrappers.
+    assert!(models.speaks_openai_wire(MODEL_ID));
+
+    let (model, plan) = load(MODEL_ID + 1, "fake-plain");
+    let (pool, handles) = runtime.load_prepared_model(plan).await.unwrap();
+    models.install_loaded(MODEL_ID + 1, model, pool, handles);
+    assert_eq!(
+        models.serving_pack(MODEL_ID + 1).unwrap().backend,
+        "fake-plain"
+    );
+    assert!(!models.speaks_openai_wire(MODEL_ID + 1));
+
+    // The record goes with the load.
+    models.stop_runtime(MODEL_ID);
+    assert!(models.serving_pack(MODEL_ID).is_none());
+    assert!(!models.speaks_openai_wire(MODEL_ID));
+    assert!(models.serving_pack(MODEL_ID + 1).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_gets_no_more_replicas_than_its_pack_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let catalog = ScriptedCatalog::new(vec![pack("fake-managed", "managed", "cpu", |manifest| {
+        manifest["limits"] = json!({ "replicas": 2 });
+    })]);
+    let (runtime, planner, models) = runtime_on(&device_info, catalog);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let (pool, handles) = runtime.load_prepared_model(plan).await.unwrap();
+    models.install_loaded(MODEL_ID, model.clone(), pool.clone(), handles);
+
+    // The second replica is within the pack's limit.
+    let (scheduler, handle) = runtime
+        .scale_up_model(MODEL_ID, 1, 1001, &model)
+        .await
+        .unwrap();
+    pool.add_replica(1, scheduler);
+    models.add_swap_handle(MODEL_ID, handle);
+
+    let refused = match runtime.scale_up_model(MODEL_ID, 2, 1002, &model).await {
+        Ok(_) => panic!("a third replica is past the pack's limit"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        refused,
+        "backend pack fake-managed/cpu runs at most 2 replica(s) of a model, and model 7 has 2"
+    );
+    assert_eq!(pool.size(), 2);
 }

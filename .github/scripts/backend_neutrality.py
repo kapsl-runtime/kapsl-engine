@@ -104,6 +104,21 @@ def served(base_url: str) -> dict[str, dict[str, Any]]:
     return {model["name"]: model for model in call("GET", f"{base_url}/api/models")}
 
 
+def named(models: list[str]) -> dict[str, str]:
+    """`NAME` or `NAME=BACKEND` arguments: the backend each model is listed on, if given."""
+    return dict(model.partition("=")[::2] for model in models)
+
+
+def on_pack(model: dict[str, Any], backend: str) -> dict[str, Any]:
+    """The backend pack the engine lists for `model`, which must be `backend`'s."""
+    pack = model.get("backend_pack") or {}
+    if pack.get("backend") != backend:
+        raise CheckFailed(
+            f"{model.get('name')} is listed on backend pack {pack or None}, not on {backend}"
+        )
+    return pack
+
+
 def ready(base_url: str, names: list[str]) -> bool:
     try:
         models = served(base_url)
@@ -195,29 +210,39 @@ def serve_by_request(args: argparse.Namespace, base_url: str) -> dict[str, Any]:
     if len(loaded) != 1:
         raise CheckFailed(f"expected one model loaded by request, found {loaded}: {started}")
     model_id = loaded[0]["id"]
+    pack = on_pack(loaded[0], args.request_backend)
     answer = call("POST", f"{base_url}/api/models/{model_id}/infer", REQUEST)
     if not echoed(answer):
         raise CheckFailed(f"the model loaded by request did not echo its input: {answer}")
     call("POST", f"{base_url}/api/models/{model_id}/remove", {})
     if running := wait_for_no_adapter(args.adapter_process, args.exit_timeout):
         raise CheckFailed(f"{args.adapter_process} still runs after its model was unloaded: {running}")
-    return {"backend": args.request_backend, "refused_setting": text, "id": model_id, "answer": answer}
+    return {
+        "backend": args.request_backend,
+        "refused_setting": text,
+        "id": model_id,
+        "backend_pack": pack,
+        "answer": answer,
+    }
 
 
 def serve(args: argparse.Namespace) -> None:
     base_url = args.base_url.rstrip("/")
     results: dict[str, Any] = {"models": {}}
     models = served(base_url)
-    missing = [name for name in args.model if name not in models]
+    backends = named(args.model)
+    missing = [name for name in backends if name not in models]
     if missing:
         raise CheckFailed(f"the engine does not serve {', '.join(missing)}")
 
-    for name in args.model:
+    for name, backend in backends.items():
         model_id = models[name]["id"]
+        # The engine says which pack serves a model, from the pack's manifest.
+        pack = on_pack(models[name], backend) if backend else None
         answer = call("POST", f"{base_url}/api/models/{model_id}/infer", REQUEST)
         if not echoed(answer):
             raise CheckFailed(f"{name} did not echo its input: {answer}")
-        results["models"][name] = {"id": model_id, "answer": answer}
+        results["models"][name] = {"id": model_id, "backend_pack": pack, "answer": answer}
 
     running = adapter_processes(args.adapter_process)
     if len(running) != 1:
@@ -227,9 +252,9 @@ def serve(args: argparse.Namespace) -> None:
         )
     results["adapter_while_loaded"] = running
 
-    for name in args.model:
+    for name in backends:
         call("POST", f"{base_url}/api/models/{results['models'][name]['id']}/remove", {})
-    left = [name for name in args.model if name in served(base_url)]
+    left = [name for name in backends if name in served(base_url)]
     if left:
         raise CheckFailed(f"still served after removal: {', '.join(left)}")
 
@@ -276,7 +301,7 @@ def main() -> int:
         elif args.command == "installed":
             installed(args.listing, args.backends)
         elif args.command == "ready":
-            return 0 if ready(args.base_url.rstrip("/"), args.model) else 1
+            return 0 if ready(args.base_url.rstrip("/"), list(named(args.model))) else 1
         else:
             serve(args)
     except CheckFailed as error:

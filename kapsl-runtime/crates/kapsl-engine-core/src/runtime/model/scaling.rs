@@ -2,6 +2,7 @@
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::ModelLoadPlan;
 use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::pack_replica::pack_replica_limit;
 use crate::runtime::model::replica::{load_replica, LoadedReplica, ReplicaLoadRole};
 use crate::runtime::model::ModelRuntime;
 use crate::DynError;
@@ -34,6 +35,22 @@ impl ModelRuntime {
         let plan = self
             .plan_scale_up_replica(base_model_id, replica_id, unique_id, model_path)
             .await?;
+        if let Some(route) = plan.pack_route() {
+            let running = self
+                .models
+                .pool(base_model_id)
+                .map_or(0, |pool| pool.size());
+            let reached =
+                pack_replica_limit(route.pack()).filter(|&limit| running >= limit as usize);
+            if let Some(limit) = reached {
+                return Err(format!(
+                    "backend pack {} runs at most {limit} replica(s) of a model, and model \
+                     {base_model_id} has {running}",
+                    route.pack_name()
+                )
+                .into());
+            }
+        }
         #[cfg(feature = "gpu-device-pool")]
         {
             let bootstrap = device_memory_bootstrap_plan(
