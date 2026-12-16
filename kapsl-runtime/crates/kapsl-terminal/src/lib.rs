@@ -9,7 +9,7 @@ mod table;
 
 pub use ansi::{cli_stdin_is_tty, stdout_is_terminal, Ansi, Style};
 pub use output::Output;
-pub use progress::{run_with_loading, run_with_loading_async};
+pub use progress::{print_message, run_with_loading, run_with_loading_async};
 pub use table::{Align, Cell, Table};
 
 /// Whether logs are written as JSON (`KAPSL_LOG_FORMAT=json`). What is meant
