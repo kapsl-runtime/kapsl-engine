@@ -458,7 +458,7 @@ fn install_pack_hosts(
         )?;
         config
             .kv_control
-            .apply_managed_defaults(&prepared.control_socket, &[]);
+            .adopt_control_socket(&prepared.control_socket);
         prepared.host
     } else {
         ManagedPackHost::new(config.state_dir.as_deref())?

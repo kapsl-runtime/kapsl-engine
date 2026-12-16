@@ -707,9 +707,11 @@ profile of a conformance-tested adapter. Add only tuples whose attention
 write/read probes passed; for vLLM, run the connector's
 `kapsl-vllm-flash-attn-probe` with `--allowlist-output FILE`, which writes the
 allowlist value only when every check passes. A registration with another tuple
-is rejected before any device memory is allocated. With an empty allowlist, opaque `kv_connected`
-participants still work and every external `shared_pool` registration is
-rejected. `--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
+is rejected before any device memory is allocated. Backend packs that this
+engine starts itself need no entry: the signed pack vouches for its adapter.
+With an empty allowlist, opaque `kv_connected` participants still work and
+every `shared_pool` registration from outside the engine is rejected.
+`--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
 a participant may ask for less, never more.
 
 - **Opaque (`kv_connected`)** participants keep backend-owned KV. Each cache
@@ -729,7 +731,7 @@ a participant may ask for less, never more.
   blocks, with Kapsl granting aggregate capacity.
 - **Activation.** Registration only provisions bindings. Every worker then
   reports its epoch-bound binding, shard, profile, imported size, and cache
-  views; Kapsl accepts them only for an allowlisted profile and distinct
+  views; Kapsl accepts them only for the registered profile and distinct
   ranks, and rejects reservations until every binding is attached. A managed
   child must register exactly the participant, model, profile, rank/device
   map, geometry digest, and bytes of its single-use pre-start grant, which

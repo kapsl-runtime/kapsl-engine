@@ -5,13 +5,16 @@
 //! host that starts such a backend announces it first: the base its
 //! participants register under, the backend names they may use and the memory
 //! its grants may be charged to. A request no announcement covers is refused.
+//! The shared pools of an announced backend need no entry in the operator's
+//! profile allowlist, which is for backends that others start.
 
 use crate::runtime::kv::control::{
     runtime_memory_domain, CoordinatorState, ExternalKvCoordinator, ProvisionalKvCandidate,
     ProvisionalKvGrantRequest, ProvisionalKvRefusal,
 };
 use kapsl_kv_abi::{
-    KvContractError, KvMemoryDomain, KvProvisionalGrant, KvProvisionalGrantRequest,
+    KvContractError, KvMemoryDomain, KvParticipantRegistration, KvProvisionalGrant,
+    KvProvisionalGrantRequest,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -85,6 +88,33 @@ fn launcher_permits(
         )));
     }
     Ok(())
+}
+
+/// Whether `registration` is of a backend that a host announced: it uses the
+/// announced base and one of its backend names, and keeps its KV on the
+/// announced memory.
+pub(super) fn launcher_covers(
+    state: &CoordinatorState,
+    registration: &KvParticipantRegistration,
+) -> bool {
+    // A base has no ':', and a participant adds its own name after one.
+    let base = registration
+        .participant_id
+        .split_once(':')
+        .map_or(registration.participant_id.as_str(), |(base, _)| base);
+    state
+        .provisional_launchers
+        .get(base)
+        .is_some_and(|announced| {
+            let launcher = &announced.launcher;
+            launcher.backends.contains(&registration.backend)
+                && registration
+                    .capacity_model
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.memory_domains)
+                    .all(|domain| launcher.memory_domains.contains(domain))
+        })
 }
 
 impl ExternalKvCoordinator {

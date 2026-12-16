@@ -1,6 +1,7 @@
 //! The `kapsl-kv-abi` coordinator contract: register, attach, reserve,
 //! commit, release, resize and detach.
 
+use crate::runtime::kv::control::provisional_launcher::launcher_covers;
 use crate::runtime::kv::control::{
     densify_worker_resize_handle_indices, validate_shared_attachment, ExternalKvCoordinator,
     ExternalLeaseRecord, ParticipantRecord, ParticipantSnapshot, PendingRegistration,
@@ -53,7 +54,10 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 )));
             }
         }
-        if is_shared && self.allowed_shared_pool_profiles.is_empty() {
+        // A backend that this engine started from a signed pack needs no entry
+        // in the operator's allowlist: the pack vouches for its adapter.
+        let started_here = is_shared && launcher_covers(&self.state.lock(), registration);
+        if is_shared && !started_here && self.allowed_shared_pool_profiles.is_empty() {
             return Err(KvContractError::invalid_capabilities(
                 "shared_pool requires at least one deployment-allowlisted conformance profile",
             ));
@@ -73,7 +77,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     "external shared_pool requires an adapter profile before provisioning",
                 )
             })?;
-            if !self.allowed_shared_pool_profiles.contains(profile) {
+            if !started_here && !self.allowed_shared_pool_profiles.contains(profile) {
                 return Err(KvContractError::invalid_capabilities(format!(
                     "shared-pool adapter profile '{}:{}:{}:{}' is not allowlisted by this deployment",
                     profile.adapter_id,
@@ -270,18 +274,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 .ok_or_else(|| KvContractError::NotFound {
                     message: format!("KV participant '{participant_id}' is not registered"),
                 })?;
-        if !self
-            .allowed_shared_pool_profiles
-            .contains(&attachment.profile)
-        {
-            return Err(KvContractError::invalid_capabilities(format!(
-                "shared-pool adapter profile '{}:{}:{}:{}' is not allowlisted by this deployment",
-                attachment.profile.adapter_id,
-                attachment.profile.adapter_version,
-                attachment.profile.backend_version,
-                attachment.profile.profile_id,
-            )));
-        }
+        // Also holds the attachment to the profile that registration accepted.
         validate_shared_attachment(record, attachment)?;
         let activation = record.shared_activation.as_ref().ok_or_else(|| {
             KvContractError::invalid_request(
