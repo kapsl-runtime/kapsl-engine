@@ -9,7 +9,7 @@ use kapsl_engine_api::{
     KvBackendCapabilities, MemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireRequest,
     RequestMemoryAdmission, RequestMetadata, TensorDtype,
 };
-use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing};
+use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing, LiveResize};
 use kapsl_engine_core::runtime::model::{
     InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
 };
@@ -1127,11 +1127,11 @@ async fn stopping_a_replica_ends_the_replacement_of_its_adapter() {
 }
 
 #[tokio::test]
-async fn a_backend_is_told_of_elastic_kv_when_the_package_turns_it_on() {
+async fn a_backend_is_told_what_the_package_says_about_elastic_kv() {
     let fixture = Fixture::with_kv(true, quick());
     fixture.host.install_kv(kv_coordinator()).unwrap();
     *fixture.kv_serving.lock().unwrap() = KvServing {
-        live_resize: Some(KvLiveResize {
+        live_resize: LiveResize::On(KvLiveResize {
             maximum_concurrency: Some(8),
             grow_utilization_percent: 70,
             shrink_utilization_percent: 10,
@@ -1155,7 +1155,7 @@ async fn a_backend_is_told_of_elastic_kv_when_the_package_turns_it_on() {
     // The size of the pool's range is the backend's to choose when the
     // package names none.
     *fixture.kv_serving.lock().unwrap() = KvServing {
-        live_resize: Some(KvLiveResize::default()),
+        live_resize: LiveResize::On(KvLiveResize::default()),
     };
     let mut engine = fixture.serving(json!({})).await;
     assert_eq!(
@@ -1166,6 +1166,26 @@ async fn a_backend_is_told_of_elastic_kv_when_the_package_turns_it_on() {
             "shrink_idle_seconds": 60
         })
     );
+    engine.unload();
+    drop(engine);
+
+    // A package that turns it off is not one that does not say: only then
+    // may the backend choose.
+    *fixture.kv_serving.lock().unwrap() = KvServing {
+        live_resize: LiveResize::Off,
+    };
+    let mut engine = fixture.serving(json!({})).await;
+    assert_eq!(
+        received_by(&*engine)["kv_connection"]["live_resize"],
+        json!(false)
+    );
+    engine.unload();
+    drop(engine);
+    *fixture.kv_serving.lock().unwrap() = KvServing::default();
+    let mut engine = fixture.serving(json!({})).await;
+    let connection = &received_by(&*engine)["kv_connection"];
+    assert!(connection.is_object());
+    assert!(connection.get("live_resize").is_none(), "{connection}");
     engine.unload();
 }
 

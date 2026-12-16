@@ -198,7 +198,7 @@ fn engine_kv(
 ) -> Result<Option<NativeKvHost>, String> {
     let manifest = &replica.pack.manifest;
     if manifest.kv_mode != Some(KvMode::SharedPool) {
-        if replica.kv.live_resize.is_some() {
+        if replica.kv.live_resize.on().is_some() {
             log::warn!(
                 "elastic KV (live_resize) is set for model {}, but backend pack {}/{} keeps its own KV memory; ignored",
                 replica.model_id,
@@ -215,7 +215,7 @@ fn engine_kv(
         use kapsl_hal::pool_backend::PoolBackend;
 
         let regions = resources.memory().gpu_device_pool(device_id)?;
-        let pools = match replica.kv.live_resize {
+        let pools = match replica.kv.live_resize.on() {
             Some(live_resize) => KvPoolHost::elastic(
                 &regions,
                 Arc::clone(resources.elastic_kv()),

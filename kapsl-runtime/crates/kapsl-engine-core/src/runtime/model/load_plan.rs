@@ -494,7 +494,7 @@ fn plan_pack_device_demand(
             bootstrap.add_pooled_allocation(device_id, allocation, bytes);
             continue;
         }
-        if route.kv.live_resize.is_none() {
+        if route.kv.live_resize.on().is_none() {
             bootstrap.mark_pool_consumer(device_id);
         }
         bootstrap.add_external_allocation(device_id, allocation, bytes);

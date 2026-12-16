@@ -19,8 +19,40 @@ pub const DEFAULT_KV_SHRINK_UTILIZATION_PERCENT: u64 = 25;
 pub const DEFAULT_KV_SHRINK_IDLE: Duration = Duration::from_secs(60);
 const MAX_SHRINK_IDLE_SECONDS: u64 = 3600;
 
-/// Elastic KV for one model: the KV pool of its backend holds what its
-/// sequences use, and grows and shrinks while the model runs.
+/// What a package says about elastic KV: whether the KV pool of its backend
+/// holds what its sequences use, and grows and shrinks while the model runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveResize {
+    /// Nothing. A pool the engine keeps itself has a fixed size. A backend
+    /// that registers its own pool chooses, and the engine resizes one that
+    /// can be resized.
+    #[default]
+    Unset,
+    /// The pool keeps its size.
+    Off,
+    /// The pool is resized, in this way.
+    On(KvLiveResize),
+}
+
+impl LiveResize {
+    /// Read a `live_resize` value written at `path`: `true`, `false`, or an
+    /// object with `enabled`, `maximum_concurrency`,
+    /// `grow_utilization_percent`, `shrink_utilization_percent` and
+    /// `shrink_idle_seconds`.
+    pub fn parse(raw: &Value, path: &str) -> Result<Self, String> {
+        Ok(KvLiveResize::parse(raw, path)?.map_or(Self::Off, Self::On))
+    }
+
+    /// How the pool is resized, when the package turns elastic KV on.
+    pub fn on(&self) -> Option<&KvLiveResize> {
+        match self {
+            Self::On(live_resize) => Some(live_resize),
+            Self::Unset | Self::Off => None,
+        }
+    }
+}
+
+/// How an elastic KV pool is resized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvLiveResize {
     /// The most requests at once the pool may grow to hold. `None` leaves
@@ -47,11 +79,8 @@ impl Default for KvLiveResize {
 }
 
 impl KvLiveResize {
-    /// Read a `live_resize` value written at `path`: `true`, `false`, or an
-    /// object with `enabled`, `maximum_concurrency`,
-    /// `grow_utilization_percent`, `shrink_utilization_percent` and
-    /// `shrink_idle_seconds`. `None` when it is off.
-    pub fn parse(raw: &Value, path: &str) -> Result<Option<Self>, String> {
+    /// [`LiveResize::parse`], with `None` for off.
+    fn parse(raw: &Value, path: &str) -> Result<Option<Self>, String> {
         let mut resize = Self::default();
         if let Some(enabled) = raw.as_bool() {
             return Ok(enabled.then_some(resize));
@@ -123,21 +152,19 @@ impl KvLiveResize {
 /// `metadata.serving.kv` of one package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvServing {
-    /// Elastic KV, when the package turns it on.
-    pub live_resize: Option<KvLiveResize>,
+    pub live_resize: LiveResize,
 }
 
 impl KvServing {
-    /// What `manifest` sets under `metadata.serving.kv`. `None` when it does
-    /// not set `live_resize` there, on or off.
-    pub fn declared(manifest: &Manifest) -> Result<Option<Self>, String> {
+    /// What `manifest` sets under `metadata.serving.kv`.
+    pub fn declared(manifest: &Manifest) -> Result<Self, String> {
         let Some(section) = manifest
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("serving"))
             .and_then(|serving| serving.get(KV_SERVING_KEY))
         else {
-            return Ok(None);
+            return Ok(Self::default());
         };
         let path = format!("metadata.serving.{KV_SERVING_KEY}");
         let section = match serde_json::to_value(section) {
@@ -151,10 +178,10 @@ impl KvServing {
             ));
         }
         let Some(raw) = section.get(LIVE_RESIZE_KEY) else {
-            return Ok(None);
+            return Ok(Self::default());
         };
-        let live_resize = KvLiveResize::parse(raw, &format!("{path}.{LIVE_RESIZE_KEY}"))?;
-        Ok(Some(Self { live_resize }))
+        let live_resize = LiveResize::parse(raw, &format!("{path}.{LIVE_RESIZE_KEY}"))?;
+        Ok(Self { live_resize })
     }
 }
 
@@ -179,28 +206,21 @@ mod tests {
         }
     }
 
-    fn declared(kv: &str) -> Result<Option<KvServing>, String> {
-        KvServing::declared(&package(&format!("serving:\n  kv:\n{kv}")))
+    fn declared(kv: &str) -> Result<LiveResize, String> {
+        KvServing::declared(&package(&format!("serving:\n  kv:\n{kv}"))).map(|kv| kv.live_resize)
     }
 
     #[test]
     fn the_switch_is_a_boolean_or_an_object_of_thresholds() {
-        let on = |live_resize: KvLiveResize| {
-            Ok(Some(KvServing {
-                live_resize: Some(live_resize),
-            }))
-        };
+        let on = |live_resize: KvLiveResize| Ok(LiveResize::On(live_resize));
         assert_eq!(
             declared("    live_resize: true\n"),
             on(KvLiveResize::default())
         );
-        assert_eq!(
-            declared("    live_resize: false\n"),
-            Ok(Some(KvServing { live_resize: None }))
-        );
+        assert_eq!(declared("    live_resize: false\n"), Ok(LiveResize::Off));
         assert_eq!(
             declared("    live_resize:\n      enabled: false\n"),
-            Ok(Some(KvServing { live_resize: None }))
+            Ok(LiveResize::Off)
         );
         assert_eq!(
             declared(
@@ -236,7 +256,7 @@ mod tests {
         ] {
             assert_eq!(
                 KvServing::declared(&package(metadata)),
-                Ok(None),
+                Ok(KvServing::default()),
                 "{metadata:?}"
             );
         }

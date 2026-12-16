@@ -1190,7 +1190,7 @@ fn a_settings_schema_that_cannot_be_used_refuses_the_load() {
 #[test]
 fn the_engine_s_kv_settings_come_from_their_own_section() {
     use super::kv::kv_serving_for;
-    use crate::runtime::memory::{KvLiveResize, KvServing};
+    use crate::runtime::memory::{KvLiveResize, KvServing, LiveResize};
     use std::time::Duration;
 
     // `pack` takes its KV memory from the engine.
@@ -1206,7 +1206,10 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
     };
     let kv_of = |metadata: &str, overrides: &[&str]| read(metadata, overrides).unwrap().0;
     let on = |live_resize: KvLiveResize| KvServing {
-        live_resize: Some(live_resize),
+        live_resize: LiveResize::On(live_resize),
+    };
+    let off = KvServing {
+        live_resize: LiveResize::Off,
     };
 
     // `metadata.serving.kv` is the engine's. It is never the settings of a
@@ -1227,10 +1230,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
     );
     assert!(settings.is_empty());
     assert_eq!(kv_of("", &[]), KvServing::default());
-    assert_eq!(
-        kv_of("serving:\n  kv:\n    live_resize: false\n", &[]),
-        KvServing::default()
-    );
+    assert_eq!(kv_of("serving:\n  kv:\n    live_resize: false\n", &[]), off);
     assert_eq!(
         read("serving:\n  kv:\n    live_resize: sometimes\n", &[]).unwrap_err(),
         "metadata.serving.kv.live_resize must be a boolean or an object"
@@ -1258,10 +1258,23 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         kv_of("", &["live_resize=true"]),
         on(KvLiveResize::default())
     );
-    // Off, or not a switch at all: nothing for the engine to do.
+    // Off there is off. The place that turns it on counts for more.
     for metadata in [
         "serving:\n  gamma:\n    live_resize: false\n",
         "serving:\n  gamma:\n    live_resize:\n      enabled: false\n",
+        "serving:\n  gamma:\n    kv_cache:\n      live_resize: false\n",
+    ] {
+        assert_eq!(kv_of(metadata, &[]), off, "{metadata}");
+    }
+    assert_eq!(
+        kv_of(
+            "serving:\n  gamma:\n    live_resize: false\n    kv_cache:\n      live_resize: true\n",
+            &[]
+        ),
+        on(KvLiveResize::default())
+    );
+    // Not a switch at all: the package does not say.
+    for metadata in [
         "serving:\n  gamma:\n    live_resize: sometimes\n",
         "serving:\n  gamma:\n    kv_cache: fixed\n",
     ] {
@@ -1314,6 +1327,15 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         .unwrap_err(),
         "metadata.serving.kv.live_resize and the `kv_cache.live_resize` setting of backend \
          `gamma` are both set; keep metadata.serving.kv.live_resize"
+    );
+
+    // Off in the old place changes nothing for a package that has both.
+    assert_eq!(
+        kv_of(
+            "serving:\n  kv:\n    live_resize: true\n  gamma:\n    live_resize: false\n",
+            &[]
+        ),
+        on(KvLiveResize::default())
     );
 
     // A pack whose schema takes no such setting still loads a 0.3.2 package

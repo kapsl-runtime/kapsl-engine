@@ -13,7 +13,7 @@ use kapsl_engine_core::runtime::kv::{
     ExternalKvCoordinator, ManagedKvDeviceSnapshot, ManagedKvReadinessFence,
     ManagedOpaqueKvSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
 };
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvLiveResize, MemoryDomain};
+use kapsl_engine_core::runtime::memory::{KvGrowthDemand, LiveResize, MemoryDomain};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -45,15 +45,16 @@ impl KvLink {
     /// configuration that the engine owns, under the KV ABI's field names.
     /// The backend adds the rest when it registers.
     ///
-    /// `live_resize` is there when the package turns elastic KV on. The
-    /// backend then registers a pool the engine can resize, with room for
-    /// `maximum_concurrency` requests when the package names it. The
-    /// thresholds are the engine's to act on.
+    /// `live_resize` is what the package says about elastic KV. An object
+    /// turns it on: the backend then registers a pool the engine can resize,
+    /// with room for `maximum_concurrency` requests when the package names
+    /// it. The thresholds are the engine's to act on. `false` turns it off.
+    /// Without the field the backend chooses.
     pub(crate) fn connection(
         &self,
         participant_base: &str,
         target_concurrency: usize,
-        live_resize: Option<&KvLiveResize>,
+        live_resize: &LiveResize,
     ) -> Value {
         let mut connection = json!({
             "kapsl_control_endpoint": self.control_endpoint,
@@ -61,16 +62,20 @@ impl KvLink {
             "lease_ttl_ms": self.lease_ttl_ms,
             "target_concurrency": target_concurrency,
         });
-        if let Some(live_resize) = live_resize {
-            let mut elastic = json!({
-                "grow_utilization_percent": live_resize.grow_utilization_percent,
-                "shrink_utilization_percent": live_resize.shrink_utilization_percent,
-                "shrink_idle_seconds": live_resize.shrink_idle.as_secs(),
-            });
-            if let Some(maximum) = live_resize.maximum_concurrency {
-                elastic["maximum_concurrency"] = json!(maximum);
+        match live_resize {
+            LiveResize::Unset => {}
+            LiveResize::Off => connection["live_resize"] = json!(false),
+            LiveResize::On(live_resize) => {
+                let mut elastic = json!({
+                    "grow_utilization_percent": live_resize.grow_utilization_percent,
+                    "shrink_utilization_percent": live_resize.shrink_utilization_percent,
+                    "shrink_idle_seconds": live_resize.shrink_idle.as_secs(),
+                });
+                if let Some(maximum) = live_resize.maximum_concurrency {
+                    elastic["maximum_concurrency"] = json!(maximum);
+                }
+                connection["live_resize"] = elastic;
             }
-            connection["live_resize"] = elastic;
         }
         connection
     }
