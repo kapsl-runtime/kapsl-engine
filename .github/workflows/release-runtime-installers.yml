@@ -77,6 +77,13 @@ jobs:
         if: steps.version.outputs.is_stable_release == 'true'
         run: python3 .github/scripts/preflight-ort-release.py --require-runtime-trust
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check per-crate SDK pins before release builds
+        run: python3 .github/scripts/verify_published_sdk.py --lockfile kapsl-runtime/Cargo.lock
+
       - name: Validate signing and publication configuration before builds
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,21 +92,11 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 .github/scripts/preflight_release_environment.py --signing --vllm-integration
 
-  stable-release-infrastructure-preflight:
-    name: Authenticate release infrastructure before builds (no GPU)
-    needs: prepare-version
-    if: needs.prepare-version.outputs.is_stable_release == 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/release-infrastructure-preflight.yml
-    secrets: inherit
-
   publish-docker:
     name: Publish Docker images after qualified installers
     needs: [prepare-version, upload-release-assets, upload-r2]
-    # A failed ancestor (a waived GPU job) skips dependents by default, so
-    # publication names the results it requires.
+    # A skipped or failed ancestor skips dependents by default, so publication
+    # names the results it requires.
     if: >-
       !cancelled() && needs.prepare-version.outputs.is_release == 'true' &&
       needs.upload-release-assets.result == 'success' &&
@@ -115,112 +112,43 @@ jobs:
 
   stable-release-cpu-conformance:
     name: Stable release CPU performance parity
-    needs: [prepare-version, stable-release-infrastructure-preflight]
+    needs: prepare-version
     if: needs.prepare-version.outputs.is_stable_release == 'true'
     uses: ./.github/workflows/ort-cpu-conformance.yml
 
-  stable-release-gpu-conformance:
-    name: Stable release GPU conformance
-    needs: [prepare-version, build-cuda-runtime]
-    if: needs.prepare-version.outputs.is_stable_release == 'true'
-    # Reusable workflows cannot elevate permissions: both GCP setup and teardown
-    # require OIDC, but ordinary build and publication jobs do not.
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/gpu-device-pool-integration.yml
-    with:
-      release_tag: ${{ github.ref_name }}
-      candidate_artifact: runtime-cuda-linux-x86_64
-      cuda_visible_devices: "0"
-    # Keep the App key environment-owned and optional in workflow_call. Secret
-    # inheritance is also needed for environment-secret resolution by runners.
-    secrets: inherit
-
+  # GPU tests are not part of this workflow: they are run by hand on a beta of
+  # the same commit before the stable tag is pushed.
   release-conformance-gate:
-    name: Gate publication on stable conformance and teardown
-    needs:
-      - prepare-version
-      - stable-release-infrastructure-preflight
-      - stable-release-cpu-conformance
-      - stable-release-gpu-conformance
+    name: Gate publication on stable conformance
+    needs: [prepare-version, stable-release-cpu-conformance]
     if: always()
     runs-on: ubuntu-latest
-    outputs:
-      gpu_waived: ${{ steps.qualification.outputs.gpu_waived }}
     steps:
-      - name: Check out the waiver validator
-        if: needs.prepare-version.outputs.is_stable_release == 'true' && needs.stable-release-gpu-conformance.result != 'success'
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/scripts/stable_gpu_gate_waiver.py
-          sparse-checkout-cone-mode: false
-
       - name: Require the appropriate qualification results
-        id: qualification
         shell: bash
         env:
           PREPARE_RESULT: ${{ needs.prepare-version.result }}
           IS_STABLE_RELEASE: ${{ needs.prepare-version.outputs.is_stable_release }}
-          INFRASTRUCTURE_RESULT: ${{ needs.stable-release-infrastructure-preflight.result }}
           CPU_CONFORMANCE_RESULT: ${{ needs.stable-release-cpu-conformance.result }}
-          GPU_CONFORMANCE_AND_TEARDOWN_RESULT: ${{ needs.stable-release-gpu-conformance.result }}
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          CANDIDATE_ARTIFACT: runtime-cuda-linux-x86_64
         run: |
           set -euo pipefail
-          echo "gpu_waived=false" >> "$GITHUB_OUTPUT"
           if [[ "$PREPARE_RESULT" != "success" ]]; then
             echo "Release version preparation did not succeed." >&2
             exit 1
           fi
           if [[ "$IS_STABLE_RELEASE" == "true" ]]; then
-            if [[ "$INFRASTRUCTURE_RESULT" != "success" ]]; then
-              echo "Stable release infrastructure authentication did not succeed." >&2
-              exit 1
-            fi
             if [[ "$CPU_CONFORMANCE_RESULT" != "success" ]]; then
               echo "Stable CPU performance parity did not succeed." >&2
               exit 1
             fi
-            if [[ "$GPU_CONFORMANCE_AND_TEARDOWN_RESULT" != "success" ]]; then
-              echo "Stable GPU conformance or its unconditional teardown did not succeed ($GPU_CONFORMANCE_AND_TEARDOWN_RESULT)." >&2
-              # A maintainer may record a manual qualification of this run's exact
-              # CUDA artifact on the default branch, then re-run the failed jobs.
-              # See docs/gcp-ephemeral-gpu-conformance.md.
-              waiver="$RUNNER_TEMP/stable-gpu-gate-waiver.json"
-              if ! gh api -H "Accept: application/vnd.github.raw+json" \
-                "repos/$GITHUB_REPOSITORY/contents/.github/stable-gpu-gate-waiver.json?ref=$DEFAULT_BRANCH" > "$waiver"; then
-                echo "No GPU gate waiver on $DEFAULT_BRANCH; publication stays blocked." >&2
-                exit 1
-              fi
-              digests="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$CANDIDATE_ARTIFACT&per_page=100" \
-                --jq '[.artifacts[] | select(.expired | not) | .digest] | join(" ")')"
-              python3 .github/scripts/stable_gpu_gate_waiver.py \
-                --waiver "$waiver" \
-                --release-tag "$GITHUB_REF_NAME" \
-                --run-id "$GITHUB_RUN_ID" \
-                --artifact "$CANDIDATE_ARTIFACT" \
-                --artifact-digests "$digests"
-              echo "::warning::Publishing $GITHUB_REF_NAME on the manual GPU qualification recorded in .github/stable-gpu-gate-waiver.json on $DEFAULT_BRANCH; the automated GPU job did not pass."
-              echo "gpu_waived=true" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            if [[ "$CPU_CONFORMANCE_RESULT" != "skipped" || "$GPU_CONFORMANCE_AND_TEARDOWN_RESULT" != "skipped" ]]; then
-              echo "Prerelease and development workflows must not invoke stable conformance." >&2
-              exit 1
-            fi
+          elif [[ "$CPU_CONFORMANCE_RESULT" != "skipped" ]]; then
+            echo "Prerelease and development workflows must not invoke stable conformance." >&2
+            exit 1
           fi
 
   build-runtime-installers:
     name: Build runtime installer (${{ matrix.os }})
-    needs: [prepare-version, stable-release-infrastructure-preflight]
-    if: >-
-      !cancelled() && needs.prepare-version.result == 'success' &&
-      (needs.prepare-version.outputs.is_stable_release != 'true' ||
-      needs.stable-release-infrastructure-preflight.result == 'success')
+    needs: prepare-version
     runs-on: ${{ matrix.os }}
     env:
       KAPSL_VERSION: ${{ needs.prepare-version.outputs.version }}
@@ -417,11 +345,7 @@ jobs:
 
   build-cuda-runtime:
     name: Build CUDA runtime and backend packs
-    needs: [prepare-version, stable-release-infrastructure-preflight]
-    if: >-
-      !cancelled() && needs.prepare-version.result == 'success' &&
-      (needs.prepare-version.outputs.is_stable_release != 'true' ||
-      needs.stable-release-infrastructure-preflight.result == 'success')
+    needs: prepare-version
     uses: ./.github/workflows/build-linux-accelerators.yml
     with:
       version: ${{ needs.prepare-version.outputs.version }}
