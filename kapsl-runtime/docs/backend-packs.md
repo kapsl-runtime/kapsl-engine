@@ -26,8 +26,8 @@ Packs are published for Linux x86_64:
 | `onnx/cpu` | ONNX models on the CPU |
 | `onnx/cuda12` | ONNX models on the CUDA execution provider |
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
-| `vllm/cu130-flash-attn` | Managed vLLM |
-| `sglang/cu130` | Managed SGLang, only for a package whose serving backend is `sglang` |
+| `vllm/cu130-flash-attn` | vLLM, as a managed pack |
+| `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
 Stable (since 0.3.2) and beta releases also publish `onnx/cpu` and
 `llama-cpp/cpu` for Linux aarch64, macOS on Apple silicon, and Windows x86_64,
@@ -45,8 +45,9 @@ are built from the `kapsl-integrations` commits in
 
 How packs run:
 
-- vLLM and SGLang packs carry a Python environment that Kapsl starts as a
-  supervised child process.
+- vLLM and SGLang packs are managed packs: an adapter and a certified Python
+  environment. Kapsl starts the adapter as a supervised child process and
+  talks to it over `kapsl-managed-v1`; the adapter starts the server.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for
@@ -192,8 +193,7 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
 | `KAPSL_BACKEND_INDEX_PATH` | Local signed index with its adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Extra trusted raw Ed25519 public keys, for development or key rotation |
-| `KAPSL_VLLM_PYTHON`, `KAPSL_VLLM_BUNDLE` | Development overrides for the vLLM environment; it must still match the certified Python, PyTorch, CUDA, vLLM, and connector versions |
-| `KAPSL_SGLANG_PYTHON`, `KAPSL_SGLANG_BUNDLE` | The same for SGLang; the environment must match the certified SGLang and adapter versions and KV ABI |
+| `KAPSL_VLLM_PYTHON`, `KAPSL_SGLANG_PYTHON` | Read by the vLLM and SGLang packs' adapters: a Python environment to use instead of the pack's. It must still match the versions the pack pins |
 
 ## Installed-file verification diagnostics
 

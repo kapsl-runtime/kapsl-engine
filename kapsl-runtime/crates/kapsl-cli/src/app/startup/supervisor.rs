@@ -152,19 +152,9 @@ async fn runtime_shutdown_signal() -> Result<&'static str, std::io::Error> {
 }
 
 fn shutdown_managed_backends(resources: &RuntimeResources) -> Result<(), DynError> {
-    // Stop every deployment before reporting, so one failed fence does not
-    // leave another backend's children running.
+    // Stop every host's runtimes before reporting, so one failed fence does
+    // not leave another backend's children running.
     let mut failures = Vec::new();
-    for deployment in resources.managed_servers().into_iter().rev() {
-        match deployment.shutdown_all() {
-            Ok(stopped) if stopped > 0 => log::info!(
-                "Stopped {stopped} managed {} runtime(s) during core shutdown",
-                deployment.name()
-            ),
-            Ok(_) => {}
-            Err(error) => failures.push(format!("{}: {error}", deployment.name())),
-        }
-    }
     for host in resources.pack_hosts().into_iter().rev() {
         let mode = host.execution_mode().as_str();
         match host.shutdown_all() {

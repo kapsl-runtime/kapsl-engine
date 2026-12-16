@@ -42,15 +42,18 @@ pub enum IdleReloadError {
 impl IdleReloadError {
     /// Memory that is in use is a denial by Kapsl's memory authority, a CUDA
     /// device pool that could not be sized or allocated
-    /// ([`DevicePoolError::CapacityRefused`]), or a backend failure marked as
-    /// [`DeviceMemoryUnavailable`], such as a managed vLLM planner that could
-    /// not allocate on its device. Every other load error is a plain failure.
+    /// ([`DevicePoolError::CapacityRefused`]), a backend failure marked as
+    /// [`DeviceMemoryUnavailable`], or a backend's
+    /// [`EngineError::ResourceExhausted`], which is how a backend pack refuses
+    /// a load it cannot find the memory for. Every other load error is a
+    /// plain failure.
     pub fn from_load_error(model_id: u32, error: &(dyn std::error::Error + 'static)) -> Self {
         if error.downcast_ref::<MemoryAdmissionFailure>().is_some()
             || error
                 .downcast_ref::<DevicePoolError>()
                 .is_some_and(DevicePoolError::is_capacity_refusal)
             || DeviceMemoryUnavailable::is_in_chain(error)
+            || backend_resources_exhausted(error)
         {
             Self::MemoryUnavailable {
                 message: format!(
@@ -96,6 +99,17 @@ impl std::fmt::Display for IdleReloadError {
             }
         }
     }
+}
+
+/// Whether `error`, or an error in its source chain, is a backend's
+/// [`EngineError::ResourceExhausted`].
+fn backend_resources_exhausted(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<EngineError>(),
+            Some(EngineError::ResourceExhausted { .. })
+        )
+    })
 }
 
 type ReloadResult = Result<(), IdleReloadError>;
@@ -568,6 +582,29 @@ mod tests {
         assert!(matches!(error, IdleReloadError::Failed { .. }), "{error}");
         assert_eq!(error.retry_after_seconds(), None);
         assert!(error.to_string().contains("no runtime memory authority"));
+    }
+
+    #[test]
+    fn a_backend_load_refused_for_resources_becomes_the_memory_in_use_error() {
+        let refused: DynError = Box::new(BackendLoadFailure::new(
+            "Failed to load model 7 on device 0",
+            EngineError::resource_exhausted("CUDA out of memory. Tried to allocate 260.00 MiB."),
+        ));
+        let error = IdleReloadError::from_load_error(MODEL_ID, refused.as_ref());
+        assert!(
+            matches!(error, IdleReloadError::MemoryUnavailable { .. }),
+            "{error}"
+        );
+        assert_eq!(error.retry_after_seconds(), Some(IDLE_RELOAD_RETRY_SECONDS));
+        assert!(error.to_string().contains("CUDA out of memory"), "{error}");
+
+        // Any other backend error stays a plain failure.
+        let failed: DynError = Box::new(BackendLoadFailure::new(
+            "Failed to load model 7 on device 0",
+            EngineError::backend("weights file is truncated"),
+        ));
+        let error = IdleReloadError::from_load_error(MODEL_ID, failed.as_ref());
+        assert!(matches!(error, IdleReloadError::Failed { .. }), "{error}");
     }
 
     /// A backend's load failure as the load transaction wraps it, with or

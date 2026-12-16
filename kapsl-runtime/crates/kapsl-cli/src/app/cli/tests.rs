@@ -394,7 +394,7 @@ fn run_and_add_model_take_a_backend_pack_and_its_settings() {
 #[test]
 fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
     use kapsl_backend_host::{BackendEnsureRequest, BackendPlanRequest};
-    use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+    use kapsl_engine_core::runtime::model::BackendRequest;
 
     let cli = Cli::try_parse_from([
         "kapsl",
@@ -410,7 +410,7 @@ fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
     let request = BackendPlanRequest::from(args);
     assert_eq!(
         request.serving_backend,
-        Some(ServingBackendPolicy::Sglang.into())
+        Some(BackendRequest::Pack("sglang".to_string()))
     );
 
     let cli = Cli::try_parse_from([
@@ -432,7 +432,7 @@ fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
     let request = BackendEnsureRequest::from(args);
     assert_eq!(
         request.serving_backend,
-        Some(ServingBackendPolicy::Vllm.into())
+        Some(BackendRequest::Pack("vllm".to_string()))
     );
 
     let cli = Cli::try_parse_from(["kapsl", "backend", "ensure", "a.aimod"]).unwrap();

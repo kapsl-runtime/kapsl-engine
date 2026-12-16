@@ -37,7 +37,7 @@ impl DeviceMemoryAdmission {
         let free_after_load = self.manager.free_device_bytes(self.device_id)?;
         let observed_external_bytes = self.free_before_load.saturating_sub(free_after_load);
         // A supervised backend can ask Kapsl to provision runtime-owned memory
-        // while it is loading. Managed vLLM does exactly that when its
+        // while it is loading. A vLLM pack does exactly that when its
         // connector registers and Kapsl allocates the isolated CUDA IPC KV
         // pool. Those bytes are already charged by MemoryAuthority, but they
         // also appear in the device-wide before/after free-memory sample. Keep

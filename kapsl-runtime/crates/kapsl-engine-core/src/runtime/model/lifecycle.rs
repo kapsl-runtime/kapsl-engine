@@ -25,30 +25,11 @@ pub(crate) fn stop_model_and_replicas(
 ) -> Result<Vec<ModelInfo>, String> {
     let replicas = models.registry().list_replicas(base_model_id);
 
-    // A managed child imports Kapsl-owned CUDA IPC memory. Prove that its
-    // complete process group has exited and retire the participant before
-    // removing scheduler/engine handles that release ordinary model authority.
-    // If the fence fails, preserve the existing runtime and its charges.
-    for deployment in resources.managed_servers() {
-        match deployment.shutdown_model(base_model_id) {
-            Ok(count) if count > 0 => log::info!(
-                "Stopped {} managed {} runtime(s) for model {}",
-                count,
-                deployment.name(),
-                base_model_id
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                return Err(format!(
-                    "managed {} teardown for model {} did not complete: {}",
-                    deployment.name(),
-                    base_model_id,
-                    error
-                ));
-            }
-        }
-    }
-    // The same fence for replicas a pack host runs outside this process.
+    // A pack host's replica may run outside this process and import
+    // Kapsl-owned CUDA memory. Prove that its process group has exited and
+    // retire its KV participant before removing the scheduler and engine
+    // handles that release ordinary model authority. If the fence fails,
+    // keep the runtime and its charges.
     for host in resources.pack_hosts() {
         let mode = host.execution_mode().as_str();
         match host.shutdown_model(base_model_id) {

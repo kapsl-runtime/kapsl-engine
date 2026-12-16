@@ -10,8 +10,7 @@ use crate::runtime::config::{
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::select_managed_server_device_ids;
-use crate::runtime::model::serving_backend::serving_backend_strategy;
+use crate::runtime::model::select_replica_device_ids;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::BackendPacks;
 use crate::runtime::model::OnnxRuntimeTuning;
@@ -244,14 +243,6 @@ impl ModelLoadPlan {
         self.base_model_id
     }
 
-    pub fn uses_managed_vllm(&self) -> bool {
-        self.serving_backend.selected == ResolvedServingBackend::Vllm
-    }
-
-    pub fn uses_managed_sglang(&self) -> bool {
-        self.serving_backend.selected == ResolvedServingBackend::Sglang
-    }
-
     pub fn manifest(&self) -> &Manifest {
         &self.loader.manifest
     }
@@ -280,10 +271,8 @@ impl ModelLoadPlan {
             return pack.execution_mode == ExecutionMode::Native
                 && pack.accelerator_profile == AcceleratorProfile::Cpu;
         }
-        !self.uses_managed_vllm()
-            && !self.uses_managed_sglang()
-            && select_mesh_devices(&self.loader.manifest.hardware_requirements, device_info)
-                .is_ok_and(|selection| selection.logical_provider == "cpu")
+        select_mesh_devices(&self.loader.manifest.hardware_requirements, device_info)
+            .is_ok_and(|selection| selection.logical_provider == "cpu")
     }
 }
 
@@ -314,8 +303,7 @@ pub(super) fn build_model_load_plan(
         )
     })?;
     let replica = format!("model {base_model_id} replica {replica_id}");
-    let preflight_backend =
-        resolve_load_backend(&policy_manifest, options, device_info, packs, &replica)?;
+    let preflight_backend = resolve_load_backend(&policy_manifest, options, packs, &replica)?;
     let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
@@ -343,7 +331,6 @@ pub(super) fn build_model_load_plan(
     } = resolve_load_backend(
         &loader.manifest,
         options,
-        device_info,
         packs,
         &format!("{replica} after package load"),
     )?;
@@ -370,16 +357,20 @@ pub(super) fn build_model_load_plan(
     let priority_weight = resolve_model_priority_weight(&loader.manifest, base_model_id);
     let pipeline_stages = manifest_llm_pipeline_stages(&loader.manifest);
     let requested_topology = options.topology.trim().to_ascii_lowercase();
-    let topology_choice = serving_backend_strategy(serving_backend.selected)
-        .topology_override(&requested_topology, options.tp_degree)
-        .unwrap_or_else(|| {
-            resolve_effective_topology_choice(
-                &loader.manifest,
-                &options.topology,
-                options.tp_degree,
-                pipeline_stages.as_deref(),
-            )
-        });
+    let managed_pack_topology = match &pack {
+        Some(route) if route.pack().execution_mode == ExecutionMode::Managed => {
+            managed_pack_topology(route, &requested_topology, options.tp_degree)?
+        }
+        _ => None,
+    };
+    let topology_choice = managed_pack_topology.unwrap_or_else(|| {
+        resolve_effective_topology_choice(
+            &loader.manifest,
+            &options.topology,
+            options.tp_degree,
+            pipeline_stages.as_deref(),
+        )
+    });
     let EffectiveTopologyChoice {
         mesh_topology,
         worker_topology,
@@ -454,7 +445,6 @@ impl LoadBackend {
 fn resolve_load_backend(
     manifest: &Manifest,
     options: &ModelLoadOptions,
-    device_info: &DeviceInfo,
     packs: Option<&PackRouting>,
     replica: &str,
 ) -> Result<LoadBackend, String> {
@@ -501,8 +491,7 @@ fn resolve_load_backend(
         ));
     }
     validate_model_contract(manifest).map_err(contract_rejected)?;
-    let serving_backend = resolve_serving_backend(manifest, requested, device_info.has_cuda)
-        .map_err(policy_rejected)?;
+    let serving_backend = resolve_serving_backend(manifest, requested).map_err(policy_rejected)?;
     validate_runtime_serving_backend(manifest, serving_backend).map_err(policy_rejected)?;
     Ok(LoadBackend {
         serving_backend,
@@ -664,6 +653,42 @@ pub fn device_memory_bootstrap_plan<'a>(
     Ok(bootstrap)
 }
 
+/// The topology a managed pack's server takes from the placement request as
+/// given: a tensor-parallel request runs its ranks on that many devices, up
+/// to the pack's `limits.tensor_parallel`. `None` leaves the choice to the
+/// generic resolution.
+fn managed_pack_topology(
+    route: &PackRoute,
+    requested_topology: &str,
+    tp_degree: usize,
+) -> Result<Option<EffectiveTopologyChoice>, String> {
+    if !matches!(requested_topology, "tensor-parallel" | "tensor_parallel") {
+        return Ok(None);
+    }
+    let degree = tp_degree.max(1);
+    let most = route
+        .pack()
+        .limits
+        .and_then(|limits| limits.tensor_parallel)
+        .map(|most| u64::from(most.get()));
+    if let Some(most) = most.filter(|most| degree as u64 > *most) {
+        return Err(format!(
+            "backend pack {} runs at most {most} tensor-parallel rank(s), and {degree} were \
+             requested",
+            route.pack_name()
+        ));
+    }
+    Ok(Some(EffectiveTopologyChoice {
+        mesh_topology: kapsl_hal::device_mesh::MeshTopology::TensorParallel {
+            degree,
+            mesh_shape: (1, degree),
+        },
+        worker_topology: "tensor-parallel",
+        worker_tp_degree: degree,
+        use_pipeline_backend: false,
+    }))
+}
+
 /// The device-pool demand of a load on a backend pack. A pack that draws
 /// from the pool needs it on the device its replica is placed on: its fixed
 /// accelerator bytes, the model's weights and their workspace, as the
@@ -680,8 +705,7 @@ fn plan_pack_device_demand(
         return Ok(());
     }
     let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
-    let Ok(device_ids) = select_managed_server_device_ids(&selection.devices, 1, plan.replica_id)
-    else {
+    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, plan.replica_id) else {
         // No CUDA device to place on: the load itself says why.
         return Ok(());
     };

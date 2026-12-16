@@ -13,7 +13,7 @@ use crate::runtime::model::backend::{
 };
 use crate::runtime::model::load_plan::ModelLoadPlan;
 use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, ReplicaLoadRole};
-use crate::runtime::model::{select_managed_server_device_ids, PackRoute};
+use crate::runtime::model::{select_replica_device_ids, PackRoute};
 use crate::runtime::resources::{PackReplicaRequest, RuntimeResources};
 use crate::DynError;
 use kapsl_core::EngineKind;
@@ -217,7 +217,7 @@ fn place_pack_replica(
              selected {cuda}"
         ));
     }
-    let device_ids = select_managed_server_device_ids(&selection.devices, ranks, plan.replica_id)?;
+    let device_ids = select_replica_device_ids(&selection.devices, ranks, plan.replica_id)?;
     Ok(PackPlacement {
         domains: device_ids
             .iter()

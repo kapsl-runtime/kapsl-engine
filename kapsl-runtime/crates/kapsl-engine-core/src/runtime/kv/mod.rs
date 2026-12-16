@@ -86,9 +86,6 @@ impl KvControlConfig {
             Duration::from_millis(self.lease_ttl_ms),
         )?;
 
-        for deployment in resources.managed_servers() {
-            deployment.install_coordinator(coordinator.clone())?;
-        }
         for host in resources.pack_hosts() {
             host.install_kv(coordinator.clone())?;
         }

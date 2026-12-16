@@ -9,7 +9,7 @@ use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
-use crate::deployment::{kv_trim_candidate, trim_kv_pool};
+use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};

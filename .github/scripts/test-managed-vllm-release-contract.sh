@@ -5,8 +5,6 @@ lock_file=".github/scripts/managed-vllm-cu130.lock"
 bootstrap=".github/scripts/bootstrap-vllm-backend.sh"
 packager=".github/scripts/package-linux-vllm-backend.sh"
 index_generator=".github/scripts/generate-backend-index.py"
-runtime="kapsl-runtime/crates/kapsl-managed-host/src/lib.rs"
-runtime_environment="kapsl-runtime/crates/kapsl-managed-host/src/environment.rs"
 integration_verifier=".github/scripts/verify-vllm-integration-checkout.sh"
 integration_lock=".github/vllm-integration.lock"
 wheel_verifier=".github/scripts/verify-managed-vllm-connector-wheel.py"
@@ -35,16 +33,6 @@ for pin in \
   require_literal "$bootstrap" "$pin"
 done
 
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_TORCH_VERSION: &str = "2.13.0+cu130";'
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_TORCHVISION_VERSION: &str = "0.28.0+cu130";'
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_TORCHAUDIO_VERSION: &str = "2.11.0+cu130";'
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_CUDA_RUNTIME_VERSION: &str = "13.0";'
-require_literal "$runtime" "pub(crate) const MANAGED_VLLM_ADAPTER_VERSION: &str = \"$connector_version\";"
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_PROFILE_ID: &str = "vllm-v1-packed-cuda-ipc/flash-attn";'
-require_literal "$runtime" 'pub(crate) const MANAGED_VLLM_ELASTIC_PROFILE_ID: &str = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc";'
-require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MAJOR: u64 = $kv_abi_major;"
-require_literal "$runtime" "pub(crate) const MANAGED_VLLM_KV_ABI_MINOR: u64 = $kv_abi_minor;"
-require_literal "$runtime_environment" "planner_schema_version: $planner_schema_version,"
 require_literal "$packager" '--constraint "$requirements_lock"'
 require_literal "$bootstrap" '--constraint "$requirements_lock"'
 require_literal "$packager" ': "${KAPSL_VLLM_INTEGRATIONS_REF:?'

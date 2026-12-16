@@ -10,15 +10,12 @@ use crate::pack_route::{routed_pack, RoutedPack};
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
-use kapsl_engine_core::runtime::config::check_requested_device_usable;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, looks_like_model_file_path, resolve_serving_backend,
-    serving_policy_keeps, validate_model_contract, BackendRequest, ResolvedServingBackend,
-    ServingBackendDecision, ServingBackendPolicy,
+    serving_policy_keeps, validate_model_contract, BackendRequest, ServingBackendPolicy,
 };
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
-use kapsl_hal::device::DeviceInfo;
 use kapsl_pack_manifest::ExecutionMode;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -53,112 +50,6 @@ pub(crate) struct PreliminaryMemoryAdmission {
     pub(crate) required_bytes: Option<u64>,
     pub(crate) available_bytes: Option<u64>,
     pub(crate) reason: String,
-}
-
-/// A host-only gate used before a multi-gigabyte backend download. The normal
-/// memory authority still performs the final transactional admission directly
-/// before model initialization; this estimate exists only to reject obvious
-/// over-capacity vLLM deployments early.
-pub(crate) fn preliminary_memory_admission(
-    model_path: &Path,
-    manifest: &Manifest,
-    decision: ServingBackendDecision,
-    device_info: &DeviceInfo,
-) -> Result<PreliminaryMemoryAdmission, String> {
-    if !decision.selected.is_managed_server() {
-        return Ok(PreliminaryMemoryAdmission {
-            status: MemoryAdmissionStatus::Accepted,
-            required_bytes: None,
-            available_bytes: None,
-            reason:
-                "the selected in-process backend performs authoritative admission at model load"
-                    .to_string(),
-        });
-    }
-
-    let weight_bytes = inspect_model_weight_bytes(model_path, manifest)?;
-    let declared_bytes = manifest
-        .hardware_requirements
-        .gpu_memory_reservation_mb
-        .or(manifest.hardware_requirements.gpu_memory_limit_mb)
-        .or(manifest.hardware_requirements.min_vram_mb)
-        .map(|mib| mib.saturating_mul(1024 * 1024));
-    let estimated_bytes = weight_bytes.map(|weights| {
-        let workspace = (weights / 8).max(256 * 1024 * 1024);
-        weights.saturating_add(workspace)
-    });
-    let required = match (declared_bytes, estimated_bytes) {
-        (Some(declared), Some(estimated)) => Some(declared.max(estimated)),
-        (Some(declared), None) => Some(declared),
-        (None, estimated) => estimated,
-    };
-    let allowed_ids = &manifest.hardware_requirements.gpu_device_ids;
-    let requested_id = manifest.hardware_requirements.device_id;
-    let cuda_map = kapsl_hal::cuda_ordinal::installed();
-    check_requested_device_usable(
-        &manifest.hardware_requirements,
-        device_info,
-        cuda_map.as_deref(),
-    )
-    .map_err(|error| error.to_string())?;
-    let available = device_info
-        .devices
-        .iter()
-        .filter(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"))
-        // Only devices this process can use count toward capacity.
-        .filter(|device| {
-            cuda_map
-                .as_deref()
-                .is_none_or(|map| map.ordinal_or_error(device.id).is_ok())
-        })
-        .filter(|device| {
-            (allowed_ids.is_empty() || allowed_ids.contains(&(device.id as i32)))
-                && requested_id.is_none_or(|id| id == device.id as i32)
-        })
-        // Keep a conservative ten-percent driver/runtime guard. The runtime's
-        // device authority may apply a stricter configured ceiling later.
-        .map(|device| {
-            device
-                .memory_mb
-                .saturating_mul(1024 * 1024)
-                .saturating_mul(9)
-                / 10
-        })
-        .max();
-
-    match (required, available) {
-        (Some(required), Some(available)) if required > available => {
-            Ok(PreliminaryMemoryAdmission {
-                status: MemoryAdmissionStatus::Rejected,
-                required_bytes: Some(required),
-                available_bytes: Some(available),
-                reason: format!(
-                    "estimated model weights and workspace require {required} bytes, but the largest eligible GPU has {available} guarded bytes"
-                ),
-            })
-        }
-        (Some(required), Some(available)) => Ok(PreliminaryMemoryAdmission {
-            status: MemoryAdmissionStatus::Accepted,
-            required_bytes: Some(required),
-            available_bytes: Some(available),
-            reason: format!(
-                "estimated model weights and workspace require {required} bytes within a guarded {available} byte GPU budget"
-            ),
-        }),
-        (_, None) => Ok(PreliminaryMemoryAdmission {
-            status: MemoryAdmissionStatus::Rejected,
-            required_bytes: required,
-            available_bytes: None,
-            reason: "no eligible CUDA GPU is available".to_string(),
-        }),
-        (None, Some(available)) => Ok(PreliminaryMemoryAdmission {
-            status: MemoryAdmissionStatus::Unknown,
-            required_bytes: None,
-            available_bytes: Some(available),
-            reason: "the package did not expose enough size information for a host-only estimate"
-                .to_string(),
-        }),
-    }
 }
 
 pub(crate) fn inspect_model_weight_bytes(
@@ -327,14 +218,17 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
     validate_model_contract(&manifest)?;
     // What is left names `auto` or one of the serving policy's backends.
     let requested = requested.and_then(ServingBackendPolicy::of_request);
-    let decision = resolve_serving_backend(&manifest, requested, has_cuda)?;
+    let decision = resolve_serving_backend(&manifest, requested)?;
     planned_device_info.has_cuda = has_cuda;
-    let mut memory =
-        preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;
-    if synthetic_cuda_target && memory.status == MemoryAdmissionStatus::Rejected {
-        memory.status = MemoryAdmissionStatus::Unknown;
-        memory.reason = "CUDA was enabled by --cuda, but this host exposes no GPU capacity; final memory admission must run on the target host".to_string();
-    }
+    // The routes of the serving policy run inside Kapsl, where the load's
+    // own admission decides.
+    let mut memory = PreliminaryMemoryAdmission {
+        status: MemoryAdmissionStatus::Accepted,
+        required_bytes: None,
+        available_bytes: None,
+        reason: "the selected in-process backend performs authoritative admission at model load"
+            .to_string(),
+    };
     let kind = EngineKind::resolve(&manifest);
     let uses_onnx = kind.uses_onnx_session();
     let platform = crate::current_platform();
@@ -357,41 +251,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
     };
     let mut selection_reason = decision.reason.to_string();
     let (selected_backend, installed, download_required, download_bytes, execution_mode, profile) =
-        if decision.selected.is_managed_server() && memory.status != MemoryAdmissionStatus::Rejected
-        {
-            let mut target = BackendTarget::current(&planned_device_info);
-            if synthetic_cuda_target {
-                // `--cuda true` is a contract-planning override, so allow the
-                // signed CUDA profile to resolve without pretending that this
-                // host measured a particular target driver/runtime version.
-                target.cuda_version = Some("999.0".to_string());
-                target.driver_version = Some("9999.0".to_string());
-            }
-            let manager = BackendManager::from_env(args.offline)?;
-            let plan = if decision.selected == ResolvedServingBackend::Sglang {
-                manager.plan_sglang(&target)?
-            } else {
-                manager.plan_vllm(&target)?
-            };
-            selection_reason = plan.selection_reason.clone();
-            (
-                decision.selected.as_str().to_string(),
-                plan.installed,
-                plan.download_required,
-                plan.download_bytes,
-                plan.execution_mode,
-                Some(plan.profile),
-            )
-        } else if decision.selected.is_managed_server() {
-            (
-                decision.selected.as_str().to_string(),
-                false,
-                false,
-                0,
-                "external".to_string(),
-                None,
-            )
-        } else if let Some(onnx_profile) = onnx_profile {
+        if let Some(onnx_profile) = onnx_profile {
             let mut target = BackendTarget::current(&planned_device_info);
             target.accelerator = onnx_profile.accelerator();
             if onnx_profile == OnnxBackendPackProfile::Cpu {
@@ -478,7 +338,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         "memory_available_bytes": memory.available_bytes,
         "memory_reason": memory.reason,
         "execution_mode": execution_mode,
-        "external_process": decision.selected.is_managed_server(),
+        "external_process": false,
         "cuda": has_cuda,
         "cuda_source": cuda_source,
         "reason": selection_reason,
@@ -491,78 +351,4 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
             .map_err(|error| format!("Failed to encode backend plan: {error}"))?
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kapsl_hal::device::{Device, DeviceBackend};
-
-    fn manifest(format: &str, model_type: &str, task: &str) -> Manifest {
-        Manifest {
-            project_name: "test-model".to_string(),
-            framework: if format == "gguf" {
-                "gguf".to_string()
-            } else {
-                "safetensors".to_string()
-            },
-            version: "1.0.0".to_string(),
-            created_at: String::new(),
-            model_file: format!("model.{format}"),
-            format: Some(format.to_string()),
-            model_type: Some(model_type.to_string()),
-            task: Some(task.to_string()),
-            metadata: None,
-            hardware_requirements: kapsl_core::HardwareRequirements::default(),
-            cron_jobs: Vec::new(),
-        }
-    }
-
-    fn set_policy(manifest: &mut Manifest, backend: &str) {
-        manifest.metadata = Some(
-            serde_yaml::from_str(&format!("serving:\n  backend: {backend}\n"))
-                .expect("policy metadata"),
-        );
-    }
-
-    #[test]
-    fn preliminary_vllm_admission_rejects_an_undersized_gpu() {
-        let root = tempfile::tempdir().unwrap();
-        let model_path = root.path().join("model.safetensors");
-        fs::write(&model_path, b"small fixture").unwrap();
-        let mut manifest = manifest("safetensors", "causal-lm", "generate");
-        set_policy(&mut manifest, "vllm");
-        let decision = resolve_serving_backend(&manifest, None, true).unwrap();
-        let device_info = DeviceInfo {
-            cpu_cores: 1,
-            total_memory: 1024 * 1024 * 1024,
-            os_type: "linux".to_string(),
-            os_release: "test".to_string(),
-            has_cuda: true,
-            has_metal: false,
-            has_rocm: false,
-            has_directml: false,
-            devices: vec![Device {
-                id: 0,
-                name: "fixture GPU".to_string(),
-                backend: DeviceBackend::Cuda,
-                memory_mb: 128,
-                compute_units: 1,
-                pci_bus_id: None,
-                partition_id: None,
-                driver_version: Some("999.0".to_string()),
-                cuda_version: Some("999.0".to_string()),
-                compute_capability: Some("9.0".to_string()),
-                utilization_gpu_pct: None,
-                temperature_c: None,
-                supports_fp16: true,
-                supports_int8: true,
-            }],
-        };
-
-        let admission =
-            preliminary_memory_admission(&model_path, &manifest, decision, &device_info).unwrap();
-        assert_eq!(admission.status, MemoryAdmissionStatus::Rejected);
-        assert!(admission.required_bytes.unwrap() > admission.available_bytes.unwrap());
-    }
 }

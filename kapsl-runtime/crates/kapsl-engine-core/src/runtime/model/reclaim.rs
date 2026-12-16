@@ -5,7 +5,7 @@
 //! for three triggers:
 //!
 //! - a model load refused for memory (the start API, idle reload);
-//! - a KV pool (a managed server's, or an in-process backend's elastic
+//! - a KV pool (a managed pack's, or an in-process backend's elastic
 //!   pool) that could not grow for lack of room;
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
 //!   Kapsl squeezing it (`--reclaim-on-pressure`).
@@ -104,7 +104,6 @@ pub fn reclaim_models(
     let typical_reload = models
         .typical_load_duration()
         .unwrap_or(DEFAULT_RELOAD_ESTIMATE);
-    let managed_servers = resources.managed_servers();
     let pack_hosts = resources.pack_hosts();
     let mut result = Vec::new();
     for (model_id, pool) in models.pools() {
@@ -118,9 +117,6 @@ pub fn reclaim_models(
             .and_then(|activity| activity.idle_for(now));
         let (high, low) = pool.get_queue_depth();
         let mut trims = Vec::new();
-        for deployment in &managed_servers {
-            trims.extend(deployment.kv_trim_candidates(model_id));
-        }
         for host in &pack_hosts {
             trims.extend(host.kv_trim_candidates(model_id));
         }
@@ -303,18 +299,8 @@ async fn run_step(
                 .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
                 .map(Some);
             }
-            // Otherwise the trim goes to the deployment or the pack host
-            // whose replica registered the participant.
-            if let Some(deployment) = resources
-                .managed_servers()
-                .into_iter()
-                .find(|deployment| deployment.has_kv_participant(participant_id))
-            {
-                return deployment
-                    .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
-                    .await
-                    .map(Some);
-            }
+            // Otherwise the trim goes to the pack host whose replica
+            // registered the participant.
             let host = resources
                 .pack_hosts()
                 .into_iter()

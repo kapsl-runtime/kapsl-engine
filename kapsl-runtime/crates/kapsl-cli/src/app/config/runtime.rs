@@ -34,7 +34,6 @@ use std::time::Duration;
 
 pub(crate) struct ResolvedRuntimeConfig {
     pub(crate) model_paths: Vec<PathBuf>,
-    pub(crate) offline: bool,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) state_layout: RuntimeStateLayout,
     pub(crate) auth: AuthService,
@@ -293,7 +292,6 @@ pub(crate) fn resolve_runtime_config(
 
     Ok(ResolvedRuntimeConfig {
         model_paths: args.model,
-        offline: args.offline,
         state_dir: args.state_dir,
         state_layout,
         auth,

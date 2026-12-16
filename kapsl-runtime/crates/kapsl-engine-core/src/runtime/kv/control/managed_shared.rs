@@ -1,5 +1,5 @@
-//! Readiness and lease view of a shared-pool participant launched through the
-//! managed server path.
+//! Readiness and lease view of a shared-pool participant: the KV connector
+//! of a backend that runs as its own process.
 //!
 //! The runtime provisions the pool and the participant attaches to it. The
 //! participant is usable only once its bindings are activated; before that it

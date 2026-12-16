@@ -44,7 +44,7 @@ mod tests;
 mod vmm;
 
 /// Default time a mapped tail stays unused before the pool returns it; the
-/// same default as the managed servers' `shrink_idle_seconds`.
+/// same default as the KV coordinator's `shrink_idle_seconds`.
 pub const DEFAULT_ELASTIC_KV_SHRINK_IDLE: Duration = Duration::from_secs(60);
 const MAX_SHRINK_IDLE_SECONDS: u64 = 3600;
 /// A pool grows by at least this much, so a long generation does not map a

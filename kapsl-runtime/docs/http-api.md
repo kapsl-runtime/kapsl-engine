@@ -113,7 +113,7 @@ startup is `inactive` with `load_error`; an idle-stopped one has
 `idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
 backend pack that serves a loaded model (`backend`, `profile`, `version`,
 `execution_mode`); it is `null` for a model that is not loaded and for one on
-llama.cpp, ONNX Runtime, vLLM or SGLang, which the
+llama.cpp or ONNX Runtime, which the
 [serving policy](model-packaging.md#serving-backend-policy) routes. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its
@@ -302,17 +302,15 @@ The CUDA device pool is sampled at scrape time:
 Rows of unloaded owners disappear on the next scrape.
 `kapsl_device_memory_pooled_bytes` is the fixed pool capacity, not its use.
 
-A backend that runs as a managed server adds `kapsl_managed_backend_*` series,
-labelled by `backend`: requested, granted, minimum,
-backing, leased, and quarantined KV bytes; total, allocated, active, and idle
-blocks; effective concurrency; provisional reservation state and age; planning
-reductions and rejections; restart generation; and bridge stage latency,
-requests, relayed bytes and chunks, active streams, connections,
-cancellations, and upstream errors by wire or translated mode. An idle mapped
+A backend pack that runs as its own process and takes its KV memory from the
+engine adds `kapsl_managed_backend_*` series, labelled by `backend`: backing,
+leased, and quarantined KV bytes and the total, allocated, active, and idle
+block counts, read from the KV control plane at each scrape. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
-usage stays separate. A backend pack that takes its KV memory from the engine
-has the pool series of these (backing, leased and quarantined bytes, and the
-block counts), read from the KV control plane at each scrape.
+usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` (stage
+`ingress`, mode `wire`) times how long Kapsl takes to parse and validate a
+Chat Completions request before relaying it to a pack that declares
+`openai_wire`.
 
 Until 0.3.2 these series existed for managed vLLM only, as
 `kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported

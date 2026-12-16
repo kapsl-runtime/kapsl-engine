@@ -85,8 +85,7 @@ variable: `--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
 
 Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
-`KAPSL_LAZY_BACKENDS`, index and key overrides, and the vLLM and SGLang
-environment overrides) are listed in
+`KAPSL_LAZY_BACKENDS`, and index and key overrides) are listed in
 [Lazy Backend Packs](backend-packs.md#operator-overrides).
 
 ### When a startup model does not load
@@ -230,7 +229,7 @@ Idle stops are logged at `info` with an `[idle-unload]` prefix, reloads with
 ### Releasing memory when it is short
 
 When a model cannot load because its memory is in use, or an elastic KV pool
-(managed vLLM or SGLang, or llama.cpp with `live_resize`) cannot grow, Kapsl
+(of a vLLM or SGLang pack, or llama.cpp with `live_resize`) cannot grow, Kapsl
 releases memory held by other models instead of failing at once. This applies to `POST /api/models/start`,
 `kapsl add-model`, reloads on request, and KV growth. Levels, cheapest first:
 
@@ -279,9 +278,9 @@ Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
 [FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own
 use above 92% starts a release, and Kapsl says so at startup. With the guard, a
 foreign process lowers the budget by the GPU memory it holds. Kapsl's own
-backend processes (managed vLLM and SGLang servers and their workers) do not
-count as foreign. Memory freed on a pooled GPU helps other processes only once
-every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
+backend processes (pack adapters and the servers they start, such as vLLM
+and its workers) do not count as foreign. Memory freed on a pooled GPU helps
+other processes only once every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
 
 #### Seeing what can be released
 
@@ -355,9 +354,9 @@ value of the list for every device. The 0.3.2 settings
 `KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` still apply to a pack
 the new lists do not name (ONNX to `onnx`, GGUF to `llama-cpp`, NATIVE to
 every other pack), with a warning; the release after 0.3.3 stops reading
-them. Other models, managed vLLM and SGLang servers and isolated workers
-reserve their memory on the device but hold no share of the pool, so they do
-not shrink what pooled models can use.
+them. Models on managed packs such as vLLM and SGLang, and isolated
+workers, reserve their memory on the device but hold no share of the pool, so
+they do not shrink what pooled models can use.
 
 | Variable | Description |
 |----------|-------------|
@@ -405,7 +404,7 @@ metadata:
 settings of Kapsl's own KV memory, so the key does not name a backend.
 `metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
 still read in this release, with a warning; a package that sets both is
-refused. Managed vLLM and SGLang read the keys of their own sections,
+refused. The vLLM and SGLang packs read the keys of their own sections,
 described below. In this mode:
 
 - Kapsl reserves address space for the model's largest KV (every slot at its
@@ -447,49 +446,41 @@ The package field `metadata.serving.backend` selects a deployment target (see
 [Model Packaging](model-packaging.md#serving-backend-policy) for the values and
 `kapsl backend-plan`). `--serving-backend` on `kapsl run` (or `serving_backend`
 in `POST /api/models/start`) chooses for that load instead and is checked
-against the same rules. Managed vLLM and SGLang deployments are prepared at
-startup, so a model loaded later can use them only if a startup model did.
-A value other than `auto`, `llama_cpp`, `vllm` and `sglang` names a backend
-by the ID or an alias of its signed pack; `--pack-setting <key>=<value>` (or
-`pack_settings` in the start API) then sets that pack's settings for the load
-on top of the package's `metadata.serving.<backend id>`.
+against the same rules. A value other than `auto` and `llama_cpp` names a
+backend by the ID or an alias of its signed pack, such as `vllm` or `sglang`;
+`--pack-setting <key>=<value>` (or `pack_settings` in the start API) then sets
+that pack's settings for the load on top of the package's
+`metadata.serving.<backend id>`.
 A built-in SafeTensors decision needs a binary built
 with the `native` feature; otherwise the load is rejected before ONNX Runtime
 is constructed.
 
-### Managed vLLM
+### vLLM
 
-A vLLM package is served with the normal command:
+vLLM runs from its signed pack, `vllm/cu130-flash-attn`, built from
+`integrations/vllm` in
+[kapsl-integrations](https://github.com/kapsl-runtime/kapsl-integrations). A
+package built or run with `--serving-backend vllm` is served with the normal
+command:
 
 ```bash
 kapsl run ./qwen.aimod
 ```
 
-Kapsl creates a private KV control socket, starts vLLM on an ephemeral
-loopback port, waits for readiness, routes the Kapsl and OpenAI-compatible APIs
-to it, restarts it within bounds, and stops its whole process group when the
-model is unloaded or Kapsl exits. The vLLM endpoint is not exposed.
+Kapsl installs the pack on first use (`kapsl backend install vllm`,
+`kapsl backend ensure` or a bundle prepare it ahead of time; with `--offline`
+or `KAPSL_LAZY_BACKENDS=0` it must already be installed) and starts the pack's
+adapter as a child process. The adapter checks the pack's certified Python
+environment (Python, PyTorch, vLLM and `kapsl-vllm-connector` at the versions
+the pack pins) and starts vLLM on a loopback port in its own process group,
+so stopping the adapter stops vLLM too. Anything else fails closed; Kapsl never falls back to another backend.
+Kapsl restarts the adapter within bounds and stops it when the model is
+unloaded or Kapsl exits. The vLLM endpoint is not exposed. The pack needs a
+Linux CUDA host. `KAPSL_VLLM_PYTHON`, which the adapter reads, points it at
+your own certified environment instead.
 
-This needs a Linux `gpu-device-pool` build. On first use Kapsl runs preliminary
-GPU admission, then installs the signed `vllm/cu130-flash-attn` pack if it is
-not cached (the installer's `--prefetch-backends vllm` installs it up front).
-Before starting vLLM, Kapsl checks the exact tuple: Python `3.12.3`, PyTorch
-`2.13.0+cu130`, torchvision `0.28.0+cu130`, torchaudio `2.11.0+cu130`, CUDA
-runtime `13.0`, vLLM `0.26.1rc1.dev1130+g2ec6f0d71`, and
-`kapsl-vllm-connector` `0.7.3` with KV ABI `1.5`. Fixed pools use the profile
-`vllm-v1-packed-cuda-ipc/flash-attn`, live-resizable pools
-`vllm-v1-packed-cuda-vmm/flash-attn-blnhc`. Anything else fails closed; Kapsl
-never falls back to ONNX Runtime, native SafeTensors, or another attention
-implementation. Development builds can point `KAPSL_VLLM_PYTHON` at the same
-certified environment.
-
-| Variable | Description |
-|----------|-------------|
-| `KAPSL_VLLM_MEMORY_MODE` | Omitted, `exact`, or `auto` keep the package's exact KV policy; `legacy-fraction` (or `legacy`, `legacy_fraction`) is the compatibility rollback. `exact` cannot override a package that authors the legacy policy. |
-| `KAPSL_VLLM_PROCESS_OVERHEAD_BYTES` | GPU memory charged per vLLM process on each device beyond weights, KV, workspace, and CUDA graphs (CUDA context and allocator reserve). Default `768m`; accepts `k`/`m`/`g`; `0` removes it. Raise it if a model is admitted and then fails with `exceeded its safe memory budget after backend load`. |
-| `KAPSL_VLLM_BRIDGE_MODE` | Omitted or `wire` relays vLLM's OpenAI responses byte for byte; `async-translated`, `translated`, or `legacy` translate them (rollback only). |
-
-Package settings live under `metadata.serving.vllm`:
+Package settings live under `metadata.serving.vllm` (or `--pack-setting`); the
+pack's settings schema checks them, and unknown keys are refused:
 
 ```yaml
 metadata:
@@ -526,6 +517,12 @@ tensor-parallel rank. Kapsl passes vLLM a negligible
 `gpu_memory_utilization` (`0.000000001`) only to disable vLLM's own
 whole-device free-memory check, so co-resident replicas can start; the grant
 and `--kv-cache-memory-bytes` decide the cache size.
+
+`process_overhead_bytes` is the GPU memory charged per vLLM process on each
+device beyond weights, KV, workspace, and CUDA graphs (CUDA context and
+allocator reserve); default 768 MiB, `0` removes it. Raise it if a model is
+admitted and then fails with `exceeded its safe memory budget after backend
+load`.
 
 #### Live resizing
 
@@ -568,27 +565,28 @@ faster startup and no CUDA graph memory. Admission charges the graph pool on
 every device before vLLM starts: 24 MiB per decoder layer (`num_hidden_layers`
 in `config.json` or its `text_config`), at least 512 MiB, or 2 GiB when the
 layer count is unknown. The charge appears as the `model-session` class of
-`kapsl_memory_authority_bytes`. After startup Kapsl logs vLLM's reported figure
-at `info` (`RUST_LOG=warn,kapsl_managed_host=info`) and warns
-when vLLM used more.
+`kapsl_memory_authority_bytes`.
 
 The deprecated top-level `gpu_memory_utilization` and
 `kv_cache.mode: legacy_fraction` remain explicit compatibility paths and
-conflict with an exact `kv_cache` object. Tensor-parallel replicas get an exact
-per-rank grant. Use `CUDA_VISIBLE_DEVICES` to choose the GPUs Kapsl sees.
+conflict with an exact `kv_cache` object. A tensor-parallel placement runs one
+rank per device, up to the pack's `limits.tensor_parallel` when it declares
+one, and each rank gets an exact grant. Use `CUDA_VISIBLE_DEVICES` to choose
+the GPUs Kapsl sees.
 
-The OpenAI routes forward to vLLM after authentication, model resolution,
-pressure admission, priority selection, and session scoping. The bridge
-normalizes the model alias, forwards the JSON body, and relays vLLM's status,
-allowlisted headers, JSON, or SSE bytes. Client credentials are never
-forwarded.
+The pack declares `openai_wire`, so the OpenAI routes pass a request to its
+adapter after authentication, model resolution, pressure admission, priority
+selection, and session scoping: Kapsl sets `model` to the served name and
+forwards the JSON body, and the adapter relays vLLM's status, JSON, or SSE
+bytes. Client credentials are never forwarded.
 
-### Managed SGLang
+### SGLang
 
-A SafeTensors causal-LM generation package built with
-`--serving-backend sglang` is served by SGLang; `auto` never selects it. Kapsl
-supervises it like vLLM: a child on a loopback port behind the Kapsl and
-OpenAI-compatible APIs, restarted within bounds, stopped as a process group.
+SGLang runs from its signed pack, `sglang/cu130`, built from
+`integrations/sglang` in kapsl-integrations. A SafeTensors causal-LM
+generation package built or run with `--serving-backend sglang` is served by
+it. Kapsl installs and supervises the pack as for vLLM; its adapter starts
+SGLang on a loopback port behind the Kapsl and OpenAI-compatible APIs.
 
 By default SGLang is an **opaque** KV participant that allocates its own pool
 at startup:
@@ -602,20 +600,13 @@ at startup:
 - The replica becomes routable when SGLang answers `/health` and has
   registered a pool no larger than the admitted one.
 
-Kapsl installs the signed `sglang/cu130` pack on first use and re-validates it
-on every start. It carries Python `3.12.3`, PyTorch `2.14.1`, torchvision
-`0.29.2`, torchaudio `2.11.0` (CUDA `13.0` wheels), SGLang `0.5.23`, and
-`kapsl-sglang-adapter` `0.3.0` (KV ABI `1.5` for the opaque tier, `1.6` for the
-shared-pool tier). Any other SGLang or adapter version, KV ABI, shared-pool
-profile, or configuration variable fails at startup. `kapsl backend ensure`
-and `kapsl bundle` prepare the pack ahead of time; with `--offline` or
-`KAPSL_LAZY_BACKENDS=0` it must already be installed. `KAPSL_SGLANG_PYTHON`
-selects your own environment instead, and the pack is then never installed.
-Kapsl starts `python -m kapsl_sglang_adapter.launch`, which refuses to start
-SGLang unless the adapter governs it; the participant identity arrives as JSON
-in `KAPSL_KV_PARTICIPANT_CONFIG`. SGLang needs a Linux `gpu-device-pool` build,
-one CUDA device, and one scheduler rank. Each SGLang model runs one replica;
-the autoscaler warns once if a policy asks for more.
+The adapter checks the pack's certified Python environment (Python, PyTorch,
+SGLang and `kapsl-sglang-adapter` at the versions the pack pins) and refuses
+any other version, KV ABI, shared-pool profile, or configuration variable.
+`KAPSL_SGLANG_PYTHON`, which the adapter reads, selects your own environment
+instead. SGLang needs a Linux CUDA host, one CUDA device, and one scheduler
+rank. The pack's `limits.replicas` bounds how many replicas of a model the
+autoscaler starts.
 
 Package settings live under `metadata.serving.sglang`; unknown keys are
 errors:
@@ -633,10 +624,10 @@ metadata:
 ```
 
 `max_total_tokens` defaults to 4096 per unit of `--batch-size`. Set
-`kv_pool_bytes` when the KV geometry cannot be read from `config.json`. Kapsl
-sets `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false`, because SGLang's
-default health probe generates a token and would fail when the device budget
-is exhausted.
+`kv_pool_bytes` when the KV geometry cannot be read from `config.json`. The
+adapter sets `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false`, because
+SGLang's default health probe generates a token and would fail when the
+device budget is exhausted.
 
 #### Elastic SGLang KV pool
 
@@ -690,9 +681,9 @@ load.
 ### External KV participants
 
 `--kv-control-socket <PATH>` enables the local control plane for
-out-of-process KV participants. Managed vLLM and SGLang configure a private
-listener themselves; you need the flag only for a participant you run
-yourself. The path must be absolute, its parent must exist, and it must differ
+out-of-process KV participants. Without it, Kapsl makes a private listener
+when a model that starts with it runs on a pack that takes its KV memory from
+Kapsl; you need the flag for a participant you run yourself. The path must be absolute, its parent must exist, and it must differ
 from `--socket`. On Unix the socket is created with mode `0600`; Kapsl refuses
 to replace a non-socket path or an active listener.
 
@@ -750,7 +741,7 @@ a participant may ask for less, never more.
   a timeout does not prove the other process stopped using them. If the
   listener exits unexpectedly, the runtime fails rather than run unmanaged.
 
-Pool and managed-vLLM metrics are listed under
+Pool and managed-backend metrics are listed under
 [GET /metrics](http-api.md#get-metrics).
 
 ### Observability

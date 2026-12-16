@@ -7,8 +7,8 @@ use crate::manager::{
     safe_extract_tar_gz, sha256_file, sync_parent, sync_tree_security, unique_nonce,
     validate_cache_component, validate_payload_manifest, validate_tree_symlinks, BackendInstaller,
     BackendManager, BackendManagerError, BackendPackManifest, BackendPayloadManifest,
-    BackendTarget, InstalledPackRecord, ManagerResult, INSTALLED_SIZE_TOLERANCE_BYTES,
-    INSTALL_RECORD_NAME, INSTALL_SPACE_OVERHEAD_BYTES, MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME,
+    InstalledPackRecord, ManagerResult, INSTALLED_SIZE_TOLERANCE_BYTES, INSTALL_RECORD_NAME,
+    INSTALL_SPACE_OVERHEAD_BYTES, MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME,
 };
 use fs2::FileExt;
 use std::fs::{self, File};
@@ -18,16 +18,6 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 impl BackendManager {
-    pub fn ensure_vllm(&self, target: &BackendTarget) -> ManagerResult<PathBuf> {
-        let plan = self.plan_vllm(target)?;
-        self.ensure_pack(&plan.manifest)
-    }
-
-    pub fn ensure_sglang(&self, target: &BackendTarget) -> ManagerResult<PathBuf> {
-        let plan = self.plan_sglang(target)?;
-        self.ensure_pack(&plan.manifest)
-    }
-
     pub(crate) fn ensure_pack(&self, pack: &BackendPackManifest) -> ManagerResult<PathBuf> {
         let _maintenance = self.acquire_maintenance_read()?;
         self.validate_pack_manifest(pack, None)?;

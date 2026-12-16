@@ -323,8 +323,9 @@ mod tests {
 
             runtime.models().remember_load_options(
                 MODEL_ID,
-                ModelLoadOptions::new("data-parallel", 1)
-                    .with_serving_backend(Some(ServingBackendPolicy::Vllm.into())),
+                ModelLoadOptions::new("data-parallel", 1).with_serving_backend(Some(
+                    crate::runtime::model::BackendRequest::Pack("vllm".to_string()),
+                )),
             );
             let error = runtime
                 .plan_scale_up_replica(MODEL_ID, 2, 1002, &model)

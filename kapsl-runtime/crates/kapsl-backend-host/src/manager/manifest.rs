@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 pub(crate) enum BackendExecutionMode {
     /// A library loaded into the engine process.
     Native,
-    /// A server launched by backend-specific engine code. Packs from before
-    /// backend contract v1.
+    /// A server launched by backend-specific engine code: packs from before
+    /// backend contract v1, which this engine no longer runs. Still read, so
+    /// an index that lists one can be parsed and the pack refused by name.
     External,
     /// An executable that speaks `kapsl-managed-v1`, started by the engine.
     Managed,

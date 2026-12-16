@@ -83,14 +83,6 @@ pub(crate) fn packs_unpublished(manifest: &kapsl_core::Manifest, platform: &str)
     )
 }
 
-/// Whether `backend ensure` should plan for CUDA. An explicit target replaces
-/// hardware probing entirely.
-pub(super) fn ensure_has_cuda(device_info: &DeviceInfo, requested: Option<&BackendTarget>) -> bool {
-    requested.map_or(device_info.has_cuda, |target| {
-        target.accelerator != BackendAccelerator::Cpu
-    })
-}
-
 pub(super) fn ensure_onnx_profile(
     manifest: &kapsl_core::Manifest,
     device_info: &DeviceInfo,

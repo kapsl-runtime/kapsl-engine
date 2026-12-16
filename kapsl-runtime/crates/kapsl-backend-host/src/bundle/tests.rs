@@ -11,7 +11,7 @@ use crate::{
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_engine_core::runtime::model::inspect_serving_manifest;
-use kapsl_engine_core::runtime::release::{runtime_release_version, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_engine_core::runtime::release::runtime_release_version;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -56,7 +56,7 @@ fn bundle_manager_fixture() -> (tempfile::TempDir, BackendManager) {
     let payload = serde_json::json!({
         "schema_version": BACKEND_PACK_SCHEMA_VERSION,
         "backend": "vllm",
-        "profile": MANAGED_VLLM_PACK_PROFILE,
+        "profile": "cu130-flash-attn",
         "pack_version": "test",
         "runtime_abi": BACKEND_RUNTIME_ABI,
         "platform": "linux-x86_64",
@@ -79,7 +79,7 @@ fn bundle_manager_fixture() -> (tempfile::TempDir, BackendManager) {
     let vllm_pack = BackendPackManifest {
         schema_version: BACKEND_PACK_SCHEMA_VERSION,
         backend: "vllm".to_string(),
-        profile: MANAGED_VLLM_PACK_PROFILE.to_string(),
+        profile: "cu130-flash-attn".to_string(),
         pack_version: "test".to_string(),
         runtime_abi: BACKEND_RUNTIME_ABI,
         adapter_abi: None,
@@ -425,7 +425,7 @@ fn local_bundle_artifact_must_match_its_signed_index_entry() {
 #[test]
 fn single_model_offline_bundle_round_trips_from_cache() {
     let (root, manager) = bundle_manager_fixture();
-    let model = package_model(root.path(), "model", true, None);
+    let model = package_model(root.path(), "model", false, None);
     let output = root.path().join("model.kapsl-bundle");
     let info = DeviceInfo::probe();
     let args = BundleRequest {
@@ -603,40 +603,9 @@ fn a_bundle_carries_the_backend_pack_of_a_model_for_another_backend() {
 }
 
 #[test]
-fn multi_model_bundle_deduplicates_required_backend_pack() {
-    let (root, manager) = bundle_manager_fixture();
-    let model_a = package_model(
-        root.path(),
-        "model-a",
-        true,
-        Some(ServingBackendPolicy::Vllm),
-    );
-    let model_b = package_model(
-        root.path(),
-        "model-b",
-        true,
-        Some(ServingBackendPolicy::Vllm),
-    );
-    let output = root.path().join("production.kapsl-bundle");
-    let args = BundleRequest {
-        model: vec![model_a, model_b],
-        output: output.clone(),
-        target: Some("linux-x86_64-cuda".to_string()),
-        backend_artifacts_dir: Some(root.path().to_path_buf()),
-    };
-    create_bundle(&args, &DeviceInfo::probe(), &manager).unwrap();
-
-    let manifest = inspect_bundle_manifest(&output).unwrap();
-    assert_eq!(manifest.models.len(), 2);
-    assert_eq!(manifest.backends.len(), 1);
-    assert_eq!(manifest.backends[0].backend, "vllm");
-    assert_eq!(manifest.backends[0].profile, MANAGED_VLLM_PACK_PROFILE);
-}
-
-#[test]
 fn concurrent_bundle_activation_produces_one_valid_cache() {
     let (root, manager) = bundle_manager_fixture();
-    let model = package_model(root.path(), "concurrent", true, None);
+    let model = package_model(root.path(), "concurrent", false, None);
     let output = root.path().join("concurrent.kapsl-bundle");
     let info = DeviceInfo::probe();
     create_bundle(
