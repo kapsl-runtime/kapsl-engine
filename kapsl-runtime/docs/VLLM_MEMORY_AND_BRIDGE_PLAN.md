@@ -164,15 +164,14 @@ segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
 
 ## Acceptance
 
-The GPU gates run in `.github/workflows/vllm-shared-pool-conformance.yml`,
-called from `gpu-device-pool-integration.yml` for stable releases: native
+The GPU checks are run by hand on a beta before a stable release. They cover native
 attention, exact memory, live resize, wire semantics, cancellation, restart,
 1 to 2 to 1 scaling, llama.cpp co-residency, and the bridge against direct
-vLLM with identical settings. The bridge gates
+vLLM with identical settings. The bridge checks
 (`.github/scripts/managed_vllm_bridge_benchmark.py`) allow at most 2%
 throughput loss (median and the upper end of a 95% bootstrap interval, 15
 trials per point), 5 ms added median TTFT and 10 ms added p95 TTFT. The
-allowlist value is produced only when every gate passes.
+allowlist value is produced only when every check passes.
 
 Per-replica metrics separate requested, granted, minimum, physical, active,
 idle and quarantined KV capacity, reservation state, planning reductions, and
