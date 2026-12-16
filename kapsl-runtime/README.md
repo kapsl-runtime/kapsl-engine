@@ -97,4 +97,6 @@ A `.aimod` package is a `tar.gz` archive containing:
 - **CPU**: Default fallback, works everywhere.
 - **CUDA**: For NVIDIA GPUs.
 - **TensorRT**: Optimized inference on NVIDIA GPUs (requires `tensorrt` provider in metadata).
-- **Metal**: (Experimental) For Apple Silicon.
+
+CUDA and TensorRT need Linux x86_64. macOS, Windows and Linux arm64 run models
+on the CPU.

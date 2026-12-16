@@ -83,95 +83,31 @@ require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.4"'
 require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.6.0"'
 require_literal "$rust_sdk_verifier" 'package.get("source") != CRATES_IO'
 
-for workflow in \
-  .github/workflows/build-linux-accelerators.yml \
-  .github/workflows/vllm-shared-pool-conformance.yml; do
-  require_literal "$workflow" 'vllm-integration.lock'
-  require_literal "$workflow" 'repository: kapsl-runtime/kapsl-integrations'
-  require_literal "$workflow" 'ref: ${{ steps.vllm-integrations.outputs.ref }}'
-  require_literal "$workflow" 'KAPSL_VLLM_INTEGRATIONS_REF'
-  require_literal "$workflow" 'verify-vllm-integration-checkout.sh'
-  if [ "$workflow" != ".github/workflows/vllm-shared-pool-conformance.yml" ]; then
-    require_literal "$workflow" 'KAPSL_VLLM_INTEGRATIONS_DIR: kapsl-integrations-vllm'
-    require_literal "$workflow" '--expected-public-key "$KAPSL_BACKEND_PUBLIC_KEYS"'
-  else
-    require_literal "$workflow" "EXPECTED_CONNECTOR_VERSION: \"$connector_version\""
-    require_literal "$workflow" "EXPECTED_PLANNER_SCHEMA_VERSION: \"$planner_schema_version\""
-    require_literal "$workflow" 'EXPECTED_ELASTIC_CONNECTOR_PROFILE: "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"'
-    require_literal "$workflow" "EXPECTED_KV_ABI_MAJOR: \"$kv_abi_major\""
-    require_literal "$workflow" "EXPECTED_KV_ABI_MINOR: \"$kv_abi_minor\""
-    require_literal "$workflow" 'EXPECTED_TORCHCODEC_VERSION: "0.16.0+cu130"'
-    require_literal "$workflow" '"torchcodec==$EXPECTED_TORCHCODEC_VERSION"'
-    require_literal "$workflow" 'ninja-build'
-    require_literal "$workflow" '--index-url https://pypi.org/simple'
-    require_literal "$workflow" '--extra-index-url "$PYTORCH_INDEX_URL"'
-    require_literal "$workflow" 'python3 .github/scripts/verify_published_sdk.py --metadata "$metadata_path"'
-    require_literal "$workflow" "key: published-sdk-\${{ hashFiles('engine/kapsl-runtime/Cargo.lock') }}"
-    require_literal "$workflow" '${{ env.OUTPUT_DIR }}/*.json'
-    require_literal "$workflow" '${{ env.OUTPUT_DIR }}/*.log'
-    require_literal "$workflow" '${{ env.OUTPUT_DIR }}/*.txt'
-    require_literal "$workflow" '${{ env.OUTPUT_DIR }}/*.sha256'
-    require_literal "$workflow" '${{ env.OUTPUT_DIR }}/wheels/*.whl'
-    require_literal "$workflow" 'mixed-backend report did not pass'
-    require_literal "$workflow" 'llama_owner_usage_bytes'
-    require_literal "$workflow" 'general_pool_allocated_bytes'
-  fi
-done
+build_workflow=".github/workflows/build-linux-accelerators.yml"
+require_literal "$build_workflow" 'vllm-integration.lock'
+require_literal "$build_workflow" 'repository: kapsl-runtime/kapsl-integrations'
+require_literal "$build_workflow" 'ref: ${{ steps.vllm-integrations.outputs.ref }}'
+require_literal "$build_workflow" 'KAPSL_VLLM_INTEGRATIONS_REF'
+require_literal "$build_workflow" 'verify-vllm-integration-checkout.sh'
+require_literal "$build_workflow" 'KAPSL_VLLM_INTEGRATIONS_DIR: kapsl-integrations-vllm'
+require_literal "$build_workflow" '--expected-public-key "$KAPSL_BACKEND_PUBLIC_KEYS"'
 
 for workflow in .github/workflows/release-runtime-installers.yml .github/workflows/beta-runtime-installers.yml; do
   require_literal "$workflow" './.github/workflows/build-linux-accelerators.yml'
   require_literal "$workflow" 'preflight_release_environment.py --signing --vllm-integration'
 done
 
-if grep -Eq 'engine/\.cargo/config\.toml|\[patch\.crates-io\]|patch\.crates-io\.kapsl-' \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
-  echo "Managed-vLLM conformance must resolve published Rust SDK crates without path patches." >&2
-  exit 1
-fi
-
-if grep -Eq "grep .*kv_path=(shared-kv|native).*mixed-runtime\\.log" \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
-  echo "Managed-vLLM conformance must gate mixed memory from metrics evidence, not log strings." >&2
-  exit 1
-fi
-
-if [[ "$(grep -F -c -- '--trials 15' \
-  .github/workflows/vllm-shared-pool-conformance.yml)" != "4" ]]; then
-  echo "Managed-vLLM conformance must declare initial and crossover 15-trial blocks for each bridge target." >&2
-  exit 1
-fi
-require_literal .github/workflows/vllm-shared-pool-conformance.yml \
-  'BRIDGE_CROSSOVER_REQUIRED=true'
-require_literal .github/workflows/vllm-shared-pool-conformance.yml \
-  'managed_vllm_bridge_benchmark.py combine'
-
-if grep -Fxq '            ${{ env.OUTPUT_DIR }}' \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
-  echo "Managed-vLLM conformance must upload an evidence allowlist, not the artifact root." >&2
-  exit 1
-fi
-
-if grep -Fq -- '--index-url "$PYTORCH_INDEX_URL"' \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
-  echo "Managed-vLLM conformance must keep PyPI available for ordinary dependencies." >&2
-  exit 1
-fi
-
 # The lock file is the only source of the connector commit: no repository
 # variable, sdk_ref input or shell default may supply or override it.
 if grep -Eq 'KAPSL_VLLM_SDK_REF|sdk_ref|KAPSL_VLLM_INTEGRATIONS_REF:-|vars\.KAPSL_VLLM' "$packager" \
   .github/workflows/build-linux-accelerators.yml \
   .github/workflows/release-runtime-installers.yml \
-  .github/workflows/beta-runtime-installers.yml \
-  .github/workflows/release-infrastructure-preflight.yml \
-  .github/workflows/gpu-device-pool-integration.yml \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
+  .github/workflows/beta-runtime-installers.yml; then
   echo "Managed-vLLM release paths must take the connector commit only from $integration_lock." >&2
   exit 1
 fi
 if grep -Fq 'kapsl-runtime/kapsl-sdk' "$packager" \
-  .github/workflows/build-linux-accelerators.yml \
-  .github/workflows/vllm-shared-pool-conformance.yml; then
+  .github/workflows/build-linux-accelerators.yml; then
   echo "The vLLM connector is built from kapsl-integrations, not kapsl-sdk." >&2
   exit 1
 fi

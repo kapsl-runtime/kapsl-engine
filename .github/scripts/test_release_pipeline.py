@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -38,7 +37,6 @@ def load(name):
 environment = load("preflight_release_environment")
 build = load("release_build_inputs")
 sdk = load("verify_published_sdk")
-waiver = load("stable_gpu_gate_waiver")
 
 
 def workflow(name):
@@ -237,44 +235,6 @@ class EnvironmentTests(TestCase):
         self.assertEqual(environment.VLLM_INTEGRATION_LOCK, ROOT / ".github/vllm-integration.lock")
         self.assertRegex(environment.vllm_integration_ref(), r"\A[0-9a-f]{40}\Z")
 
-    def gpu_env(self):
-        return {
-            "GCP_GPU_PROJECT_ID": "fixture-project",
-            "GCP_GPU_ZONE": "us-central1-a",
-            "GCP_GPU_RUNNER_IMAGE": "projects/fixture-project/global/images/immutable-image",
-            "GCP_WORKLOAD_IDENTITY_PROVIDER": "fixture-provider",
-            "GCP_GPU_PROVISIONER_SERVICE_ACCOUNT": "fixture-service-account",
-            "GPU_RUNNER_GITHUB_APP_ID": "123",
-            "GPU_RUNNER_GITHUB_APP_PRIVATE_KEY": "fixture-private-key",
-        }
-
-    def test_valid_gpu_configuration_and_empty_optional_defaults(self):
-        values = self.gpu_env()
-        values.update(GCP_GPU_RUNNER_GROUP_ID="", GCP_GPU_EXTERNAL_IP="")
-        environment.validate_gpu(values)
-
-    def test_missing_secret_explains_inheritance_without_revealing_values(self):
-        values = self.gpu_env()
-        values["GPU_RUNNER_GITHUB_APP_PRIVATE_KEY"] = " "
-        with self.assertRaisesRegex(environment.PreflightError, "secrets: inherit") as error:
-            environment.validate_gpu(values)
-        self.assertNotIn("fixture-private-key", str(error.exception))
-
-    def test_bad_configuration_fails_before_any_external_actions(self):
-        bad = {
-            "GCP_GPU_PROJECT_ID": "",
-            "GCP_GPU_RUNNER_IMAGE": "projects/fixture-project/global/images/family/latest",
-            "GPU_RUNNER_GITHUB_APP_ID": "invalid-sensitive-value",
-            "GCP_GPU_RUNNER_GROUP_ID": "0",
-            "GCP_GPU_EXTERNAL_IP": "yes",
-        }
-        for name, value in bad.items():
-            with self.subTest(name=name):
-                values = self.gpu_env() | {name: value}
-                with self.assertRaises(environment.PreflightError) as error:
-                    environment.validate_gpu(values)
-                self.assertNotIn("invalid-sensitive-value", str(error.exception))
-
     def test_signing_requires_matching_trust_and_publication_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "fixture.pem"
@@ -397,30 +357,36 @@ class AssemblyTests(TestCase):
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
         # The engine archive and checksum, plus archive, checksum and manifest
-        # for each of the four stable packs (llama CPU and CUDA, vLLM, SGLang).
-        self.assertEqual(len(list(self.output.iterdir())), 14)
+        # for each of the four linux-x86_64 packs (llama CPU and CUDA, vLLM,
+        # SGLang) and the six CPU packs of the other platforms.
+        self.assertEqual(len(list(self.output.iterdir())), 32)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
-    def test_a_beta_also_needs_its_ort_and_other_platform_cpu_packs(self):
+    def test_a_beta_also_needs_its_linux_ort_packs(self):
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu", "ort-cuda12", "ort-tensorrt10"])
+        self.add_parts(["ort-cpu", "ort-cuda12"])
         with self.assertRaisesRegex(ValueError, "component set"):
             build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["ort-cpu-linux-aarch64", "ort-cpu-macos-aarch64", "ort-cpu-windows-x86_64"])
-        with self.assertRaisesRegex(ValueError, "component set"):
-            build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-linux-aarch64", "llama-cpu-windows-x86_64"])
-        with self.assertRaisesRegex(ValueError, "component set"):
-            build.assemble(self.root, self.output, self.version, self.commit, False)
-        self.add_parts(["llama-cpu-macos-aarch64"])
+        self.add_parts(["ort-tensorrt10"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 14, plus archive, checksum and manifest for six ORT packs
-        # and three more llama.cpp CPU packs.
+        # The stable 32, plus archive, checksum and manifest for three ORT packs.
         self.assertEqual(len(list(self.output.iterdir())), 41)
-        # A stable build imports the ORT packs, so built ones are refused there.
-        self.assertEqual(build.assembled_components(True),
-                         [item["component"] for item in build.components(True)])
+
+    def test_stable_ships_every_platforms_cpu_packs_and_imports_the_linux_ort_packs(self):
+        stable = build.assembled_components(True)
+        for platform in build.ORT_CPU_PLATFORMS:
+            self.assertIn(f"ort-cpu-{platform}", stable)
+        for platform in build.LLAMA_CPU_PLATFORMS:
+            self.assertIn(f"llama-cpu-{platform}", stable)
+        # A stable build imports the linux-x86_64 ORT packs, so built ones are
+        # refused there.
+        for name in ["ort-cpu"] + [f"ort-{profile}" for profile in build.ORT_GPU_PROFILES]:
+            self.assertNotIn(name, stable)
+        next(self.root.glob("build-cuda-llama-cpu-macos-aarch64-*")).rename(
+            self.root.parent / "missing-macos-pack")
+        with self.assertRaisesRegex(ValueError, "component set"):
+            self.assemble()
 
     def test_missing_component_fails_without_moving_existing_outputs(self):
         next(self.root.iterdir()).rename(self.root.parent / "missing-component")
@@ -733,88 +699,47 @@ esac''',
 
 
 class WorkflowTests(TestCase):
-    def test_one_per_crate_sdk_contract_runs_on_prs_before_builds_and_before_gpu_creation(self):
+    def test_one_per_crate_sdk_contract_runs_on_prs_and_before_release_builds(self):
         check = "python3 .github/scripts/verify_published_sdk.py --lockfile kapsl-runtime/Cargo.lock"
         readiness = job(workflow("release-preflight"), "ort-release-preflight")
         self.assertIn(check, readiness)
         self.assertNotIn("cargo build", readiness)
-        infrastructure = workflow("release-infrastructure-preflight")
-        self.assertIn(check, infrastructure)
-        self.assertLess(infrastructure.index(check), infrastructure.index("Validate configuration"))
-        dispatcher = workflow("gpu-device-pool-integration")
-        self.assertIn(check, job(dispatcher, "authorize-stable-release"))
-        self.assertIn("needs: authorize-stable-release", job(dispatcher, "prepare-vllm-gcp-runner"))
-        for source in (readiness, infrastructure, job(dispatcher, "authorize-stable-release")):
+        prepare = job(workflow("release-runtime-installers"), "prepare-version")
+        self.assertIn(check, prepare)
+        for source in (readiness, prepare):
             self.assertIn('python-version: "3.12"', source)
             self.assertNotIn("cargo metadata", source)  # Cheap lockfile parsing, no dependency downloads.
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        build_step = step(gpu, "Build CUDA shared-pool runtime from published SDK crates")
-        self.assertIn('--locked --format-version 1 --no-default-features --features cuda', build_step)
-        self.assertIn('verify_published_sdk.py --metadata "$metadata_path"', build_step)
-        self.assertLess(build_step.index("verify_published_sdk.py"), build_step.index("cargo build"))
-        self.assertIn('metadata_path="$OUTPUT_DIR/cargo-metadata.json"', build_step)
-        self.assertNotIn("EXPECTED_RUST_SDK_VERSION", gpu)
-        self.assertIn("hashFiles('engine/kapsl-runtime/Cargo.lock')", gpu)
-
-    def test_tensorrt_qualification_does_not_serialize_kernel_launches(self):
-        # The job sets CUDA_LAUNCH_BLOCKING=1 for the vLLM gates. TensorRT's first engine build times many
-        # kernels, and with serialized launches it is several times slower and can pass the step's load limit.
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.assertIn('CUDA_LAUNCH_BLOCKING: "1"', gpu)
-        tensorrt = step(gpu, "Qualify the exact signed ORT TensorRT 10 pack")
-        self.assertIn("unset CUDA_LAUNCH_BLOCKING", tensorrt)
-        self.assertLess(tensorrt.index("unset CUDA_LAUNCH_BLOCKING"), tensorrt.index("KAPSL_GPU_INTEGRATION=1"))
-
-    def test_stable_gate_qualifies_the_candidates_own_sglang_pack(self):
-        # Stable ships the SGLang pack (release_build_inputs.py), so the gate must
-        # serve it from the exact candidate before anything is published.
+    def test_sglang_ships_on_stable_and_its_gpu_check_serves_only_the_given_pack(self):
         self.assertIn("sglang", [item["component"] for item in build.components(True)])
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        name = "Qualify the exact signed managed-SGLang pack"
-        sglang = step(gpu, name)
-        self.assertIn("engine/.github/scripts/certify-managed-sglang-pack.sh", sglang)
-        for binding in ('KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY"',
-                        'KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR"',
-                        'KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR"',
-                        'KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack"'):
-            self.assertIn(binding, sglang)
-        self.assertLess(gpu.index("Verify the immutable ORT bridge candidate"), gpu.index(name))
-        self.assertLess(gpu.index(name), gpu.index("Remove signed pack qualification scratch"))
         script = (ROOT / ".github/scripts/certify-managed-sglang-pack.sh").read_text()
         launch = script.index('setsid "$binary" run')
-        # Nothing but the candidate's pack may serve, and launches are not serialized.
+        # Nothing but the given pack may serve, and launches are not serialized.
         for line in ("unset KAPSL_SGLANG_PYTHON KAPSL_SGLANG_BUNDLE", "unset CUDA_LAUNCH_BLOCKING"):
             self.assertLess(script.index(line), launch)
         self.assertIn("--offline", script[launch:launch + 200])
 
-    def test_all_expensive_stable_builds_wait_for_authentication(self):
+    def test_all_expensive_stable_builds_wait_for_the_configuration_checks(self):
         source = workflow("release-runtime-installers")
         for name in ("build-runtime-installers", "build-cuda-runtime", "stable-release-cpu-conformance"):
-            block = job(source, name)
-            self.assertIn("needs: [prepare-version, stable-release-infrastructure-preflight]", block)
-            if name.startswith("build-"):
-                self.assertIn("!cancelled()", block)
-                self.assertIn("needs.prepare-version.result == 'success'", block)
-                self.assertIn("needs.stable-release-infrastructure-preflight.result == 'success'", block)
-        for name in ("stable-release-infrastructure-preflight", "stable-release-gpu-conformance"):
-            self.assertIn("secrets: inherit", job(source, name))
-        self.assertIn("INFRASTRUCTURE_RESULT", job(source, "release-conformance-gate"))
-        self.assertIn("if: always()", job(source, "release-conformance-gate"))
+            self.assertIn("    needs: prepare-version\n", job(source, name))
+        gate = job(source, "release-conformance-gate")
+        self.assertIn("if: always()", gate)
+        self.assertIn('"$CPU_CONFORMANCE_RESULT" != "success"', gate)
 
-    def test_live_preflight_is_main_only_and_cannot_provision(self):
+    def test_releases_need_no_gpu_host_or_cloud_login(self):
+        # GPU tests are run by hand on a beta of the same commit before the stable tag.
+        for name in ("release-runtime-installers", "beta-runtime-installers", "release-preflight",
+                     "build-linux-accelerators"):
+            source = workflow(name)
+            for forbidden in ("GCP_", "gcloud", "id-token: write", "self-hosted"):
+                self.assertNotIn(forbidden, source, name)
+
+    def test_live_signing_preflight_is_main_only(self):
         source = workflow("release-preflight")
-        for name in ("live-infrastructure-preflight", "live-signing-preflight"):
-            block = job(source, name)
-            self.assertIn("github.ref == 'refs/heads/main'", block)
-            self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", block)
+        block = job(source, "live-signing-preflight")
+        self.assertIn("github.ref == 'refs/heads/main'", block)
+        self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", block)
         self.assertNotIn("secrets.", job(source, "ort-release-preflight"))
-        infrastructure = workflow("release-infrastructure-preflight")
-        self.assertIn("environment: gcp-gpu-conformance", infrastructure)
-        self.assertIn("permission-administration: write", infrastructure)
-        self.assertIn("actions/runners?per_page=1", infrastructure)
-        for forbidden in ("generate-jitconfig", " provision", "gcloud compute instances create",
-                          "gcp_ephemeral_gpu_runner.py", "runs-on: [self-hosted"):
-            self.assertNotIn(forbidden, infrastructure)
 
     def test_parallel_builds_are_host_only_and_preserve_retryable_artifacts(self):
         source = workflow("build-linux-accelerators")
@@ -823,7 +748,6 @@ class WorkflowTests(TestCase):
         self.assertIn("matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}", block)
         self.assertIn("fail-fast: false", block)
         self.assertNotIn("cargo clean", source)
-        self.assertNotIn("gpu-device-pool-integration.yml", source)
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
@@ -856,19 +780,18 @@ class WorkflowTests(TestCase):
         self.assertNotIn("KAPSL_BACKEND_SIGNING_KEY", block)
         condition = " ".join(job(source, "assemble").split("runs-on:")[0].split())
         self.assertIn("needs.components.result == 'success'", condition)
-        self.assertIn("((needs.ort-gpu.result == 'success' "
-                      "&& needs.cpu-packs.result == 'success') "
-                      "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped' "
-                      "&& needs.cpu-packs.result == 'skipped'))", condition)
+        self.assertIn("&& needs.cpu-packs.result == 'success' "
+                      "&& (needs.ort-gpu.result == 'success' "
+                      "|| (inputs.stable_release && needs.ort-gpu.result == 'skipped'))", condition)
         self.assertIn("if: inputs.stable_release",
                       step(source, "Import immutable signed ORT backend packs"))
         self.assertNotIn("collect-linux-tensorrt-runtime", source)
 
-    def test_betas_build_each_platforms_cpu_packs_natively(self):
+    def test_every_release_builds_each_platforms_cpu_packs_natively(self):
         source = workflow("build-linux-accelerators")
         block = job(source, "cpu-packs")
         self.assertIn("needs: prepare", block)
-        self.assertIn("if: '!inputs.cache_only && !inputs.stable_release'", block)
+        self.assertIn("if: '!inputs.cache_only'\n", block)
         self.assertNotIn("container:", block)
         rows = re.findall(r"- platform: (\S+)\n\s+runner: (\S+)\n\s+llama: (true|false)", block)
         runners = {platform: runner for platform, runner, _ in rows}
@@ -950,12 +873,14 @@ class WorkflowTests(TestCase):
         self.assertRegex(cache, r'save-pr-cache:\n    required: false\n    default: "false"')
         self.assertNotIn("PRIVATE_KEY", cache)
 
-    def test_beta_packaging_requires_deliberate_dispatch_on_develop(self):
+    def test_beta_packaging_requires_deliberate_dispatch_on_develop_or_a_release_branch(self):
         source = workflow("beta-runtime-installers")
         trigger = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([a-z_]+):", trigger, re.MULTILINE),
                          ["workflow_dispatch"])
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'",
+        self.assertIn("      github.event_name == 'workflow_dispatch'\n"
+                      "      && (github.ref == 'refs/heads/develop' || "
+                      "startsWith(github.ref, 'refs/heads/release/'))\n",
                       job(source, "prepare-version"))
 
 
@@ -990,8 +915,6 @@ class CpuSmokeWorkflowTests(TestCase):
         for path in (
             ".github/workflows/ort-cpu-conformance.yml",
             ".github/workflows/release-runtime-installers.yml",
-            ".github/workflows/gpu-device-pool-integration.yml",
-            ".github/workflows/release-infrastructure-preflight.yml",
             ".github/actions/cache-rust-build/action.yml",
             ".github/scripts/preflight_release_environment.py",
             ".github/scripts/verify_published_sdk.py",
@@ -1021,7 +944,6 @@ class CpuSmokeWorkflowTests(TestCase):
                 if path.endswith(".sh"):
                     self.assertIn(f"run: {path}", steps)
         self.assertIn("python3 .github/scripts/test_release_pipeline.py", steps)
-        self.assertIn("python3 .github/scripts/test_gcp_ephemeral_gpu_runner.py", steps)
         self.assertNotIn("run: .github/scripts/certify-ort-cpu-parity.sh", steps)
 
     def test_cache_covers_actual_engine_and_adapter_targets_but_no_packs_or_keys(self):
@@ -1089,7 +1011,6 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.source)
         self.assertNotIn("self-hosted", self.source)
         self.assertNotIn("secrets.", self.source)
-        self.assertNotIn("gpu-device-pool-integration.yml", self.source)
 
 
 def github_path_filter(patterns):
@@ -1502,148 +1423,6 @@ class InstallerAssetTests(TestCase):
         self.assertIn("verify-installer-assets.sh", smoke)
 
 
-class ConformanceToolingTests(TestCase):
-    def test_ort_qualification_request_matches_the_utf8_tensor_contract(self):
-        source = step(workflow("vllm-shared-pool-conformance"),
-                      "Build exact CUDA and TensorRT offline qualification bundles")
-        script = textwrap.dedent(source.split("        run: |\n", 1)[1])
-        command = next(line.strip() for line in script.replace("\\\n", " ").splitlines()
-                       if line.strip().startswith("jq -cn --arg prompt "))
-        arguments = shlex.split(command)
-        arguments = arguments[:arguments.index(">")]
-        self.assertIsNotNone(shutil.which(arguments[0]), "jq is required by release conformance")
-        prompt_index = arguments.index("prompt") + 1
-        for prompt in (arguments[prompt_index], "GPU mémoire 🦙"):
-            with self.subTest(prompt=prompt):
-                invocation = arguments.copy()
-                invocation[prompt_index] = prompt
-                result = subprocess.run(invocation, capture_output=True, text=True, check=True)
-                request = json.loads(result.stdout)
-                tensor = request["input"]
-                payload = base64.b64decode(tensor["data_base64"], validate=True)
-                self.assertEqual(payload, prompt.encode("utf-8"))
-                self.assertEqual(tensor["dtype"], "string")
-                self.assertEqual(tensor["shape"], [1, len(payload)])
-                self.assertEqual(request["metadata"]["max_new_tokens"], 8)
-
-    def setUp(self):
-        self.gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.bash = shutil.which("bash")
-        self.assertIsNotNone(self.bash)
-
-    def test_jq_is_installed_and_probed_before_expensive_setup(self):
-        install = step(self.gpu, "Install declared build dependencies")
-        script = textwrap.dedent(install.split("        run: |\n", 1)[1])
-        command = next(line for line in script.replace("\\\n", " ").splitlines()
-                       if "apt-get install" in line)
-        self.assertIn("jq", shlex.split(command))
-        probe = self.gpu.index("Verify conformance JSON tooling")
-        self.assertLess(self.gpu.index("Install declared build dependencies"), probe)
-        for later in ("uses: ./engine/.github/actions/setup-rust",
-                      "Build CUDA shared-pool runtime from published SDK crates",
-                      "Install pinned adapter and backend artifacts",
-                      "Verify the immutable ORT bridge candidate"):
-            with self.subTest(later=later):
-                self.assertLess(probe, self.gpu.index(later))
-
-    def run_probe(self, jq_status):
-        probe = step(self.gpu, "Verify conformance JSON tooling")
-        script = textwrap.dedent(probe.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            if jq_status is not None:
-                executable = root / "jq"
-                executable.write_text(
-                    '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 99\n'
-                    "printf 'jq-fixture\\n'\n"
-                    f"exit {jq_status}\n"
-                )
-                executable.chmod(0o755)
-            # Never inherit the developer/host runner's jq: this must reproduce
-            # the minimal GPU container even when the test host has jq installed.
-            return subprocess.run([self.bash, "-c", script], cwd=root,
-                                  env=os.environ | {"PATH": str(root)},
-                                  capture_output=True, text=True, check=False)
-
-    def test_json_tool_probe_accepts_a_working_executable(self):
-        result = self.run_probe(0)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "jq-fixture\n")
-
-    def test_json_tool_probe_rejects_a_missing_executable(self):
-        result = self.run_probe(None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Required conformance tool is missing: jq", result.stderr)
-
-    def test_json_tool_probe_rejects_a_broken_executable(self):
-        result = self.run_probe(42)
-        self.assertEqual(result.returncode, 42, result.stderr)
-
-
-class ConformanceEvidenceTests(TestCase):
-    def setUp(self):
-        self.gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.upload = step(self.gpu, "Upload conformance evidence")
-        self.patterns = [line.strip() for line in self.upload.split("          path: |\n", 1)[1]
-                         .split("          if-no-files-found:", 1)[0].splitlines() if line.strip()]
-
-    def test_paths_use_the_initialized_container_directory_and_keep_an_allowlist(self):
-        self.assertEqual(self.patterns, ["${{ env.OUTPUT_DIR }}/" + suffix for suffix in (
-            "*.json", "*.log", "*.txt", "*.sha256", "wheels/*.whl", "ort-bridge/**", "sglang-pack/**",
-        )])
-        self.assertNotIn("runner.temp", self.upload)
-        self.assertIn("if: always() && env.OUTPUT_DIR != ''", self.upload)
-        self.assertIn("if-no-files-found: error", self.upload)
-        initializer = self.gpu.index("Initialize isolated artifact paths")
-        self.assertLess(initializer, self.gpu.index("Verify GPU passthrough"))
-        self.assertLess(initializer, self.gpu.index("Install declared build dependencies"))
-        scratch = step(self.gpu, "Remove signed pack qualification scratch")
-        self.assertIn("if: always()", scratch)
-        self.assertIn('"$sglang_work"', scratch)
-        cleanup = job(workflow("gpu-device-pool-integration"), "cleanup-vllm-gcp-runner")
-        self.assertIn("always()", cleanup)
-
-    def test_real_initializer_and_upload_globs_preserve_early_failure_evidence(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            container_temp = root / "container temp"
-            container_temp.mkdir()
-            env_file = root / "github-env"
-            values = os.environ | {
-                "RUNNER_TEMP": str(container_temp), "GITHUB_ENV": str(env_file),
-                "GITHUB_RUN_ID": "34111507622", "GITHUB_RUN_ATTEMPT": "2",
-                "GITHUB_REF": "refs/tags/v0.2.8", "GITHUB_SHA": "a" * 40,
-            }
-            initializer = step(self.gpu, "Initialize isolated artifact paths")
-            script = textwrap.dedent(initializer.split("        run: |\n", 1)[1])
-            result = subprocess.run(["bash", "-c", script], env=values,
-                                    capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            output = Path(dict(line.split("=", 1) for line in env_file.read_text().splitlines())["OUTPUT_DIR"])
-            self.assertEqual(output.parent, container_temp)
-            context = output / "run-context.txt"
-            self.assertTrue(context.is_file())
-
-            def uploaded_files():
-                found = set()
-                for pattern in self.patterns:
-                    expanded = pattern.replace("${{ env.OUTPUT_DIR }}", str(output))
-                    found.update(Path(path) for path in glob.glob(expanded, recursive=True) if Path(path).is_file())
-                return found
-
-            # No model, GPU, wheel, or build step has run: the original failure
-            # must still retain its context, rather than failing with no files.
-            self.assertEqual(uploaded_files(), {context})
-            evidence = ["cargo-metadata.json", "runtime.log", "inputs.sha256",
-                        "wheels/connector.whl", "ort-bridge/cuda12/report.json",
-                        "sglang-pack/qualification.json"]
-            for relative in evidence + ["signing.pem", ".env", "runtime.so", "private/credentials.json"]:
-                path = output / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("fixture")
-            self.assertEqual(uploaded_files(), {context} | {output / relative for relative in evidence})
-
-
 class VllmIntegrationPinTests(TestCase):
     """Release paths take the vLLM connector only from .github/vllm-integration.lock."""
 
@@ -1686,201 +1465,37 @@ class VllmIntegrationPinTests(TestCase):
         self.assertIn("preflight_release_environment.py --vllm-integration", prepare)
         self.assertLess(prepare.index("release_build_inputs.py"), prepare.index("--vllm-integration"))
 
-    def test_gpu_conformance_builds_the_connector_the_engine_commit_pins(self):
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.assertLess(gpu.index("          path: engine\n"), gpu.index(self.RESOLVE))
-        self.assertLess(gpu.index(self.RESOLVE), gpu.index("Install pinned adapter and backend artifacts"))
-        checkout = step(gpu, "Checkout certified vLLM connector")
-        self.assertIn("repository: kapsl-runtime/kapsl-integrations", checkout)
-        self.assertIn("ref: ${{ steps.vllm-integrations.outputs.ref }}", checkout)
-        self.assertIn("kapsl-integrations-vllm/integrations/vllm",
-                      step(gpu, "Install pinned adapter and backend artifacts"))
-        dispatcher = workflow("gpu-device-pool-integration")
-        runner = job(dispatcher, "prepare-vllm-gcp-runner")
-        # The pinned commit must resolve before a GPU VM exists.
-        self.assertLess(runner.index("preflight_release_environment.py --vllm-integration"),
-                        runner.index("gcp_ephemeral_gpu_runner.py identity"))
-        for block in (job(dispatcher, "authorize-stable-release"),
-                      job(workflow("vllm-shared-pool-conformance"), "authorize-stable-release")):
-            self.assertIn("--vllm-integration-lock .github/vllm-integration.lock", block)
-
-    def resolve(self, name, job_name, lock, content):
-        """Run a workflow's real resolve step against one lock file."""
-        script = textwrap.dedent(
-            step(job(workflow(name), job_name), self.RESOLVE).split("        run: |\n", 1)[1])
+    def resolve(self, content):
+        """Run the build's real resolve step against one lock file."""
+        block = job(workflow("build-linux-accelerators"), "components")
+        script = textwrap.dedent(step(block, self.RESOLVE).split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / lock).parent.mkdir(parents=True)
-            (root / lock).write_bytes(content.encode())
-            (root / "evidence").mkdir()
-            (root / "evidence/run-context.txt").write_text("engine_sha=fixture\n")
-            values = os.environ | {"GITHUB_ENV": "github-env", "GITHUB_OUTPUT": "github-output",
-                                   "OUTPUT_DIR": "evidence"}
+            (root / ".github").mkdir()
+            (root / ".github/vllm-integration.lock").write_bytes(content.encode())
+            values = os.environ | {"GITHUB_ENV": "github-env", "GITHUB_OUTPUT": "github-output"}
             result = subprocess.run(["bash", "-c", script], cwd=root, env=values,
                                     capture_output=True, text=True, check=False)
-            written = {relative: (root / relative).read_text() if (root / relative).exists() else ""
-                       for relative in ("github-env", "github-output", "evidence/run-context.txt")}
+            written = {name: (root / name).read_text() if (root / name).exists() else ""
+                       for name in ("github-env", "github-output")}
             return result, written
 
-    def test_resolve_steps_export_the_pinned_commit_and_reject_anything_else(self):
+    def test_resolve_step_exports_the_pinned_commit_and_rejects_anything_else(self):
         ref = "c" * 40
-        for name, job_name, lock in (
-            ("build-linux-accelerators", "components", ".github/vllm-integration.lock"),
-            ("vllm-shared-pool-conformance", "flash-attn", "engine/.github/vllm-integration.lock"),
-        ):
-            for content in (ref + "\n", ref + "\r\n"):
-                with self.subTest(workflow=name, content=content):
-                    result, written = self.resolve(name, job_name, lock, content)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(written["github-env"], f"KAPSL_VLLM_INTEGRATIONS_REF={ref}\n")
-                    self.assertEqual(written["github-output"], f"ref={ref}\n")
-                    self.assertEqual(
-                        written["evidence/run-context.txt"],
-                        "engine_sha=fixture\n" + (f"integrations_ref={ref}\n" if job_name == "flash-attn" else ""))
-            for content in ("main\n", ref[:39] + "\n", ref.upper() + "\n", ""):
-                with self.subTest(workflow=name, rejected=content):
-                    result, written = self.resolve(name, job_name, lock, content)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(written["github-env"] + written["github-output"], "")
-                    self.assertEqual(written["evidence/run-context.txt"], "engine_sha=fixture\n")
+        for content in (ref + "\n", ref + "\r\n"):
+            with self.subTest(content=content):
+                result, written = self.resolve(content)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(written["github-env"], f"KAPSL_VLLM_INTEGRATIONS_REF={ref}\n")
+                self.assertEqual(written["github-output"], f"ref={ref}\n")
+        for content in ("main\n", ref[:39] + "\n", ref.upper() + "\n", ""):
+            with self.subTest(rejected=content):
+                result, written = self.resolve(content)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(written["github-env"] + written["github-output"], "")
 
 
-class StableGpuGateWaiverTests(TestCase):
-    DIGEST = "sha256:" + "ab" * 32
-    VALID = {
-        "schema_version": 1,
-        "release_tag": "v1.2.3",
-        "run_id": 42,
-        "candidate": {"artifact": "runtime-cuda-linux-x86_64", "digest": DIGEST},
-        "reason": "GCP had no L4 capacity.",
-        "manual_qualification": {
-            "performed_on": "2026-11-28",
-            "hardware": "1x RTX 3090 24 GB",
-            "evidence": "https://github.com/kapsl-runtime/kapsl-engine/pull/1#issuecomment-1",
-        },
-    }
-    MATCH = dict(release_tag="v1.2.3", run_id=42, artifact="runtime-cuda-linux-x86_64")
-
-    def write(self, document):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        path = Path(directory.name) / "waiver.json"
-        path.write_text(document if isinstance(document, str) else json.dumps(document))
-        return path
-
-    def changed(self, **fields):
-        document = json.loads(json.dumps(self.VALID))
-        for key, value in fields.items():
-            for section in ("candidate", "manual_qualification"):
-                if key in document[section]:
-                    document[section][key] = value
-                    break
-            else:
-                document[key] = value
-        return document
-
-    def test_a_waiver_authorizes_only_its_own_tag_run_and_artifact(self):
-        path = self.write(self.VALID)
-        waiver.authorize(path, **self.MATCH, artifact_digests=[self.DIGEST])
-        mismatches = {
-            "other tag": dict(self.MATCH, release_tag="v1.2.4"),
-            "prerelease tag": dict(self.MATCH, release_tag="v1.2.3-beta.1"),
-            "other run": dict(self.MATCH, run_id=43),
-            "other artifact": dict(self.MATCH, artifact="runtime-installers-ubuntu-22.04"),
-        }
-        for name, match in mismatches.items():
-            with self.subTest(name), self.assertRaises(waiver.WaiverError):
-                waiver.authorize(path, **match, artifact_digests=[self.DIGEST])
-        for name, digests in {
-            "rebuilt artifact": ["sha256:" + "cd" * 32],
-            "no artifact": [],
-            "ambiguous artifacts": [self.DIGEST, self.DIGEST],
-        }.items():
-            with self.subTest(name), self.assertRaises(waiver.WaiverError):
-                waiver.authorize(path, **self.MATCH, artifact_digests=digests)
-        with self.assertRaises(waiver.WaiverError):
-            waiver.authorize(path.with_name("absent.json"), **self.MATCH, artifact_digests=[self.DIGEST])
-
-    def test_a_malformed_waiver_fails_instead_of_being_ignored(self):
-        broken = {
-            "not json": "{",
-            "extra key": {**self.VALID, "always": True},
-            "missing candidate": {k: v for k, v in self.VALID.items() if k != "candidate"},
-            "schema": self.changed(schema_version=2),
-            "prerelease tag": self.changed(release_tag="v1.2.3-beta.1"),
-            "wildcard tag": self.changed(release_tag="v1.2.*"),
-            "run id as text": self.changed(run_id="42"),
-            "run id boolean": self.changed(run_id=True),
-            "run id zero": self.changed(run_id=0),
-            "empty reason": self.changed(reason=" "),
-            "digest without algorithm": self.changed(digest="ab" * 32),
-            "uppercase digest": self.changed(digest="sha256:" + "AB" * 32),
-            "bad date": self.changed(performed_on="yesterday"),
-            "empty hardware": self.changed(hardware=""),
-            "evidence elsewhere": self.changed(evidence="https://example.com/results"),
-        }
-        for name, document in broken.items():
-            with self.subTest(name), self.assertRaises(waiver.WaiverError):
-                waiver.authorize(self.write(document), **self.MATCH, artifact_digests=[self.DIGEST])
-
-    def test_the_command_fails_closed(self):
-        script = str(ROOT / ".github/scripts/stable_gpu_gate_waiver.py")
-
-        def run(path, digests, run_id="42"):
-            return subprocess.run(
-                [sys.executable, script, "--waiver", str(path), "--release-tag", "v1.2.3",
-                 "--run-id", run_id, "--artifact", "runtime-cuda-linux-x86_64",
-                 "--artifact-digests", digests],
-                capture_output=True, text=True, check=False,
-            )
-
-        path = self.write(self.VALID)
-        accepted = run(path, self.DIGEST)
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertIn("run 42", accepted.stdout)
-        for name, result in {
-            "other digest": run(path, "sha256:" + "cd" * 32),
-            "no digest": run(path, ""),
-            "other run": run(path, self.DIGEST, run_id="43"),
-            "malformed": run(self.write("{"), self.DIGEST),
-        }.items():
-            with self.subTest(name):
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("stable GPU gate waiver refused", result.stderr)
-
-    def test_a_committed_waiver_is_well_formed(self):
-        waiver.load_waiver(ROOT / waiver.DEFAULT_WAIVER)
-
-    def test_the_gate_waives_only_the_gpu_job_from_the_default_branch(self):
-        source = workflow("release-runtime-installers")
-        # The GPU job itself is unchanged: every stable tag still runs it.
-        gpu = job(source, "stable-release-gpu-conformance")
-        self.assertIn("if: needs.prepare-version.outputs.is_stable_release == 'true'\n", gpu)
-        self.assertIn("uses: ./.github/workflows/gpu-device-pool-integration.yml", gpu)
-        self.assertNotIn("waive", job(source, "prepare-version"))
-
-        gate = job(source, "release-conformance-gate")
-        self.assertIn("gpu_waived: ${{ steps.qualification.outputs.gpu_waived }}", gate)
-        checks = step(gate, "Require the appropriate qualification results")
-        before, waived = checks.split('if [[ "$GPU_CONFORMANCE_AND_TEARDOWN_RESULT" != "success" ]]; then', 1)
-        # CPU parity and infrastructure authentication are never waived.
-        self.assertIn('"$CPU_CONFORMANCE_RESULT" != "success"', before)
-        self.assertIn('"$INFRASTRUCTURE_RESULT" != "success"', before)
-        waived = waived.split("\n          else\n", 1)[0]
-        self.assertIn("contents/.github/stable-gpu-gate-waiver.json?ref=$DEFAULT_BRANCH", waived)
-        self.assertIn("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}", checks)
-        self.assertIn("actions/runs/$GITHUB_RUN_ID/artifacts?name=$CANDIDATE_ARTIFACT", waived)
-        self.assertIn("CANDIDATE_ARTIFACT: runtime-cuda-linux-x86_64", checks)
-        for argument in ('--release-tag "$GITHUB_REF_NAME"', '--run-id "$GITHUB_RUN_ID"',
-                         '--artifact "$CANDIDATE_ARTIFACT"', '--artifact-digests "$digests"'):
-            self.assertIn(argument, waived)
-        self.assertLess(waived.index("stable_gpu_gate_waiver.py"), waived.index('echo "gpu_waived=true"'))
-        self.assertIn('echo "gpu_waived=false" >> "$GITHUB_OUTPUT"', checks)
-        # The decision never comes from workflow inputs or repository settings.
-        for forbidden in ("inputs.", "vars.", "secrets."):
-            self.assertNotIn(forbidden, gate)
-        self.assertEqual(source.count("stable_gpu_gate_waiver.py"), 2)  # sparse checkout + call
-
+class PublicationGateTests(TestCase):
     def test_publication_follows_the_gate_result_only(self):
         source = workflow("release-runtime-installers")
         for name, required in {
@@ -1900,10 +1515,6 @@ class StableGpuGateWaiverTests(TestCase):
                 self.assertNotIn("success() ||", block)
         self.assertIn("startsWith(github.ref, 'refs/tags/v') &&", job(source, "upload-release-assets"))
         self.assertIn("needs.prepare-version.outputs.is_release == 'true' &&", job(source, "publish-docker"))
-
-    def test_betas_and_gpu_workflows_cannot_be_waived(self):
-        for name in ("beta-runtime-installers", "gpu-device-pool-integration", "vllm-shared-pool-conformance"):
-            self.assertNotIn("waive", workflow(name).lower(), name)
 
 
 if __name__ == "__main__":
