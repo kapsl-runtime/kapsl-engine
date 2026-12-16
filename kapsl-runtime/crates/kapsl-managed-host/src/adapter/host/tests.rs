@@ -298,7 +298,8 @@ impl Fixture {
     fn runtime_root(&self) -> PathBuf {
         self.directory
             .path()
-            .join("state/managed-packs")
+            .join("state")
+            .join("managed-packs")
             .join(std::process::id().to_string())
     }
 
