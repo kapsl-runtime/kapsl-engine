@@ -149,7 +149,7 @@ segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
   `LIVE_RESIZE_DRAINS_TAIL` takes free tail blocks out of use at once and the
   rest as their requests free them. Kapsl then admits a shrink while requests
   run, provided what they hold fits the smaller pool
-  (`request_managed_vllm_resize` in `runtime/kv/control/managed_resize.rs`).
+  (`request_managed_resize` in `runtime/kv/control/managed_resize.rs`).
   A drain is cancelled after 120 seconds, or when a reservation is turned away
   for lack of space. With an older connector a shrink waits for a moment with
   no sequence lease.

@@ -322,7 +322,7 @@ impl ManagedReplica {
     fn kv_pool_fenced(&self) -> Option<String> {
         let coordinator = self.launch().kv.as_ref()?.coordinator()?;
         let failure = coordinator
-            .managed_vllm_resize_snapshot(self.participant_base())
+            .managed_resize_snapshot(self.participant_base())
             .ok()??
             .failure?;
         Some(format!(

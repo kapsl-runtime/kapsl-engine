@@ -10,8 +10,8 @@ use crate::{absolute_path, sanitize_identifier};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::EngineMetrics;
 use kapsl_engine_core::runtime::kv::{
-    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedOpaqueKvSnapshot,
-    ManagedVllmKvDeviceSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
+    ExternalKvCoordinator, ManagedKvDeviceSnapshot, ManagedKvReadinessFence,
+    ManagedOpaqueKvSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
 };
 use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvLiveResize, MemoryDomain};
 use parking_lot::{Mutex, RwLock};
@@ -118,7 +118,7 @@ impl KvLink {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
-        match coordinator.managed_vllm_kv_snapshot(participant_base) {
+        match coordinator.managed_kv_snapshot(participant_base) {
             Ok(pool) => set_pool_usage(metrics, &pool),
             // Registered without a shared pool: the backend allocates its own.
             Err(_) => {
@@ -177,11 +177,11 @@ fn metric_value(value: u64) -> usize {
 }
 
 /// Put a shared pool the engine mapped, one row per device, into `metrics`.
-fn set_pool_usage(metrics: &mut EngineMetrics, pool: &[ManagedVllmKvDeviceSnapshot]) {
+fn set_pool_usage(metrics: &mut EngineMetrics, pool: &[ManagedKvDeviceSnapshot]) {
     if pool.is_empty() {
         return;
     }
-    let sum = |bytes: fn(&ManagedVllmKvDeviceSnapshot) -> u64| {
+    let sum = |bytes: fn(&ManagedKvDeviceSnapshot) -> u64| {
         metric_value(
             pool.iter()
                 .fold(0_u64, |total, row| total.saturating_add(bytes(row))),
@@ -189,7 +189,7 @@ fn set_pool_usage(metrics: &mut EngineMetrics, pool: &[ManagedVllmKvDeviceSnapsh
     };
     // The ranks of one backend share one block table, so the fullest device
     // speaks for the blocks. The bytes are the devices' own.
-    let fullest = |blocks: fn(&ManagedVllmKvDeviceSnapshot) -> u64| {
+    let fullest = |blocks: fn(&ManagedKvDeviceSnapshot) -> u64| {
         metric_value(pool.iter().map(blocks).min().unwrap_or(0))
     };
     metrics.kv_cache_bytes_capacity = sum(|row| row.backing_bytes);
@@ -231,8 +231,8 @@ pub(crate) fn participant_base(manifest: &Manifest, model_id: u32, replica_id: u
 mod tests {
     use super::*;
 
-    fn device(device_id: u32, idle_blocks: u64) -> ManagedVllmKvDeviceSnapshot {
-        ManagedVllmKvDeviceSnapshot {
+    fn device(device_id: u32, idle_blocks: u64) -> ManagedKvDeviceSnapshot {
+        ManagedKvDeviceSnapshot {
             device_id,
             total_blocks: 64,
             idle_blocks,

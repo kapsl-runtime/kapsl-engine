@@ -23,7 +23,6 @@ mod coordinator;
 mod managed_opaque;
 mod managed_participants;
 mod managed_resize;
-mod managed_shared;
 mod protocol;
 mod provisional;
 mod provisional_launcher;

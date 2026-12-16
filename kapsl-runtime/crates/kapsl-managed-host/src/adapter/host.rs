@@ -406,7 +406,7 @@ impl PackHost for ManagedPackHost {
             .filter(|replica| replica.model_id() == model_id)
             .any(|replica| {
                 coordinator
-                    .managed_vllm_resize_snapshot(replica.participant_base())
+                    .managed_resize_snapshot(replica.participant_base())
                     .ok()
                     .flatten()
                     .is_some_and(|pool| {
@@ -445,8 +445,8 @@ impl PackHost for ManagedPackHost {
             .filter(|replica| replica.model_id() == model_id)
             .filter_map(|replica| {
                 let base = replica.participant_base();
-                let resize = coordinator.managed_vllm_resize_snapshot(base).ok()??;
-                let devices = coordinator.managed_vllm_kv_snapshot(base).ok()?;
+                let resize = coordinator.managed_resize_snapshot(base).ok()??;
+                let devices = coordinator.managed_kv_snapshot(base).ok()?;
                 let candidate = kv_trim_candidate(base, &resize, &devices)?;
                 Some((replica.replica_id(), candidate))
             })
@@ -484,9 +484,7 @@ impl PackHost for ManagedPackHost {
         };
         for replica in self.kv_replicas() {
             let base = replica.participant_base();
-            let pool = coordinator
-                .managed_vllm_kv_snapshot(base)
-                .unwrap_or_default();
+            let pool = coordinator.managed_kv_snapshot(base).unwrap_or_default();
             let grant = coordinator.managed_kv_grant_snapshot(base).ok().flatten();
             replica.gauges().publish_kv(&pool, grant.as_ref());
         }

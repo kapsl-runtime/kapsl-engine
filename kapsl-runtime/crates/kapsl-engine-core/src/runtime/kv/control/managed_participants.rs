@@ -9,8 +9,8 @@ use crate::runtime::memory::MemoryOwner;
 use std::sync::Weak;
 
 impl ExternalKvCoordinator {
-    /// Bind the stable participant namespace configured for one managed vLLM
-    /// process to its lock-free readiness fence. The coordinator retains only
+    /// Bind the stable participant namespace configured for one managed
+    /// backend to its lock-free readiness fence. The coordinator retains only
     /// a weak reference so participant bookkeeping cannot extend the process
     /// lifecycle or form a coordinator/process ownership cycle.
     pub fn register_managed_readiness_fence(
@@ -96,8 +96,8 @@ impl ExternalKvCoordinator {
     }
 
     /// Retire every concrete participant identity derived from one supervised
-    /// base ID. vLLM appends its generated engine UUID to the configured Kapsl
-    /// participant ID, so the parent knows the stable namespace rather than
+    /// base ID. A backend may append a suffix of its own to the configured
+    /// participant ID, such as a generated engine UUID, so the parent knows the stable namespace rather than
     /// the final registration key. The delimiter check prevents one model's
     /// base (for example `model-1`) from matching an unrelated `model-10`.
     pub fn retire_participants_after_backend_exit(

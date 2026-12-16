@@ -300,7 +300,7 @@ impl Drop for SharedPoolSet {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ManagedVllmKvDeviceSnapshot {
+pub struct ManagedKvDeviceSnapshot {
     pub device_id: u32,
     pub total_blocks: u64,
     pub allocated_blocks: u64,
@@ -315,7 +315,7 @@ pub struct ManagedVllmKvDeviceSnapshot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ManagedVllmKvResizeSnapshot {
+pub struct ManagedKvResizeSnapshot {
     pub minimum_block_count: u64,
     pub current_block_count: u64,
     pub maximum_block_count: u64,
@@ -327,7 +327,7 @@ pub struct ManagedVllmKvResizeSnapshot {
     /// supply. Zero when every recent reservation fitted.
     pub unmet_demand_blocks: u64,
     /// The pending resize is a shrink whose tail is still draining, and Kapsl
-    /// may cancel it (see `cancel_managed_vllm_shrink`).
+    /// may cancel it (see `cancel_managed_shrink`).
     pub pending_shrink_cancellable: bool,
     /// Time since Kapsl last started growing the pool. `None` when it has
     /// not grown since the participant registered.

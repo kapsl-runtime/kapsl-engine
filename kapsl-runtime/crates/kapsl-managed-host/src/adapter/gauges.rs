@@ -6,7 +6,7 @@
 //! of the pool. The replica counts the adapters it started, the requests it
 //! relayed to them and the requests whose callers stopped waiting.
 
-use kapsl_engine_core::runtime::kv::{ManagedKvGrantSnapshot, ManagedVllmKvDeviceSnapshot};
+use kapsl_engine_core::runtime::kv::{ManagedKvDeviceSnapshot, ManagedKvGrantSnapshot};
 use kapsl_managed_abi::Input;
 use kapsl_monitor::metrics::KapslMetrics;
 use parking_lot::Mutex;
@@ -108,7 +108,7 @@ impl ReplicaGauges {
     /// no longer has reads zero, and so does a grant that is gone.
     pub(crate) fn publish_kv(
         &self,
-        pool: &[ManagedVllmKvDeviceSnapshot],
+        pool: &[ManagedKvDeviceSnapshot],
         grant: Option<&ManagedKvGrantSnapshot>,
     ) {
         let mut shown = self.shown.lock();
@@ -232,7 +232,7 @@ impl ReplicaGauges {
         labels
     }
 
-    fn set_pool(&self, device: &str, snapshot: Option<&ManagedVllmKvDeviceSnapshot>) {
+    fn set_pool(&self, device: &str, snapshot: Option<&ManagedKvDeviceSnapshot>) {
         let values = snapshot.map_or([0; 7], |pool| {
             [
                 pool.backing_bytes,
@@ -273,8 +273,8 @@ mod tests {
     use prometheus::{Encoder, Registry, TextEncoder};
     use std::sync::Arc;
 
-    fn pool(device_id: u32, backing_bytes: u64, active_blocks: u64) -> ManagedVllmKvDeviceSnapshot {
-        ManagedVllmKvDeviceSnapshot {
+    fn pool(device_id: u32, backing_bytes: u64, active_blocks: u64) -> ManagedKvDeviceSnapshot {
+        ManagedKvDeviceSnapshot {
             device_id,
             total_blocks: 64,
             allocated_blocks: 32,
@@ -282,7 +282,7 @@ mod tests {
             idle_blocks: 32 - active_blocks,
             backing_bytes,
             logical_leased_bytes: active_blocks * 1024,
-            ..ManagedVllmKvDeviceSnapshot::default()
+            ..ManagedKvDeviceSnapshot::default()
         }
     }
 

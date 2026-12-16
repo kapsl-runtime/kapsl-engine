@@ -420,7 +420,7 @@ pub async fn run_worker(
 }
 
 #[cfg(test)]
-mod managed_vllm_device_tests {
+mod replica_device_tests {
     use super::*;
     use kapsl_hal::device::{Device, DeviceBackend};
 
@@ -444,7 +444,7 @@ mod managed_vllm_device_tests {
     }
 
     #[test]
-    fn managed_vllm_tp_replicas_use_disjoint_device_groups_before_wrapping() {
+    fn tensor_parallel_replicas_use_disjoint_device_groups_before_wrapping() {
         let devices = vec![cuda(0), cuda(1), cuda(2), cuda(3)];
 
         assert_eq!(select_replica_device_ids(&devices, 2, 0).unwrap(), [0, 1]);
