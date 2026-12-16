@@ -6,6 +6,7 @@ use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
 use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
 use crate::runtime::model::{BackendPacks, ResolvedServingBackend};
 use kapsl_hal::device::DeviceInfo;
+use kapsl_pack_manifest::ExecutionMode;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicU8;
@@ -16,12 +17,14 @@ mod cuda_versions;
 mod gpu_sampler;
 mod managed_servers;
 mod monitor;
+mod pack_hosts;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
 pub use managed_servers::*;
 pub use monitor::*;
+pub use pack_hosts::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
 pub struct ResourcePressure {
@@ -63,6 +66,9 @@ pub struct RuntimeResources {
     /// Managed server deployments in the order they were installed, at most
     /// one per backend.
     managed_servers: RwLock<Vec<Arc<dyn ManagedDeployment>>>,
+    /// The hosts of backend packs in the order they were installed, at most
+    /// one per execution mode.
+    pack_hosts: RwLock<Vec<Arc<dyn PackHost>>>,
     /// KV pools of in-process backends that map GPU memory on demand.
     elastic_kv: Arc<ElasticKvPools>,
     /// Runs `force_cpu` requests for every replica, so their combined CPU
@@ -103,6 +109,7 @@ impl RuntimeResources {
                 priority: PriorityArbiter::new(),
                 pressure: ResourcePressure::from_env(),
                 managed_servers: RwLock::new(Vec::new()),
+                pack_hosts: RwLock::new(Vec::new()),
                 cpu_pool: shared_cpu_pool()?,
                 cpu_threads: std::sync::OnceLock::new(),
                 backend_packs,
@@ -132,6 +139,7 @@ impl RuntimeResources {
             priority: PriorityArbiter::new(),
             pressure: ResourcePressure::from_env(),
             managed_servers: RwLock::new(Vec::new()),
+            pack_hosts: RwLock::new(Vec::new()),
             cpu_pool: shared_cpu_pool()?,
             cpu_threads: std::sync::OnceLock::new(),
             backend_packs,
@@ -224,6 +232,37 @@ impl RuntimeResources {
     /// Every installed deployment, in installation order.
     pub fn managed_servers(&self) -> Vec<Arc<dyn ManagedDeployment>> {
         self.managed_servers.read().clone()
+    }
+
+    /// Install the host of one execution mode's packs.
+    pub fn install_pack_host(&self, host: Arc<dyn PackHost>) -> Result<(), String> {
+        let mode = host.execution_mode();
+        let mut current = self.pack_hosts.write();
+        if current
+            .iter()
+            .any(|installed| installed.execution_mode() == mode)
+        {
+            return Err(format!(
+                "a host of {} backend packs is already installed",
+                mode.as_str()
+            ));
+        }
+        current.push(host);
+        Ok(())
+    }
+
+    /// The host that runs packs of `mode`, if the process installed one.
+    pub fn pack_host(&self, mode: ExecutionMode) -> Option<Arc<dyn PackHost>> {
+        self.pack_hosts
+            .read()
+            .iter()
+            .find(|host| host.execution_mode() == mode)
+            .cloned()
+    }
+
+    /// Every installed pack host, in installation order.
+    pub fn pack_hosts(&self) -> Vec<Arc<dyn PackHost>> {
+        self.pack_hosts.read().clone()
     }
 
     /// The ledger owner each managed replica's KV pool is charged to, as
