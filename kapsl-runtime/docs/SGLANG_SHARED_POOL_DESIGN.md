@@ -1,6 +1,6 @@
 # SGLang shared KV pool: design
 
-Status: built, opt-in, and not yet verified on a GPU end to end. With
+Status: built and opt-in. With
 `metadata.serving.sglang.live_resize`, Kapsl owns managed SGLang's KV memory
 as a striped CUDA VMM pool and resizes it while the server runs, as it does
 for managed vLLM. The default is still the opaque tier, where SGLang allocates
