@@ -29,7 +29,7 @@ kapsl-engine-api = "0.3.2"
 kapsl-communication = "0.6.1"
 kapsl-scheduler = "0.6.0"
 kapsl-monitor = "0.4.0"
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-backend-host = { path = "../kapsl-backend-host" }
 kapsl-managed-host = { path = "../kapsl-managed-host" }

@@ -39,8 +39,9 @@ fn host(accelerator: BackendAccelerator) -> BackendTarget {
 }
 
 #[test]
-fn a_model_the_serving_policy_keeps_has_no_pack_here() {
-    // This manager has no index to read, and nobody asks for one.
+fn every_model_asks_the_index_for_its_pack() {
+    // This manager has no index to read. GGUF models ask for a pack like
+    // every other model, by format and by the llama.cpp aliases alike.
     let root = tempfile::tempdir().unwrap();
     let manager = BackendManager::for_test(
         root.path().join("cache"),
@@ -50,23 +51,15 @@ fn a_model_the_serving_policy_keeps_has_no_pack_here() {
         false,
     );
     let cpu = host(BackendAccelerator::Cpu);
-    for kept in [
+    for asks in [
         package("gguf", ""),
-        package("onnx", ""),
         package("gguf", "serving:\n  backend: auto\n"),
         names("llama_cpp"),
-    ] {
-        let routed = routed_pack(&manager, &cpu, &kept, None).unwrap();
-        assert!(routed.is_none(), "{:?}", kept.metadata);
-    }
-
-    // A model for another backend does ask, and so does every SafeTensors
-    // model: vLLM and SGLang are packs.
-    for asks in [
         names("example-native"),
         names("vllm"),
         names("auto"),
         package("safetensors", ""),
+        package("onnx", ""),
     ] {
         let error = routed_pack(&manager, &cpu, &asks, None).err().unwrap();
         assert!(
@@ -90,9 +83,7 @@ fn a_model_for_another_backend_gets_the_pack_the_manifests_choose() {
 
     // By an alias, on a CPU host: the native pack and its signed entry.
     let by_alias = names("example-native.alias");
-    let routed = routed_pack(&manager, &cpu, &by_alias, None)
-        .unwrap()
-        .unwrap();
+    let routed = routed_pack(&manager, &cpu, &by_alias, None).unwrap();
     assert_eq!(
         routed.identity(),
         ("example-native".to_string(), "cpu".to_string())
@@ -127,9 +118,7 @@ fn a_model_for_another_backend_gets_the_pack_the_manifests_choose() {
         error.contains("example-managed/cu130: accelerator profile cuda does not match cpu"),
         "{error}"
     );
-    let routed = routed_pack(&manager, &cuda, &managed, None)
-        .unwrap()
-        .unwrap();
+    let routed = routed_pack(&manager, &cuda, &managed, None).unwrap();
     let plan = pack_plan(&manager, &routed, &managed, true, "override");
     assert_eq!(plan["selected_backend"], "example-managed");
     assert_eq!(plan["execution_mode"], "managed");

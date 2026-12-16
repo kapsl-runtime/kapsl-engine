@@ -4,6 +4,7 @@ use super::settings::PackSettings;
 use crate::runtime::memory::{KvLiveResize, KvServing};
 use kapsl_core::loader::Manifest;
 use kapsl_pack_manifest::PackManifest;
+use serde_json::{Map, Value};
 
 /// Where a package written for 0.3.2 turns elastic KV on: in the settings of
 /// its backend, as `live_resize` or as `kv_cache.live_resize`.
@@ -58,6 +59,40 @@ pub(super) fn kv_serving_for(
             })
         }
         (None, None) => Ok(KvServing::default()),
+    }
+}
+
+/// `settings` without a 0.3.2 switch, on or off. The switch is the
+/// engine's: [`kv_serving_for`] reads it, and no pack is given it or checks
+/// it against its schema. A value there that is not a switch stays.
+pub(super) fn without_switch_of_0_3_2(settings: &Map<String, Value>) -> Map<String, Value> {
+    let mut settings = settings.clone();
+    for path in SETTINGS_OF_0_3_2 {
+        remove_switch(&mut settings, path);
+    }
+    settings
+}
+
+/// Remove the switch at `path` in `settings`, and an object it leaves empty.
+fn remove_switch(settings: &mut Map<String, Value>, path: &[&str]) {
+    match path {
+        [] => {}
+        [key] => {
+            if settings
+                .get(*key)
+                .is_some_and(|value| KvLiveResize::parse(value, key).is_ok())
+            {
+                settings.remove(*key);
+            }
+        }
+        [key, rest @ ..] => {
+            if let Some(Value::Object(inner)) = settings.get_mut(*key) {
+                remove_switch(inner, rest);
+                if inner.is_empty() {
+                    settings.remove(*key);
+                }
+            }
+        }
     }
 }
 

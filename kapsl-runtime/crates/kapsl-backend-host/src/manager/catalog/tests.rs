@@ -47,18 +47,32 @@ pub(crate) fn contract_pack(
     backend: &str,
     managed: bool,
 ) -> Value {
-    let (profile, accelerator, entrypoint, adapter_abi, mode) = if managed {
+    if managed {
+        contract_build(root, signing, backend, "cu130", "cuda", true)
+    } else {
+        contract_build(root, signing, backend, "cpu", "cpu", false)
+    }
+}
+
+/// The signed index entry of the build `profile` of `backend` for
+/// `accelerator`: a backend contract v1 pack, managed or native, whose
+/// archive is in `root`.
+pub(crate) fn contract_build(
+    root: &Path,
+    signing: &SigningKey,
+    backend: &str,
+    profile: &str,
+    accelerator: &str,
+    managed: bool,
+) -> Value {
+    let (entrypoint, adapter_abi, mode) = if managed {
         (
-            "cu130",
-            "cuda",
             "bin/adapter",
             MANAGED_ADAPTER_ABI,
             BackendExecutionMode::Managed,
         )
     } else {
         (
-            "cpu",
-            "cpu",
             "lib/libadapter.so",
             STANDARD_NATIVE_ADAPTER_ABI,
             BackendExecutionMode::Native,
@@ -128,14 +142,22 @@ pub(crate) fn contract_pack(
         "sha256": digest,
         "signature": sign_artifact(signing, &digest)
     });
-    if managed {
+    if accelerator != "cpu" {
         pack["minimum_cuda"] = json!("12.0");
+    }
+    if managed {
         pack["capabilities"]["openai_wire"] = json!(true);
     } else {
         pack["kv_mode"] = json!(kv_mode);
-        pack["accelerator_requirements"]["execution_providers"] = json!(["cpu"]);
+        pack["accelerator_requirements"]["execution_providers"] = json!([accelerator]);
         pack["accelerator_requirements"]["implicit_cpu_fallback"] = json!(false);
-        pack["memory_behavior"]["device_allocation"] = json!("host");
+        pack["memory_behavior"]["device_allocation"] = json!(if accelerator == "cpu" {
+            "host"
+        } else {
+            "governed"
+        });
+        // A native pack for an accelerator allocates from the device pool.
+        pack["capabilities"]["governed_device_allocator"] = json!(accelerator != "cpu");
     }
     pack
 }
@@ -343,6 +365,45 @@ fn ensure_installs_the_selected_pack_from_its_signed_entry() {
     };
     let installed = catalog.ensure(&native).unwrap();
     assert!(installed.root.join("lib/libadapter.so").is_file());
+}
+
+/// A native accelerator pack that allocates its device memory itself is a
+/// contract pack when it says so, and installs. An index with one that
+/// neither says so nor uses the governed allocator is refused.
+#[test]
+fn a_native_accelerator_pack_may_own_its_device_memory() {
+    let build = |root: &Path, signing: &SigningKey, backend: &str, allocation: &str| {
+        let mut pack = contract_build(root, signing, backend, "cuda12", "cuda", false);
+        pack["capabilities"]["governed_device_allocator"] = json!(false);
+        pack["memory_behavior"]["device_allocation"] = json!(allocation);
+        pack
+    };
+    let (_root, unruly) = catalog_of(
+        |root, signing| vec![build(root, signing, "unruly", "host")],
+        false,
+    );
+    let error = unruly.candidates().unwrap_err();
+    assert!(
+        error.contains("memory_behavior.device_allocation \"backend\""),
+        "{error}"
+    );
+
+    let (_root, catalog) = catalog_of(
+        |root, signing| vec![build(root, signing, "owner", "backend")],
+        false,
+    );
+    let packs = catalog.candidates().unwrap();
+    let backends: Vec<&str> = packs.iter().map(|pack| pack.backend.as_str()).collect();
+    assert_eq!(backends, ["owner"]);
+    let installed = catalog
+        .ensure(&PackSelection {
+            manifest: packs[0].clone(),
+        })
+        .unwrap();
+    assert!(installed
+        .root
+        .join(&installed.manifest.entrypoint)
+        .is_file());
 }
 
 #[test]

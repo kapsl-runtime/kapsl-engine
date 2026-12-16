@@ -3,10 +3,8 @@
 
 use super::*;
 use crate::native::allocator::tests::FakePool;
-use crate::native::{
-    pack_capabilities_from_abi, NativeOptions, NativePackInstance, NativePackedEngine,
-};
-use crate::{current_platform, SignedBackendPacks, ONNX_CUDA12_PACK_PROFILE};
+use crate::native::{pack_capabilities_from_abi, NativePackInstance, NativePackedEngine};
+use crate::{current_platform, SignedBackendPacks};
 use kapsl_core::Manifest;
 use kapsl_engine_core::runtime::model::{PackSettings, SettingOverride};
 use kapsl_hal::device::DeviceInfo;
@@ -33,7 +31,7 @@ fn installed_pack() -> InstalledPack {
         "schema_version": 1,
         "backend": "fake-native",
         "aliases": ["fake"],
-        "profile": ONNX_CUDA12_PACK_PROFILE,
+        "profile": "cuda12",
         "pack_version": "1.0.0",
         "runtime_abi": 1,
         "adapter_abi": "kapsl-backend-v1",
@@ -78,26 +76,32 @@ fn model(mode: &str) -> Manifest {
     .unwrap()
 }
 
-fn identity(pack: &InstalledPack) -> NativeBackendPackIdentity {
-    NativeBackendPackIdentity {
-        backend: pack.manifest.backend.clone(),
-        profile: pack.manifest.profile.clone(),
-        pack_version: pack.manifest.pack_version.clone(),
-    }
+/// The loaded pack of `pack`, if it was activated.
+fn active(host: &NativePackHost, pack: &InstalledPack) -> Option<Arc<ActiveNativePack>> {
+    let identity = (
+        pack.manifest.backend.as_str(),
+        pack.manifest.profile.as_str(),
+        pack.manifest.pack_version.as_str(),
+    );
+    host.active
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|active| active.manifest.identity() == identity)
+        .cloned()
 }
 
 #[test]
 fn a_contract_pack_is_loaded_once_and_checked_against_its_manifest() {
     let host = NativePackHost::new();
     let installed = installed_pack();
-    assert!(host.active_pack(&identity(&installed)).is_none());
+    assert!(active(&host, &installed).is_none());
 
     let pack = host.activate_installed(&installed).unwrap();
     assert_eq!(pack.manifest, NativePackManifest::from(&installed.manifest));
-    assert!(pack.entrypoint.is_file());
     let again = host.activate_installed(&installed).unwrap();
     assert!(Arc::ptr_eq(&pack, &again));
-    let by_identity = host.active_pack(&identity(&installed)).unwrap();
+    let by_identity = active(&host, &installed).unwrap();
     assert!(Arc::ptr_eq(&pack, &by_identity));
 
     // The loaded library was checked against the first manifest only.
@@ -107,7 +111,7 @@ fn a_contract_pack_is_loaded_once_and_checked_against_its_manifest() {
     assert_eq!(
         error,
         format!(
-            "native backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} version 1.0.0 is already \
+            "native backend pack fake-native/cuda12 version 1.0.0 is already \
              loaded with a different signed manifest"
         )
     );
@@ -122,7 +126,7 @@ fn a_contract_pack_is_loaded_once_and_checked_against_its_manifest() {
         error.contains("ABI capabilities do not match its signed pack capabilities"),
         "{error}"
     );
-    assert!(host.active_pack(&identity(&installed)).is_none());
+    assert!(active(&host, &installed).is_none());
 }
 
 #[test]
@@ -143,12 +147,11 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
     let instance = NativePackInstance::initialize_with_host(
         pack,
         &package,
-        "cuda",
         pool.host(9, 1, 2048),
         0,
         9,
         1,
-        NativeOptions::Settings(settings.as_object()),
+        settings.as_object(),
     )
     .unwrap();
     let engine = NativePackedEngine { instance };
@@ -214,22 +217,22 @@ fn the_host_builds_engines_for_native_packs_on_one_device() {
     assert_eq!(
         create(&managed, &[0]),
         format!(
-            "backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} is managed, not an in-process \
+            "backend pack fake-native/cuda12 is managed, not an in-process \
              native pack"
         )
     );
     assert_eq!(
         create(&installed, &[0, 1]),
         format!(
-            "native backend pack fake-native/{ONNX_CUDA12_PACK_PROFILE} runs a replica on one \
+            "native backend pack fake-native/cuda12 runs a replica on one \
              device, and 2 were given"
         )
     );
-    assert!(host.active_pack(&identity(&installed)).is_none());
+    assert!(active(&host, &installed).is_none());
 
     // The pack is loaded and the replica reaches the engine's memory
     // authority, which has no device pool on a host without a GPU.
     let error = create(&installed, &[0]);
     assert!(error.contains("requires governed device memory"), "{error}");
-    assert!(host.active_pack(&identity(&installed)).is_some());
+    assert!(active(&host, &installed).is_some());
 }

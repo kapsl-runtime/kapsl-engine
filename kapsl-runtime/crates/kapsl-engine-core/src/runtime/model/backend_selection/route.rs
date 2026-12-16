@@ -2,18 +2,18 @@
 
 use super::kv::kv_serving_for;
 use super::{
-    backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
-    PackCatalog, PackSettings, SettingOverride,
+    backend_request_for, AcceleratorPreference, BackendDecision, BackendRequest, BackendSelector,
+    InstalledPack, PackCatalog, PackSettingDefaults, PackSettings, SettingOverride,
 };
 use crate::runtime::memory::KvServing;
-use crate::runtime::model::serving_policy::{serving_policy_keeps, validate_model_contract};
+use crate::runtime::model::package_manifest::validate_model_contract;
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::PackManifest;
 use std::fmt;
 use std::sync::Arc;
 
-/// Why a load that no route of the serving policy keeps got no backend pack.
+/// Why a load got no backend pack.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackRouteRefusal {
     /// The package is not a model the engine serves at all: the load names
@@ -41,11 +41,24 @@ impl std::error::Error for PackRouteRefusal {}
 pub struct PackRouting {
     catalog: Arc<dyn PackCatalog>,
     selector: BackendSelector,
+    /// Settings the host adds to every load's pack settings.
+    defaults: Option<Arc<dyn PackSettingDefaults>>,
 }
 
 impl PackRouting {
     pub fn new(catalog: Arc<dyn PackCatalog>, selector: BackendSelector) -> Self {
-        Self { catalog, selector }
+        Self {
+            catalog,
+            selector,
+            defaults: None,
+        }
+    }
+
+    /// Add the settings of `defaults` to the settings of every load, under
+    /// the load's own overrides.
+    pub fn with_setting_defaults(mut self, defaults: Arc<dyn PackSettingDefaults>) -> Self {
+        self.defaults = Some(defaults);
+        self
     }
 
     /// Whether some pack of the catalog is made for the model of `manifest`,
@@ -57,35 +70,33 @@ impl PackRouting {
             .is_ok_and(|candidates| self.selector.any_pack_serves(&candidates, &contract))
     }
 
-    /// Route the load of `manifest` to a backend pack, when no route of the
-    /// serving policy keeps it. `None` for a load the policy keeps: it is
-    /// planned and loaded there.
+    /// Route the load of `manifest` to a backend pack.
     ///
+    /// `model_id` is the model the load is for, when it is one model's.
     /// `requested` is the backend the load request names: `auto`, or a
     /// backend by pack id or alias. `overrides` are the operator's pack
     /// settings for this load.
     pub fn route_load(
         &self,
         manifest: &Manifest,
+        model_id: Option<u32>,
         requested: Option<&BackendRequest>,
         overrides: &[SettingOverride],
-    ) -> Option<Result<PackRoute, PackRouteRefusal>> {
-        if serving_policy_keeps(manifest, requested) {
-            return None;
-        }
-        Some(self.route(manifest, requested, overrides).map_err(|error| {
-            // A load that names no backend, for a model no pack is made
-            // for, may be for a file the model contract refuses with a
-            // better explanation.
-            let names_a_backend = backend_request_for(manifest, requested)
-                .is_ok_and(|(request, _)| request.pack_id().is_some());
-            if !names_a_backend && !self.serves(manifest) {
-                if let Err(contract) = validate_model_contract(manifest) {
-                    return PackRouteRefusal::Contract(contract);
+    ) -> Result<PackRoute, PackRouteRefusal> {
+        self.route(manifest, model_id, requested, overrides)
+            .map_err(|error| {
+                // A load that names no backend, for a model no pack is made
+                // for, may be for a file the model contract refuses with a
+                // better explanation.
+                let names_a_backend = backend_request_for(manifest, requested)
+                    .is_ok_and(|(request, _)| request.pack_id().is_some());
+                if !names_a_backend && !self.serves(manifest) {
+                    if let Err(contract) = validate_model_contract(manifest) {
+                        return PackRouteRefusal::Contract(contract);
+                    }
                 }
-            }
-            PackRouteRefusal::Selection(error)
-        }))
+                PackRouteRefusal::Selection(error)
+            })
     }
 
     /// Choose the pack that serves the model of `manifest`, and read the
@@ -93,10 +104,12 @@ impl PackRouting {
     ///
     /// `load_request` is the backend the load request names. Without one the
     /// package decides, and a package that names none leaves the choice to
-    /// the engine. `overrides` go on top of the settings the package holds.
+    /// the engine. The host's settings for model `model_id` go on top of
+    /// the settings the package holds, and `overrides` on top of both.
     pub(in crate::runtime::model) fn route(
         &self,
         manifest: &Manifest,
+        model_id: Option<u32>,
         load_request: Option<&BackendRequest>,
         overrides: &[SettingOverride],
     ) -> Result<PackRoute, String> {
@@ -111,8 +124,14 @@ impl PackRouting {
             .map_err(|error| format!("the backend packs of this engine cannot be read: {error}"))?;
         let decision = self
             .selector
+            .preferring(AcceleratorPreference::of(manifest))
             .select(&candidates, &contract, &request, source)?;
-        let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
+        let host = self
+            .defaults
+            .as_deref()
+            .map(|defaults| (defaults, model_id));
+        let settings =
+            PackSettings::for_load(manifest, &decision.selected.manifest, host, overrides)?;
         let kv = kv_serving_for(manifest, &decision.selected.manifest, &settings)?;
         Ok(PackRoute {
             decision,

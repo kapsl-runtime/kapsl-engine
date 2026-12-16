@@ -128,7 +128,7 @@ class PublishedSdkTests(TestCase):
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.2")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.0")
 
@@ -195,7 +195,7 @@ class PublishedSdkTests(TestCase):
             result = subprocess.run([sys.executable, sdk.__file__, "--metadata", str(path)],
                                     capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected 0.2.0, resolved 99.0.0", result.stderr)
+            self.assertIn("expected 0.2.1, resolved 99.0.0", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
 
@@ -433,10 +433,9 @@ class NativeCacheTests(TestCase):
     def fixture(self, root, lock, stubs):
         """A packager repo beside an exact, clean kapsl-integrations checkout."""
         repo = root / "repo"
-        for relative in (".github/scripts", ".github/licenses", "kapsl-runtime/include"):
+        for relative in (".github/scripts", ".github/licenses"):
             (repo / relative).mkdir(parents=True, exist_ok=True)
-        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE",
-                         "kapsl-runtime/include/kapsl_llama_cpp_backend.h"):
+        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
             shutil.copyfile(ROOT / relative, repo / relative)
         verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
         shutil.copyfile(ROOT / verifier, repo / verifier)
@@ -521,8 +520,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
         # Stand in for the ELF tools only; tar and sha256sum are the real ones.
         stubs = {
             "file": "echo 'fixture: ELF 64-bit LSB shared object, x86-64'",
-            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T kapsl_backend_v1'",
             "ldd": "", "patchelf": "",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -551,8 +549,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
     def test_arm64_linux_packages_only_the_cpu_pack(self):
         stubs = {
             "file": "echo 'fixture: ELF 64-bit LSB shared object, ARM aarch64'",
-            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T kapsl_backend_v1'",
             "ldd": "", "patchelf": "",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -590,8 +587,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
         """Stand-ins for the Mach-O tools, in their output formats; tar is the real one."""
         return {
             "file": "echo 'fixture: Mach-O 64-bit dynamically linked shared library arm64'",
-            "nm": "echo '0000000000001000 T _kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T _kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T _kapsl_backend_v1'",
             "otool": f'''case "$1" in
   -D) echo "$2:"; echo '{install_name}' ;;
   -l) printf '      cmd LC_BUILD_VERSION\\n  cmdsize 32\\n platform 1\\n    minos {minos}\\n      sdk 15.2\\n' ;;
@@ -1075,11 +1071,10 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             for path in (
                 "rust-toolchain.toml", ".cargo/config.toml", "kapsl-runtime/Cargo.lock",
                 "kapsl-runtime/Cargo.toml", "kapsl-runtime/crates/kapsl-cli/Cargo.toml",
-                "kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/mod.rs",
+                "kapsl-runtime/crates/kapsl-backend-host/src/native/host.rs",
                 "kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/backend.rs",
                 ".github/llama-cpp-integration.lock",
                 ".github/scripts/verify-llama-cpp-integration-checkout.sh",
-                "kapsl-runtime/include/kapsl_llama_cpp_backend.h",
                 ".github/llama-cpp-cpu-parity.lock.json", ".github/licenses/LLAMA-CPP-LICENSE",
                 ".github/scripts/certify-llama-cpp-cpu-parity.sh",
                 ".github/scripts/llama_cpp_cpu_parity.py",

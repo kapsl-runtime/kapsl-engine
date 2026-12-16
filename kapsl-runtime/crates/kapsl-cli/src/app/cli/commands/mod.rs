@@ -34,5 +34,5 @@ pub(crate) use package_build::execute_build_command;
 pub(crate) use package_login::execute_login_command;
 pub(crate) use package_transfer::{execute_pull_command, execute_push_command};
 pub(crate) use packages::*;
-pub(crate) use serving_backend::{parse_serving_backend, ServingBackendArg};
+pub(crate) use serving_backend::ServingBackendArg;
 pub(crate) use try_model::{execute_try_command, TryCommandArgs};

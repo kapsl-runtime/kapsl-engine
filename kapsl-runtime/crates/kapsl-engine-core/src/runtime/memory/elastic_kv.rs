@@ -27,10 +27,9 @@
 )]
 
 use crate::runtime::memory::{
-    KvGrowthDemand, KvServing, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority,
-    MemoryClaim, MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
+    KvGrowthDemand, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority, MemoryClaim,
+    MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
 };
-use kapsl_core::loader::Manifest;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +45,6 @@ mod vmm;
 /// Default time a mapped tail stays unused before the pool returns it; the
 /// same default as the KV coordinator's `shrink_idle_seconds`.
 pub const DEFAULT_ELASTIC_KV_SHRINK_IDLE: Duration = Duration::from_secs(60);
-const MAX_SHRINK_IDLE_SECONDS: u64 = 3600;
 /// A pool grows by at least this much, so a long generation does not map a
 /// new segment every few tokens.
 const MIN_GROWTH_STEP_BYTES: usize = 64 << 20;
@@ -62,133 +60,6 @@ impl Default for ElasticKvPolicy {
         Self {
             shrink_idle: DEFAULT_ELASTIC_KV_SHRINK_IDLE,
         }
-    }
-}
-
-/// Where the elastic-KV switch of a model was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ElasticKvSource {
-    /// `metadata.serving.kv.live_resize`, the engine's own key.
-    Engine,
-    /// `metadata.serving.<backend>.live_resize`, as 0.3.2 packages write it.
-    BackendSection,
-}
-
-impl ElasticKvPolicy {
-    /// The policy of `manifest` for a pool of this kind: read from
-    /// `metadata.serving.kv.live_resize`, or from the 0.3.2 spelling
-    /// `metadata.serving.<backend>.live_resize`. `None` when the switch is
-    /// absent or off. A package that sets both is refused.
-    ///
-    /// A pool of this kind maps memory when a sequence needs it, so of the
-    /// switch's thresholds only `shrink_idle_seconds` applies to it.
-    pub fn from_manifest(manifest: &Manifest, backend: &str) -> Result<Option<Self>, String> {
-        Ok(Self::read(manifest, backend)?.map(|(policy, _)| policy))
-    }
-
-    /// [`Self::from_manifest`], with the key the switch was read from.
-    pub fn read(
-        manifest: &Manifest,
-        backend: &str,
-    ) -> Result<Option<(Self, ElasticKvSource)>, String> {
-        let engine = KvServing::declared(manifest)?;
-        let backend_section = Self::from_backend_section(manifest, backend)?;
-        match (engine, backend_section) {
-            (Some(_), Some(_)) => Err(format!(
-                "metadata.serving.kv.live_resize and metadata.serving.{backend}.live_resize are \
-                 both set; keep metadata.serving.kv.live_resize"
-            )),
-            (Some(kv), None) => Ok(kv.live_resize.map(|live_resize| {
-                let policy = Self {
-                    shrink_idle: live_resize.shrink_idle,
-                };
-                (policy, ElasticKvSource::Engine)
-            })),
-            (None, Some(policy)) => {
-                Ok(policy.map(|policy| (policy, ElasticKvSource::BackendSection)))
-            }
-            (None, None) => Ok(None),
-        }
-    }
-
-    /// Read `metadata.serving.<backend>.live_resize` for a backend that has
-    /// no other serving setting: `true`, `false`, or an object with `enabled`
-    /// and `shrink_idle_seconds`. The outer `None` when the key is absent,
-    /// the inner one when the switch is off.
-    fn from_backend_section(
-        manifest: &Manifest,
-        backend: &str,
-    ) -> Result<Option<Option<Self>>, String> {
-        let Some(settings) = manifest
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("serving"))
-            .and_then(|serving| serving.get(backend))
-        else {
-            return Ok(None);
-        };
-        let path = format!("metadata.serving.{backend}");
-        let settings = settings
-            .as_mapping()
-            .ok_or_else(|| format!("{path} must be an object"))?;
-        let mut policy = None;
-        for (key, value) in settings {
-            let key = key
-                .as_str()
-                .ok_or_else(|| format!("{path} keys must be strings"))?;
-            if key != "live_resize" {
-                return Err(format!(
-                    "{path}.{key} is not supported; expected live_resize"
-                ));
-            }
-            policy = Some(Self::parse(value, &format!("{path}.live_resize"))?);
-        }
-        Ok(policy)
-    }
-
-    fn parse(raw: &serde_yaml::Value, path: &str) -> Result<Option<Self>, String> {
-        let mut policy = Self::default();
-        if let Some(enabled) = raw.as_bool() {
-            return Ok(enabled.then_some(policy));
-        }
-        let object = raw
-            .as_mapping()
-            .ok_or_else(|| format!("{path} must be a boolean or an object"))?;
-        let mut enabled = true;
-        for (key, value) in object {
-            let key = key
-                .as_str()
-                .ok_or_else(|| format!("{path} keys must be strings"))?;
-            let field = format!("{path}.{key}");
-            match key {
-                "enabled" => {
-                    enabled = value
-                        .as_bool()
-                        .ok_or_else(|| format!("{field} must be a boolean"))?;
-                }
-                "shrink_idle_seconds" => {
-                    let seconds = value
-                        .as_u64()
-                        .filter(|seconds| *seconds > 0)
-                        .ok_or_else(|| format!("{field} must be a positive integer"))?;
-                    if seconds > MAX_SHRINK_IDLE_SECONDS {
-                        return Err(format!("{field} must not exceed {MAX_SHRINK_IDLE_SECONDS}"));
-                    }
-                    policy.shrink_idle = Duration::from_secs(seconds);
-                }
-                _ => {
-                    return Err(format!(
-                        "{field} is not supported; expected enabled or shrink_idle_seconds"
-                    ));
-                }
-            }
-        }
-        if !enabled && object.len() != 1 {
-            return Err(format!(
-                "{path} cannot configure shrink_idle_seconds when enabled is false"
-            ));
-        }
-        Ok(enabled.then_some(policy))
     }
 }
 

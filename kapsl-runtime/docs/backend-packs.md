@@ -26,6 +26,12 @@ Packs are published for Linux x86_64:
 | `onnx/cpu` | ONNX models on the CPU |
 | `onnx/cuda12` | ONNX models on the CUDA execution provider |
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
+
+Where a backend has several builds, the package's `preferred_provider` and then
+its `fallback_providers` choose among the ones this host can run, in that order:
+a package that asks for `cpu` first gets the CPU build on a GPU host. Provider
+names Kapsl does not know are skipped. A package without them gets the best
+build the host runs.
 | `vllm/cu130-flash-attn` | vLLM, as a managed pack |
 | `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
@@ -81,16 +87,19 @@ cache:
 ```bash
 kapsl backend-plan model.aimod
 kapsl backend ensure model.aimod
-kapsl backend install llama-cpp   # or onnx, vllm, sglang: one backend's pack, no model needed
+kapsl backend install onnx    # one backend's pack, by id or alias; no model needed
 kapsl backend list            # --json for every field
 kapsl backend prune           # --old-versions also removes other runtime versions' caches
 ```
 
 `backend-plan` reports obvious GPU overcapacity without fetching the pack; its
 fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy).
-`backend install` fetches the pack a load on this host would use: llama.cpp or
-ONNX Runtime for the host's accelerator, or the one CUDA pack of vLLM or
-SGLang, which a CPU target or a build without CUDA support refuses. The
+`backend install` takes a backend by the id or an alias of its packs
+(`onnx`, `llama-cpp`, `vllm`, `sglang`, or any other backend of the signed
+index) and fetches the build a load on this host would use: the one for the
+host's accelerator, else its CPU build. A backend without a CPU build, such
+as vLLM or SGLang, is refused on a CPU target, and a build of Kapsl without
+CUDA support installs CPU builds. The
 installer's `--prefetch-backends` runs it for each listed backend with the
 installed accelerator as `--target`. It is an explicit request, so it
 ignores `KAPSL_LAZY_BACKENDS`. On a terminal `kapsl backend list` prints a table with
@@ -110,8 +119,8 @@ KAPSL_BACKEND_CACHE_DIR=/opt/kapsl/backends \
 ```
 
 Targets are `<os>-<architecture>-cpu`, `-cuda`, or `-tensorrt`; for
-`backend install` of llama-cpp, vllm or sglang, `-tensorrt` means the CUDA
-pack. Signature and
+`backend install`, `-tensorrt` takes a backend's TensorRT build, else its
+CUDA build. Signature and
 hash checks are unchanged. The command prints the installed path and the pack's
 `accelerator`, `minimum_cuda`, and `minimum_driver`; these minimums and memory
 admission are not checked on the build host, so compare them with the serving
@@ -188,8 +197,6 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_BUNDLE_CACHE_DIR` | Cache for verified, extracted bundles |
 | `KAPSL_OFFLINE=1` | No network access for the backend index or artifacts |
 | `KAPSL_LAZY_BACKENDS=0` | No automatic installs: a model loads only from packs already installed (by `kapsl backend install` or `ensure`, a bundle, or an earlier run), and a missing pack is an error |
-| `KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=1` | Allow a CUDA llama.cpp pack whose signed `kv_mode` is `native` (backend-owned KV). Published CUDA packs use `shared_pool` and do not need it |
-| `KAPSL_PROVIDER_PATH` | Extra Kapsl provider-manifest roots. Verified ONNX pack roots are added automatically; this is not a library search path |
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
 | `KAPSL_BACKEND_INDEX_PATH` | Local signed index with its adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Extra trusted raw Ed25519 public keys, for development or key rotation |

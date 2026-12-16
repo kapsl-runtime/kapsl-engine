@@ -2,6 +2,7 @@
 //! its load and unload lifecycle.
 
 use crate::native::allocator::NativeBackendHost;
+use crate::native::kv_native::NativeKvHost;
 use crate::native::{
     native_bridge_runtime, read_ffi_error, status_engine_error, take_owned_buffer,
     ActiveNativePack, NativeCancelTarget, NativeCancellationWatches,
@@ -14,49 +15,6 @@ use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-/// What a pack is given as `options_json` when it is initialized.
-#[derive(Clone, Copy)]
-pub(super) enum NativeOptions<'a> {
-    /// A pack of a backend-specific route: the engine's own keys, with the
-    /// route's options next to them.
-    Route(&'a serde_json::Map<String, serde_json::Value>),
-    /// A backend contract v1 pack: its settings and nothing else. Such a
-    /// pack refuses a setting it does not declare, so the engine adds none
-    /// of its own. What the engine has to tell the pack is in the fields of
-    /// the configuration: the profile, the device, the model's manifest.
-    Settings(&'a serde_json::Map<String, serde_json::Value>),
-}
-
-impl NativeOptions<'_> {
-    /// The JSON object the pack receives.
-    fn encode(self, pack: &ActiveNativePack, provider: &str) -> Result<Vec<u8>, String> {
-        let options = match self {
-            Self::Settings(settings) => serde_json::to_vec(settings),
-            Self::Route(adapter_options) => {
-                let mut options = serde_json::json!({
-                    "provider": provider,
-                    "accelerator_profile": pack.manifest.accelerator_profile,
-                    "pack_version": pack.manifest.pack_version,
-                    "descriptor": pack.descriptor,
-                    "pack_root": pack.root,
-                    "entrypoint": pack.entrypoint,
-                });
-                let options_object = options.as_object_mut().expect("host options are an object");
-                for (key, value) in adapter_options {
-                    if options_object.contains_key(key) {
-                        return Err(format!(
-                            "adapter option `{key}` conflicts with engine-owned native configuration"
-                        ));
-                    }
-                    options_object.insert(key.clone(), value.clone());
-                }
-                serde_json::to_vec(&options)
-            }
-        };
-        options.map_err(|error| format!("encode native backend options: {error}"))
-    }
-}
 
 pub(super) struct NativePackInstance {
     pub(super) pack: Arc<ActiveNativePack>,
@@ -124,14 +82,11 @@ impl NativePackInstance {
         device_id: usize,
         model_id: u32,
         replica_id: u32,
-        options: NativeOptions<'_>,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        kv: Option<NativeKvHost>,
     ) -> Result<Arc<Self>, String> {
         let requires_governed_memory =
             pack.api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR != 0;
-        // A backend contract v1 pack's device-pool allocations carry its pack
-        // id, under which the engine admits its model. A route's pack keeps
-        // the label of its backend's group.
-        let labelled_by_pack_id = matches!(options, NativeOptions::Settings(_));
         let host = NativeBackendHost::new(
             resources,
             &pack.manifest.backend,
@@ -141,23 +96,21 @@ impl NativePackInstance {
             replica_id,
             requires_governed_memory,
             pack.api.capabilities & KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR != 0,
-            labelled_by_pack_id,
-        )?;
+        )?
+        .with_native_kv(kv);
         Self::initialize_with_host(
-            pack, manifest, provider, host, device_id, model_id, replica_id, options,
+            pack, manifest, host, device_id, model_id, replica_id, settings,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn initialize_with_host(
         pack: Arc<ActiveNativePack>,
         manifest: &Manifest,
-        provider: &str,
         host: NativeBackendHost,
         device_id: usize,
         model_id: u32,
         replica_id: u32,
-        options: NativeOptions<'_>,
+        settings: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Arc<Self>, String> {
         let requires_governed_memory =
             pack.api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR != 0;
@@ -168,7 +121,11 @@ impl NativePackInstance {
         let profile = pack.manifest.profile.as_bytes();
         let manifest_json = serde_json::to_vec(manifest)
             .map_err(|error| format!("encode model manifest for native backend: {error}"))?;
-        let options_json = options.encode(&pack, provider)?;
+        // A backend contract v1 pack is given its settings and nothing else:
+        // it refuses a setting it does not declare. What the engine tells it
+        // is in the fields of the configuration.
+        let options_json = serde_json::to_vec(settings)
+            .map_err(|error| format!("encode native backend options: {error}"))?;
         let config = KapslBackendConfigV1 {
             struct_size: std::mem::size_of::<KapslBackendConfigV1>() as u32,
             device_id: u32::try_from(device_id)

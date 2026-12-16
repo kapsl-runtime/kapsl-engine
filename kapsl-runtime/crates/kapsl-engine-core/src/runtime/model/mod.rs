@@ -29,15 +29,13 @@ mod lifecycle;
 pub mod load_plan;
 mod manager;
 mod model_path;
-mod onnx_tuning;
 mod pack_replica;
+mod package_manifest;
 mod package_preflight;
 mod reclaim;
 mod replica;
 pub mod request_profile;
 mod scaling;
-mod serving_backend;
-mod serving_policy;
 
 pub(crate) use activity::*;
 pub use autoscaler::*;
@@ -50,10 +48,9 @@ pub use idle_unload::*;
 pub(crate) use lifecycle::*;
 pub use manager::*;
 pub use model_path::*;
-pub use onnx_tuning::OnnxRuntimeTuning;
+pub use package_manifest::*;
 pub use reclaim::*;
 use replica::*;
-pub use serving_policy::*;
 
 /// Worker-only values translated from CLI arguments at the application edge.
 ///
@@ -323,11 +320,8 @@ impl ModelRuntime {
         let model_id = plan.base_model_id();
         #[cfg(feature = "gpu-device-pool")]
         {
-            let bootstrap = device_memory_bootstrap_plan(
-                std::iter::once(&plan),
-                self.device_info(),
-                self.resources.backend_packs(),
-            )?;
+            let bootstrap =
+                device_memory_bootstrap_plan(std::iter::once(&plan), self.device_info())?;
             self.resources.ensure_device_pools(&bootstrap)?;
             self.resources
                 .attach_device_memory_metrics(self.shared_metrics.clone());
@@ -337,9 +331,7 @@ impl ModelRuntime {
             std::env::current_dir().unwrap_or_default()
         );
 
-        let serving_pack = plan
-            .pack_route()
-            .map(|route| Arc::new(route.pack().clone()));
+        let serving_pack = Arc::new(plan.pack_route().pack().clone());
         let LoadedReplica {
             scheduler,
             swap_handles,
@@ -376,11 +368,8 @@ pub async fn run_worker(
         None,
     )?;
     #[cfg(feature = "gpu-device-pool")]
-    let bootstrap = device_memory_bootstrap_plan(
-        std::iter::once(&plan),
-        load_planner.device_info(),
-        backend_packs.as_ref(),
-    )?;
+    let bootstrap =
+        device_memory_bootstrap_plan(std::iter::once(&plan), load_planner.device_info())?;
 
     let registry = Arc::new(Registry::new());
     let model_registry = Arc::new(ModelRegistry::new());

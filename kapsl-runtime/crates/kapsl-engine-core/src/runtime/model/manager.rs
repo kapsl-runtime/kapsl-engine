@@ -495,19 +495,17 @@ impl ModelManager {
     }
 
     /// Record what serves the load of `model_id` that was just made: the
-    /// signed manifest of its backend pack, or `None` for a load on one of
-    /// the serving policy's routes.
-    pub(crate) fn set_serving_pack(&self, model_id: u32, pack: Option<Arc<PackManifest>>) {
+    /// signed manifest of its backend pack.
+    pub(crate) fn set_serving_pack(&self, model_id: u32, pack: Arc<PackManifest>) {
         self.entries
             .write()
             .entry(model_id)
             .or_insert_with(ModelEntry::empty)
-            .serving_pack = pack;
+            .serving_pack = Some(pack);
     }
 
     /// The signed manifest of the backend pack that serves `model_id`.
-    /// `None` for a model that is not loaded, and for one on a route of the
-    /// serving policy.
+    /// `None` for a model that is not loaded.
     pub fn serving_pack(&self, model_id: u32) -> Option<Arc<PackManifest>> {
         self.entries
             .read()

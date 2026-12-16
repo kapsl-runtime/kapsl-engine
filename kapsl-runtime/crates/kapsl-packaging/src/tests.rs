@@ -6,7 +6,7 @@ use crate::{
 };
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, manifest_serving_backend, BackendRequest, ServingBackendPolicy,
+    inspect_serving_manifest, package_backend_request, BackendRequest,
 };
 use std::fs;
 use std::io::Cursor;
@@ -193,7 +193,7 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let metadata_path = context_dir.join("metadata.json");
     fs::write(&metadata_path, existing_metadata).expect("metadata file");
 
-    let llama_cpp = BackendRequest::from(ServingBackendPolicy::LlamaCpp);
+    let llama_cpp = BackendRequest::Pack("llama_cpp".to_string());
     let response = create_kapsl_package_from_context(ContextPackageRequest {
         serving_backend_override: Some(&llama_cpp),
         axes: AxisOverrides {
@@ -213,8 +213,8 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let inspected = inspect_serving_manifest(Path::new(&response.kapsl_path))
         .expect("manifest-only backend inspection");
     assert_eq!(
-        manifest_serving_backend(&inspected).expect("inspected policy"),
-        Some(ServingBackendPolicy::LlamaCpp)
+        package_backend_request(&inspected).expect("inspected backend"),
+        Some(llama_cpp)
     );
     let metadata = inspected.metadata.expect("package metadata");
     assert_eq!(metadata["owner"].as_str(), Some("test"));

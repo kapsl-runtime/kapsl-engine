@@ -2,10 +2,10 @@
 //! command line words and prints it.
 
 use crate::manager::{
-    ensure_llama_profile, ensure_onnx_profile, BackendAccelerator, BackendCacheEntry,
-    BackendManager, BackendManagerError, BackendTarget, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile, PackConstraints, STANDARD_NATIVE_ADAPTER_ABI,
+    BackendAccelerator, BackendCacheEntry, BackendManager, BackendManagerError,
+    BackendPackManifest, BackendTarget, PackConstraints, SignedPackCatalog,
 };
+use kapsl_engine_core::runtime::model::{BackendRequest, BackendSelector, PackCatalog};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -25,36 +25,12 @@ pub struct BackendEnsureRequest {
     pub serving_backend: Option<kapsl_engine_core::runtime::model::BackendRequest>,
 }
 
-/// A backend whose pack `kapsl backend install` fetches without a model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InstallableBackend {
-    LlamaCpp,
-    Onnx,
-    Vllm,
-    Sglang,
-}
-
-impl InstallableBackend {
-    fn name(self) -> &'static str {
-        match self {
-            Self::LlamaCpp => "llama.cpp",
-            Self::Onnx => "ONNX",
-            Self::Vllm => "vLLM",
-            Self::Sglang => "SGLang",
-        }
-    }
-
-    /// A backend whose pack runs only on CUDA hosts.
-    fn needs_cuda(self) -> bool {
-        matches!(self, Self::Vllm | Self::Sglang)
-    }
-}
-
 /// What `kapsl backend install` asks for: one backend's pack for the target,
 /// resolved, verified and cached before any model needs it.
 #[derive(Debug)]
 pub struct BackendInstallRequest {
-    pub backend: InstallableBackend,
+    /// The backend, by the id or an alias of its packs.
+    pub backend: BackendRequest,
     /// Refuse network access and report a missing pack.
     pub offline: bool,
     /// Install the pack for this target without probing hardware.
@@ -108,7 +84,7 @@ pub fn ensure_backends(
         .transpose()?;
     let target = requested
         .clone()
-        .unwrap_or_else(|| BackendTarget::current(&device_info));
+        .unwrap_or_else(|| host_install_target(&device_info).0);
     let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;
     let manager = BackendManager::from_env(args.offline)?;
     let named_backend = args.serving_backend.as_ref();
@@ -118,119 +94,27 @@ pub fn ensure_backends(
             BackendManagerError::new(format!("invalid model path {}: {error}", model.display()))
         })?;
         let manifest = kapsl_engine_core::runtime::model::inspect_serving_manifest(&absolute)?;
-        // A model that no route of the serving policy keeps needs the
-        // backend pack the pack manifests choose for it.
-        if let Some(routed) =
-            crate::pack_route::routed_pack(&manager, &target, &manifest, named_backend)?
-        {
-            if ensured.insert(routed.identity()) {
-                report(EnsuredBackend {
-                    path: manager.ensure_pack(&routed.entry)?,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&routed.entry)),
-                    backend: routed.entry.backend,
-                    profile: routed.entry.profile,
-                    selection_reason: Some(routed.route.decision.reason),
-                });
-            }
-            continue;
-        }
-        kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
-        let decision = kapsl_engine_core::runtime::model::resolve_serving_backend(
-            &manifest,
-            // What is left names `auto` or one of the serving policy's backends.
-            named_backend
-                .and_then(kapsl_engine_core::runtime::model::ServingBackendPolicy::of_request),
-        )?;
-        kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;
-        let kind = kapsl_core::EngineKind::resolve(&manifest);
-        if (kind.uses_onnx_session() || kind.is_gguf())
-            && !crate::packs_published_for(&target.platform)
-        {
-            return Err(crate::packs_unpublished(&manifest, &target.platform).into());
-        }
-        let onnx_profile = if kind.uses_onnx_session() {
-            ensure_onnx_profile(&manifest, &device_info, requested.as_ref())?
-        } else {
-            None
-        };
-        let llama_profile = ensure_llama_profile(&manifest, &device_info, requested.as_ref());
-        if let Some(profile) = onnx_profile {
-            let mut onnx_target = target.clone();
-            onnx_target.accelerator = profile.accelerator();
-            if profile == OnnxBackendPackProfile::Cpu {
-                onnx_target.cuda_version = None;
-                onnx_target.driver_version = None;
-            }
-            let requirements = crate::onnx_backend_pack_requirements(&manifest, profile)?;
-            let plan = manager.plan_compatible_backend(&requirements, &onnx_target)?;
-            let identity = (plan.selected_backend.clone(), plan.profile.clone());
-            if ensured.insert(identity) {
-                report(EnsuredBackend {
-                    path: manager.ensure_pack(&plan.manifest)?,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&plan.manifest)),
-                    backend: plan.selected_backend,
-                    profile: plan.profile,
-                    selection_reason: Some(plan.selection_reason),
-                });
-            }
-        } else if let Some(profile) = llama_profile {
-            let identity = ("llama-cpp".to_string(), profile.profile().to_string());
-            if ensured.insert(identity) {
-                let mut llama_target = target.clone();
-                llama_target.accelerator = profile.accelerator();
-                if profile == LlamaCppBackendPackProfile::Cpu {
-                    llama_target.cuda_version = None;
-                    llama_target.driver_version = None;
-                }
-                let plan = manager.plan_llama_cpp(profile, &llama_target)?;
-                if requested.is_none() {
-                    let admission = crate::preliminary_llama_cpp_memory_admission(
-                        profile,
-                        &absolute,
-                        &manifest,
-                        &device_info,
-                        &plan.manifest,
-                        None,
-                    )?;
-                    if admission.status == crate::MemoryAdmissionStatus::Rejected {
-                        return Err(format!(
-                            "preliminary memory admission rejected `{}` before backend download: {}",
-                            manifest.project_name, admission.reason
-                        )
-                        .into());
-                    }
-                }
-                report(EnsuredBackend {
-                    backend: "llama-cpp".to_string(),
-                    profile: profile.profile().to_string(),
-                    path: manager.ensure_pack(&plan.manifest)?,
-                    selection_reason: None,
-                    constraints: requested
-                        .as_ref()
-                        .map(|_| PackConstraints::of(&plan.manifest)),
-                });
-            }
-        } else {
-            return Err(format!(
-                "model `{}` ({}) has no backend in Kapsl",
-                manifest.project_name,
-                kind.label()
-            )
-            .into());
+        let routed = crate::pack_route::routed_pack(&manager, &target, &manifest, named_backend)?;
+        if ensured.insert(routed.identity()) {
+            report(EnsuredBackend {
+                path: manager.ensure_pack(&routed.entry)?,
+                constraints: requested
+                    .as_ref()
+                    .map(|_| PackConstraints::of(&routed.entry)),
+                backend: routed.entry.backend,
+                profile: routed.entry.profile,
+                selection_reason: Some(routed.route.decision.reason),
+            });
         }
     }
     Ok(())
 }
 
-/// Installs and verifies the pack `args.backend` uses on the target: the one
-/// named by `args.target`, or this host's. The pack is the one a model of that
-/// backend would load, chosen by accelerator alone (llama.cpp: `cpu` or
-/// `cuda12`; ONNX: `cpu`, `cuda12` or `tensorrt10`; vLLM and SGLang: their
-/// one CUDA profile).
+/// Installs and verifies the pack of `args.backend` for the target: the one
+/// named by `args.target`, or this host's (see [`host_install_target`]). The
+/// pack is the build a load on that target runs when its package asks for no
+/// build: the build for the target's accelerator, else the next one
+/// (`BackendSelector::select_backend`).
 pub fn install_backend(
     args: BackendInstallRequest,
 ) -> Result<EnsuredBackend, kapsl_engine_core::DynError> {
@@ -239,143 +123,79 @@ pub fn install_backend(
         .as_deref()
         .map(BackendTarget::from_triple)
         .transpose()?;
-    // For this host, a pack it can never serve is refused. An explicit
-    // target prepares another host, which may run a CUDA build.
-    if requested.is_none() && args.backend.needs_cuda() && !cfg!(feature = "gpu-device-pool") {
-        return Err(format!(
-            "this build of Kapsl cannot serve {}: its packs need a CUDA build; pass --target <os>-<architecture>-cuda to prepare the pack for another host",
-            args.backend.name()
-        )
-        .into());
-    }
     let report_constraints = requested.is_some();
-    let target = match requested {
-        Some(target) => target,
-        None => host_install_target(
-            args.backend,
-            &kapsl_engine_core::runtime::resources::probe_devices(),
-        )?,
+    let (target, cpu_host) = match requested {
+        Some(target) => (target, None),
+        None => host_install_target(&kapsl_engine_core::runtime::resources::probe_devices()),
     };
     let manager = BackendManager::from_env(args.offline)?;
-    Ok(manager.install_backend(args.backend, target, report_constraints)?)
+    Ok(manager.install_backend(&args.backend, target, report_constraints, cpu_host.as_ref())?)
 }
 
-/// The target a load of `backend` on this host would use, or why this host
-/// has none for it.
-pub(crate) fn host_install_target(
-    backend: InstallableBackend,
-    device_info: &DeviceInfo,
-) -> Result<BackendTarget, String> {
+/// Why this host's install target is the CPU, for the message of a backend
+/// that has no build for the CPU: the reason, and the platform whose CUDA
+/// target prepares the backend's pack for another host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CpuHost {
+    pub(crate) reason: String,
+    pub(crate) cuda_platform: String,
+}
+
+/// The target a load on this host uses, and why it is the CPU when it is. A
+/// build without the runtime's GPU device pool serves models on the CPU
+/// only, so it installs CPU builds.
+pub(crate) fn host_install_target(device_info: &DeviceInfo) -> (BackendTarget, Option<CpuHost>) {
     let mut host = BackendTarget::current(device_info);
-    match backend {
-        // A portable build serves GGUF from the CPU pack even where a CUDA
-        // device is visible.
-        InstallableBackend::LlamaCpp => {
-            host.accelerator = crate::llama_cpp_host_accelerator(device_info);
-        }
-        // The caller named no CPU target, so say why this host has none: a
-        // platform without CUDA packs, or what the probe found. A GPU the host
-        // cannot see, as in a container started without one, looks the same
-        // as no GPU.
-        InstallableBackend::Vllm | InstallableBackend::Sglang
-            if host.accelerator == BackendAccelerator::Cpu =>
-        {
-            let platform_has_cuda = crate::published_pack_accelerators(&host.platform)
-                .contains(&BackendAccelerator::Cuda);
-            let (reason, cuda_platform) = if platform_has_cuda {
-                (
-                    "no CUDA device was found on this host".to_string(),
-                    host.platform.as_str(),
-                )
+    let platform_has_cuda =
+        crate::published_pack_accelerators(&host.platform).contains(&BackendAccelerator::Cuda);
+    let reason = if !platform_has_cuda {
+        Some(format!(
+            "Kapsl on {} serves models on the CPU only",
+            host.platform
+        ))
+    } else if !cfg!(feature = "gpu-device-pool") {
+        Some("this build of Kapsl serves models on the CPU only".to_string())
+    } else if host.accelerator == BackendAccelerator::Cpu {
+        // A GPU the host cannot see, as in a container started without one,
+        // looks the same as no GPU.
+        Some("no CUDA device was found on this host".to_string())
+    } else {
+        None
+    };
+    let cpu_host = reason.map(|reason| {
+        host.accelerator = BackendAccelerator::Cpu;
+        CpuHost {
+            reason,
+            cuda_platform: if platform_has_cuda {
+                host.platform.clone()
             } else {
-                (
-                    format!("Kapsl on {} serves models on the CPU only", host.platform),
-                    "linux-x86_64",
-                )
-            };
-            return Err(format!(
-                "{reason}, and {} runs on CUDA only; pass --target {cuda_platform}-cuda to prepare the pack for another host",
-                backend.name(),
-            ));
+                "linux-x86_64".to_string()
+            },
         }
-        InstallableBackend::Onnx | InstallableBackend::Vllm | InstallableBackend::Sglang => {}
-    }
-    Ok(host)
+    });
+    (host, cpu_host)
 }
 
 impl BackendManager {
+    /// Install the pack of `backend` for `target`. `cpu_host` says why this
+    /// host's target is the CPU, when it is.
     pub(crate) fn install_backend(
         &self,
-        backend: InstallableBackend,
+        backend: &BackendRequest,
         mut target: BackendTarget,
         report_constraints: bool,
+        cpu_host: Option<&CpuHost>,
     ) -> Result<EnsuredBackend, BackendManagerError> {
-        let name = backend.name();
-        let published = match backend {
-            InstallableBackend::LlamaCpp | InstallableBackend::Onnx => {
-                crate::packs_published_for(&target.platform)
-            }
-            // The signed index alone says where these packs exist.
-            InstallableBackend::Vllm | InstallableBackend::Sglang => true,
-        };
-        if !published {
-            return Err(BackendManagerError::new(format!(
-                "signed {name} backend packs are not published for {}",
-                target.platform
-            )));
-        }
         if target.accelerator == BackendAccelerator::Cpu {
             target.cuda_version = None;
             target.driver_version = None;
         }
-        let pack = match backend {
-            InstallableBackend::LlamaCpp => {
-                // The llama.cpp packs have no TensorRT profile: such a host
-                // runs the CUDA one, as `ensure` picks it.
-                let profile = if target.accelerator == BackendAccelerator::Cpu {
-                    LlamaCppBackendPackProfile::Cpu
-                } else {
-                    LlamaCppBackendPackProfile::Cuda12
-                };
-                target.accelerator = profile.accelerator();
-                self.plan_llama_cpp(profile, &target)?.manifest
-            }
-            InstallableBackend::Onnx => {
-                let profile = match target.accelerator {
-                    BackendAccelerator::Cpu => OnnxBackendPackProfile::Cpu,
-                    BackendAccelerator::Cuda => OnnxBackendPackProfile::Cuda12,
-                    BackendAccelerator::TensorRt => OnnxBackendPackProfile::TensorRt10,
-                };
-                let pack = self.select_pack(
-                    &self.load_index()?,
-                    "onnx",
-                    Some(profile.profile()),
-                    &target,
-                )?;
-                // Activation accepts only the standard adapter ABI.
-                if pack.adapter_abi.as_deref() != Some(STANDARD_NATIVE_ADAPTER_ABI) {
-                    return Err(BackendManagerError::new(format!(
-                        "the ONNX backend pack {}/{} does not implement {STANDARD_NATIVE_ADAPTER_ABI}",
-                        pack.backend, pack.profile
-                    )));
-                }
-                pack
-            }
-            InstallableBackend::Vllm | InstallableBackend::Sglang => {
-                if target.accelerator == BackendAccelerator::Cpu {
-                    return Err(BackendManagerError::new(format!(
-                        "the {name} backend runs on CUDA only, and the {} target has none",
-                        target.platform
-                    )));
-                }
-                let id = if backend == InstallableBackend::Vllm {
-                    "vllm"
-                } else {
-                    "sglang"
-                };
-                self.plan_managed_pack(id, name, &target)?.manifest
-            }
+        let Some(id) = backend.pack_id() else {
+            return Err(BackendManagerError::new(
+                "`kapsl backend install` needs a backend: `auto` chooses one for each model",
+            ));
         };
+        let pack = self.contract_install_pack(id, &target, cpu_host)?;
         Ok(EnsuredBackend {
             path: self.ensure_pack(&pack)?,
             constraints: report_constraints.then(|| PackConstraints::of(&pack)),
@@ -383,6 +203,36 @@ impl BackendManager {
             profile: pack.profile,
             selection_reason: None,
         })
+    }
+
+    /// The index entry of the pack of backend `id` that `target` runs
+    /// without a model, among the backend contract v1 packs of the signed
+    /// index.
+    fn contract_install_pack(
+        &self,
+        id: &str,
+        target: &BackendTarget,
+        cpu_host: Option<&CpuHost>,
+    ) -> Result<BackendPackManifest, BackendManagerError> {
+        let catalog = SignedPackCatalog::new(self.clone());
+        let packs = catalog.candidates().map_err(BackendManagerError::new)?;
+        let selector = BackendSelector::new(target.clone(), self.runtime_version())
+            .map_err(BackendManagerError::new)?;
+        let selection = selector.select_backend(&packs, id).map_err(|error| {
+            let known = packs.iter().any(|pack| pack.names().any(|name| name == id));
+            match cpu_host {
+                // The backend exists, and this host offers it only the CPU.
+                Some(host) if known => BackendManagerError::new(format!(
+                    "{}, and {error}; pass --target {}-cuda to prepare its pack for another host",
+                    host.reason, host.cuda_platform
+                )),
+                _ => BackendManagerError::new(error),
+            }
+        })?;
+        let (_, entry) = catalog
+            .signed_entry(&selection)
+            .map_err(BackendManagerError::new)?;
+        Ok(entry)
     }
 }
 

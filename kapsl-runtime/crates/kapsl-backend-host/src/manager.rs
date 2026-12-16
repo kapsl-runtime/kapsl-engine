@@ -41,13 +41,8 @@ use validate::*;
 pub(crate) const BACKEND_INDEX_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_PACK_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_RUNTIME_ABI: u32 = 1;
-pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";
-pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";
-pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";
 pub(crate) const STANDARD_NATIVE_ADAPTER_ABI: &str = "kapsl-backend-v1";
 pub(crate) const MANAGED_ADAPTER_ABI: &str = "kapsl-managed-v1";
-pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";
-pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str = "cuda12";
 
 const BACKEND_INDEX_URL_ENV: &str = "KAPSL_BACKEND_INDEX_URL";
 const BACKEND_INDEX_PATH_ENV: &str = "KAPSL_BACKEND_INDEX_PATH";

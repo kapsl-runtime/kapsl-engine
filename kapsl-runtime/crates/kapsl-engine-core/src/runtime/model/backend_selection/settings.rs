@@ -6,6 +6,7 @@ use jsonschema::paths::{Location, LocationSegment};
 use kapsl_core::loader::Manifest;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{Map, Value};
+use std::fmt;
 use std::str::FromStr;
 
 /// One operator override of a pack setting, written `<key>=<value>`.
@@ -38,6 +39,33 @@ impl FromStr for SettingOverride {
     }
 }
 
+impl fmt::Display for SettingOverride {
+    /// `<key>=<value>` with the value as JSON: what [`FromStr`] reads back.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}={}", self.key, self.value)
+    }
+}
+
+/// Settings the host adds to the settings of one load, between the ones the
+/// package declares and the load's own overrides.
+///
+/// The process entry point implements it for operator settings that reach a
+/// pack some other way than as pack settings: flags and environment
+/// variables an earlier release read itself. The engine applies what it
+/// returns and does not interpret it; the pack's `settings_schema` checks
+/// the result as it checks any other setting.
+pub trait PackSettingDefaults: Send + Sync {
+    /// The overrides for a load on `pack`, given the settings the package
+    /// `declared` for it. `model_id` is the model the load is for, when it is
+    /// one model's.
+    fn for_pack(
+        &self,
+        model_id: Option<u32>,
+        pack: &PackManifest,
+        declared: &Map<String, Value>,
+    ) -> Vec<SettingOverride>;
+}
+
 /// The settings of one load for its backend pack: the object a package
 /// declares under `metadata.serving.<backend id>`, with the operator's
 /// overrides on top.
@@ -61,16 +89,66 @@ impl PackSettings {
         pack: &PackManifest,
         overrides: &[SettingOverride],
     ) -> Result<Self, String> {
+        Self::for_load(manifest, pack, None, overrides)
+    }
+
+    /// The settings of `manifest` for `pack`, as [`Self::for_pack`] reads
+    /// them, with the settings `host` adds for model `model_id` between the
+    /// package's and `overrides`.
+    pub(super) fn for_load(
+        manifest: &Manifest,
+        pack: &PackManifest,
+        host: Option<(&dyn PackSettingDefaults, Option<u32>)>,
+        overrides: &[SettingOverride],
+    ) -> Result<Self, String> {
         let mut settings = declared(manifest, pack)?;
-        for SettingOverride { key, value } in overrides {
-            if value.is_null() {
-                settings.remove(key);
-            } else {
-                settings.insert(key.clone(), value.clone());
-            }
+        if let Some((defaults, model_id)) = host {
+            let added = defaults.for_pack(model_id, pack, &settings);
+            apply(&mut settings, &added);
         }
+        apply(&mut settings, overrides);
         check(pack, &settings)?;
         Ok(Self(settings))
+    }
+
+    /// The overrides that give another process planning the same load of
+    /// `manifest` on `pack` these settings: every setting, and `null` for
+    /// each other key the package declares or the pack's schema names, which
+    /// takes away what that process would add for itself. An isolated
+    /// worker gets them on its command line. A key with `=` in it cannot be
+    /// written there and is left out: the worker reads it from the package.
+    pub(in crate::runtime::model) fn worker_overrides(
+        &self,
+        manifest: &Manifest,
+        pack: &PackManifest,
+    ) -> Vec<SettingOverride> {
+        let mut overrides: Vec<SettingOverride> = self
+            .0
+            .iter()
+            .map(|(key, value)| SettingOverride {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        let declared = declared(manifest, pack).unwrap_or_default();
+        let named = pack
+            .settings_schema
+            .as_ref()
+            .and_then(|schema| schema.get("properties"))
+            .and_then(Value::as_object);
+        let others = declared
+            .keys()
+            .chain(named.into_iter().flat_map(|properties| properties.keys()));
+        for key in others {
+            if !overrides.iter().any(|existing| existing.key == *key) {
+                overrides.push(SettingOverride {
+                    key: key.clone(),
+                    value: Value::Null,
+                });
+            }
+        }
+        overrides.retain(|setting| !setting.key.contains('='));
+        overrides
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -85,8 +163,26 @@ impl PackSettings {
         &self.0
     }
 
+    /// What the pack is given: these settings without the switch a 0.3.2
+    /// package turns elastic KV on with, which is the engine's.
+    pub fn for_the_pack(&self) -> Map<String, Value> {
+        super::kv::without_switch_of_0_3_2(&self.0)
+    }
+
     pub fn into_object(self) -> Map<String, Value> {
         self.0
+    }
+}
+
+/// Apply `overrides` to `settings` in order. A `null` value removes the
+/// setting.
+fn apply(settings: &mut Map<String, Value>, overrides: &[SettingOverride]) {
+    for SettingOverride { key, value } in overrides {
+        if value.is_null() {
+            settings.remove(key);
+        } else {
+            settings.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -119,7 +215,8 @@ fn check(pack: &PackManifest, settings: &Map<String, Value>) -> Result<(), Strin
         .map_err(|error| {
             format!("the settings schema of backend pack `{pack_name}` cannot be used: {error}")
         })?;
-    let settings = Value::Object(settings.clone());
+    // The engine's 0.3.2 switch is not the pack's to accept.
+    let settings = Value::Object(super::kv::without_switch_of_0_3_2(settings));
     let mut problems = validator.iter_errors(&settings).map(|error| {
         let setting = setting_name(error.instance_path());
         if setting.is_empty() {

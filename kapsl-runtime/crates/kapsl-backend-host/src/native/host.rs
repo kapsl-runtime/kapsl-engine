@@ -1,14 +1,13 @@
 //! The host of native packs: it loads each pack's library once and builds
 //! engines on it.
 
-use crate::native::{
-    load_native_backend_pack, native_pack_engine, ActiveNativePack, NativeOptions,
-};
+use crate::native::kv_native::NativeKvHost;
+use crate::native::{load_native_backend_pack, native_pack_engine, ActiveNativePack};
 use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::model::{InstalledPack, NativeBackendPackIdentity};
+use kapsl_engine_core::runtime::model::InstalledPack;
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
-use kapsl_pack_manifest::{ExecutionMode, PackManifest};
+use kapsl_pack_manifest::{ExecutionMode, KvMode, PackManifest, BACKEND_DEVICE_ALLOCATION};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -28,6 +27,10 @@ pub(crate) struct NativePackManifest {
     pub(crate) capabilities: BackendPackCapabilities,
     pub(crate) formats: Vec<String>,
     pub(crate) tasks: Vec<String>,
+    /// The pack allocates its device memory itself and reports it
+    /// (`memory_behavior.device_allocation: "backend"`), instead of taking
+    /// it from the governed device allocator.
+    pub(crate) owns_device_memory: bool,
 }
 
 impl NativePackManifest {
@@ -47,6 +50,8 @@ impl From<&BackendPackManifest> for NativePackManifest {
             capabilities: pack.capabilities.clone(),
             formats: pack.formats.clone(),
             tasks: pack.tasks.clone(),
+            owns_device_memory: pack.memory_behavior.device_allocation.as_deref()
+                == Some(BACKEND_DEVICE_ALLOCATION),
         }
     }
 }
@@ -73,6 +78,8 @@ impl From<&PackManifest> for NativePackManifest {
             },
             formats: pack.formats.clone(),
             tasks: pack.tasks.clone(),
+            owns_device_memory: pack.memory_behavior.device_allocation.as_deref()
+                == Some(BACKEND_DEVICE_ALLOCATION),
         }
     }
 }
@@ -92,9 +99,8 @@ impl NativePackHost {
         Arc::new(Self::default())
     }
 
-    /// The host of this process. The llama.cpp and ONNX routes load their
-    /// packs on it, so a process that installs it as its [`PackHost`] loads
-    /// each library once whichever way a model reaches it.
+    /// The host of this process, which the engine installs as its
+    /// [`PackHost`] so that each library is loaded once.
     pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<NativePackHost>> = OnceLock::new();
         Arc::clone(SHARED.get_or_init(Self::new))
@@ -127,24 +133,6 @@ impl NativePackHost {
         let pack = load_native_backend_pack(manifest, root)?;
         active.push(Arc::clone(&pack));
         Ok(pack)
-    }
-
-    /// The loaded pack `identity` names, if it was activated.
-    pub(super) fn active_pack(
-        &self,
-        identity: &NativeBackendPackIdentity,
-    ) -> Option<Arc<ActiveNativePack>> {
-        let identity = (
-            identity.backend.as_str(),
-            identity.profile.as_str(),
-            identity.pack_version.as_str(),
-        );
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .find(|pack| pack.manifest.identity() == identity)
-            .cloned()
     }
 
     /// The loaded pack of an installed backend contract v1 pack.
@@ -184,6 +172,8 @@ impl PackHost for NativePackHost {
             ));
         };
         let pack = self.activate_installed(replica.pack)?;
+        let settings = replica.settings.for_the_pack();
+        let kv = engine_kv(resources, &replica, device_id)?;
         native_pack_engine(
             pack,
             replica.manifest,
@@ -191,8 +181,68 @@ impl PackHost for NativePackHost {
             device_id,
             replica.model_id,
             replica.replica_id,
-            NativeOptions::Settings(replica.settings.as_object()),
+            &settings,
+            kv,
         )
+    }
+}
+
+/// The engine-owned KV pools of a replica whose pack takes its KV memory
+/// from the engine (`kv_mode: shared_pool`): from the device's arena,
+/// leased under the pack's id, or, with elastic KV, from the model's own
+/// elastic pool. The pools are made when the pack asks, during its load.
+fn engine_kv(
+    resources: &RuntimeResources,
+    replica: &PackReplicaRequest<'_>,
+    device_id: usize,
+) -> Result<Option<NativeKvHost>, String> {
+    let manifest = &replica.pack.manifest;
+    if manifest.kv_mode != Some(KvMode::SharedPool) {
+        if replica.kv.live_resize.is_some() {
+            log::warn!(
+                "elastic KV (live_resize) is set for model {}, but backend pack {}/{} keeps its own KV memory; ignored",
+                replica.model_id,
+                manifest.backend,
+                manifest.profile
+            );
+        }
+        return Ok(None);
+    }
+    #[cfg(feature = "gpu-device-pool")]
+    {
+        use crate::kv_pool::KvPoolHost;
+        use kapsl_engine_core::runtime::memory::ElasticKvPolicy;
+        use kapsl_hal::pool_backend::PoolBackend;
+
+        let regions = resources.memory().gpu_device_pool(device_id)?;
+        let pools = match replica.kv.live_resize {
+            Some(live_resize) => KvPoolHost::elastic(
+                &regions,
+                Arc::clone(resources.elastic_kv()),
+                ElasticKvPolicy {
+                    shrink_idle: live_resize.shrink_idle,
+                },
+                device_id,
+                replica.model_id,
+                replica.replica_id,
+            ),
+            None => KvPoolHost::arena(
+                &regions,
+                PoolBackend::named(&manifest.backend),
+                device_id,
+                replica.model_id,
+                replica.replica_id,
+            )?,
+        };
+        NativeKvHost::new(Box::new(pools)).map(Some)
+    }
+    #[cfg(not(feature = "gpu-device-pool"))]
+    {
+        let _ = (resources, device_id);
+        Err(format!(
+            "backend pack {}/{} takes its KV memory from the engine, but this runtime was built without GPU pool authority",
+            manifest.backend, manifest.profile
+        ))
     }
 }
 

@@ -50,7 +50,7 @@ pub use domain::*;
 pub(crate) use elastic_kv::ElasticKvRoom;
 pub use elastic_kv::{
     ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
-    ElasticKvRequest, ElasticKvSource, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
+    ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
 };
 pub use error::*;
 pub(crate) use gpu_region_metrics::GpuRegionMetrics;

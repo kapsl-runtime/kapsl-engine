@@ -28,7 +28,9 @@ kapsl-engine-api = "0.3.2"
 # Only `cuda_ordinal`, which needs neither llama.cpp nor ONNX Runtime.
 kapsl-llm = { version = "0.6.0", default-features = false }
 kapsl-loader = "0.4.0"
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"
+# The `kapsl-kv-native` host extension: engine-owned KV pools for packs.
+kapsl-kv-abi = "0.6.4"
 tokio = { version = "1.0", features = ["full"] }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }

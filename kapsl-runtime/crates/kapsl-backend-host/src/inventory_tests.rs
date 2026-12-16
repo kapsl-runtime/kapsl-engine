@@ -1,11 +1,8 @@
 //! The pack host's reading of an inventory the runtime restricted: where
-//! placement plans for the CPU, the ONNX pack profile and the backend-pack
-//! target are the CPU ones too. No GPU: the inventories are hand-written.
+//! placement plans for the CPU, the backend-pack target is the CPU one too.
+//! No GPU: the inventories are hand-written.
 
-use crate::{
-    current_platform, onnx_pack_profile_for_manifest, published_pack_accelerators,
-    BackendAccelerator, BackendTarget, OnnxBackendPackProfile,
-};
+use crate::{current_platform, published_pack_accelerators, BackendAccelerator, BackendTarget};
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
 use kapsl_engine_core::runtime::resources::restrict_to_build;
 use kapsl_hal::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
@@ -51,49 +48,22 @@ fn gpu_workstation() -> DeviceInfo {
     }
 }
 
-/// A package that names no execution provider, like the library's models.
-fn onnx_manifest_without_a_provider() -> kapsl_core::Manifest {
-    kapsl_core::Manifest {
-        project_name: "all-minilm-l6-v2".to_string(),
-        framework: "onnx".to_string(),
-        version: "1.0.0".to_string(),
-        created_at: "2026-12-06T00:00:00Z".to_string(),
-        format: Some("onnx".to_string()),
-        model_type: Some("embedding".to_string()),
-        task: Some("embed".to_string()),
-        model_file: "model.onnx".to_string(),
-        metadata: None,
-        hardware_requirements: kapsl_core::HardwareRequirements::default(),
-        cron_jobs: Vec::new(),
-    }
-}
-
 #[test]
 fn a_build_without_cuda_resolves_the_cpu_packs_on_a_gpu_machine() {
-    let manifest = onnx_manifest_without_a_provider();
-
     // The probe result as it is asks for the CUDA packs (issue #329), where
     // they are published.
     let probed = gpu_workstation();
-    let (profile, accelerator) =
+    let accelerator =
         if published_pack_accelerators(&current_platform()).contains(&BackendAccelerator::Cuda) {
-            (OnnxBackendPackProfile::Cuda12, BackendAccelerator::Cuda)
+            BackendAccelerator::Cuda
         } else {
-            (OnnxBackendPackProfile::Cpu, BackendAccelerator::Cpu)
+            BackendAccelerator::Cpu
         };
-    assert_eq!(
-        onnx_pack_profile_for_manifest(&manifest, &probed),
-        Ok(Some(profile))
-    );
     assert_eq!(BackendTarget::current(&probed).accelerator, accelerator);
 
     // Restricted to what the build can use, it asks for the CPU ones.
     let mut info = gpu_workstation();
     restrict_to_build(&mut info, false);
-    assert_eq!(
-        onnx_pack_profile_for_manifest(&manifest, &info),
-        Ok(Some(OnnxBackendPackProfile::Cpu))
-    );
     let target = BackendTarget::current(&info);
     assert_eq!(target.accelerator, BackendAccelerator::Cpu);
     assert_eq!(target.cuda_version, None);

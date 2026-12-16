@@ -622,7 +622,7 @@ fn a_pack_has_the_0_3_2_settings_of_its_backend_group() {
         assert_eq!(settings_of_0_3_2(backend), settings, "{backend}");
     }
 
-    // A workload is named by its pack id; the llama.cpp route's group also by
+    // A workload is named by its pack id; the GGUF group of 0.3.2 also by
     // the llama.cpp pack's.
     assert_eq!(
         quota_names(PoolBackend::named("vendor.backend-1")),

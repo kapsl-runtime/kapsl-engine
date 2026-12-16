@@ -182,7 +182,8 @@ worker readiness.
 - [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
 - [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool/regions.rs)
 - [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/kv/control/shared_pool.rs)
-- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/shared_pool.rs)
+- [Engine-owned KV for native packs](../kapsl-runtime/crates/kapsl-backend-host/src/kv_pool.rs)
+  and [its host extension](../kapsl-runtime/crates/kapsl-backend-host/src/native/kv_native.rs)
 - [Native allocator bridge](../kapsl-runtime/crates/kapsl-backend-host/src/native/allocator.rs)
 
 In the sibling repositories: the HAL regions are in

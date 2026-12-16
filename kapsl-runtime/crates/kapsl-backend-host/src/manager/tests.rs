@@ -1,14 +1,10 @@
 use crate::manager::{
-    current_platform, ensure_onnx_profile, host_install_target, lexical_target_stays_inside,
+    current_platform, host_install_target, lexical_target_stays_inside,
     published_pack_accelerators, read_json_bounded, sha256_file, validate_payload_manifest,
-    BackendAccelerator, BackendAcceleratorRequirements, BackendExecutionMode, BackendIndex,
-    BackendInstaller, BackendManager, BackendMemoryBehavior, BackendMemoryManifest,
-    BackendPackCapabilities, BackendPackManifest, BackendPackRequirements, BackendPayloadManifest,
-    BackendTarget, EnsuredBackend, InstallableBackend, InstalledPackRecord,
-    LlamaCppBackendPackProfile, ManagerResult, OnnxBackendPackProfile, PackConstraints,
-    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, LLAMA_CPP_CPU_PACK_PROFILE,
-    LLAMA_CPP_CUDA12_PACK_PROFILE, MANAGED_ADAPTER_ABI, MAX_MANIFEST_BYTES, ONNX_CPU_PACK_PROFILE,
-    ONNX_CUDA12_PACK_PROFILE, ONNX_TENSORRT10_PACK_PROFILE, PAYLOAD_MANIFEST_NAME,
+    BackendAccelerator, BackendExecutionMode, BackendIndex, BackendInstaller, BackendManager,
+    BackendMemoryManifest, BackendPackManifest, BackendPayloadManifest, BackendTarget, CpuHost,
+    EnsuredBackend, InstalledPackRecord, ManagerResult, PackConstraints,
+    BACKEND_INDEX_SCHEMA_VERSION, INSTALL_RECORD_NAME, MAX_MANIFEST_BYTES, PAYLOAD_MANIFEST_NAME,
     STANDARD_NATIVE_ADAPTER_ABI,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,6 +12,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use kapsl_engine_core::runtime::model::BackendRequest;
 use kapsl_hal::device::DeviceInfo;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -177,53 +174,6 @@ fn tensorrt_target() -> BackendTarget {
     }
 }
 
-fn standard_native_pack(
-    mut pack: BackendPackManifest,
-    backend: &str,
-    profile: &str,
-    accelerator: &str,
-) -> BackendPackManifest {
-    let uses_device = accelerator != "cpu";
-    pack.backend = backend.to_string();
-    pack.profile = profile.to_string();
-    pack.adapter_abi = Some(STANDARD_NATIVE_ADAPTER_ABI.to_string());
-    pack.accelerator_profile = accelerator.to_string();
-    pack.accelerator_requirements = BackendAcceleratorRequirements {
-        kind: Some(accelerator.to_string()),
-        execution_providers: vec![accelerator.to_string()],
-        implicit_cpu_fallback: Some(false),
-    };
-    pack.minimum_cuda = uses_device.then(|| "12.0".to_string());
-    pack.execution_mode = BackendExecutionMode::Native;
-    pack.kv_mode = None;
-    pack.formats = vec!["onnx".to_string()];
-    pack.model_types = Vec::new();
-    pack.tasks = vec!["forward".to_string(), "generate".to_string()];
-    pack.capabilities = BackendPackCapabilities {
-        batching: true,
-        streaming: true,
-        cancellation: true,
-        memory_reporting: true,
-        governed_device_allocator: uses_device,
-        scoped_device_allocator: uses_device,
-        kv_participation: false,
-        concurrent_inference: true,
-    };
-    pack.memory_behavior = BackendMemoryBehavior {
-        allocation_scope: uses_device.then(|| "kapsl-scoped-device-allocator-v1".to_string()),
-        device_allocation: Some(if uses_device {
-            "host-governed-scoped".to_string()
-        } else {
-            "none".to_string()
-        }),
-        planned_reporting: true,
-        live_reporting: true,
-        request_reporting: true,
-        synchronize_before_free: uses_device,
-    };
-    pack
-}
-
 fn add_signed_blake3(root: &Path, pack: &mut BackendPackManifest, signing: &SigningKey) {
     pack.files_blake3 = Some(BTreeMap::from([(
         pack.entrypoint.clone(),
@@ -250,80 +200,17 @@ fn write_signed_index(root: &Path, packs: Vec<BackendPackManifest>, signing: &Si
     .unwrap();
 }
 
-/// The fixture's pack as an adapter-process pack of `backend`.
-fn managed_pack(base: &BackendPackManifest, backend: &str, profile: &str) -> BackendPackManifest {
-    let mut pack = base.clone();
-    pack.backend = backend.to_string();
-    pack.profile = profile.to_string();
-    pack.execution_mode = BackendExecutionMode::Managed;
-    pack.adapter_abi = Some(MANAGED_ADAPTER_ABI.to_string());
-    pack
-}
-
-fn sglang_pack(base: &BackendPackManifest) -> BackendPackManifest {
-    let mut sglang = managed_pack(base, "sglang", "cu130");
-    sglang.pack_version = "0.5.23".to_string();
-    sglang
-}
-
-fn vllm_pack(base: &BackendPackManifest) -> BackendPackManifest {
-    managed_pack(base, "vllm", "cu130-flash-attn")
-}
-
-/// The fixture's pack, chosen from the signed index as an install would.
+/// The fixture's pack, read from the signed index and checked for a CUDA
+/// target.
 fn plan_fixture_pack(manager: &BackendManager) -> ManagerResult<BackendPackManifest> {
-    manager.select_pack(&manager.load_index()?, "vllm", None, &cuda_target())
-}
-
-#[test]
-fn sglang_and_vllm_packs_are_planned_from_their_own_index_entries() {
-    let (root, manager, base, signing) = fixture();
-    let vllm = vllm_pack(&base);
-    let sglang = sglang_pack(&base);
-    write_signed_index(root.path(), vec![vllm.clone(), sglang.clone()], &signing);
-
-    let plan = manager
-        .plan_managed_pack("sglang", "SGLang", &cuda_target())
-        .unwrap();
-    assert_eq!(plan.manifest, sglang);
-    assert_eq!(plan.selected_backend, "sglang");
-    assert_eq!(plan.profile, "cu130");
-    assert_eq!(plan.execution_mode, "managed");
-    assert!(plan.selection_reason.contains("SGLang"));
-    assert!(plan.download_required);
-    assert_eq!(
-        manager
-            .plan_managed_pack("vllm", "vLLM", &cuda_target())
-            .unwrap()
-            .manifest,
-        vllm
-    );
-}
-
-#[test]
-fn sglang_pack_must_be_in_the_signed_index() {
-    // The fixture index carries only the fixture's pack.
-    let (_root, manager, _base, _signing) = fixture();
-    let error = manager
-        .plan_managed_pack("sglang", "SGLang", &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("no compatible signed backend pack for `sglang`"),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_pack_from_before_contract_v1_is_not_planned() {
-    // The fixture's pack is an `external` vLLM pack of an earlier release.
-    let (_root, manager, _base, _signing) = fixture();
-    let error = manager
-        .plan_managed_pack("vllm", "vLLM", &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("the vLLM backend pack vllm/"), "{error}");
-    assert!(error.contains("managed execution mode"), "{error}");
+    let index = manager.load_index()?;
+    let pack = index
+        .packs
+        .into_iter()
+        .find(|pack| pack.backend == "vllm")
+        .expect("the fixture's pack");
+    manager.validate_pack_for_target(&pack, &cuda_target())?;
+    Ok(pack)
 }
 
 #[test]
@@ -449,223 +336,6 @@ fn signed_pack_installs_atomically_and_is_reused() {
 }
 
 #[test]
-fn capability_resolver_filters_model_contract_and_records_reason() {
-    let (_root, manager, pack, _) = fixture();
-    let mut compatible = standard_native_pack(pack.clone(), "fake-a", "cpu", "cpu");
-    compatible.priority = 20;
-    let mut wrong_task = standard_native_pack(pack, "fake-b", "cpu", "cpu");
-    wrong_task.priority = 100;
-    wrong_task.tasks = vec!["classify".to_string()];
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![wrong_task, compatible],
-    };
-    let requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        model_type: Some("causal-lm".to_string()),
-        task: Some("generate".to_string()),
-        execution_mode: Some(BackendExecutionMode::Native),
-        capabilities: BackendPackCapabilities {
-            batching: true,
-            streaming: true,
-            cancellation: true,
-            memory_reporting: true,
-            ..BackendPackCapabilities::default()
-        },
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-a");
-    assert!(selected
-        .reason
-        .contains("capability-based automatic selection"));
-    assert!(selected.reason.contains("causal-lm"));
-    assert!(selected.reason.contains("generate"));
-}
-
-#[test]
-fn capability_resolver_requires_the_selected_execution_provider() {
-    let (_root, manager, pack, _) = fixture();
-    let mut cuda = standard_native_pack(pack.clone(), "fake-cuda", "cuda12", "cuda");
-    cuda.priority = 100;
-    let tensorrt = standard_native_pack(pack, "fake-tensorrt", "tensorrt10", "tensorrt");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![cuda, tensorrt],
-    };
-    let requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        execution_provider: Some("tensorrt".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &tensorrt_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-tensorrt");
-    assert!(selected.reason.contains("provider `tensorrt`"));
-}
-
-#[test]
-fn capability_resolver_orders_semantic_versions_numerically() {
-    let (_root, manager, pack, _) = fixture();
-    let mut older = standard_native_pack(pack.clone(), "fake", "cpu", "cpu");
-    older.pack_version = "0.9.0".to_string();
-    let mut newer = standard_native_pack(pack, "fake", "cpu", "cpu");
-    newer.pack_version = "0.10.0".to_string();
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![older, newer],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.pack_version, "0.10.0");
-}
-
-#[test]
-fn explicit_backend_pin_fails_without_substitution() {
-    let (_root, manager, pack, _) = fixture();
-    let available = standard_native_pack(pack, "available", "cpu", "cpu");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![available],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("required".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("explicit backend `required`"));
-    assert!(error.contains("no compatible signed pack"));
-    assert!(!error.contains("selected available"));
-}
-
-#[test]
-fn equally_ranked_automatic_candidates_are_ambiguous() {
-    let (_root, manager, pack, _) = fixture();
-    let first = standard_native_pack(pack.clone(), "fake-a", "cpu", "cpu");
-    let second = standard_native_pack(pack, "fake-b", "cpu", "cpu");
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![second, first],
-    };
-    let mut requirements = BackendPackRequirements {
-        format: Some("onnx".to_string()),
-        task: Some("forward".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("ambiguous"));
-    assert!(error.contains("fake-a/cpu"));
-    assert!(error.contains("fake-b/cpu"));
-
-    requirements.backend_pin = Some("fake-b".to_string());
-    let selected = manager
-        .select_compatible_pack(&index, &requirements, &cpu_target())
-        .unwrap();
-    assert_eq!(selected.manifest.backend, "fake-b");
-}
-
-#[test]
-fn scoped_allocator_requirement_rejects_unscoped_accelerator_pack() {
-    let (_root, manager, pack, _) = fixture();
-    let mut unscoped = standard_native_pack(pack, "fake-gpu", "cuda12", "cuda");
-    unscoped.capabilities.scoped_device_allocator = false;
-    unscoped.memory_behavior.allocation_scope = None;
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![unscoped],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake-gpu".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("generate".to_string()),
-        execution_mode: Some(BackendExecutionMode::Native),
-        capabilities: BackendPackCapabilities {
-            memory_reporting: true,
-            governed_device_allocator: true,
-            scoped_device_allocator: true,
-            ..BackendPackCapabilities::default()
-        },
-        allocation_scope: Some("kapsl-scoped-device-allocator-v1".to_string()),
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("scoped_device_allocator"));
-}
-
-#[test]
-fn governed_allocator_requirement_rejects_missing_device_synchronization() {
-    let (_root, manager, pack, _) = fixture();
-    let mut unsynchronized = standard_native_pack(pack, "fake-gpu", "cuda12", "cuda");
-    unsynchronized.memory_behavior.synchronize_before_free = false;
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-09-03T00:00:00Z".to_string(),
-        packs: vec![unsynchronized],
-    };
-    let requirements = BackendPackRequirements {
-        backend_pin: Some("fake-gpu".to_string()),
-        format: Some("onnx".to_string()),
-        task: Some("generate".to_string()),
-        execution_provider: Some("cuda".to_string()),
-        capabilities: BackendPackCapabilities {
-            governed_device_allocator: true,
-            scoped_device_allocator: true,
-            ..BackendPackCapabilities::default()
-        },
-        allocation_scope: Some("kapsl-scoped-device-allocator-v1".to_string()),
-        synchronize_before_free: true,
-        ..BackendPackRequirements::default()
-    };
-
-    let error = manager
-        .select_compatible_pack(&index, &requirements, &cuda_target())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("synchronize the device"));
-}
-
-#[test]
 fn adapter_abi_is_explicit_and_fail_closed() {
     let (_root, manager, mut pack, _) = fixture();
     pack.execution_mode = BackendExecutionMode::Native;
@@ -718,123 +388,8 @@ fn payload_must_repeat_the_signed_adapter_abi() {
     assert!(validate_payload_manifest(&signed, &payload).is_err());
 }
 
-#[test]
-fn llama_cpp_plan_requires_an_exact_native_profile() {
-    let (_root, manager, mut pack, signing) = fixture();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = LLAMA_CPP_CPU_PACK_PROFILE.to_string();
-    pack.accelerator_profile = "cpu".to_string();
-    pack.minimum_cuda = None;
-    pack.execution_mode = BackendExecutionMode::Native;
-    pack.kv_mode = Some("native".to_string());
-    let index = BackendIndex {
-        schema_version: BACKEND_INDEX_SCHEMA_VERSION,
-        runtime_version: manager.runtime_version().to_string(),
-        generated_at: "2026-08-25T00:00:00Z".to_string(),
-        packs: vec![pack],
-    };
-    let bytes = serde_json::to_vec_pretty(&index).unwrap();
-    let index_path = manager.config.index_path.as_ref().unwrap();
-    fs::write(index_path, &bytes).unwrap();
-    fs::write(
-        format!("{}.sig", index_path.display()),
-        sign_index(&signing, &bytes),
-    )
-    .unwrap();
-
-    let plan = manager
-        .plan_llama_cpp(LlamaCppBackendPackProfile::Cpu, &cpu_target())
-        .unwrap();
-    assert_eq!(plan.selected_backend, "llama-cpp");
-    assert_eq!(plan.profile, LLAMA_CPP_CPU_PACK_PROFILE);
-    assert_eq!(plan.execution_mode, "native");
-    assert!(manager
-        .plan_llama_cpp(LlamaCppBackendPackProfile::Cuda12, &cpu_target())
-        .unwrap_err()
-        .to_string()
-        .contains("requires a cuda target"));
-}
-
-#[test]
-fn llama_cpp_pack_requires_a_signed_kv_mode() {
-    let (_root, manager, mut pack, _) = fixture();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = LLAMA_CPP_CPU_PACK_PROFILE.to_string();
-    pack.accelerator_profile = "cpu".to_string();
-    pack.minimum_cuda = None;
-    pack.execution_mode = BackendExecutionMode::Native;
-
-    let error = manager
-        .validate_pack_manifest(&pack, Some(&cpu_target()))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("must sign an explicit kv_mode"));
-}
-
-/// `target` on Linux x86_64, the platform with published llama.cpp and ONNX
-/// packs, whatever host runs the test.
-fn linux(target: BackendTarget) -> BackendTarget {
-    BackendTarget {
-        platform: "linux-x86_64".to_string(),
-        architecture: "x86_64".to_string(),
-        ..target
-    }
-}
-
-/// `pack` for Linux x86_64, with an archive whose payload manifest matches
-/// it, signed like the fixture's pack.
-fn installable(
-    root: &Path,
-    signing: &SigningKey,
-    mut pack: BackendPackManifest,
-) -> BackendPackManifest {
-    pack.platform = "linux-x86_64".to_string();
-    pack.architecture = "x86_64".to_string();
-    let artifact = root.join(format!("{}-{}.tar.gz", pack.backend, pack.profile));
-    write_pack_archive(
-        &artifact,
-        &BackendPayloadManifest {
-            schema_version: pack.schema_version,
-            backend: pack.backend.clone(),
-            profile: pack.profile.clone(),
-            pack_version: pack.pack_version.clone(),
-            runtime_abi: pack.runtime_abi,
-            adapter_abi: pack.adapter_abi.clone(),
-            platform: pack.platform.clone(),
-            execution_mode: pack.execution_mode,
-            kv_mode: pack.kv_mode.clone(),
-            entrypoint: pack.entrypoint.clone(),
-        },
-    );
-    let digest = sha256_file(&artifact).unwrap();
-    pack.artifact = format!("file://{}", artifact.display());
-    pack.download_bytes = fs::metadata(&artifact).unwrap().len();
-    pack.signature = sign_artifact(signing, &digest);
-    pack.sha256 = digest;
-    pack
-}
-
-fn llama_cpp_pack(
-    base: &BackendPackManifest,
-    profile: &str,
-    accelerator: &str,
-) -> BackendPackManifest {
-    let mut pack = base.clone();
-    pack.backend = "llama-cpp".to_string();
-    pack.profile = profile.to_string();
-    pack.accelerator_profile = accelerator.to_string();
-    pack.minimum_cuda = (accelerator != "cpu").then(|| "12.0".to_string());
-    pack.execution_mode = BackendExecutionMode::Native;
-    pack.kv_mode = Some("native".to_string());
-    pack
-}
-
 /// `backend/profile` of the pack `install_backend` installed for `target`.
-fn installed_backend(
-    manager: &BackendManager,
-    backend: InstallableBackend,
-    target: BackendTarget,
-) -> String {
+fn installed_backend(manager: &BackendManager, backend: &str, target: BackendTarget) -> String {
     let EnsuredBackend {
         backend,
         profile,
@@ -842,70 +397,162 @@ fn installed_backend(
         constraints,
         ..
     } = manager
-        .install_backend(backend, linux(target), false)
+        .install_backend(
+            &BackendRequest::parse(backend).unwrap(),
+            target,
+            false,
+            None,
+        )
         .unwrap();
-    assert!(path.join("bin/python").is_file(), "{}", path.display());
+    assert!(path.is_dir(), "{}", path.display());
     assert!(constraints.is_none());
     format!("{backend}/{profile}")
 }
 
-#[test]
-fn install_picks_each_backends_pack_by_accelerator() {
-    let (root, manager, base, signing) = fixture();
-    let packs = vec![
-        llama_cpp_pack(&base, LLAMA_CPP_CPU_PACK_PROFILE, "cpu"),
-        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
-        standard_native_pack(base.clone(), "onnx", ONNX_CPU_PACK_PROFILE, "cpu"),
-        standard_native_pack(base.clone(), "onnx", ONNX_CUDA12_PACK_PROFILE, "cuda"),
-        standard_native_pack(
-            base.clone(),
-            "onnx",
-            ONNX_TENSORRT10_PACK_PROFILE,
-            "tensorrt",
-        ),
-    ]
-    .into_iter()
-    .map(|pack| installable(root.path(), &signing, pack))
-    .collect();
-    write_signed_index(root.path(), packs, &signing);
+/// The llama.cpp builds of a release: contract v1 packs under the ids the
+/// serving policy of 0.3.2 used as aliases.
+fn llama_cpp_builds(root: &Path, signing: &SigningKey) -> Vec<serde_json::Value> {
+    use crate::manager::contract_index_fixture::contract_build;
 
-    let llama = |target| installed_backend(&manager, InstallableBackend::LlamaCpp, target);
-    let onnx = |target| installed_backend(&manager, InstallableBackend::Onnx, target);
-    assert_eq!(
-        llama(cpu_target()),
-        format!("llama-cpp/{LLAMA_CPP_CPU_PACK_PROFILE}")
-    );
-    assert_eq!(
-        llama(cuda_target()),
-        format!("llama-cpp/{LLAMA_CPP_CUDA12_PACK_PROFILE}")
-    );
+    [("cpu", "cpu"), ("cuda12", "cuda")]
+        .into_iter()
+        .map(|(profile, accelerator)| {
+            let mut pack = contract_build(root, signing, "llama-cpp", profile, accelerator, false);
+            pack["aliases"] = serde_json::json!(["llama_cpp", "llama.cpp"]);
+            pack["formats"] = serde_json::json!(["gguf"]);
+            pack
+        })
+        .collect()
+}
+
+#[test]
+fn install_picks_the_llama_cpp_pack_by_accelerator() {
+    use crate::manager::contract_index_fixture::{manager_of, signing_key, RUNTIME};
+
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let packs = llama_cpp_builds(root.path(), &signing);
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, false);
+    let llama = |name, target| installed_backend(&manager, name, target);
+    for name in ["llama-cpp", "llama_cpp", "llama.cpp"] {
+        assert_eq!(llama(name, cpu_target()), "llama-cpp/cpu", "{name}");
+    }
+    assert_eq!(llama("llama-cpp", cuda_target()), "llama-cpp/cuda12");
     // llama.cpp has no TensorRT pack; a TensorRT host runs the CUDA one.
-    assert_eq!(
-        llama(tensorrt_target()),
-        format!("llama-cpp/{LLAMA_CPP_CUDA12_PACK_PROFILE}")
+    assert_eq!(llama("llama-cpp", tensorrt_target()), "llama-cpp/cuda12");
+}
+
+#[test]
+fn install_picks_the_build_of_any_backend_by_accelerator() {
+    use crate::manager::contract_index_fixture::{
+        contract_build, contract_pack, manager_of, signing_key, RUNTIME,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let packs = vec![
+        contract_build(root.path(), &signing, "onnx", "cpu", "cpu", false),
+        contract_build(root.path(), &signing, "onnx", "cuda12", "cuda", false),
+        contract_build(
+            root.path(),
+            &signing,
+            "onnx",
+            "tensorrt10",
+            "tensorrt",
+            false,
+        ),
+        contract_pack(root.path(), &signing, "vllm", true),
+    ];
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, false);
+    let installed = |backend, target| installed_backend(&manager, backend, target);
+    assert_eq!(installed("onnx", cpu_target()), "onnx/cpu");
+    assert_eq!(installed("onnx", cuda_target()), "onnx/cuda12");
+    assert_eq!(installed("onnx", tensorrt_target()), "onnx/tensorrt10");
+    assert_eq!(installed("onnx.alias", cuda_target()), "onnx/cuda12");
+    // A backend with a CUDA build only runs it on a TensorRT host too.
+    assert_eq!(installed("vllm", cuda_target()), "vllm/cu130");
+    assert_eq!(installed("vllm", tensorrt_target()), "vllm/cu130");
+
+    // A CPU target refuses a backend without a CPU build. For this host,
+    // the message says why its target is the CPU and how to prepare the
+    // pack for another host.
+    let refused = |backend: &str, cpu_host: Option<&CpuHost>| {
+        manager
+            .install_backend(
+                &BackendRequest::parse(backend).unwrap(),
+                cpu_target(),
+                false,
+                cpu_host,
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    let error = refused("vllm", None);
+    assert!(
+        error.starts_with("backend `vllm` has no pack for "),
+        "{error}"
     );
-    assert_eq!(onnx(cpu_target()), format!("onnx/{ONNX_CPU_PACK_PROFILE}"));
-    assert_eq!(
-        onnx(cuda_target()),
-        format!("onnx/{ONNX_CUDA12_PACK_PROFILE}")
+    assert!(
+        error.contains("vllm/cu130: accelerator profile cuda does not match cpu"),
+        "{error}"
     );
+    let host = CpuHost {
+        reason: "no CUDA device was found on this host".to_string(),
+        cuda_platform: "linux-x86_64".to_string(),
+    };
+    let error = refused("vllm", Some(&host));
+    assert!(
+        error.starts_with("no CUDA device was found on this host, and backend `vllm` has no pack"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("; pass --target linux-x86_64-cuda to prepare its pack for another host"),
+        "{error}"
+    );
+    // A backend no pack is for is named as such, wherever the install runs.
     assert_eq!(
-        onnx(tensorrt_target()),
-        format!("onnx/{ONNX_TENSORRT10_PACK_PROFILE}")
+        refused("nobody", Some(&host)),
+        "no backend pack has the id or alias `nobody`; the backends are: onnx, vllm"
+    );
+    // `auto` chooses a backend for each model, so it names none to install.
+    assert!(refused("auto", None).contains("needs a backend"));
+}
+
+#[test]
+fn install_takes_only_packs_of_the_backend_contract() {
+    // The fixture's index holds an `external` vLLM pack of an earlier
+    // release, which no load can run.
+    let (_root, manager, _base, _signing) = fixture();
+    let error = manager
+        .install_backend(
+            &BackendRequest::parse("vllm").unwrap(),
+            cuda_target(),
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "no backend pack has the id or alias `vllm`; there are no backend packs"
     );
 }
 
 #[test]
 fn install_reports_constraints_for_an_explicit_target() {
-    let (root, manager, base, signing) = fixture();
-    let pack = installable(
-        root.path(),
-        &signing,
-        llama_cpp_pack(&base, LLAMA_CPP_CUDA12_PACK_PROFILE, "cuda"),
-    );
-    write_signed_index(root.path(), vec![pack], &signing);
+    use crate::manager::contract_index_fixture::{manager_of, signing_key, RUNTIME};
+
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let packs = llama_cpp_builds(root.path(), &signing);
+    let manager = manager_of(root.path(), RUNTIME, packs, &signing, false);
     let constraints = manager
-        .install_backend(InstallableBackend::LlamaCpp, linux(cuda_target()), true)
+        .install_backend(
+            &BackendRequest::parse("llama-cpp").unwrap(),
+            cuda_target(),
+            true,
+            None,
+        )
         .unwrap()
         .constraints
         .expect("an explicit target reports constraints");
@@ -914,78 +561,7 @@ fn install_reports_constraints_for_an_explicit_target() {
 }
 
 #[test]
-fn install_needs_the_standard_adapter_abi_for_onnx() {
-    let (root, manager, base, signing) = fixture();
-    let mut pack = standard_native_pack(base, "onnx", ONNX_CPU_PACK_PROFILE, "cpu");
-    pack.adapter_abi = None;
-    let pack = installable(root.path(), &signing, pack);
-    write_signed_index(root.path(), vec![pack], &signing);
-    let error = manager
-        .install_backend(InstallableBackend::Onnx, linux(cpu_target()), false)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("onnx"), "{error}");
-}
-
-#[test]
-fn install_refuses_a_platform_without_published_packs() {
-    let (_root, manager, _, _) = fixture();
-    for backend in [InstallableBackend::LlamaCpp, InstallableBackend::Onnx] {
-        let target = BackendTarget {
-            platform: "freebsd-x86_64".to_string(),
-            architecture: "x86_64".to_string(),
-            ..cpu_target()
-        };
-        let error = manager
-            .install_backend(backend, target, false)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("not published for freebsd-x86_64"),
-            "{error}"
-        );
-    }
-}
-
-#[test]
-fn install_fetches_the_one_cuda_pack_of_vllm_and_sglang() {
-    let (root, manager, base, signing) = fixture();
-    let packs = vec![
-        installable(root.path(), &signing, vllm_pack(&base)),
-        installable(root.path(), &signing, sglang_pack(&base)),
-    ];
-    write_signed_index(root.path(), packs, &signing);
-
-    let vllm = "vllm/cu130-flash-attn".to_string();
-    let installed = |backend, target| installed_backend(&manager, backend, target);
-    assert_eq!(installed(InstallableBackend::Vllm, cuda_target()), vllm);
-    // A TensorRT host runs the same CUDA pack.
-    assert_eq!(installed(InstallableBackend::Vllm, tensorrt_target()), vllm);
-    assert_eq!(
-        installed(InstallableBackend::Sglang, cuda_target()),
-        "sglang/cu130"
-    );
-}
-
-#[test]
-fn install_refuses_vllm_and_sglang_on_a_cpu_target() {
-    let (root, manager, base, signing) = fixture();
-    let packs = vec![
-        installable(root.path(), &signing, base.clone()),
-        installable(root.path(), &signing, sglang_pack(&base)),
-    ];
-    write_signed_index(root.path(), packs, &signing);
-    for backend in [InstallableBackend::Vllm, InstallableBackend::Sglang] {
-        let error = manager
-            .install_backend(backend, linux(cpu_target()), false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("runs on CUDA only"), "{error}");
-    }
-}
-
-#[test]
-fn install_for_this_host_says_no_cuda_device_was_found() {
+fn install_for_this_host_says_why_its_target_is_the_cpu() {
     let platform = current_platform();
     let platform_has_cuda =
         published_pack_accelerators(&platform).contains(&BackendAccelerator::Cuda);
@@ -993,45 +569,35 @@ fn install_for_this_host_says_no_cuda_device_was_found() {
         has_cuda: true,
         ..no_gpu_device_info()
     };
-    for backend in [InstallableBackend::Vllm, InstallableBackend::Sglang] {
-        let error = host_install_target(backend, &no_gpu_device_info()).unwrap_err();
-        if platform_has_cuda {
-            assert!(
-                error.contains("no CUDA device was found on this host"),
-                "{error}"
+    let (target, why) = host_install_target(&no_gpu_device_info());
+    assert_eq!(target.accelerator, BackendAccelerator::Cpu);
+    let why = why.expect("a CPU target says why");
+    let (gpu_target, gpu_why) = host_install_target(&gpu);
+    if !platform_has_cuda {
+        // A CPU-only platform names itself and a platform that has CUDA
+        // packs, whether or not it has a GPU.
+        for why in [&why, gpu_why.as_ref().unwrap()] {
+            assert_eq!(
+                why.reason,
+                format!("Kapsl on {platform} serves models on the CPU only")
             );
-            assert!(
-                error.contains(&format!("--target {platform}-cuda")),
-                "{error}"
-            );
-            let target = host_install_target(backend, &gpu).unwrap();
-            assert_eq!(target.accelerator, BackendAccelerator::Cuda);
-        } else {
-            // A CPU-only platform names itself and a platform that has CUDA
-            // packs, whether or not it has a GPU.
-            for error in [error, host_install_target(backend, &gpu).unwrap_err()] {
-                assert!(
-                    error.contains(&format!(
-                        "Kapsl on {platform} serves models on the CPU only"
-                    )),
-                    "{error}"
-                );
-                assert!(error.contains("--target linux-x86_64-cuda"), "{error}");
-            }
+            assert_eq!(why.cuda_platform, "linux-x86_64");
         }
-    }
-    // Only Linux x86_64 has CUDA packs for ONNX.
-    let onnx = host_install_target(InstallableBackend::Onnx, &gpu).unwrap();
-    let expected = if platform_has_cuda {
-        BackendAccelerator::Cuda
+        assert_eq!(gpu_target.accelerator, BackendAccelerator::Cpu);
+    } else if cfg!(feature = "gpu-device-pool") {
+        assert_eq!(why.reason, "no CUDA device was found on this host");
+        assert_eq!(why.cuda_platform, platform);
+        assert_eq!(gpu_target.accelerator, BackendAccelerator::Cuda);
+        assert!(gpu_why.is_none());
     } else {
-        BackendAccelerator::Cpu
-    };
-    assert_eq!(onnx.accelerator, expected);
-    // ONNX and llama.cpp publish CPU packs, so a host without CUDA gets one.
-    for backend in [InstallableBackend::Onnx, InstallableBackend::LlamaCpp] {
-        let target = host_install_target(backend, &no_gpu_device_info()).unwrap();
-        assert_eq!(target.accelerator, BackendAccelerator::Cpu);
+        // A build without the GPU device pool installs CPU builds.
+        for why in [&why, gpu_why.as_ref().unwrap()] {
+            assert_eq!(
+                why.reason,
+                "this build of Kapsl serves models on the CPU only"
+            );
+        }
+        assert_eq!(gpu_target.accelerator, BackendAccelerator::Cpu);
     }
 }
 
@@ -1208,26 +774,6 @@ fn no_gpu_device_info() -> DeviceInfo {
     }
 }
 
-fn cuda_preferring_onnx_manifest() -> kapsl_core::Manifest {
-    kapsl_core::Manifest {
-        project_name: "ensure-target-test".to_string(),
-        framework: "onnx".to_string(),
-        version: "1.0.0".to_string(),
-        created_at: "2026-08-25T00:00:00Z".to_string(),
-        format: Some("onnx".to_string()),
-        model_type: Some("embedding".to_string()),
-        task: Some("embed".to_string()),
-        model_file: "model.onnx".to_string(),
-        metadata: None,
-        hardware_requirements: kapsl_core::HardwareRequirements {
-            preferred_provider: Some("cuda".to_string()),
-            fallback_providers: vec!["cpu".to_string()],
-            ..kapsl_core::HardwareRequirements::default()
-        },
-        cron_jobs: Vec::new(),
-    }
-}
-
 #[test]
 fn packs_are_published_per_platform_and_accelerator() {
     use BackendAccelerator::{Cpu, Cuda, TensorRt};
@@ -1237,53 +783,13 @@ fn packs_are_published_per_platform_and_accelerator() {
     );
     for platform in ["linux-aarch64", "macos-aarch64", "windows-x86_64"] {
         assert_eq!(published_pack_accelerators(platform), &[Cpu], "{platform}");
-        assert!(crate::packs_published_for(platform));
     }
     for platform in ["macos-x86_64", "freebsd-x86_64"] {
         assert!(
             published_pack_accelerators(platform).is_empty(),
             "{platform}"
         );
-        assert!(!crate::packs_published_for(platform));
-        assert!(
-            crate::packs_unpublished(&cuda_preferring_onnx_manifest(), platform).contains(platform)
-        );
     }
-}
-
-#[test]
-fn explicit_cuda_target_selects_cuda_pack_without_a_gpu() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-    let target = BackendTarget::from_triple("linux-x86_64-cuda").unwrap();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
-        Some(OnnxBackendPackProfile::Cuda12)
-    );
-}
-
-#[test]
-fn no_target_keeps_probed_device_selection() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, None),
-        crate::onnx_pack_profile_for_manifest(&manifest, &info)
-    );
-}
-
-#[test]
-fn explicit_cpu_target_selects_cpu_pack_even_for_cuda_preferring_model() {
-    let info = no_gpu_device_info();
-    let manifest = cuda_preferring_onnx_manifest();
-    let target = BackendTarget::from_triple("linux-x86_64-cpu").unwrap();
-
-    assert_eq!(
-        ensure_onnx_profile(&manifest, &info, Some(&target)).unwrap(),
-        Some(OnnxBackendPackProfile::Cpu)
-    );
 }
 
 #[test]

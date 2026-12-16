@@ -144,11 +144,9 @@ assert_runtime_markers() {
     return 1
   fi
   require_log_marker "$log_file" \
-    "Activated signed native backend pack onnx/$profile version $version" 1 || return 1
+    "Backend pack: onnx/$profile version $version" 1 || return 1
   require_log_marker "$log_file" \
-    "Selected signed native backend route onnx/$profile version $version" 1 || return 1
-  require_log_marker "$log_file" \
-    "Activating signed backend route onnx/$profile version $version" "$minimum_signed_ort" || return 1
+    "on backend pack onnx/$profile version $version" "$minimum_signed_ort" || return 1
   require_log_marker "$log_file" \
     "initializing ORT $version $profile_label" "$minimum_signed_ort" || return 1
   if is_true "${KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE:-0}"; then
@@ -481,9 +479,8 @@ run_self_test() {
   local KAPSL_GPU_TEST_ORT_PROFILE=cuda12 KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0
   printf '%s\n' \
     'GPU device pool allocated: 4096 MiB' \
-    'Activated signed native backend pack onnx/cuda12 version 0.2.0 from /tmp/pack' \
-    'Selected signed native backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
+    '  Backend pack: onnx/cuda12 version 0.2.0 (the package names backend `onnx`)' \
+    '✓ Loaded model 0 replica 0 on backend pack onnx/cuda12 version 0.2.0' \
     'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
     '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
     '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
@@ -513,7 +510,7 @@ run_self_test() {
   fi
   cp "$fixture/good.log" "$fixture/signed-ort.log"
   printf '%s\n' \
-    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
+    '✓ Loaded model 0 replica 0 on backend pack onnx/cuda12 version 0.2.0' \
     'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
     >>"$fixture/signed-ort.log"
   assert_runtime_markers "$fixture/signed-ort.log" 2 2

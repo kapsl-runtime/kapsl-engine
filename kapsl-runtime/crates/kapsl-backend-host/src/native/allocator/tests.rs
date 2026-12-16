@@ -188,7 +188,7 @@ fn allocate(
     host: &NativeBackendHost,
     request: &KapslScopedDeviceAllocationRequestV1,
 ) -> Result<KapslDeviceAllocationV1, i32> {
-    let table = &host.table;
+    let table = &host.table.base;
     let mut result = KapslDeviceAllocationV1::empty();
     let status = unsafe {
         table.allocate_device_scoped.unwrap()(table.base.user_data, request, &mut result)
@@ -203,7 +203,7 @@ fn allocate(
 }
 
 fn free(host: &NativeBackendHost, allocation: &KapslDeviceAllocationV1) -> i32 {
-    unsafe { host.table.base.free_device.unwrap()(host.table.base.user_data, allocation) }
+    unsafe { host.table.base.base.free_device.unwrap()(host.table.base.base.user_data, allocation) }
 }
 
 #[test]
@@ -211,9 +211,10 @@ fn extended_table_and_all_scopes_preserve_charge_until_matching_free() {
     let pool = Arc::new(FakePool::default());
     let host = pool.host(7, 2, 1024);
     let extension = unsafe { KapslBackendHostScopedAllocatorV1::from_base(host.table()) }.unwrap();
+    // The host-extension query follows the scoped allocator.
     assert_eq!(
         extension.base.struct_size as usize,
-        std::mem::size_of::<KapslBackendHostScopedAllocatorV1>()
+        std::mem::size_of::<KapslBackendHostExtensionsV1>()
     );
     assert_eq!(
         extension.scoped_allocator_version,
@@ -341,9 +342,9 @@ fn host_only_instances_serve_host_memory_without_a_device() {
         allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 2, &[])).is_err(),
         "a host-only instance has no device memory to give"
     );
-    let synchronize = host.table.base.synchronize_device.unwrap();
+    let synchronize = host.table.base.base.synchronize_device.unwrap();
     assert_eq!(
-        unsafe { synchronize(host.table.base.user_data, 0) },
+        unsafe { synchronize(host.table.base.base.user_data, 0) },
         KAPSL_STATUS_OK
     );
 
@@ -378,8 +379,7 @@ fn governed_cpu_packs_get_a_host_only_allocator() {
         SignedBackendPacks::shared(),
     )
     .unwrap();
-    let host =
-        NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true, false).unwrap();
+    let host = NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true).unwrap();
     let governed = host.allocator.as_ref().expect("governed host");
     assert!(governed.device.is_none());
     assert!(governed.host_memory.is_some());
@@ -440,38 +440,38 @@ fn truncated_callback_objects_are_rejected_before_reading_the_tail() {
     let mut result = KapslDeviceAllocationV1::empty();
     unsafe {
         assert_ne!(
-            host.table.allocate_device_scoped.unwrap()(
-                host.table.base.user_data,
+            host.table.base.allocate_device_scoped.unwrap()(
+                host.table.base.base.user_data,
                 (&prefix as *const Prefix).cast(),
                 &mut result
             ),
             KAPSL_STATUS_OK
         );
         assert_ne!(
-            host.table.base.allocate_device.unwrap()(
-                host.table.base.user_data,
+            host.table.base.base.allocate_device.unwrap()(
+                host.table.base.base.user_data,
                 (&prefix as *const Prefix).cast(),
                 &mut result
             ),
             KAPSL_STATUS_OK
         );
         assert_ne!(
-            host.table.base.free_device.unwrap()(
-                host.table.base.user_data,
+            host.table.base.base.free_device.unwrap()(
+                host.table.base.base.user_data,
                 (&prefix as *const Prefix).cast()
             ),
             KAPSL_STATUS_OK
         );
         assert_ne!(
-            host.table.allocate_device_scoped.unwrap()(
-                host.table.base.user_data,
+            host.table.base.allocate_device_scoped.unwrap()(
+                host.table.base.base.user_data,
                 std::ptr::null(),
                 &mut result
             ),
             KAPSL_STATUS_OK
         );
         assert_ne!(
-            host.table.allocate_device_scoped.unwrap()(
+            host.table.base.allocate_device_scoped.unwrap()(
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 &mut result
@@ -479,8 +479,8 @@ fn truncated_callback_objects_are_rejected_before_reading_the_tail() {
             KAPSL_STATUS_OK
         );
         assert_ne!(
-            host.table.allocate_device_scoped.unwrap()(
-                host.table.base.user_data,
+            host.table.base.allocate_device_scoped.unwrap()(
+                host.table.base.base.user_data,
                 std::ptr::null(),
                 std::ptr::null_mut()
             ),
@@ -621,7 +621,11 @@ fn scoped_adapter_cannot_use_legacy_callback_and_failed_cleanup_can_retry() {
     let mut out = KapslDeviceAllocationV1::empty();
     assert_ne!(
         unsafe {
-            host.table.base.allocate_device.unwrap()(host.table.base.user_data, &legacy, &mut out)
+            host.table.base.base.allocate_device.unwrap()(
+                host.table.base.base.user_data,
+                &legacy,
+                &mut out,
+            )
         },
         KAPSL_STATUS_OK
     );
@@ -671,8 +675,8 @@ fn retired_scope_ids_compact_without_accepting_reuse_or_order_assumptions() {
 fn synchronize_callback_enforces_device_identity_and_propagates_failure() {
     let pool = Arc::new(FakePool::default());
     let host = pool.host(7, 2, 1024);
-    let synchronize = host.table.base.synchronize_device.unwrap();
-    let context = host.table.base.user_data;
+    let synchronize = host.table.base.base.synchronize_device.unwrap();
+    let context = host.table.base.base.user_data;
     unsafe {
         assert_eq!(synchronize(context, 1), KAPSL_STATUS_INVALID_ARGUMENT);
         assert_eq!(
@@ -691,9 +695,14 @@ fn synchronize_callback_enforces_device_identity_and_propagates_failure() {
 fn host_without_a_device_pool_does_not_advertise_allocator_callbacks() {
     let host = NativeBackendHost::from_allocator(None);
     assert!(unsafe { KapslBackendHostScopedAllocatorV1::from_base(host.table()) }.is_none());
-    assert!(host.table.base.allocate_device.is_none());
-    assert!(host.table.base.free_device.is_none());
-    assert!(host.table.base.synchronize_device.is_none());
+    // It still answers extension queries, and offers nothing without KV.
+    let extensions = unsafe { KapslBackendHostExtensionsV1::from_base(host.table()) }.unwrap();
+    let name = KapslSlice::from_bytes(b"kapsl-kv-native");
+    let query = extensions.query_extension.unwrap();
+    assert!(unsafe { query(extensions.extension_user_data, name, 1) }.is_null());
+    assert!(host.table.base.base.allocate_device.is_none());
+    assert!(host.table.base.base.free_device.is_none());
+    assert!(host.table.base.base.synchronize_device.is_none());
 }
 
 #[test]

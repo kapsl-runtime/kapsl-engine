@@ -133,16 +133,14 @@ impl RuntimeBootstrap {
 
         #[cfg(feature = "gpu-device-pool")]
         let resources = {
-            let backend_packs = SignedBackendPacks::shared();
             let bootstrap = device_memory_bootstrap_plan(
                 startup_plans.iter().map(|(_, plan)| plan),
                 &self.device_info,
-                backend_packs.as_ref(),
             )?;
             RuntimeResources::new_with_device_memory_plan(
                 &self.device_info,
                 &bootstrap,
-                backend_packs,
+                SignedBackendPacks::shared(),
             )?
         };
         #[cfg(not(feature = "gpu-device-pool"))]
@@ -152,10 +150,7 @@ impl RuntimeBootstrap {
 
         // Fixed before the first load: llama.cpp reads its thread count from
         // the environment when a context is created.
-        let cpu_replicas = count_cpu_startup_replicas(
-            startup_plans.iter().map(|(_, plan)| plan),
-            &self.device_info,
-        );
+        let cpu_replicas = count_cpu_startup_replicas(startup_plans.iter().map(|(_, plan)| plan));
         // The exported count reaches every llama.cpp context in the process,
         // so a host whose models all run on a GPU keeps llama.cpp's default.
         let exports_share = cpu_replicas > 0

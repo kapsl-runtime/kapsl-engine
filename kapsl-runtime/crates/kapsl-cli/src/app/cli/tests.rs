@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::{Cli, InstallableBackendArg, KapslCommand, ServingBackendArg};
+use super::{Cli, KapslCommand, ServingBackendArg};
 
 #[test]
 fn run_accepts_positional_and_backward_compatible_model_paths() {
@@ -216,13 +216,15 @@ fn backend_ensure_target_is_optional() {
 
 #[test]
 fn backend_install_accepts_each_backend_and_a_target() {
+    let pack = |id: &str| ServingBackendArg::Pack(id.to_string());
     for (value, expected) in [
-        ("llama-cpp", InstallableBackendArg::LlamaCpp),
-        ("llama_cpp", InstallableBackendArg::LlamaCpp),
-        ("llama.cpp", InstallableBackendArg::LlamaCpp),
-        ("onnx", InstallableBackendArg::Onnx),
-        ("vllm", InstallableBackendArg::Vllm),
-        ("sglang", InstallableBackendArg::Sglang),
+        ("llama-cpp", pack("llama-cpp")),
+        ("llama_cpp", pack("llama_cpp")),
+        ("llama.cpp", pack("llama.cpp")),
+        ("onnx", pack("onnx")),
+        ("vllm", pack("vllm")),
+        ("SGLang", pack("sglang")),
+        ("fake-native", pack("fake-native")),
     ] {
         let cli = Cli::try_parse_from([
             "kapsl",
@@ -248,13 +250,14 @@ fn backend_install_accepts_each_backend_and_a_target() {
 
 #[test]
 fn backend_install_refuses_names_that_are_not_one_backend() {
-    for value in ["auto", "triton", "all"] {
+    // Which backends exist is the signed index's to say, at install time.
+    for value in ["auto", "", "not a backend!", "_leading"] {
         assert!(Cli::try_parse_from(["kapsl", "backend", "install", value]).is_err());
     }
 }
 
 #[test]
-fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
+fn test_build_cli_keeps_the_llama_cpp_name_as_typed() {
     for value in ["llama_cpp", "llama-cpp", "llama.cpp"] {
         let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--serving-backend", value])
             .expect("build CLI");
@@ -263,7 +266,7 @@ fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
         };
         assert_eq!(
             args.serving_backend,
-            Some(ServingBackendArg::Pack("llama_cpp".to_string()))
+            Some(ServingBackendArg::Pack(value.to_string()))
         );
     }
 }
@@ -300,7 +303,7 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
         panic!("expected add-model command");
     };
     let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
-    assert_eq!(body["serving_backend"], "llama_cpp");
+    assert_eq!(body["serving_backend"], "llama-cpp");
     assert_eq!(body["model_path"], "/models/llm.aimod");
 
     let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();

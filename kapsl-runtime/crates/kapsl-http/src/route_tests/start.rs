@@ -3,9 +3,9 @@
 
 use crate::models::{build_model_lifecycle_routes, ModelLifecycleRoutesConfig};
 use crate::route_tests::{local_request, unique_temp_path};
-use kapsl_core::{EngineKind, ModelInfo, ModelRegistry};
+use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_core::runtime::model::load_plan::{
-    BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
+    ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{ModelManager, ModelRuntime, NoBackendPacks};
 use kapsl_engine_core::runtime::resources::RuntimeResources;
@@ -14,14 +14,6 @@ use kapsl_scheduler::ReplicaPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use warp::http::StatusCode;
-
-struct NoTuning;
-
-impl BackendTuningProvider for NoTuning {
-    fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
-        BackendLoadTuning::None
-    }
-}
 
 fn cpu_host() -> Arc<DeviceInfo> {
     Arc::new(DeviceInfo {
@@ -65,7 +57,6 @@ fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
             scheduler_queue_delay_ms: 0,
             options: ModelLoadOptions::new("data-parallel", 1),
         },
-        Arc::new(NoTuning),
     ));
     let resources = RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared())
         .expect("runtime resources");
@@ -134,68 +125,24 @@ async fn failed_start(name: &str, request: serde_json::Value) -> String {
     body["error"].as_str().expect("error message").to_string()
 }
 
-/// Any backend id is a request for the backend pack that declares it. This
-/// runtime has no pack index to find one in, and the load says so.
+/// Every model is served by a backend pack. This runtime has no pack index
+/// to find one in, so a start fails and says so, whatever backend or pack
+/// settings it asks for: nothing is served in-process instead.
 #[tokio::test]
-async fn a_requested_backend_pack_needs_a_pack_index() {
-    let error = failed_start(
-        "start-pack-backend",
+async fn a_start_without_backend_packs_fails_and_says_so() {
+    for request in [
+        serde_json::json!({}),
         serde_json::json!({"serving_backend": "tensorrt"}),
-    )
-    .await;
-    assert!(
-        error.contains("the requested serving backend `tensorrt` is served by a backend pack"),
-        "{error}"
-    );
-}
-
-/// Pack settings are for a backend pack chosen from the pack manifests: a
-/// load that no such pack serves does not drop them silently.
-#[tokio::test]
-async fn pack_settings_are_refused_for_a_load_no_backend_pack_serves() {
-    let error = failed_start(
-        "start-pack-settings",
+        serde_json::json!({"serving_backend": "llama_cpp"}),
+        serde_json::json!({"serving_backend": "vllm"}),
         serde_json::json!({"pack_settings": {"threads": 4}}),
-    )
-    .await;
-    assert!(
-        error.contains("`threads` was given as a pack setting"),
-        "{error}"
-    );
-}
-
-/// The request decides instead of the package, and is held to the model's
-/// contract: a GGUF model cannot be served by vLLM, and the error says the
-/// request asked for it.
-#[tokio::test]
-async fn a_requested_serving_backend_is_checked_against_the_model() {
-    let (runtime, model) = runtime_and_model("start-requested-backend");
-    let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
-        model_runtime: runtime.clone(),
-    });
-
-    let response = local_request()
-        .method("POST")
-        .path("/api/models/start?wait=true")
-        .json(&serde_json::json!({
-            "model_path": model.to_string_lossy(),
-            "serving_backend": "vllm",
-        }))
-        .reply(&routes)
-        .await;
-
-    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("JSON reply");
-    assert_eq!(
-        response.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{body}"
-    );
-    assert_eq!(body["status"], "failed", "{body}");
-    let error = body["error"].as_str().expect("error message");
-    assert!(
-        error.contains("the requested serving backend `vllm`"),
-        "{error}"
-    );
+    ] {
+        let error = failed_start("start-without-packs", request.clone()).await;
+        assert!(
+            error.contains("this engine has no backend packs to serve model `model`"),
+            "{request}: {error}"
+        );
+    }
 }
 
 async fn start(runtime: &Arc<ModelRuntime>, body: serde_json::Value) -> (StatusCode, String) {
@@ -259,45 +206,33 @@ async fn a_stopped_model_starts_again_from_its_package() {
 }
 
 /// Starting a failed model again repeats the load that failed, with the
-/// options it asked for, unless the request names others.
+/// options and pack settings it asked for, unless the request names others.
 #[tokio::test]
 async fn starting_a_failed_model_again_keeps_its_options() {
     let (runtime, model) = runtime_and_model("start-again-options");
-    let vllm = "the requested serving backend `vllm`";
+    let kept = || format!("{:?}", runtime.kept_load(7).expect("a kept load").1);
 
     let first = serde_json::json!({
         "model_id": 7,
         "model_path": model.to_string_lossy(),
         "serving_backend": "vllm",
-    });
-    let (_, error) = start(&runtime, first).await;
-    assert!(error.contains(vllm), "{error}");
-
-    let (status, error) = start(&runtime, serde_json::json!({"model_id": 7})).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
-    assert!(error.contains(vllm), "{error}");
-
-    let other = serde_json::json!({"model_id": 7, "serving_backend": "llama_cpp"});
-    let (status, error) = start(&runtime, other).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
-    assert!(!error.contains(vllm), "{error}");
-}
-
-/// The pack settings a model was started with come back with it.
-#[tokio::test]
-async fn starting_a_failed_model_again_keeps_its_pack_settings() {
-    let (runtime, model) = runtime_and_model("start-again-pack-settings");
-    let refused = "`threads` was given as a pack setting";
-
-    let first = serde_json::json!({
-        "model_id": 7,
-        "model_path": model.to_string_lossy(),
         "pack_settings": {"threads": 4},
     });
-    let (_, error) = start(&runtime, first).await;
-    assert!(error.contains(refused), "{error}");
+    let (status, error) = start(&runtime, first).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
 
     let (status, error) = start(&runtime, serde_json::json!({"model_id": 7})).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
-    assert!(error.contains(refused), "{error}");
+    let options = kept();
+    assert!(
+        options.contains("vllm") && options.contains("threads"),
+        "{options}"
+    );
+
+    let other = serde_json::json!({"model_id": 7, "serving_backend": "sglang"});
+    let (status, error) = start(&runtime, other).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    let options = kept();
+    assert!(options.contains("sglang"), "{options}");
+    assert!(!options.contains("threads"), "{options}");
 }

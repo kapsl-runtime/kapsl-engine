@@ -716,38 +716,7 @@ fn a_pack_must_accept_this_engine_version() {
 }
 
 #[test]
-fn one_backend_prefers_the_exact_accelerator_then_the_newest_pack() {
-    // On a TensorRT target a CUDA pack runs too, but the TensorRT pack is
-    // the exact match, even when it is the older one.
-    let packs = [
-        pack("ort", "cuda12", |manifest| {
-            manifest["pack_version"] = json!("2.0.0")
-        }),
-        pack("ort", "tensorrt10", |manifest| {
-            on_accelerator(manifest, "tensorrt")
-        }),
-    ];
-    let tensorrt = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
-    let decision = selector(tensorrt)
-        .select(
-            &packs,
-            &causal_lm(),
-            &BackendRequest::Auto,
-            BackendSource::Auto,
-        )
-        .unwrap();
-    assert_eq!(decision.selected.profile(), "tensorrt10");
-    // A CUDA target cannot run the TensorRT pack.
-    let decision = selector(cuda_host())
-        .select(
-            &packs,
-            &causal_lm(),
-            &BackendRequest::Auto,
-            BackendSource::Auto,
-        )
-        .unwrap();
-    assert_eq!(decision.selected.profile(), "cuda12");
-
+fn one_backend_prefers_the_newest_pack() {
     let packs = [
         pack("alpha", "cu126", |manifest| {
             manifest["pack_version"] = json!("1.9.0")
@@ -765,6 +734,84 @@ fn one_backend_prefers_the_exact_accelerator_then_the_newest_pack() {
         )
         .unwrap();
     assert_eq!(decision.selected.profile(), "cu124");
+}
+
+/// The CPU, CUDA and TensorRT builds of one backend, at one priority.
+fn three_builds() -> [PackManifest; 3] {
+    [
+        pack("onnx", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+        pack("onnx", "cuda12", |_| {}),
+        pack("onnx", "tensorrt10", |manifest| {
+            on_accelerator(manifest, "tensorrt")
+        }),
+    ]
+}
+
+/// The build of [`three_builds`] chosen on `target` for a package that
+/// names the providers `names`, first the preferred one.
+fn chosen(target: BackendTarget, names: &[&str]) -> Result<String, String> {
+    let mut manifest = package("");
+    let requirements = &mut manifest.hardware_requirements;
+    requirements.preferred_provider = names.first().map(|name| name.to_string());
+    requirements.fallback_providers = names.iter().skip(1).map(|name| name.to_string()).collect();
+    selector(target)
+        .preferring(AcceleratorPreference::of(&manifest))
+        .select(
+            &three_builds(),
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .map(|decision| decision.selected.profile().to_string())
+}
+
+#[test]
+fn the_packages_provider_order_picks_the_build() {
+    let cpu_host = BackendTarget {
+        accelerator: BackendAccelerator::Cpu,
+        cuda_version: None,
+        driver_version: None,
+        ..cuda_host()
+    };
+    let tensorrt_host = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
+
+    // A package that names no provider leaves it to the host, and never
+    // gets TensorRT.
+    assert_eq!(chosen(cuda_host(), &[]).unwrap(), "cuda12");
+    assert_eq!(chosen(tensorrt_host, &[]).unwrap(), "cuda12");
+    assert_eq!(chosen(cpu_host.clone(), &[]).unwrap(), "cpu");
+    // A CPU wish gets the CPU pack on a GPU host.
+    assert_eq!(chosen(cuda_host(), &["cpu"]).unwrap(), "cpu");
+    assert_eq!(chosen(cuda_host(), &["cpu", "cuda"]).unwrap(), "cpu");
+    // The first named build that runs here wins.
+    assert_eq!(chosen(cuda_host(), &["cuda", "cpu"]).unwrap(), "cuda12");
+    assert_eq!(chosen(cpu_host.clone(), &["cuda", "cpu"]).unwrap(), "cpu");
+    // TensorRT when the package names it, on a CUDA host too.
+    assert_eq!(
+        chosen(cuda_host(), &["tensorrt", "cuda"]).unwrap(),
+        "tensorrt10"
+    );
+    assert_eq!(
+        chosen(cuda_host(), &["cuda", "tensorrt"]).unwrap(),
+        "cuda12"
+    );
+    // A name that is no pack build is left out.
+    assert_eq!(chosen(cuda_host(), &["metal", " CPU "]).unwrap(), "cpu");
+    assert_eq!(chosen(cuda_host(), &["coreml"]).unwrap(), "cuda12");
+
+    // Nothing the package names runs here.
+    let error = chosen(cpu_host, &["cuda"]).unwrap_err();
+    assert!(
+        error.contains("onnx/cpu: is built for cpu, and the package asks for cuda"),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "onnx/tensorrt10: is built for TensorRT, which serves only a package that names \
+             `tensorrt` among its providers"
+        ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1221,6 +1268,34 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         assert_eq!(kv_of(metadata, &[]), KvServing::default(), "{metadata}");
     }
 
+    // The switch is the engine's: the pack is not given it, on or off. What
+    // else the package sets there stays, and so does a value that is not a
+    // switch.
+    let given = |metadata: &str| {
+        let (_, settings) = read(metadata, &[]).unwrap();
+        Value::Object(settings.for_the_pack())
+    };
+    assert_eq!(
+        given("serving:\n  gamma:\n    live_resize: true\n"),
+        json!({})
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    n_ctx: 512\n    live_resize:\n      enabled: false\n"),
+        json!({ "n_ctx": 512 })
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize: true\n"),
+        json!({ "kv_cache": { "mode": "auto" } })
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    kv_cache:\n      live_resize: true\n"),
+        json!({})
+    );
+    assert_eq!(
+        given("serving:\n  gamma:\n    live_resize: sometimes\n"),
+        json!({ "live_resize": "sometimes" })
+    );
+
     // Both spellings in one package are refused.
     assert_eq!(
         read(
@@ -1241,8 +1316,25 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
          `gamma` are both set; keep metadata.serving.kv.live_resize"
     );
 
+    // A pack whose schema takes no such setting still loads a 0.3.2 package
+    // that has it: the schema checks what the pack is given.
+    let strict = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = gamma_settings_schema();
+    });
+    let model = package("serving:\n  gamma:\n    n_ctx: 512\n    live_resize: true\n");
+    let settings = PackSettings::for_pack(&model, &strict, &[]).unwrap();
+    assert_eq!(
+        kv_serving_for(&model, &strict, &settings),
+        Ok(on(KvLiveResize::default()))
+    );
+    assert_eq!(
+        Value::Object(settings.for_the_pack()),
+        json!({ "n_ctx": 512 })
+    );
+
     // A pack that does not take its KV memory from the engine has no pool to
-    // resize: the switch does nothing for it, in either spelling.
+    // resize: the switch does nothing for it, in either spelling, and the
+    // pack is not given it.
     let plain = pack("plain", "cpu", |manifest| {
         on_accelerator(manifest, "cpu");
         manifest["capabilities"]["kv_participation"] = json!(false);
@@ -1258,5 +1350,120 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
             Ok(KvServing::default()),
             "{metadata}"
         );
+        assert!(settings.for_the_pack().is_empty(), "{metadata}");
     }
+}
+
+// --- A backend without a model ---
+
+#[test]
+fn a_backend_without_a_model_gets_the_build_of_the_targets_accelerator() {
+    use BackendAccelerator::{Cpu, Cuda, TensorRt};
+
+    let build = |profile: &str, accelerator: &str| {
+        pack("onnx", profile, |manifest| {
+            on_accelerator(manifest, accelerator);
+            manifest["aliases"] = json!(["onnxruntime"]);
+        })
+    };
+    let onnx = [
+        build("cpu", "cpu"),
+        build("cuda12", "cuda"),
+        build("tensorrt10", "tensorrt"),
+    ];
+    let on = |accelerator| match accelerator {
+        Cpu => BackendTarget {
+            accelerator,
+            cuda_version: None,
+            driver_version: None,
+            ..cuda_host()
+        },
+        _ => BackendTarget {
+            accelerator,
+            ..cuda_host()
+        },
+    };
+    let chosen = |packs: &[PackManifest], id: &str, accelerator| {
+        selector(on(accelerator))
+            .select_backend(packs, id)
+            .map(|selection| selection.profile().to_string())
+    };
+    assert_eq!(chosen(&onnx, "onnx", Cpu), Ok("cpu".to_string()));
+    assert_eq!(chosen(&onnx, "onnx", Cuda), Ok("cuda12".to_string()));
+    assert_eq!(
+        chosen(&onnx, "onnx", TensorRt),
+        Ok("tensorrt10".to_string())
+    );
+    assert_eq!(chosen(&onnx, "onnxruntime", Cuda), Ok("cuda12".to_string()));
+
+    // Without a build for the accelerator, the next build in the target's
+    // order.
+    assert_eq!(
+        chosen(&onnx[..2], "onnx", TensorRt),
+        Ok("cuda12".to_string())
+    );
+    assert_eq!(chosen(&onnx[..1], "onnx", Cuda), Ok("cpu".to_string()));
+    let vllm = [pack("vllm", "cu130", |_| {})];
+    assert_eq!(chosen(&vllm, "vllm", TensorRt), Ok("cu130".to_string()));
+    assert_eq!(
+        chosen(&vllm, "vllm", Cpu),
+        Err(
+            "backend `vllm` has no pack for linux-x86_64 (cpu); rejected: vllm/cu130: \
+             accelerator profile cuda does not match cpu"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        chosen(&onnx, "nobody", Cuda),
+        Err("no backend pack has the id or alias `nobody`; the backends are: onnx".to_string())
+    );
+}
+
+#[test]
+fn a_worker_is_given_the_settings_of_its_load_and_nothing_else() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["settings_schema"] = gamma_settings_schema();
+    });
+    let model = package("serving:\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n");
+    let overrides: Vec<SettingOverride> = ["flash_attention=null", r#"stop=["a=b"]"#]
+        .iter()
+        .map(|text| text.parse().unwrap())
+        .collect();
+    let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
+    let written: Vec<String> = settings
+        .worker_overrides(&model, &gamma)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    // Every setting, and null for each other key the package or the schema
+    // names.
+    let mut sorted = written.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [
+            "cache=null",
+            "flash_attention=null",
+            "fraction=null",
+            "n_ctx=4096",
+            r#"stop=["a=b"]"#,
+        ]
+    );
+
+    // The worker reads the same package, adds settings of its own, and ends
+    // up with the settings planned here.
+    struct WorkerDefaults;
+    impl PackSettingDefaults for WorkerDefaults {
+        fn for_pack(
+            &self,
+            _model_id: Option<u32>,
+            _pack: &PackManifest,
+            _declared: &serde_json::Map<String, Value>,
+        ) -> Vec<SettingOverride> {
+            vec!["fraction=0.5".parse().unwrap()]
+        }
+    }
+    let read: Vec<SettingOverride> = written.iter().map(|text| text.parse().unwrap()).collect();
+    let worker = PackSettings::for_load(&model, &gamma, Some((&WorkerDefaults, Some(7))), &read);
+    assert_eq!(worker, Ok(settings));
 }

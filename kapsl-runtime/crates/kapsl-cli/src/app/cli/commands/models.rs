@@ -1,7 +1,7 @@
 //! Commands that manage models through a running runtime's HTTP API.
 
 use super::runtime_client::RuntimeConnectionArgs;
-use super::{parse_serving_backend, ServingBackendArg};
+use super::ServingBackendArg;
 use kapsl_engine_core::runtime::model::SettingOverride;
 use std::path::{Path, PathBuf};
 
@@ -43,7 +43,7 @@ pub(crate) struct AddModelCommandArgs {
     /// metadata.serving.backend: auto, llama_cpp, vllm, sglang, or another
     /// backend by pack id. vllm and sglang also need the runtime to have
     /// started with such a model.
-    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
     /// Set one setting of the backend pack that serves the new model(s), on

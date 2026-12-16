@@ -11,14 +11,6 @@ use semver::{Version, VersionReq};
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
-pub(super) fn signed_contract_contains(values: &[String], required: &str) -> bool {
-    let required = required.trim();
-    !required.is_empty()
-        && values
-            .iter()
-            .any(|value| value.trim().eq_ignore_ascii_case(required))
-}
-
 fn validate_signed_contract_values(
     label: &str,
     values: &[String],
@@ -140,9 +132,14 @@ impl BackendManager {
                     pack.backend, pack.profile
                 )));
             }
-            if pack.accelerator_profile != "cpu" && !pack.capabilities.governed_device_allocator {
+            let owns_device_memory = pack.memory_behavior.device_allocation.as_deref()
+                == Some(kapsl_pack_manifest::BACKEND_DEVICE_ALLOCATION);
+            if pack.accelerator_profile != "cpu"
+                && !pack.capabilities.governed_device_allocator
+                && !owns_device_memory
+            {
                 return Err(BackendManagerError::new(format!(
-                    "standard native accelerator pack {}/{} must use the governed device allocator",
+                    "standard native accelerator pack {}/{} must use the governed device allocator, or declare memory_behavior.device_allocation \"backend\"",
                     pack.backend, pack.profile
                 )));
             }
@@ -218,18 +215,7 @@ impl BackendManager {
             )));
         }
         match (pack.backend.as_str(), pack.kv_mode.as_deref()) {
-            ("llama-cpp", Some("native" | "shared_pool")) => {}
-            ("llama-cpp", None) => {
-                return Err(BackendManagerError::new(
-                    "llama.cpp backend packs must sign an explicit kv_mode",
-                ));
-            }
-            ("llama-cpp", Some(kv_mode)) => {
-                return Err(BackendManagerError::new(format!(
-                    "unsupported backend KV mode `{kv_mode}` for llama-cpp"
-                )));
-            }
-            // Any backend contract v1 pack may say how its KV memory is provided.
+            // A backend contract v1 pack may say how its KV memory is provided.
             (_, Some("native" | "shared_pool")) if pack.adapter_abi.is_some() => {}
             (backend, Some(kv_mode)) => {
                 return Err(BackendManagerError::new(format!(
