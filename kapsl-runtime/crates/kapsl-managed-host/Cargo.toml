@@ -24,7 +24,7 @@ kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-core = "=0.4.1"
 kapsl-engine-api = "0.3.0"
 kapsl-monitor = "0.3.1"
-kapsl-kv-abi = "0.6.3"
+kapsl-kv-abi = "0.6.4"
 # The protocol a managed pack's adapter speaks.
 kapsl-managed-abi = "=0.1.1"
 # The signed manifest an adapter is checked against.

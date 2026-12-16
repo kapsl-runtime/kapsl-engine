@@ -8,13 +8,14 @@ use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::kv::ExternalKvCoordinator;
+use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
 use kapsl_engine_core::runtime::memory::MemoryOwner;
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
@@ -174,6 +175,20 @@ fn device_assignments(
         .collect()
 }
 
+/// The memory a replica's backend may ask the KV control plane for: that of
+/// the replica's devices.
+fn kv_memory_domains(devices: &[DeviceAssignment]) -> BTreeSet<KvMemoryDomain> {
+    devices
+        .iter()
+        .map(|device| match device.kind.as_str() {
+            "cuda" => KvMemoryDomain::Cuda {
+                device_id: device.device_id,
+            },
+            _ => KvMemoryDomain::Host,
+        })
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl PackHost for ManagedPackHost {
     fn execution_mode(&self) -> ExecutionMode {
@@ -241,6 +256,18 @@ impl PackHost for ManagedPackHost {
             label: format!("{pack} model {model_id} replica {replica_id}"),
             stop_grace: STOP_GRACE,
         };
+        // The backend may ask the KV control plane for memory ahead of its
+        // registration: under the names of its pack and on its own devices.
+        let kv_launcher = match &kv {
+            Some(kv) => kv
+                .announce(ProvisionalKvLauncher {
+                    participant_base: participant_base.clone(),
+                    backends: manifest.names().map(str::to_string).collect(),
+                    memory_domains: kv_memory_domains(&devices),
+                })
+                .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
+            None => None,
+        };
         let launch = Launch {
             spec,
             manifest: manifest.clone(),
@@ -265,6 +292,7 @@ impl PackHost for ManagedPackHost {
             starts: Arc::clone(&self.starts),
             participant_base,
             kv,
+            kv_launcher: Mutex::new(kv_launcher),
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);

@@ -354,6 +354,7 @@ impl ManagedReplica {
             )
         };
         // From here on the supervisor publishes no adapter.
+        self.launch.end_kv_launcher();
         let session = self.current();
         if unload && session.channel().closed_reason().is_none() {
             // The adapter waits for its requests and frees the model before

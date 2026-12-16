@@ -20,7 +20,7 @@ EXPECTED_VERSIONS = {
     "kapsl-core": "0.4.1",
     "kapsl-engine-api": "0.3.1",
     "kapsl-hal": "0.3.4",
-    "kapsl-kv-abi": "0.6.3",
+    "kapsl-kv-abi": "0.6.4",
     "kapsl-llm": "0.4.1",
     "kapsl-loader": "0.3.2",
     "kapsl-managed-abi": "0.1.1",

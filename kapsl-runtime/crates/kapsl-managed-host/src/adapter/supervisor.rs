@@ -336,6 +336,7 @@ impl ManagedReplica {
 
     fn give_up(&self, reason: String, memory_is_free: bool) {
         log::error!("{} is not restarted: {reason}", self.label());
+        self.launch().end_kv_launcher();
         let mut state = self.state.lock();
         if matches!(state.phase, Phase::Stopped) {
             return;

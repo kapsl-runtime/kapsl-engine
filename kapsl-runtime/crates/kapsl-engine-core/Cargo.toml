@@ -44,7 +44,7 @@ kapsl-monitor = "0.3.1"
 # Default features off: the engine uses only helpers that need neither
 # llama.cpp nor ONNX Runtime. Both run only from signed backend packs.
 kapsl-llm = { version = "0.4.1", default-features = false }
-kapsl-kv-abi = "0.6.3"
+kapsl-kv-abi = "0.6.4"
 kapsl-auth = { path = "../kapsl-auth" }
 prometheus = "0.14"
 parking_lot = "0.12"

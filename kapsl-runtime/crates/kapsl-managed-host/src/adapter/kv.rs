@@ -8,7 +8,9 @@
 
 use crate::{absolute_path, sanitize_identifier};
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::runtime::kv::ExternalKvCoordinator;
+use kapsl_engine_core::runtime::kv::{
+    ExternalKvCoordinator, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
+};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -61,6 +63,19 @@ impl KvLink {
 
     pub(crate) fn coordinator(&self) -> Option<Arc<ExternalKvCoordinator>> {
         self.coordinator.read().clone()
+    }
+
+    /// Let the backend of a replica ask the KV control plane for memory
+    /// ahead of its registration, until the permit is dropped. Without a
+    /// coordinator nothing serves the control plane, and there is nothing to
+    /// permit.
+    pub(crate) fn announce(
+        &self,
+        launcher: ProvisionalKvLauncher,
+    ) -> Result<Option<ProvisionalKvLauncherPermit>, String> {
+        self.coordinator()
+            .map(|coordinator| coordinator.allow_provisional_launcher(launcher))
+            .transpose()
     }
 
     /// Retire every KV participant registered under `participant_base`,

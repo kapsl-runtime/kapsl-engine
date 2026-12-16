@@ -370,6 +370,34 @@ fn kv_registration(participant_base: &str) -> kapsl_kv_abi::KvParticipantRegistr
     }
 }
 
+/// What a backend sends to have 16 KiB of the machine's memory set aside
+/// for its KV pool before it registers under `participant_base`.
+fn kv_grant_request(participant_base: &str) -> kapsl_kv_abi::KvProvisionalGrantRequest {
+    kapsl_kv_abi::KvProvisionalGrantRequest {
+        participant_base: participant_base.to_string(),
+        backend: "fake-managed".to_string(),
+        model_fingerprint: "sha256:test".to_string(),
+        geometry_digest: format!("sha256:{}", "ab".repeat(32)),
+        adapter_profile: kapsl_kv_abi::KvAdapterProfile {
+            adapter_id: "fake-adapter".to_string(),
+            adapter_version: "1.0.0".to_string(),
+            backend_version: "fake-1".to_string(),
+            profile_id: "fake-direct-v1".to_string(),
+        },
+        capacity_pool_id: "fake.pool.0".to_string(),
+        group_ids: BTreeSet::from(["fake.kv.0".to_string()]),
+        memory_domains: BTreeSet::from([KvMemoryDomain::Host]),
+        candidates: vec![kapsl_kv_abi::KvProvisionalCandidate {
+            block_count: 4,
+            bytes_per_block: 4096,
+            effective_target_concurrency: 1,
+        }],
+        maximum_block_count: None,
+        stripe_count: None,
+        ttl_ms: 30_000,
+    }
+}
+
 /// Supervision at the speed of a test.
 fn quick() -> Supervision {
     Supervision {
@@ -1087,6 +1115,78 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
     );
     assert!(!fixture.runtime_root().exists());
     assert!(!fixture.host.has_kv_participant(BASE));
+}
+
+#[tokio::test]
+async fn a_backend_asks_for_kv_memory_ahead_of_its_registration() {
+    use kapsl_kv_abi::{KvContractError, KvProvisionalGrantRequest};
+
+    const BASE: &str = "kapsl-demo-7-2";
+    let fixture = Fixture::with_kv(true, quick());
+    let coordinator = kv_coordinator();
+    fixture.host.install_kv(Arc::clone(&coordinator)).unwrap();
+    let reserve = |change: fn(&mut KvProvisionalGrantRequest)| {
+        let mut request = kv_grant_request(BASE);
+        change(&mut request);
+        coordinator.reserve_provisional(&request)
+    };
+
+    // Before the host starts the replica, nobody may ask under its name.
+    assert!(matches!(
+        reserve(|_| {}),
+        Err(KvContractError::NotFound { .. })
+    ));
+
+    let mut engine = fixture
+        .serving(json!({ "first_start": { "exit_on_infer": true } }))
+        .await;
+    // The backend asks under the id of its pack or one of its aliases, for
+    // the memory of the replica's devices. This replica runs on the CPU.
+    assert!(matches!(
+        reserve(|request| request.backend = "vllm".to_string()),
+        Err(KvContractError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        reserve(|request| {
+            request
+                .memory_domains
+                .insert(KvMemoryDomain::Cuda { device_id: 0 });
+        }),
+        Err(KvContractError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        reserve(|request| request.participant_base = "kapsl-demo-7-20".to_string()),
+        Err(KvContractError::NotFound { .. })
+    ));
+    reserve(|request| request.backend = "fake".to_string()).unwrap();
+    coordinator.cancel_provisional(BASE).unwrap();
+
+    // A grant the backend did not use goes with the adapter that is
+    // replaced, and the backend of the new adapter asks again.
+    reserve(|_| {}).unwrap();
+    assert!(matches!(
+        reserve(|_| {}),
+        Err(KvContractError::InvalidRequest { .. })
+    ));
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the model serves again", || engine.health_check().is_ok());
+    reserve(|_| {}).unwrap();
+
+    // The backend of a stopped replica gets nothing more, and the grant it
+    // held is given back: the name is free for whoever is announced next.
+    engine.unload();
+    assert!(matches!(
+        reserve(|_| {}),
+        Err(KvContractError::NotFound { .. })
+    ));
+    let _permit = coordinator
+        .allow_provisional_launcher(ProvisionalKvLauncher {
+            participant_base: BASE.to_string(),
+            backends: BTreeSet::from(["fake-managed".to_string()]),
+            memory_domains: BTreeSet::from([KvMemoryDomain::Host]),
+        })
+        .unwrap();
+    reserve(|_| {}).unwrap();
 }
 
 #[tokio::test]

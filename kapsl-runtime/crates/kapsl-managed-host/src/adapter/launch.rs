@@ -4,8 +4,10 @@
 use super::kv::KvLink;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
+use kapsl_engine_core::runtime::kv::ProvisionalKvLauncherPermit;
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
 use kapsl_pack_manifest::PackManifest;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -27,6 +29,10 @@ pub(crate) struct Launch {
     pub(crate) participant_base: String,
     /// The engine's KV control plane, when the host is connected to one.
     pub(crate) kv: Option<Arc<KvLink>>,
+    /// Lets the replica's backend ask the KV control plane for memory ahead
+    /// of its registration. It lasts over the replica's restarts and ends
+    /// when the replica is stopped or given up.
+    pub(crate) kv_launcher: Mutex<Option<ProvisionalKvLauncherPermit>>,
 }
 
 impl Launch {
@@ -34,6 +40,12 @@ impl Launch {
     /// replica 0`.
     pub(crate) fn label(&self) -> &str {
         &self.spec.label
+    }
+
+    /// The replica starts no further adapter, so its backend gets no
+    /// further KV memory ahead of a registration.
+    pub(crate) fn end_kv_launcher(&self) {
+        self.kv_launcher.lock().take();
     }
 
     /// Retire the KV participants the replica's backend registered. Only
