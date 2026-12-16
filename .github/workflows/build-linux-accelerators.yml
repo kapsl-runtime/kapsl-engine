@@ -326,10 +326,12 @@ jobs:
   # by the ort-cpu and llama-cpu components), each built natively on its own
   # runner: ONNX Runtime everywhere, llama.cpp where `llama` is true. Like
   # ort-gpu, a stable build does not run this job.
+  # GGUF and ONNX run only from packs, so stable and beta both ship the CPU
+  # packs of every platform the installers serve.
   cpu-packs:
     name: Build CPU backend packs (${{ matrix.platform }})
     needs: prepare
-    if: '!inputs.cache_only && !inputs.stable_release'
+    if: '!inputs.cache_only'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -488,16 +490,14 @@ jobs:
   assemble:
     name: Assemble and sign the CUDA release candidate
     needs: [prepare, components, ort-gpu, cpu-packs]
-    # ort-gpu and cpu-packs run for betas only, so a stable build goes on
-    # without them.
+    # ort-gpu runs for betas only (stable imports the signed ORT GPU packs),
+    # so a stable build goes on without it.
     if: >-
       !cancelled() && !inputs.cache_only
       && needs.components.result == 'success'
-      && ((needs.ort-gpu.result == 'success'
-      && needs.cpu-packs.result == 'success')
-      || (inputs.stable_release
-      && needs.ort-gpu.result == 'skipped'
-      && needs.cpu-packs.result == 'skipped'))
+      && needs.cpu-packs.result == 'success'
+      && (needs.ort-gpu.result == 'success'
+      || (inputs.stable_release && needs.ort-gpu.result == 'skipped'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:

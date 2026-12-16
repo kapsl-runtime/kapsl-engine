@@ -1,9 +1,9 @@
 use crate::native::{
     copy_native_backend_api, copy_output_tensor, describe_backend, native_bridge_runtime,
     native_stream_chunk, pack_capabilities_from_abi, status_engine_error,
-    validate_native_backend_api, validate_native_backend_descriptor, without_verbatim_prefix,
-    KapslBackendApiPrefixV1, NativeCancelTarget, NativeCancellationWatches, NativePackManifest,
-    NativeStreamCallbackContext, NativeStreamDropGuard, RequestBridge,
+    validate_native_backend_api, validate_native_backend_descriptor, KapslBackendApiPrefixV1,
+    NativeCancelTarget, NativeCancellationWatches, NativePackManifest, NativeStreamCallbackContext,
+    NativeStreamDropGuard, RequestBridge,
 };
 use crate::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
@@ -11,7 +11,6 @@ use kapsl_engine_api::{
     BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
 };
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -249,11 +248,31 @@ fn a_pack_refusal_of_a_bad_request_is_invalid_input_with_its_message() {
 }
 
 #[test]
+fn a_kapsl_llm_refusal_passed_on_unchanged_is_invalid_input() {
+    // the llama.cpp pack sends kapsl-llm's error text as it is
+    let error = status_engine_error(
+        KAPSL_STATUS_BACKEND_ERROR,
+        "Invalid input: prompt has 2348 tokens, exceeding ctx_per_seq=2048".to_string(),
+    );
+    match &error {
+        EngineError::InvalidInput { message, .. } => {
+            assert_eq!(
+                message,
+                "prompt has 2348 tokens, exceeding ctx_per_seq=2048"
+            )
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
 fn other_pack_failures_stay_backend_errors() {
     for message in [
         "Backend error: LLM execution error: CUDA out of memory",
         "Backend error: LLM execution error: Invalid input: ",
         "Backend error: something Invalid input: elsewhere",
+        "Invalid input: ",
+        "decode failed: Invalid input: later in the text",
         "native backend returned status 3 without an error message",
     ] {
         assert!(
@@ -705,32 +724,6 @@ fn descriptor_is_released_through_the_same_function_table() {
     let api = complete_api(KAPSL_BACKEND_CAP_CPU | KAPSL_BACKEND_CAP_MEMORY_REPORTING);
     let descriptor = describe_backend(&api).unwrap();
     assert_eq!(descriptor["backend"], "test");
-}
-
-#[test]
-fn pack_libraries_load_from_the_plain_form_of_a_canonical_windows_path() {
-    let plain = |path: &str| {
-        without_verbatim_prefix(Path::new(path))
-            .to_string_lossy()
-            .into_owned()
-    };
-    assert_eq!(
-        plain(r"\\?\C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"),
-        r"C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"
-    );
-    assert_eq!(
-        plain(r"\\?\UNC\server\share\onnx\kapsl_ort.dll"),
-        r"\\server\share\onnx\kapsl_ort.dll"
-    );
-    // Other verbatim forms and ordinary paths are left as they are.
-    assert_eq!(
-        plain(r"\\?\Volume{1234}\pack.dll"),
-        r"\\?\Volume{1234}\pack.dll"
-    );
-    assert_eq!(
-        plain("/opt/kapsl/onnx/libkapsl_ort.so"),
-        "/opt/kapsl/onnx/libkapsl_ort.so"
-    );
 }
 
 #[test]

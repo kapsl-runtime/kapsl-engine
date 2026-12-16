@@ -152,6 +152,11 @@ pub(super) fn read_ffi_error(
 /// (`LLM execution error: ` + the `Invalid input: ` text of an `InvalidInput` error).
 const PACK_LLM_INVALID_INPUT: &str = "LLM execution error: Invalid input: ";
 
+/// The same refusal when the pack passes kapsl-llm's `InvalidInput` error on unchanged, as the
+/// llama.cpp pack does (for example a prompt longer than the context of one sequence). Only
+/// counts at the start of the message.
+const LLM_INVALID_INPUT: &str = "Invalid input: ";
+
 /// The refusal text of a pack that answered a request it rejected as `BACKEND_ERROR`.
 ///
 /// A pack runs the generation loop on its own threads and reports a failure there as plain text
@@ -160,7 +165,11 @@ const PACK_LLM_INVALID_INPUT: &str = "LLM execution error: Invalid input: ";
 /// kapsl-llm's `Invalid input:` wording; recognise that wording so these are answered as client
 /// errors with the message unchanged. Anything else stays a backend error.
 fn pack_invalid_input_message(message: &str) -> Option<&str> {
-    let start = message.find(PACK_LLM_INVALID_INPUT)? + PACK_LLM_INVALID_INPUT.len();
+    let start = match message.find(PACK_LLM_INVALID_INPUT) {
+        Some(at) => at + PACK_LLM_INVALID_INPUT.len(),
+        None if message.starts_with(LLM_INVALID_INPUT) => LLM_INVALID_INPUT.len(),
+        None => return None,
+    };
     let text = message[start..].trim();
     (!text.is_empty()).then_some(text)
 }
