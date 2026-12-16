@@ -20,6 +20,7 @@ mod kv_sizing;
 mod process_group;
 
 pub use adapter::{ManagedPackHost, PreparedManagedPackHost};
+#[cfg(unix)]
 pub(crate) use process_group::process_group_alive;
 
 /// How long one inference request may take before the host gives up on it.
