@@ -4,6 +4,7 @@
 //!   model lifecycle and the serving path
 //! - [`http_client`]: the HTTP client settings every outbound request uses
 //! - [`paths`]: how a canonical path is shown
+//! - [`notice`]: when a condition that repeats is worth a log line
 //!
 //! The `kapsl` executable builds its command line, its features and its
 //! protocol adapters (HTTP, gRPC, MCP) on this crate. Two more crates are
@@ -14,6 +15,7 @@
 //! here depends on them.
 
 pub mod http_client;
+pub mod notice;
 pub mod paths;
 pub mod runtime;
 

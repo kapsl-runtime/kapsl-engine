@@ -8,7 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
-use super::kv_resize::{self, Resize, ResizeWatch};
+use super::kv_resize::{self, Obstacle, Resize, ResizeWatch};
 use super::replica::{ManagedReplica, ModelReports, Phase, Sampled, KV_ACTIVATION_POLL};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
 use crate::{
@@ -244,7 +244,7 @@ impl ManagedReplica {
     /// Read the KV pool of the replica's backend and start the resize it
     /// needs. Only a pool the engine can resize has one. A growth the
     /// devices have no room for is reported to the runtime, which may free
-    /// memory for it.
+    /// memory for it. What keeps the pool from growing is logged.
     fn resize_kv(&self, watch: &mut ResizeWatch) -> Result<(), String> {
         let Some(kv) = &self.launch().kv else {
             return Ok(());
@@ -261,11 +261,40 @@ impl ManagedReplica {
         .map_err(|error| format!("the live resize of its backend's KV pool failed: {error}"))?;
         match resized {
             Resize::Nothing => {}
-            Resize::Started { generation, target } => log::info!(
-                "resizing the KV pool of {} to {target} blocks (generation {generation})",
-                self.label()
-            ),
-            Resize::GrowthRefused(missing) => kv.report_growth_refused(self.model_id(), missing),
+            Resize::Started { generation, target } => {
+                watch.obstacle = Default::default();
+                log::info!(
+                    "resizing the KV pool of {} to {target} blocks (generation {generation})",
+                    self.label()
+                );
+            }
+            Resize::AtMaximum { maximum, unmet } => {
+                if watch.obstacle.is_due(Obstacle::Maximum) {
+                    log::info!(
+                        "the KV pool of {} holds its maximum of {maximum} blocks, and a waiting \
+                         request needs {unmet} more",
+                        self.label()
+                    );
+                }
+            }
+            Resize::GrowthRefused { missing, reason } if missing.is_empty() => {
+                if watch.obstacle.is_due(Obstacle::NoSpareRoom) {
+                    log::info!(
+                        "the KV pool of {} is filling up and has no room to grow: {reason}",
+                        self.label()
+                    );
+                }
+            }
+            Resize::GrowthRefused { missing, reason } => {
+                if watch.obstacle.is_due(Obstacle::NoRoom) {
+                    log::info!(
+                        "the KV pool of {} has no room to grow for a waiting request, so other \
+                         models are asked for {missing:?}: {reason}",
+                        self.label()
+                    );
+                }
+                kv.report_growth_refused(self.model_id(), missing);
+            }
         }
         Ok(())
     }

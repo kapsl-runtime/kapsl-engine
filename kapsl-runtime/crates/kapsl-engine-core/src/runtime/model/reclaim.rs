@@ -13,6 +13,7 @@
 //! A model unloaded here is marked like an idle-unloaded one, so with
 //! `--idle-reload` the next request for it loads it again.
 
+use crate::notice::RepeatingNotice;
 use crate::runtime::memory::{
     add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
     MemoryDomain, MemoryDomainSnapshot, MemorySnapshot, ReclaimAction, ReclaimModel, ReclaimPlan,
@@ -26,6 +27,7 @@ use crate::runtime::resources::RuntimeResources;
 use kapsl_core::ModelStatus;
 use kapsl_scheduler::ReplicaScheduler;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +73,43 @@ pub(crate) enum AdmissionReclaim {
     CannotCover,
     /// The request is larger than the whole budget.
     NotReclaimable,
+}
+
+/// Why nothing was released for a KV pool that could not grow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoGrowthRoom {
+    /// No loaded model has this ID: it was unloaded since its pool asked.
+    UnknownModel,
+    /// The memory budget has the room the pool was refused.
+    NothingShort { asked: Vec<(MemoryDomain, usize)> },
+    /// Nothing that may be released covers what is missing.
+    CannotCover {
+        missing: Vec<(MemoryDomain, usize)>,
+        shortfall: Vec<(MemoryDomain, usize)>,
+    },
+    /// The plan covered it, and none of its steps released anything.
+    NothingReleased,
+}
+
+impl fmt::Display for NoGrowthRoom {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModel => write!(formatter, "no loaded model has this ID"),
+            Self::NothingShort { asked } => write!(
+                formatter,
+                "the memory budget has the {asked:?} it asked for, so nothing is taken from \
+                 another model"
+            ),
+            Self::CannotCover { missing, shortfall } => write!(
+                formatter,
+                "{missing:?} is missing, and {shortfall:?} of it is still missing after \
+                 everything it may take from other models"
+            ),
+            Self::NothingReleased => {
+                write!(formatter, "the models asked for memory released nothing")
+            }
+        }
+    }
 }
 
 /// Every loaded model as the planner sees it, from one snapshot.
@@ -501,14 +540,14 @@ pub(crate) async fn reclaim_for_admission(
 /// Free memory for a KV pool that could not grow. The supervisor grows it
 /// on its next attempt. An idle pool of another model gives only the blocks
 /// the growth needs, and not at all, to a model of its own weight, in the
-/// moments after it grew itself.
+/// moments after it grew itself. An error says why nothing was released.
 pub(crate) async fn reclaim_for_kv_growth(
     demand: &KvGrowthDemand,
     models: &ModelManager,
     resources: &RuntimeResources,
-) -> Vec<ReclaimOutcome> {
+) -> Result<Vec<ReclaimOutcome>, NoGrowthRoom> {
     let Some(&priority_weight) = resources.priority().model_weights().get(&demand.model_id) else {
-        return Vec::new();
+        return Err(NoGrowthRoom::UnknownModel);
     };
     let _reclamation = resources.priority().lock_reclamation().await;
     let memory = resources.memory();
@@ -518,7 +557,9 @@ pub(crate) async fn reclaim_for_kv_growth(
     let snapshot = memory.snapshot();
     let need = missing_bytes(&demand.bytes, &snapshot, &grantable);
     if need.is_empty() {
-        return Vec::new();
+        return Err(NoGrowthRoom::NothingShort {
+            asked: demand.bytes.clone(),
+        });
     }
     let trigger = ReclaimTrigger::KvGrowth {
         model_id: demand.model_id,
@@ -527,19 +568,22 @@ pub(crate) async fn reclaim_for_kv_growth(
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
     let plan = plan_reclaim(&inputs, &need, trigger, &models.reclaim_config().policy());
     if !plan.covers_need() {
-        log::debug!(
-            "[memory-reclaim] KV growth of model {} needs {:?}; nothing it may take covers it",
-            demand.model_id,
-            need,
-        );
-        return Vec::new();
+        return Err(NoGrowthRoom::CannotCover {
+            missing: need,
+            shortfall: plan.shortfall,
+        });
     }
     let reason = format!("KV growth of model {}", demand.model_id);
     let bytes = demand.bytes.clone();
-    execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
+    let outcomes = execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
         missing_bytes(&bytes, snapshot, &grantable).is_empty()
     })
-    .await
+    .await;
+    if outcomes.is_empty() {
+        Err(NoGrowthRoom::NothingReleased)
+    } else {
+        Ok(outcomes)
+    }
 }
 
 /// Release memory on devices under pressure. Unlike a demand, a partial
@@ -606,6 +650,8 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
         elastic_kv_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut growth_open = true;
         let mut last_growth_reclaim = HashMap::<u32, Instant>::new();
+        // A pool that cannot grow asks again many times a second.
+        let mut no_growth_room = HashMap::<u32, RepeatingNotice<_>>::new();
         let mut last_pressure_reclaim: Option<Instant> = None;
         while growth_open || on_pressure {
             tokio::select! {
@@ -621,9 +667,21 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
                     {
                         continue;
                     }
-                    let outcomes = model_runtime.reclaim_for_kv_growth(&demand).await;
-                    if !outcomes.is_empty() {
-                        last_growth_reclaim.insert(demand.model_id, Instant::now());
+                    match model_runtime.reclaim_for_kv_growth(&demand).await {
+                        Ok(_) => {
+                            last_growth_reclaim.insert(demand.model_id, Instant::now());
+                            no_growth_room.remove(&demand.model_id);
+                        }
+                        Err(reason) => {
+                            let notice = no_growth_room.entry(demand.model_id).or_default();
+                            if notice.is_due(std::mem::discriminant(&reason)) {
+                                log::info!(
+                                    "[memory-reclaim] the KV pool of model {} stays too small \
+                                     for a waiting request: {reason}",
+                                    demand.model_id,
+                                );
+                            }
+                        }
                     }
                 }
                 _ = pressure_tick.tick(), if on_pressure => {

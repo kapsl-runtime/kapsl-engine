@@ -239,8 +239,9 @@ Idle stops are logged at `info` with an `[idle-unload]` prefix, reloads with
 
 When a model cannot load because its memory is in use, or an elastic KV pool
 (of a vLLM or SGLang pack, or llama.cpp with `live_resize`) cannot grow, Kapsl
-releases memory held by other models instead of failing at once. This applies to `POST /api/models/start`,
-`kapsl add-model`, reloads on request, and KV growth. Levels, cheapest first:
+releases memory held by other models instead of failing at once. This applies
+to `POST /api/models/start`, `kapsl add-model`, reloads on request, and KV
+growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
@@ -272,7 +273,8 @@ would not be enough, it releases nothing and the load fails. Models with a
 running load, stop, swap, or scale operation are skipped. An unloaded model is
 marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
 `--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
-prefix.
+prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
+at most once a minute.
 
 #### Under memory pressure
 
@@ -661,8 +663,8 @@ metadata:
   or V buffer (twice the layer count); models with more than 126 layers are
   refused.
 - Both pool limits are rounded up to whole CUDA VMM granules per stripe.
-  SGLang starts with `--max-total-tokens` one below the rounded maximum,
-  `--context-length`, and `--max-running-requests` set to the batch size.
+  SGLang starts with `--max-total-tokens` one below the rounded maximum and
+  with `--context-length`.
 - `context_length` defaults to `max_position_embeddings`. Set it lower when
   that is larger than the pool should ever shrink to; the pool never shrinks
   below one full context.
@@ -678,11 +680,6 @@ metadata:
 
 The elastic tier needs SGLang's multi-head attention pool with page size 1 and
 16-bit KV, which the adapter checks at startup.
-
-Known limit: the pool grows only when the running requests fill it. Requests
-that wait in SGLang's own queue do not count, and one that waits for more than
-30 seconds fails with HTTP 504. Leave `live_resize` off for a model under heavy
-load.
 
 ### External KV participants
 
