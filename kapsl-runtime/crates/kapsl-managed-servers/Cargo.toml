@@ -25,6 +25,8 @@ kapsl-core = "=0.4.1"
 kapsl-engine-api = "0.3.0"
 kapsl-monitor = "0.3.1"
 kapsl-kv-abi = "0.6.3"
+# The protocol a managed pack's adapter speaks.
+kapsl-managed-abi = "=0.1.1"
 hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
 parking_lot = "0.12"
 tokio = { version = "1.0", features = ["full"] }
