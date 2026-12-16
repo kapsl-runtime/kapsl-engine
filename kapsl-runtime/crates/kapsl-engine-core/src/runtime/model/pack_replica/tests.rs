@@ -581,6 +581,14 @@ fn a_replica_reports_its_runtime_assets_and_model_axes() {
     assert_eq!(info.format.as_deref(), Some("kapsl-fake"));
     assert_eq!(info.model_type.as_deref(), Some("fake-echo"));
     assert_eq!(info.task.as_deref(), Some("generate"));
+
+    // A canonical Windows path is shown in its plain form.
+    plan.model_file_path = PathBuf::from(r"\\?\F:\models\.kapsl-model-cache\1f3c\model.gguf");
+    let info = model_info_for_plan(&plan, ReplicaLoadRole::Primary, "cpu");
+    assert_eq!(
+        info.model_path,
+        r"F:\models\.kapsl-model-cache\1f3c\model.gguf"
+    );
 }
 
 #[tokio::test]

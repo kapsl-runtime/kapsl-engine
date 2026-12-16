@@ -35,20 +35,20 @@ a package that asks for `cpu` first gets the CPU build on a GPU host. Provider
 names Kapsl does not know are skipped. A package without them gets the best
 build the host runs.
 
-Beta releases also publish `onnx/cpu` and `llama-cpp/cpu` for Linux aarch64,
-macOS on Apple silicon, and Windows x86_64, each built natively on that
-platform. The macOS packs run on macOS 13.4 or later, and the macOS llama.cpp
-pack runs on the CPU only (no Metal). The Windows packs need the Visual C++
-runtime, as Kapsl itself does.
+Stable (since 0.3.2) and beta releases also publish `onnx/cpu` and
+`llama-cpp/cpu` for Linux aarch64, macOS on Apple silicon, and Windows x86_64,
+each built natively on that platform. The macOS packs run on macOS 13.4 or
+later, and the macOS llama.cpp pack runs on the CPU only (no Metal). The
+Windows packs need the Visual C++ runtime, as Kapsl itself does.
 
-Stable releases ship the three ONNX packs named in
-`.github/ort-release.lock.json`; beta releases build them, and the other
-platforms' `onnx/cpu` packs, from `.github/ort-integration.lock`. The
-llama.cpp, vLLM, and SGLang packs are built from the `kapsl-integrations`
-commits in `.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`,
-and `.github/sglang-integration.lock`: the adapter, its pack manifest (formats,
-tasks, capabilities, settings), and for vLLM and SGLang the connector or plugin
-wheel.
+Stable releases ship the three Linux x86_64 ONNX packs named in
+`.github/ort-release.lock.json`; beta releases build them from
+`.github/ort-integration.lock`, and both channels build the other platforms'
+`onnx/cpu` packs from it. The llama.cpp, vLLM, and SGLang packs are built from
+the `kapsl-integrations` commits in `.github/llama-cpp-integration.lock`,
+`.github/vllm-integration.lock`, and `.github/sglang-integration.lock`: the
+adapter, its pack manifest (formats, tasks, capabilities, settings), and for
+vLLM and SGLang the connector or plugin wheel.
 
 How packs run:
 

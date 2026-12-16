@@ -635,7 +635,7 @@ pub mod test_support {
                 memory_conserve_ratio: 0.8,
                 memory_emergency_ratio: 0.9,
                 gpu_util_conserve_ratio: 0.8,
-                gpu_util_emergency_ratio: 0.9,
+                gpu_util_emergency_ratio: Some(0.9),
                 gpu_mem_conserve_ratio: 0.8,
                 gpu_mem_emergency_ratio: 0.9,
                 conserve_max_new_tokens: Some(11),
