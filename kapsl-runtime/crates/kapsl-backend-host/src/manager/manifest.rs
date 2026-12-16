@@ -7,8 +7,13 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BackendExecutionMode {
+    /// A library loaded into the engine process.
     Native,
+    /// A server launched by backend-specific engine code. Packs from before
+    /// backend contract v1.
     External,
+    /// An executable that speaks `kapsl-managed-v1`, started by the engine.
+    Managed,
 }
 
 impl BackendExecutionMode {
@@ -16,7 +21,15 @@ impl BackendExecutionMode {
         match self {
             Self::Native => "native",
             Self::External => "external",
+            Self::Managed => "managed",
         }
+    }
+
+    /// Whether the pack's entrypoint is a program the engine starts.
+    // Only the check of the executable bit asks, and Windows has none.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn starts_a_process(self) -> bool {
+        self != Self::Native
     }
 }
 
