@@ -3,6 +3,7 @@ use crate::types::PackageKapslResponse;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::loader::Manifest;
+use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::model::validate_package;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -109,10 +110,10 @@ pub(super) fn write_package_archive(
 
     Ok(PackageKapslResponse {
         status: "ok".to_string(),
-        kapsl_path: absolute_output_path.to_string_lossy().to_string(),
+        kapsl_path: display_path(&absolute_output_path),
         project_name: manifest.project_name,
         framework: manifest.framework,
         version: manifest.version,
-        metadata_path: metadata_path.map(|path| path.to_string_lossy().to_string()),
+        metadata_path: metadata_path.map(|path| display_path(&path)),
     })
 }

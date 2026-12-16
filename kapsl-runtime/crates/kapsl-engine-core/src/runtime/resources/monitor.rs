@@ -76,7 +76,9 @@ pub struct RuntimePressureConfig {
     pub memory_conserve_ratio: f64,
     pub memory_emergency_ratio: f64,
     pub gpu_util_conserve_ratio: f64,
-    pub gpu_util_emergency_ratio: f64,
+    /// `None` unless the operator set it: a busy GPU is the normal state of a
+    /// serving engine, not a shortage, so utilization alone is no emergency.
+    pub gpu_util_emergency_ratio: Option<f64>,
     pub gpu_mem_conserve_ratio: f64,
     pub gpu_mem_emergency_ratio: f64,
     pub conserve_max_new_tokens: Option<u32>,
@@ -99,8 +101,7 @@ impl RuntimePressureConfig {
             .clamp(0.0, 100.0);
         let gpu_util_emergency_pct = optional_env_var(PRESSURE_GPU_UTIL_EMERGENCY_PCT_ENV)
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(95.0)
-            .clamp(gpu_util_conserve_pct, 100.0);
+            .map(|v| v.clamp(gpu_util_conserve_pct, 100.0));
         let gpu_mem_conserve_pct = optional_env_var(PRESSURE_GPU_MEM_CONSERVE_PCT_ENV)
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(85.0)
@@ -121,7 +122,7 @@ impl RuntimePressureConfig {
             memory_conserve_ratio: memory_conserve_pct / 100.0,
             memory_emergency_ratio: memory_emergency_pct / 100.0,
             gpu_util_conserve_ratio: gpu_util_conserve_pct / 100.0,
-            gpu_util_emergency_ratio: gpu_util_emergency_pct / 100.0,
+            gpu_util_emergency_ratio: gpu_util_emergency_pct.map(|pct| pct / 100.0),
             gpu_mem_conserve_ratio: gpu_mem_conserve_pct / 100.0,
             gpu_mem_emergency_ratio: gpu_mem_emergency_pct / 100.0,
             conserve_max_new_tokens,
@@ -140,7 +141,8 @@ impl RuntimePressureConfig {
 
 /// Memory pressure is derived solely from the authority snapshot. Raw sampler
 /// fields remain available for the system API, while only non-memory GPU
-/// utilization is consumed directly here.
+/// utilization is consumed directly here. A busy GPU alone stops at Conserve
+/// unless the operator set an emergency threshold for it.
 pub fn evaluate_authority_pressure_state(
     memory: &MemorySnapshot,
     gpu_utilization: f64,
@@ -152,7 +154,9 @@ pub fn evaluate_authority_pressure_state(
 
     if host_ratio.is_some_and(|ratio| ratio >= config.memory_emergency_ratio)
         || device_ratio.is_some_and(|ratio| ratio >= config.gpu_mem_emergency_ratio)
-        || gpu_util_ratio >= config.gpu_util_emergency_ratio
+        || config
+            .gpu_util_emergency_ratio
+            .is_some_and(|ratio| gpu_util_ratio >= ratio)
     {
         return RuntimePressureState::Emergency;
     }
@@ -556,6 +560,9 @@ pub fn system_memory_bytes_from_sysinfo(bytes: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod latency_window_tests;
+
+#[cfg(test)]
+mod pressure_state_tests;
 
 #[cfg(test)]
 mod vram_clamp_tests;
