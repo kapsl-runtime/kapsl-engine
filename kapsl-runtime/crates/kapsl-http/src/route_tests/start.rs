@@ -1,14 +1,16 @@
-//! POST /api/models/start with a serving backend chosen by the request.
+//! POST /api/models/start: a serving backend chosen by the request, and
+//! starting a stopped model again by its ID.
 
 use crate::models::{build_model_lifecycle_routes, ModelLifecycleRoutesConfig};
 use crate::route_tests::{local_request, unique_temp_path};
-use kapsl_core::ModelRegistry;
+use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_core::runtime::model::load_plan::{
     ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{ModelManager, ModelRuntime, NoBackendPacks};
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
+use kapsl_scheduler::ReplicaPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use warp::http::StatusCode;
@@ -141,4 +143,96 @@ async fn a_start_without_backend_packs_fails_and_says_so() {
             "{request}: {error}"
         );
     }
+}
+
+async fn start(runtime: &Arc<ModelRuntime>, body: serde_json::Value) -> (StatusCode, String) {
+    let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
+        model_runtime: runtime.clone(),
+    });
+    let response = local_request()
+        .method("POST")
+        .path("/api/models/start?wait=true")
+        .json(&body)
+        .reply(&routes)
+        .await;
+    let reply: serde_json::Value = serde_json::from_slice(response.body()).expect("JSON reply");
+    (
+        response.status(),
+        reply["error"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_start_without_a_path_needs_a_model_that_has_one() {
+    let (runtime, _model) = runtime_and_model("start-no-path");
+
+    let (status, error) = start(&runtime, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.contains("`model_path`"), "{error}");
+
+    let (status, error) = start(&runtime, serde_json::json!({"model_id": 7})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.contains("no package to start again"), "{error}");
+    assert!(runtime.models().registry().list().is_empty());
+}
+
+/// The registry lists a loaded package by its extracted model file, which has
+/// no manifest. Starting the model again must load the package.
+#[tokio::test]
+async fn a_stopped_model_starts_again_from_its_package() {
+    let (runtime, package) = runtime_and_model("start-again-package");
+    let models = runtime.models();
+    models.registry().register(ModelInfo::new(
+        3,
+        "model".to_string(),
+        "1".to_string(),
+        "gguf".to_string(),
+        "cpu".to_string(),
+        "basic".to_string(),
+        "/cache/extracted.gguf".to_string(),
+    ));
+    models.install_loaded(3, package.clone(), Arc::new(ReplicaPool::new()), Vec::new());
+    runtime.stop_model_and_replicas(3).expect("stop");
+
+    // The file is no usable model, so the load fails after it was looked up.
+    let (status, error) = start(&runtime, serde_json::json!({"model_id": 3})).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    let listed = models.registry().get(3).expect("still listed").model_path;
+    assert_eq!(
+        PathBuf::from(listed).canonicalize().expect("listed path"),
+        package.canonicalize().expect("package path")
+    );
+}
+
+/// Starting a failed model again repeats the load that failed, with the
+/// options and pack settings it asked for, unless the request names others.
+#[tokio::test]
+async fn starting_a_failed_model_again_keeps_its_options() {
+    let (runtime, model) = runtime_and_model("start-again-options");
+    let kept = || format!("{:?}", runtime.kept_load(7).expect("a kept load").1);
+
+    let first = serde_json::json!({
+        "model_id": 7,
+        "model_path": model.to_string_lossy(),
+        "serving_backend": "vllm",
+        "pack_settings": {"threads": 4},
+    });
+    let (status, error) = start(&runtime, first).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+
+    let (status, error) = start(&runtime, serde_json::json!({"model_id": 7})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    let options = kept();
+    assert!(
+        options.contains("vllm") && options.contains("threads"),
+        "{options}"
+    );
+
+    let other = serde_json::json!({"model_id": 7, "serving_backend": "sglang"});
+    let (status, error) = start(&runtime, other).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    let options = kept();
+    assert!(options.contains("sglang"), "{options}");
+    assert!(!options.contains("threads"), "{options}");
 }

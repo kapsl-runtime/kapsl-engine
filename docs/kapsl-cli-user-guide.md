@@ -28,7 +28,7 @@ side of the pipe (`curl ... | KAPSL_CHANNEL=beta sh`):
 | `--prefetch-backends LIST` (`KAPSL_PREFETCH_BACKENDS`) | Download and verify backend packs now instead of on first use. A comma-separated list of `vllm` and `sglang` (CUDA or TensorRT installs), `llama-cpp` and `onnx` (Linux x86_64), or `all` |
 
 ```bash
-curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --version 0.3.1
+curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --version 0.3.2
 ```
 
 ### Build from source
