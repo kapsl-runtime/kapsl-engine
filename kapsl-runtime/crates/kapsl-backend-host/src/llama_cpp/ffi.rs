@@ -129,10 +129,6 @@ pub(super) fn free_ffi_buffer(pack: &ActiveLlamaPack, buffer: KapslOwnedBuffer) 
     }
 }
 
-pub(super) fn status_engine_error(status: i32, message: String) -> EngineError {
-    if status == KAPSL_STATUS_CANCELLED {
-        EngineError::cancelled(message)
-    } else {
-        EngineError::backend(message)
-    }
-}
+/// The llama.cpp pack reports errors with the same statuses and kapsl-llm wording as a native
+/// pack, so a refused request is a client error here too.
+pub(super) use crate::native::status_engine_error;
