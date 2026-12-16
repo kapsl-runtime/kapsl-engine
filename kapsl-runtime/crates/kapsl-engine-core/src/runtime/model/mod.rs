@@ -212,6 +212,20 @@ impl ModelRuntime {
         self.load_planner.default_load_options().clone()
     }
 
+    /// The package and options that start a stopped model again as it was,
+    /// the ones an idle reload uses. `None` when its package is not known.
+    ///
+    /// The registry's `model_path` is no substitute: for a loaded package it
+    /// names the extracted model file, which carries no manifest.
+    pub fn kept_load(&self, model_id: u32) -> Option<(PathBuf, ModelLoadOptions)> {
+        let path = self.models.model_path(model_id)?;
+        let options = self
+            .models
+            .load_options(model_id)
+            .unwrap_or_else(|| self.default_load_options());
+        Some((path, options))
+    }
+
     /// Load a model in a blocking task without installing it. A typed memory
     /// denial asks the reclaim planner for room (KV trims first, then idle
     /// models by priority weight) and retries from a clean load transaction;
