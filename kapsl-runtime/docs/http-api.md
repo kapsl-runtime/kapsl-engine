@@ -85,11 +85,17 @@ failed load. Stopped and idle-unloaded models count as healthy.
 ```
 
 Only `model_path` is required. Without `model_id` the next free ID is used;
-giving the ID of an inactive model loads it again under that ID. The request
-returns `202` once the load is queued. With `?wait=true` it waits: `200` when
-the model is active, `409` with `"reason": "memory_admission"` (and the
-`requested` bytes per domain) or `"reason": "device_unavailable"` when it is
-refused, `500` when the load fails. `idle_unload_seconds` sets this model's
+giving the ID of an inactive model loads `model_path` under that ID.
+
+To start a stopped model again, send its `model_id` without `model_path`. It
+loads the package it last had, with the same options unless the request names
+others. Do not send the `model_path` listed by `GET /api/models` instead: for a
+loaded package that is the extracted model file, which has no manifest.
+
+The request returns `202` once the load is queued. With `?wait=true` it waits:
+`200` when the model is active, `409` with `"reason": "memory_admission"` (and
+the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
+is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
 idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
 `serving_backend` (`auto`, `llama_cpp`, `vllm` or `sglang`) chooses the engine
 for this load instead of the package's `metadata.serving.backend`. An unknown
