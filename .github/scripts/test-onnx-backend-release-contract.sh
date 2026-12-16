@@ -123,7 +123,11 @@ require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE'
 require_literal "$gpu_pool_certifier" 'onnx:$onnx_model_id:0:'
-require_literal "$gpu_pool_certifier" 'gguf:$gguf_model_id:0:'
+require_literal "$gpu_pool_certifier" 'llama-cpp:$gguf_model_id:0:'
+if grep -Fq 'gguf:$gguf_model_id:0:' "$gpu_pool_certifier"; then
+  echo "$gpu_pool_certifier must look for the llama.cpp pack's llama-cpp: pool owners" >&2
+  exit 1
+fi
 if ! grep -Eq '^[0-9a-f]{40}$' "$integration_lock" \
   || [ "$(wc -l < "$integration_lock" | tr -d ' ')" != "1" ]; then
   echo "$integration_lock must contain exactly one lowercase 40-hex commit." >&2
