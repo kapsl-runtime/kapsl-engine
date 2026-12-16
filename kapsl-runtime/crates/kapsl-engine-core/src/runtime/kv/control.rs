@@ -34,6 +34,7 @@ mod shared_pool;
 mod shared_pool_blocks;
 mod shared_pool_resize;
 pub use coordinator::*;
+pub use managed_opaque::ManagedOpaqueKvSnapshot;
 use protocol::*;
 pub use provisional::*;
 pub use provisional_launcher::*;

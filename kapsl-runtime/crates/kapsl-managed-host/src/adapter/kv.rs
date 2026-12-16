@@ -8,9 +8,10 @@
 
 use crate::{absolute_path, sanitize_identifier};
 use kapsl_core::loader::Manifest;
+use kapsl_engine_api::EngineMetrics;
 use kapsl_engine_core::runtime::kv::{
-    ExternalKvCoordinator, ManagedKvReadinessFence, ProvisionalKvLauncher,
-    ProvisionalKvLauncherPermit,
+    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedOpaqueKvSnapshot,
+    ManagedVllmKvDeviceSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
 };
 use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvLiveResize, MemoryDomain};
 use parking_lot::{Mutex, RwLock};
@@ -108,6 +109,26 @@ impl KvLink {
         }
     }
 
+    /// Put what the backend registered under `participant_base` holds into
+    /// the metrics its adapter reported. The adapter does not see the KV
+    /// memory its backend takes from the engine, and the autoscaler reads the
+    /// sequences to tell whether the backend has room for more. The report of
+    /// an adapter whose backend registered nothing stays as it is.
+    pub(crate) fn add_usage(&self, participant_base: &str, metrics: &mut EngineMetrics) {
+        let Some(coordinator) = self.coordinator() else {
+            return;
+        };
+        match coordinator.managed_vllm_kv_snapshot(participant_base) {
+            Ok(pool) => set_pool_usage(metrics, &pool),
+            // Registered without a shared pool: the backend allocates its own.
+            Err(_) => {
+                if let Ok(Some(kv)) = coordinator.managed_opaque_kv_snapshot(participant_base) {
+                    set_opaque_usage(metrics, &kv);
+                }
+            }
+        }
+    }
+
     /// Let the backend of a replica ask the KV control plane for memory
     /// ahead of its registration, until the permit is dropped. Without a
     /// coordinator nothing serves the control plane, and there is nothing to
@@ -151,6 +172,51 @@ impl KvLink {
     }
 }
 
+fn metric_value(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Put a shared pool the engine mapped, one row per device, into `metrics`.
+fn set_pool_usage(metrics: &mut EngineMetrics, pool: &[ManagedVllmKvDeviceSnapshot]) {
+    if pool.is_empty() {
+        return;
+    }
+    let sum = |bytes: fn(&ManagedVllmKvDeviceSnapshot) -> u64| {
+        metric_value(
+            pool.iter()
+                .fold(0_u64, |total, row| total.saturating_add(bytes(row))),
+        )
+    };
+    // The ranks of one backend share one block table, so the fullest device
+    // speaks for the blocks. The bytes are the devices' own.
+    let fullest = |blocks: fn(&ManagedVllmKvDeviceSnapshot) -> u64| {
+        metric_value(pool.iter().map(blocks).min().unwrap_or(0))
+    };
+    metrics.kv_cache_bytes_capacity = sum(|row| row.backing_bytes);
+    metrics.kv_cache_bytes_used = sum(|row| row.logical_leased_bytes);
+    metrics.kv_cache_blocks_total = fullest(|row| row.total_blocks);
+    metrics.kv_cache_blocks_free = fullest(|row| row.idle_blocks);
+    metrics.kv_cache_sequences = metric_value(
+        pool.iter()
+            .map(|row| row.active_sequences)
+            .max()
+            .unwrap_or(0),
+    );
+    // The adapter reports the memory of its processes, and the pool is the
+    // engine's.
+    metrics.memory_usage = metrics
+        .memory_usage
+        .saturating_add(metrics.kv_cache_bytes_capacity);
+}
+
+/// Put a pool the backend allocated itself into `metrics`. Its adapter
+/// already reports that memory, and the engine knows no blocks of it.
+fn set_opaque_usage(metrics: &mut EngineMetrics, kv: &ManagedOpaqueKvSnapshot) {
+    metrics.kv_cache_bytes_capacity = metric_value(kv.capacity_bytes.unwrap_or(0));
+    metrics.kv_cache_bytes_used = metric_value(kv.leased_bytes);
+    metrics.kv_cache_sequences = metric_value(kv.active_leases);
+}
+
 /// The name the KV participants of one replica register under. A backend
 /// may append its own suffix, so the engine knows the name's base and not
 /// the registered name.
@@ -159,4 +225,79 @@ pub(crate) fn participant_base(manifest: &Manifest, model_id: u32, replica_id: u
         "kapsl-{}-{model_id}-{replica_id}",
         sanitize_identifier(&manifest.project_name)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(device_id: u32, idle_blocks: u64) -> ManagedVllmKvDeviceSnapshot {
+        ManagedVllmKvDeviceSnapshot {
+            device_id,
+            total_blocks: 64,
+            idle_blocks,
+            backing_bytes: 4096,
+            logical_leased_bytes: 1024,
+            active_sequences: 3,
+            ..Default::default()
+        }
+    }
+
+    fn reported() -> EngineMetrics {
+        EngineMetrics {
+            memory_usage: 1000,
+            batch_size: 16,
+            generated_tokens_total: 7,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pool_the_engine_mapped_is_added_to_the_adapters_report() {
+        let mut metrics = reported();
+        set_pool_usage(&mut metrics, &[device(0, 40), device(1, 24)]);
+
+        assert_eq!(metrics.kv_cache_bytes_capacity, 2 * 4096);
+        assert_eq!(metrics.kv_cache_bytes_used, 2 * 1024);
+        assert_eq!(metrics.kv_cache_blocks_total, 64);
+        assert_eq!(metrics.kv_cache_blocks_free, 24);
+        assert_eq!(metrics.kv_cache_sequences, 3);
+        assert_eq!(metrics.memory_usage, 1000 + 2 * 4096);
+        // What only the adapter knows stays.
+        assert_eq!(metrics.batch_size, 16);
+        assert_eq!(metrics.generated_tokens_total, 7);
+    }
+
+    #[test]
+    fn a_pool_the_backend_allocated_is_not_counted_twice() {
+        let mut metrics = reported();
+        set_opaque_usage(
+            &mut metrics,
+            &ManagedOpaqueKvSnapshot {
+                participant_epoch: 1,
+                capacity_bytes: Some(8192),
+                leased_bytes: 2048,
+                active_leases: 2,
+            },
+        );
+
+        assert_eq!(metrics.kv_cache_bytes_capacity, 8192);
+        assert_eq!(metrics.kv_cache_bytes_used, 2048);
+        assert_eq!(metrics.kv_cache_sequences, 2);
+        assert_eq!(metrics.memory_usage, 1000);
+    }
+
+    #[test]
+    fn a_report_stays_as_it_is_without_a_pool() {
+        let mut metrics = EngineMetrics {
+            kv_cache_bytes_capacity: 512,
+            kv_cache_sequences: 1,
+            ..reported()
+        };
+        set_pool_usage(&mut metrics, &[]);
+
+        assert_eq!(metrics.kv_cache_bytes_capacity, 512);
+        assert_eq!(metrics.kv_cache_sequences, 1);
+        assert_eq!(metrics.memory_usage, 1000);
+    }
 }
