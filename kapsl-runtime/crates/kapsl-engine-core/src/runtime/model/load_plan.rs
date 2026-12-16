@@ -76,6 +76,20 @@ impl ModelLoadOptions {
         self.serving_backend = backend;
         self
     }
+
+    /// Replace the options a request names and keep the others.
+    pub fn overridden_by(
+        self,
+        topology: Option<String>,
+        tp_degree: Option<usize>,
+        serving_backend: Option<ServingBackendPolicy>,
+    ) -> Self {
+        Self {
+            topology: topology.unwrap_or(self.topology),
+            tp_degree: tp_degree.unwrap_or(self.tp_degree),
+            serving_backend: serving_backend.or(self.serving_backend),
+        }
+    }
 }
 
 /// Backend-specific tuning resolved after a package's engine kind is known.
