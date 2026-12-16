@@ -288,7 +288,7 @@ series:
 | `kapsl_pool_active_replicas`, `kapsl_pool_healthy_replicas` | `model` | Replicas per model |
 | `kapsl_pool_queue_depth_high`, `kapsl_pool_queue_depth_low` | `model` | Latency-critical and throughput queue depth |
 | `kapsl_prompt_tokens_total`, `kapsl_generated_tokens_total` | `model` | Tokens processed and generated |
-| `kapsl_kv_cache_bytes_used`, `kapsl_kv_cache_bytes_capacity` | `model` | Built-in KV cache use |
+| `kapsl_kv_cache_bytes_used`, `kapsl_kv_cache_bytes_capacity`, `kapsl_kv_cache_sequences` | `model` | KV cache use, and the sequences that hold part of it |
 | `kapsl_memory_authority_bytes` | `domain`, `model`, `replica`, `class`, `state` | Planned, reserved, committed, and observed bytes |
 
 The CUDA device pool is sampled at scrape time:

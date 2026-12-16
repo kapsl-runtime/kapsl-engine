@@ -430,6 +430,25 @@ fn kv_registration(participant_base: &str) -> kapsl_kv_abi::KvParticipantRegistr
     }
 }
 
+/// What a backend sends to have room for 10 tokens of one request in the
+/// pool of [`kv_registration`].
+fn kv_reservation(request_id: &str) -> kapsl_kv_abi::KvReserveRequest {
+    kapsl_kv_abi::KvReserveRequest {
+        sequence: kapsl_kv_abi::KvSequenceKey {
+            request_id: request_id.to_string(),
+            sequence_id: request_id.to_string(),
+        },
+        groups: vec![kapsl_kv_abi::KvGroupReservation {
+            group_id: "fake.kv.0".to_string(),
+            token_capacity: 10,
+            minimum_blocks: None,
+        }],
+        prefix: None,
+        priority: 0,
+        ttl_ms: None,
+    }
+}
+
 /// What a backend sends to have 16 KiB of the machine's memory set aside
 /// for its KV pool before it registers under `participant_base`.
 fn kv_grant_request(participant_base: &str) -> kapsl_kv_abi::KvProvisionalGrantRequest {
@@ -1197,6 +1216,22 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
         .unwrap()
         .unwrap();
     assert_eq!(fixture.host.external_kv_owners(), [(MODEL, REPLICA, owner)]);
+
+    // The model's metrics show the pool and the requests that hold part of
+    // it, which the adapter does not report.
+    let metrics = engine.metrics();
+    assert_eq!(metrics.kv_cache_bytes_capacity, 100 * 64);
+    assert_eq!(metrics.kv_cache_sequences, 0);
+    let lease = coordinator
+        .reserve(&format!("{BASE}:scheduler"), &kv_reservation("request-1"))
+        .unwrap();
+    let metrics = engine.metrics();
+    assert_eq!(metrics.kv_cache_bytes_used, 10 * 64);
+    assert_eq!(metrics.kv_cache_sequences, 1);
+    coordinator
+        .release(&format!("{BASE}:scheduler"), &lease.lease_id, None)
+        .unwrap();
+    assert_eq!(engine.metrics().kv_cache_sequences, 0);
 
     // An adapter that is replaced starts without what the old backend
     // registered.

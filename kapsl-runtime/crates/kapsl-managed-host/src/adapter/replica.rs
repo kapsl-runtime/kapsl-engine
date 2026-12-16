@@ -606,7 +606,17 @@ impl ManagedReplica {
         state.actual.value.clone()
     }
 
+    /// What the adapter reports about itself, and what its backend holds of
+    /// the engine's KV memory now.
     pub(super) fn metrics(&self) -> EngineMetrics {
+        let mut metrics = self.reported_metrics();
+        if let Some(kv) = &self.launch.kv {
+            kv.add_usage(&self.launch.participant_base, &mut metrics);
+        }
+        metrics
+    }
+
+    fn reported_metrics(&self) -> EngineMetrics {
         let session = {
             let mut state = self.state.lock();
             if !matches!(state.phase, Phase::Running) || state.metrics.is_fresh() {
