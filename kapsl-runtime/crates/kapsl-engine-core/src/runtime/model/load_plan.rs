@@ -88,6 +88,29 @@ impl ModelLoadOptions {
         self.pack_settings = settings;
         self
     }
+
+    /// Replace the options a request names and keep the others. Pack settings
+    /// are kept one by one, but only for the same backend: what one backend's
+    /// pack takes means nothing to another's.
+    pub fn overridden_by(
+        self,
+        topology: Option<String>,
+        tp_degree: Option<usize>,
+        serving_backend: Option<BackendRequest>,
+        pack_settings: Vec<SettingOverride>,
+    ) -> Self {
+        let same_backend = serving_backend.is_none() || serving_backend == self.serving_backend;
+        let mut settings = self.pack_settings;
+        settings
+            .retain(|kept| same_backend && pack_settings.iter().all(|named| named.key != kept.key));
+        settings.extend(pack_settings);
+        Self {
+            topology: topology.unwrap_or(self.topology),
+            tp_degree: tp_degree.unwrap_or(self.tp_degree),
+            serving_backend: serving_backend.or(self.serving_backend),
+            pack_settings: settings,
+        }
+    }
 }
 
 /// Backend-specific tuning resolved after a package's engine kind is known.
@@ -1259,5 +1282,45 @@ mod device_memory_plan_tests {
             weights.saturating_mul(2).saturating_add(scratch)
         );
         assert!(planned_native_pool_bytes(weights) > 4 * GIB);
+    }
+}
+
+#[cfg(test)]
+mod load_options_tests {
+    use super::*;
+
+    fn settings(pairs: &[&str]) -> Vec<SettingOverride> {
+        pairs.iter().map(|pair| pair.parse().unwrap()).collect()
+    }
+
+    fn kept() -> ModelLoadOptions {
+        ModelLoadOptions::new("tensor-parallel", 2)
+            .with_serving_backend(Some(BackendRequest::Pack("vllm".to_string())))
+            .with_pack_settings(settings(&["threads=4", "batch=8"]))
+    }
+
+    #[test]
+    fn a_request_replaces_only_the_options_it_names() {
+        let same = kept().overridden_by(None, None, None, Vec::new());
+        assert_eq!(same.topology, "tensor-parallel");
+        assert_eq!(same.tp_degree, 2);
+        assert_eq!(same.serving_backend, kept().serving_backend);
+        assert_eq!(same.pack_settings, kept().pack_settings);
+
+        let named = kept().overridden_by(None, Some(4), None, settings(&["threads=6"]));
+        assert_eq!(named.tp_degree, 4);
+        assert_eq!(named.pack_settings, settings(&["batch=8", "threads=6"]));
+    }
+
+    #[test]
+    fn pack_settings_are_kept_only_for_the_same_backend() {
+        let vllm = kept().serving_backend;
+        let same = kept().overridden_by(None, None, vllm, Vec::new());
+        assert_eq!(same.pack_settings, kept().pack_settings);
+
+        let sglang = Some(BackendRequest::Pack("sglang".to_string()));
+        let other = kept().overridden_by(None, None, sglang.clone(), settings(&["batch=2"]));
+        assert_eq!(other.serving_backend, sglang);
+        assert_eq!(other.pack_settings, settings(&["batch=2"]));
     }
 }

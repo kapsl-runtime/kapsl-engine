@@ -42,7 +42,6 @@ on:
       - ".github/scripts/backend_neutrality.py"
       - ".github/workflows/llama-cpp-cpu-conformance.yml"
       - ".github/scripts/test-gpu-device-pool-integration.sh"
-      - ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml"
       - ".github/licenses/LLAMA-CPP-LICENSE"
       - "kapsl-runtime/include/kapsl_llama_cpp_backend.h"
       - "kapsl-runtime/Cargo.lock"
@@ -91,28 +90,18 @@ on:
       - ".github/scripts/test_managed_vllm_bridge_benchmark.py"
       - ".github/scripts/certify-mixed-backend-concurrency.py"
       - ".github/scripts/test_certify_mixed_backend_concurrency.py"
-      - ".github/workflows/vllm-shared-pool-conformance.yml"
-      - ".github/workflows/gpu-device-pool-integration.yml"
       - ".github/workflows/release-runtime-installers.yml"
       - ".github/workflows/beta-runtime-installers.yml"
       - ".github/workflows/build-linux-accelerators.yml"
-      - ".github/workflows/release-infrastructure-preflight.yml"
       - ".github/workflows/release-build-cache.yml"
       - ".github/actions/cache-rust-build/**"
       - ".github/scripts/release_build_inputs.py"
       - ".github/scripts/preflight_release_environment.py"
       - ".github/scripts/verify_published_sdk.py"
       - ".github/scripts/test_release_pipeline.py"
-      - ".github/scripts/gcp_ephemeral_gpu_runner.py"
-      - ".github/scripts/github_jit_runner.py"
       - ".github/scripts/validate_stable_gpu_release.py"
-      - ".github/scripts/stable_gpu_gate_waiver.py"
-      - ".github/stable-gpu-gate-waiver.json"
-      - ".github/scripts/test_gcp_ephemeral_gpu_runner.py"
-      - ".github/scripts/test_github_jit_runner.py"
       - ".github/scripts/validate_model_package_backend.py"
       - ".github/scripts/test_validate_model_package_backend.py"
-      - "docs/gcp-ephemeral-gpu-conformance.md"
       - ".github/scripts/generate-backend-index.py"
       - ".github/scripts/test_backend_index_blake3.py"
       - ".github/requirements-backend-index.txt"
@@ -291,11 +280,7 @@ jobs:
           python3 -m py_compile .github/scripts/test_managed_vllm_scaling_conformance.py
           python3 -m py_compile .github/scripts/certify-mixed-backend-concurrency.py
           python3 -m py_compile .github/scripts/test_certify_mixed_backend_concurrency.py
-          python3 -m py_compile .github/scripts/gcp_ephemeral_gpu_runner.py
-          python3 -m py_compile .github/scripts/github_jit_runner.py
           python3 -m py_compile .github/scripts/validate_stable_gpu_release.py
-          python3 -m py_compile .github/scripts/test_gcp_ephemeral_gpu_runner.py
-          python3 -m py_compile .github/scripts/test_github_jit_runner.py
           python3 -m py_compile .github/scripts/validate_model_package_backend.py
           python3 -m py_compile .github/scripts/test_validate_model_package_backend.py
 
@@ -391,14 +376,6 @@ jobs:
       - name: Test managed-vLLM mixed-backend memory gates
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/test_certify_mixed_backend_concurrency.py
-
-      - name: Test ephemeral GCE GPU runner lifecycle
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_gcp_ephemeral_gpu_runner.py
-
-      - name: Test GitHub JIT runner lifecycle
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_github_jit_runner.py
 
       - name: Test model-package serving contract validation
         if: ${{ !cancelled() }}
