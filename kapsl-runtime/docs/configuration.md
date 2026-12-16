@@ -185,8 +185,8 @@ stopped.
 An idle-stopped model keeps its ID and package path. `kapsl list` shows it as
 `idle`; `GET /api/models` reports it inactive with `idle_unloaded: true`.
 Without `--idle-reload` it answers with the same "not loaded" error as a
-manually stopped model. Start it again with `POST /api/models/start` (same
-`model_id` and `model_path` keep its ID) or `kapsl add-model` (new ID).
+manually stopped model. Start it again with `POST /api/models/start` and its
+`model_id` (it keeps its ID and options) or `kapsl add-model` (new ID).
 
 #### Reloading on the next request
 
