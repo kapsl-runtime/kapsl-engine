@@ -6,7 +6,9 @@ use crate::native::{
     MAX_TENSOR_RANK,
 };
 use kapsl_backend_abi::*;
-use kapsl_engine_api::{BinaryTensorPacket, EngineError, InferenceRequest, TensorDtype};
+use kapsl_engine_api::{
+    BinaryTensorPacket, EngineError, GenerationOutcome, InferenceRequest, TensorDtype,
+};
 
 pub(super) struct RequestBridge<'a> {
     request: &'a InferenceRequest,
@@ -126,6 +128,41 @@ fn dtype_from_abi(dtype: u32) -> Result<TensorDtype, EngineError> {
     }
 }
 
+/// What a result's `metadata_json` may say (CONTRACT.md section 5). Members
+/// the host does not know are ignored.
+#[derive(serde::Deserialize)]
+struct ResultMetadata {
+    generation: Option<GenerationOutcome>,
+}
+
+/// How the generation ended, when the backend reports it. A reply is complete
+/// without the report, so one the host cannot read costs only the report.
+pub(super) fn generation_outcome(result: &KapslInferenceResultV1) -> Option<GenerationOutcome> {
+    if result.struct_size < std::mem::size_of::<KapslInferenceResultV1>() as u32
+        || result.metadata_json.len > MAX_JSON_BUFFER_BYTES
+    {
+        return None;
+    }
+    // SAFETY: the adapter keeps the metadata until the result is released.
+    let bytes = unsafe { result.metadata_json.as_bytes() }.filter(|bytes| !bytes.is_empty())?;
+    match serde_json::from_slice::<ResultMetadata>(bytes) {
+        Ok(metadata) => metadata.generation,
+        Err(error) => {
+            log::debug!("ignoring unreadable native result metadata: {error}");
+            None
+        }
+    }
+}
+
+/// Hand the result's generation report to whoever sent the request.
+pub(super) fn report_generation(request: &InferenceRequest, result: &KapslInferenceResultV1) {
+    if let (Some(caller), Some(outcome)) =
+        (request.cancellation.as_ref(), generation_outcome(result))
+    {
+        caller.report_generation(outcome);
+    }
+}
+
 pub(super) fn copy_single_result(
     result: &KapslInferenceResultV1,
 ) -> Result<BinaryTensorPacket, EngineError> {
@@ -148,8 +185,9 @@ pub(super) fn copy_single_result(
 
 pub(super) fn copy_batch_results(
     result: &KapslInferenceBatchResultV1,
-    expected: usize,
+    requests: &[InferenceRequest],
 ) -> Result<Vec<BinaryTensorPacket>, EngineError> {
+    let expected = requests.len();
     validate_struct_size::<KapslInferenceBatchResultV1>(
         result.struct_size,
         "batch inference result",
@@ -172,7 +210,11 @@ pub(super) fn copy_batch_results(
     // SAFETY: count was bounded and the adapter retains the array until the
     // batch release guard is dropped.
     let results = unsafe { std::slice::from_raw_parts(result.results, count) };
-    results.iter().map(copy_single_result).collect()
+    let outputs = results.iter().map(copy_single_result).collect();
+    for (request, result) in requests.iter().zip(results) {
+        report_generation(request, result);
+    }
+    outputs
 }
 
 pub(super) fn copy_output_tensor(

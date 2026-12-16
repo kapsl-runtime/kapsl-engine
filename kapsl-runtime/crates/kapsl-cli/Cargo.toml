@@ -25,7 +25,7 @@ gpu-device-pool = [
 kapsl-grpc = { version = "0.4.0", optional = true }
 kapsl-core = "=0.4.1"
 kapsl-hal = "=0.4.0"
-kapsl-engine-api = "0.3.2"
+kapsl-engine-api = "0.3.3"
 kapsl-communication = "0.6.1"
 kapsl-scheduler = "0.6.0"
 kapsl-monitor = "0.4.0"

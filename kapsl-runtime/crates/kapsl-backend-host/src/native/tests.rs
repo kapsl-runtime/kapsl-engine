@@ -1,6 +1,6 @@
 use crate::native::{
     copy_native_backend_api, copy_output_tensor, describe_backend, native_bridge_runtime,
-    native_stream_chunk, pack_capabilities_from_abi, status_engine_error,
+    native_stream_chunk, pack_capabilities_from_abi, report_generation, status_engine_error,
     validate_native_backend_api, validate_native_backend_descriptor, KapslBackendApiPrefixV1,
     NativeCancelTarget, NativeCancellationWatches, NativePackManifest, NativeStreamCallbackContext,
     NativeStreamDropGuard, RequestBridge,
@@ -8,7 +8,8 @@ use crate::native::{
 use crate::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
-    BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
+    BinaryTensorPacket, CancellationToken, EngineError, GenerationFinishReason, GenerationOutcome,
+    InferenceRequest, TensorDtype,
 };
 use std::ffi::c_void;
 use std::sync::atomic::AtomicBool;
@@ -558,6 +559,7 @@ fn stream_callback_copies_borrowed_chunks_into_the_bounded_bridge() {
     let (sender, receiver) = async_channel::bounded(1);
     let mut context = NativeStreamCallbackContext {
         request_id: 9,
+        caller: None,
         sender,
         callback_error: None,
         consumer_closed: false,
@@ -607,6 +609,68 @@ fn stream_callback_copies_borrowed_chunks_into_the_bounded_bridge() {
 }
 
 #[test]
+fn the_last_stream_chunk_reports_how_the_generation_ended() {
+    let (sender, receiver) = async_channel::bounded(1);
+    let caller = CancellationToken::new();
+    let mut context = NativeStreamCallbackContext {
+        request_id: 9,
+        caller: Some(caller.clone()),
+        sender,
+        callback_error: None,
+        consumer_closed: false,
+    };
+    let mut push = |metadata: &[u8]| {
+        let mut result = KapslInferenceResultV1::empty();
+        result.metadata_json = KapslSlice::from_bytes(metadata);
+        // SAFETY: the context and the borrowed result are live for this call.
+        unsafe {
+            native_stream_chunk(
+                (&mut context as *mut NativeStreamCallbackContext).cast(),
+                9,
+                &result,
+            )
+        }
+    };
+
+    let report = br#"{"generation": {"finish_reason": "length", "prompt_tokens": 12,
+        "completion_tokens": 8, "later": 1}, "unknown": true}"#;
+    assert_eq!(push(report), KAPSL_STATUS_OK);
+    assert_eq!(
+        caller.generation(),
+        Some(GenerationOutcome::new(
+            GenerationFinishReason::Length,
+            12,
+            8
+        ))
+    );
+    assert!(receiver.try_recv().is_err(), "a report is not output");
+
+    // A chunk with neither an output nor a report is still an error.
+    assert_eq!(push(b""), KAPSL_STATUS_BACKEND_ERROR);
+    assert!(context.callback_error.is_some());
+}
+
+#[test]
+fn an_unreadable_generation_report_does_not_fail_the_reply() {
+    for metadata in [
+        &b""[..],
+        b"not json",
+        b"{}",
+        br#"{"generation": {"finish_reason": "mystery", "prompt_tokens": 1, "completion_tokens": 1}}"#,
+    ] {
+        let caller = CancellationToken::new();
+        let mut request = InferenceRequest::new(
+            BinaryTensorPacket::new(vec![1, 2], TensorDtype::Utf8, b"hi".to_vec()).unwrap(),
+        );
+        request.cancellation = Some(caller.clone());
+        let mut result = KapslInferenceResultV1::empty();
+        result.metadata_json = KapslSlice::from_bytes(metadata);
+        report_generation(&request, &result);
+        assert_eq!(caller.generation(), None);
+    }
+}
+
+#[test]
 fn stream_callback_applies_backpressure_when_the_bounded_bridge_is_full() {
     let (sender, receiver) = async_channel::bounded(1);
     sender
@@ -615,6 +679,7 @@ fn stream_callback_applies_backpressure_when_the_bounded_bridge_is_full() {
     let producer = std::thread::spawn(move || {
         let mut context = NativeStreamCallbackContext {
             request_id: 10,
+            caller: None,
             sender,
             callback_error: None,
             consumer_closed: false,
@@ -678,6 +743,7 @@ fn stream_callback_cancels_when_the_bounded_bridge_is_closed() {
     drop(receiver);
     let mut context = NativeStreamCallbackContext {
         request_id: 10,
+        caller: None,
         sender,
         callback_error: None,
         consumer_closed: false,

@@ -322,13 +322,21 @@ async fn handle_chat_completion(
     match result {
         Ok(output) => {
             let raw = String::from_utf8_lossy(&output.data).to_string();
-            let (content, finish_reason) = match find_stop_sequence(&raw, &stops) {
-                Some(hit) => (raw[..hit.cut].to_string(), "stop"),
-                None => (raw, "stop"),
+            let hit = find_stop_sequence(&raw, &stops);
+            let content = match &hit {
+                Some(hit) => raw[..hit.cut].to_string(),
+                None => raw,
             };
-            let usage = Usage {
-                prompt_tokens,
-                completion_tokens: estimate_tokens(&content),
+            let end = ReplyEnd::new(
+                &cancellation,
+                Usage {
+                    prompt_tokens,
+                    completion_tokens: estimate_tokens(&content),
+                },
+            );
+            let finish_reason = match hit {
+                Some(_) => "stop",
+                None => end.finish_reason(),
             };
             reply_into_response(warp::reply::json(&chat_completion_response(
                 &request_id,
@@ -336,7 +344,7 @@ async fn handle_chat_completion(
                 &resolved.name,
                 &content,
                 finish_reason,
-                usage,
+                end.usage,
             )))
         }
         Err(error) => {
@@ -729,14 +737,21 @@ async fn stream_chat_completion(args: StreamChatArgs) -> warp::reply::Response {
                                 None,
                             ));
                         }
-                        out.push_str(&finish(&id, created, &model, "stop"));
+                        let end = ReplyEnd::new(
+                            &state.cancellation,
+                            Usage {
+                                prompt_tokens,
+                                completion_tokens: state.emitted_tokens,
+                            },
+                        );
+                        out.push_str(&finish(&id, created, &model, end.finish_reason()));
                         out.push_str(&usage_tail(
                             include_usage,
                             &id,
                             created,
                             &model,
-                            prompt_tokens,
-                            state.emitted_tokens,
+                            end.usage.prompt_tokens,
+                            end.usage.completion_tokens,
                         ));
                         out.push_str("data: [DONE]\n\n");
                         state.finished = true;

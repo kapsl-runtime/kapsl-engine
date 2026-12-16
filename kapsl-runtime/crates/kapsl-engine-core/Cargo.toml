@@ -38,13 +38,13 @@ kapsl-pack-manifest = "=0.1.0"
 kapsl-hal = "=0.4.0"
 nvml-wrapper = "0.10"
 nvml-wrapper-sys = "0.8"
-kapsl-engine-api = "0.3.2"
+kapsl-engine-api = "0.3.3"
 kapsl-scheduler = "0.6.0"
 kapsl-communication = "0.6.1"
 kapsl-monitor = "0.4.0"
 # Default features off: the engine uses only helpers that need neither
 # llama.cpp nor ONNX Runtime. Both run only from signed backend packs.
-kapsl-llm = { version = "0.6.0", default-features = false }
+kapsl-llm = { version = "0.6.1", default-features = false }
 kapsl-kv-abi = "0.6.4"
 kapsl-auth = { path = "../kapsl-auth" }
 prometheus = "0.14"

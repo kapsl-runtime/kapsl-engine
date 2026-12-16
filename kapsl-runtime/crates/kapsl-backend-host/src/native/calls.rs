@@ -2,7 +2,7 @@
 
 use crate::native::{
     copy_batch_results, copy_single_result, native_bridge_runtime, native_stream_chunk,
-    read_ffi_error, status_engine_error, take_owned_buffer, NativePackInstance,
+    read_ffi_error, report_generation, status_engine_error, take_owned_buffer, NativePackInstance,
     NativeStreamCallbackContext, NativeStreamDropGuard, NativeStreamReceiver, RequestBridge,
     ResultReleaseGuard, NATIVE_STREAM_BUFFER_CHUNKS,
 };
@@ -174,6 +174,7 @@ impl NativePackInstance {
             ));
         }
         let output = copy_single_result(&result);
+        report_generation(request, &result);
         timing.mark("result_conversion");
         output
     }
@@ -253,6 +254,7 @@ impl NativePackInstance {
             }
             let mut context = NativeStreamCallbackContext {
                 request_id,
+                caller: request.cancellation.clone(),
                 sender: sender.clone(),
                 callback_error: None,
                 consumer_closed: false,
@@ -403,6 +405,6 @@ impl NativePackInstance {
                 "native backend batch was cancelled during execution",
             ));
         }
-        copy_batch_results(&result, requests.len())
+        copy_batch_results(&result, requests)
     }
 }

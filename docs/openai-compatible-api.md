@@ -128,6 +128,9 @@ and ends with `data: [DONE]`. Disconnecting cancels the generation. A failure
 after the stream has started is sent in band as `data: {"error": {...}}`
 followed by `[DONE]`, never as an empty `finish_reason: "stop"` answer.
 
+`finish_reason` is `length` when the token limit cut the reply, and `stop` when
+the model ended it or a `stop` string matched.
+
 ### vLLM, SGLang and other packs that take OpenAI requests
 
 For a model served by a backend pack whose manifest declares `openai_wire`,
@@ -159,6 +162,10 @@ input.
 Streaming uses the Responses lifecycle events, including `response.created`,
 `response.output_text.delta` and `response.completed`. The stream ends after
 its terminal event, without `data: [DONE]`.
+
+A reply that `max_output_tokens` cut has status `incomplete` with
+`incomplete_details.reason: "max_output_tokens"`, and its stream ends with
+`response.incomplete`.
 
 ## Embeddings
 
@@ -224,9 +231,12 @@ template (such as Qwen3-Reranker) use it; others use llama-server's
 
 ## Known limitations
 
-- **`usage` token counts are estimates.** Streaming responses count emitted
-  tokens exactly for `completion_tokens`; everything else is estimated at
-  about 4 characters per token. Do not bill on these numbers.
+- **`usage` and `finish_reason` need a backend that reports them.** The
+  llama.cpp and ONNX packs count the tokens of the prompt, with the chat
+  template, and of the reply, without its end token. For a backend that
+  reports nothing, and for a model that runs in its own worker process
+  (`isolate_process`), the counts are estimated at about 4 characters per token
+  and a cut reply still says `stop`. Do not bill on estimated numbers.
 - **Multi-turn chat templates are chosen by model name.** A single user
   message reaches the backend untouched, so GGUF models apply the chat
   template embedded in the file. A conversation is flattened into one prompt

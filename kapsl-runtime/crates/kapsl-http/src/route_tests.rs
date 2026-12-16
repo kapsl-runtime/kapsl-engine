@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 mod auth;
 mod caller;
+mod finish;
 mod idle_reload;
 mod infer;
 mod openai;
