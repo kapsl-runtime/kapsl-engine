@@ -1169,7 +1169,21 @@ async fn a_replica_serves_only_while_its_backend_holds_its_kv_memory() {
     });
     assert_eq!(start_of(&*engine), 1);
 
-    // A pool the backend runs itself is not one the engine can trim.
+    // A pool the backend runs itself is not one the engine can resize or
+    // trim. Waking its supervisor for KV demand finds nothing to grow, and
+    // nothing is reported for reclaim.
+    let (growth, mut refused_growth) = tokio::sync::mpsc::channel(4);
+    fixture.host.install_kv_growth_demand(growth);
+    assert!(!fixture.host.model_has_live_resize_headroom(MODEL));
+    let replica = fixture.host.live_replicas().remove(0);
+    replica.wake_for_kv_demand();
+    wait_until("the supervisor read the pool", || {
+        !replica.kv_demand_pending()
+    });
+    engine.infer(&tensor(&[1])).unwrap();
+    assert_eq!(start_of(&*engine), 1);
+    assert!(refused_growth.try_recv().is_err());
+    drop(replica);
     assert!(fixture.host.kv_trim_candidates(MODEL).is_empty());
     let refused = fixture
         .host

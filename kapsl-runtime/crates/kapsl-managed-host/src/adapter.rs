@@ -15,6 +15,7 @@ mod channel;
 mod engine;
 mod host;
 mod kv;
+mod kv_resize;
 mod launch;
 mod process;
 mod replica;
