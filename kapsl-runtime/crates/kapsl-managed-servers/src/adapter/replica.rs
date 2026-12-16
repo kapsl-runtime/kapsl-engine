@@ -9,7 +9,10 @@ use super::channel::ChannelError;
 use super::launch::Launch;
 use super::session::AdapterSession;
 use super::supervisor::{Supervision, Watch};
-use kapsl_engine_api::{BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, MemoryReport};
+use kapsl_engine_api::{
+    BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology,
+    MemoryReport,
+};
 use kapsl_managed_abi::{Admission, Capabilities};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -72,6 +75,9 @@ pub(super) struct ReplicaState {
     pub(super) health: Sampled<Result<(), String>>,
     pub(super) model_info: Option<EngineModelInfo>,
     pub(super) batching: BatchingPolicy,
+    /// How the loaded model takes part in the engine's KV memory, for a
+    /// pack that declares it does.
+    pub(super) kv: Option<(KvBackendCapabilities, Option<KvTopology>)>,
     /// Adapters that were started and never served, and whose process
     /// groups could not be proven gone.
     pub(super) orphans: Vec<Arc<AdapterSession>>,
@@ -96,16 +102,36 @@ impl Drop for InFlight {
     }
 }
 
-/// What a newly loaded model says about itself. The runtime reads these on
-/// every request, so they are read from the adapter once.
-pub(super) fn read_model(
-    session: &AdapterSession,
-) -> Result<(BatchingPolicy, EngineModelInfo, MemoryReport), EngineError> {
-    Ok((
-        session.batching_policy()?,
-        session.model_info()?,
-        session.actual_memory()?,
-    ))
+/// What a newly loaded model says about itself. The runtime reads most of
+/// it on every request, so it is read from the adapter once.
+pub(super) struct ModelReports {
+    batching: BatchingPolicy,
+    model_info: EngineModelInfo,
+    actual: MemoryReport,
+    kv: Option<(KvBackendCapabilities, Option<KvTopology>)>,
+}
+
+impl ModelReports {
+    pub(super) fn read(session: &AdapterSession) -> Result<Self, EngineError> {
+        let kv = if session.descriptor().capabilities.kv_participation {
+            Some((session.kv_capabilities()?, session.kv_topology()?))
+        } else {
+            None
+        };
+        Ok(Self {
+            batching: session.batching_policy()?,
+            model_info: session.model_info()?,
+            actual: session.actual_memory()?,
+            kv,
+        })
+    }
+
+    pub(super) fn store(self, state: &mut ReplicaState) {
+        state.batching = self.batching;
+        state.model_info = Some(self.model_info);
+        state.actual = Sampled::now(self.actual);
+        state.kv = self.kv;
+    }
 }
 
 /// One replica of a model on a managed pack. The replica's engine, the pack
@@ -147,6 +173,7 @@ impl ManagedReplica {
                 health: Sampled::never(Ok(())),
                 model_info: None,
                 batching: BatchingPolicy::none(),
+                kv: None,
                 orphans: Vec::new(),
             }),
             slot,
@@ -170,6 +197,26 @@ impl ManagedReplica {
 
     pub(crate) fn model_id(&self) -> u32 {
         self.launch.model_id
+    }
+
+    pub(crate) fn replica_id(&self) -> u32 {
+        self.launch.replica_id
+    }
+
+    /// The name the KV participants of the replica's backend register
+    /// under.
+    pub(crate) fn participant_base(&self) -> &str {
+        &self.launch.participant_base
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(self.state.lock().phase, Phase::Stopped)
+    }
+
+    /// Whether the replica's backend may register with the engine's KV
+    /// control plane.
+    pub(crate) fn takes_kv(&self) -> bool {
+        self.launch.kv.is_some()
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -292,9 +339,10 @@ impl ManagedReplica {
     /// Stop the replica for good: unload the model, shut the adapter down
     /// and stop its process group.
     ///
-    /// Returns whether every process group of the replica is proven gone;
-    /// only then is the replica's memory known to be free. Stopping a
-    /// stopped replica tries again what could not be proven before.
+    /// Returns whether every process group of the replica is proven gone
+    /// and what its backend registered with the engine's KV control plane is
+    /// retired; only then is the replica's memory known to be free. Stopping
+    /// a stopped replica tries again what did not succeed before.
     pub(crate) fn stop(&self) -> bool {
         let (unload, watch) = {
             let mut state = self.state.lock();
@@ -325,12 +373,27 @@ impl ManagedReplica {
             .filter(|orphan| !orphan.stop())
             .collect();
         gone &= orphans.is_empty();
-        let mut state = self.state.lock();
-        state.orphans = orphans;
-        if gone {
-            state.actual = Sampled::never(MemoryReport::default());
+        {
+            let mut state = self.state.lock();
+            state.orphans = orphans;
+            if gone {
+                state.actual = Sampled::never(MemoryReport::default());
+            }
         }
-        gone
+        if !gone {
+            // A process may still import the KV memory.
+            return false;
+        }
+        match self.launch.retire_kv() {
+            Ok(()) => true,
+            Err(error) => {
+                log::error!(
+                    "the KV participants of {} could not be retired: {error}",
+                    self.label()
+                );
+                false
+            }
+        }
     }
 
     pub(super) fn planned_memory(&self, model_path: &Path) -> Result<MemoryReport, EngineError> {
@@ -350,16 +413,14 @@ impl ManagedReplica {
         session
             .load(model_path, self.grant(&session, Vec::new(), limits))
             .await?;
-        let (batching, model_info, actual) = read_model(&session)?;
+        let reports = ModelReports::read(&session)?;
         let mut state = self.state.lock();
         if let Some(reason) = self.unavailable(&state.phase) {
             return Err(EngineError::backend(reason));
         }
         // The model serves, and the supervisor watches it from now on.
         state.loaded = Some(model_path.to_path_buf());
-        state.batching = batching;
-        state.model_info = Some(model_info);
-        state.actual = Sampled::now(actual);
+        reports.store(&mut state);
         Ok(())
     }
 

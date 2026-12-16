@@ -8,7 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
-use super::replica::{read_model, ManagedReplica, Phase, Sampled};
+use super::replica::{ManagedReplica, ModelReports, Phase, Sampled};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
 use crate::{
     MAX_CONSECUTIVE_HEALTH_FAILURES, MAX_RESTARTS, SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
@@ -235,6 +235,15 @@ impl ManagedReplica {
             while failed.channel().closed_reason().is_none() && Instant::now() < closed_by {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // What the old backend registered with the KV control plane goes
+            // before a new backend registers under the same name.
+            if let Err(error) = self.launch().retire_kv() {
+                self.give_up(
+                    format!("{reason}; its KV participants could not be retired: {error}"),
+                    true,
+                );
+                return false;
+            }
 
             let now = Instant::now();
             while restarts
@@ -320,11 +329,8 @@ impl ManagedReplica {
             return Err(EngineError::resource_exhausted(reason));
         }
         session.load_blocking(model_path, self.grant(session, Vec::new(), planned))?;
-        let (batching, model_info, actual) = read_model(session)?;
-        let mut state = self.state.lock();
-        state.batching = batching;
-        state.model_info = Some(model_info);
-        state.actual = Sampled::now(actual);
+        let reports = ModelReports::read(session)?;
+        reports.store(&mut self.state.lock());
         Ok(())
     }
 

@@ -10,8 +10,8 @@
 //! than the starts after it.
 
 use kapsl_engine_api::{
-    BinaryTensorPacket, EngineMetrics, EngineModelInfo, MemoryAllocationClass, MemoryDomain,
-    MemoryReport, OpenAiWireResponse, OpenAiWireResponseHead,
+    BinaryTensorPacket, EngineMetrics, EngineModelInfo, KvBackendCapabilities,
+    MemoryAllocationClass, MemoryDomain, MemoryReport, OpenAiWireResponse, OpenAiWireResponseHead,
 };
 use kapsl_managed_abi::{
     read_frame, write_frame, Admission, BatchingMode, BatchingPolicy, Command, Descriptor,
@@ -489,11 +489,19 @@ impl Adapter {
                     },
                 },
             ),
+            // A pack that says it takes part in the engine's KV memory runs
+            // a pool of its own and keeps its layout to itself.
+            Command::KvCapabilities if self.descriptor.capabilities.kv_participation => out.send(
+                id,
+                Response::KvCapabilities {
+                    capabilities: KvBackendCapabilities::opaque_connected(),
+                },
+            ),
             Command::KvCapabilities | Command::KvTopology => out.reply(
                 id,
                 Err(failure(
                     ErrorCode::Unsupported,
-                    "this pack does not take part in the engine's KV memory",
+                    "this pack has no KV report of that kind",
                 )),
             ),
             Command::Health => out.reply(

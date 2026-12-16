@@ -14,10 +14,11 @@
 mod channel;
 mod engine;
 mod host;
+mod kv;
 mod launch;
 mod process;
 mod replica;
 mod session;
 mod supervisor;
 
-pub use host::ManagedPackHost;
+pub use host::{ManagedPackHost, PreparedManagedPackHost};

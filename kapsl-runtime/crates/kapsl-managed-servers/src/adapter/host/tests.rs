@@ -6,13 +6,14 @@ use futures::StreamExt;
 use kapsl_core::Manifest;
 use kapsl_engine_api::{
     BatchingMode, BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest,
-    MemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireRequest, RequestMemoryAdmission,
-    RequestMetadata, TensorDtype,
+    KvBackendCapabilities, MemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireRequest,
+    RequestMemoryAdmission, RequestMetadata, TensorDtype,
 };
 use kapsl_engine_core::runtime::model::{
     InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
 };
 use kapsl_hal::device::DeviceInfo;
+use kapsl_kv_abi::KvCoordinator as _;
 use kapsl_managed_abi::{Capabilities, Descriptor, Method};
 use kapsl_monitor::metrics::KapslMetrics;
 use kapsl_pack_manifest::PackManifest;
@@ -118,6 +119,8 @@ fn descriptor_of(manifest: &PackManifest) -> Descriptor {
         (capabilities.batching, Method::InferBatch),
         (capabilities.streaming, Method::InferStream),
         (capabilities.cancellation, Method::Cancel),
+        (capabilities.kv_participation, Method::KvCapabilities),
+        (capabilities.kv_participation, Method::KvTopology),
     ] {
         if declared {
             methods.push(method);
@@ -156,18 +159,30 @@ impl Fixture {
     /// defaults with these changes. The description follows the manifest
     /// unless `describe` makes it differ.
     fn with(sign: impl FnOnce(&mut PackManifest), describe: impl FnOnce(&mut Descriptor)) -> Self {
-        Self::build(sign, describe, Supervision::default())
+        Self::build(sign, describe, Supervision::default(), false)
     }
 
     /// The default pack on a host that supervises its adapters like this.
     fn supervised(supervision: Supervision) -> Self {
-        Self::build(|_| {}, |_| {}, supervision)
+        Self::build(|_| {}, |_| {}, supervision, false)
+    }
+
+    /// A host that is connected to a KV control plane, with a pack that
+    /// takes part in the engine's KV memory or one that does not.
+    fn with_kv(kv_participation: bool, supervision: Supervision) -> Self {
+        Self::build(
+            |manifest| manifest.capabilities.kv_participation = kv_participation,
+            |_| {},
+            supervision,
+            true,
+        )
     }
 
     fn build(
         sign: impl FnOnce(&mut PackManifest),
         describe: impl FnOnce(&mut Descriptor),
         supervision: Supervision,
+        kv: bool,
     ) -> Self {
         let mut manifest = signed_manifest();
         sign(&mut manifest);
@@ -190,9 +205,13 @@ impl Fixture {
         )
         .unwrap();
 
-        let host =
-            ManagedPackHost::with_supervision(Some(&directory.path().join("state")), supervision)
-                .unwrap();
+        let host = ManagedPackHost::build(
+            Some(&directory.path().join("state")),
+            kv.then_some((None, 30_000)),
+            supervision,
+        )
+        .unwrap()
+        .host;
         let resources = RuntimeResources::new(
             &DeviceInfo {
                 cpu_cores: 1,
@@ -268,15 +287,84 @@ impl Fixture {
         engine
     }
 
+    /// The directory the host runs its adapters in.
+    fn runtime_root(&self) -> PathBuf {
+        self.directory
+            .path()
+            .join("state/managed-packs")
+            .join(std::process::id().to_string())
+    }
+
     fn adapter_log(&self) -> String {
         std::fs::read_to_string(
-            self.directory
-                .path()
-                .join("state/managed-packs")
-                .join(std::process::id().to_string())
+            self.runtime_root()
                 .join(format!("model-{MODEL}-replica-{REPLICA}/adapter.log")),
         )
         .unwrap()
+    }
+}
+
+/// What the adapter of a loaded replica was initialized with, and which
+/// start of the adapter it is.
+fn received_by(engine: &dyn Engine) -> Value {
+    let info = engine.model_info().unwrap();
+    serde_json::from_str(info.model_version.as_deref().unwrap()).unwrap()
+}
+
+/// The engine's KV coordinator, over a machine without devices.
+fn kv_coordinator() -> Arc<ExternalKvCoordinator> {
+    use kapsl_hal::device::{Device, DeviceBackend};
+    let info = DeviceInfo {
+        cpu_cores: 1,
+        total_memory: 1024 * 1024,
+        os_type: "test".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: false,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: vec![Device {
+            id: 0,
+            name: "test-cpu".to_string(),
+            backend: DeviceBackend::Cpu,
+            memory_mb: 0,
+            compute_units: 1,
+            pci_bus_id: None,
+            partition_id: None,
+            driver_version: None,
+            cuda_version: None,
+            compute_capability: None,
+            utilization_gpu_pct: None,
+            temperature_c: None,
+            supports_fp16: false,
+            supports_int8: true,
+        }],
+    };
+    let memory = kapsl_engine_core::runtime::memory::MemoryAuthority::new(&info).unwrap();
+    ExternalKvCoordinator::new(memory, Duration::from_secs(30)).unwrap()
+}
+
+/// What a backend registers for the KV pool it runs itself, under the name
+/// its adapter was given with a suffix of its own.
+fn kv_registration(participant_base: &str) -> kapsl_kv_abi::KvParticipantRegistration {
+    kapsl_kv_abi::KvParticipantRegistration {
+        participant_id: format!("{participant_base}:scheduler"),
+        backend: "fake-managed".to_string(),
+        model_fingerprint: "sha256:test".to_string(),
+        capabilities: kapsl_kv_abi::KvBackendCapabilities::opaque_connected(),
+        capacity_model: kapsl_kv_abi::KvCapacityModel {
+            groups: vec![kapsl_kv_abi::KvCapacityGroup {
+                group_id: "fake.kv.0".to_string(),
+                pool_id: "fake.pool.0".to_string(),
+                allocation_granularity_tokens: 1,
+                bytes_per_allocation: 64,
+                memory_domains: vec![kapsl_kv_abi::KvMemoryDomain::Host],
+                max_allocations: Some(100),
+            }],
+        },
+        adapter_profile: None,
+        topology: None,
+        provisioning_grant: None,
     }
 }
 
@@ -305,9 +393,7 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 
 /// Which start of its adapter a loaded replica runs on. The first is 1.
 fn start_of(engine: &dyn Engine) -> u64 {
-    let info = engine.model_info().unwrap();
-    let received: Value = serde_json::from_str(info.model_version.as_deref().unwrap()).unwrap();
-    received["start"].as_u64().unwrap()
+    received_by(engine)["start"].as_u64().unwrap()
 }
 
 /// Why the replica does not serve.
@@ -404,8 +490,7 @@ async fn a_replica_is_started_initialized_loaded_and_served() {
     assert!(engine.supports_openai_wire());
 
     // What the adapter was initialized with.
-    let info = engine.model_info().unwrap();
-    let received: Value = serde_json::from_str(info.model_version.as_deref().unwrap()).unwrap();
+    let received = received_by(&*engine);
     assert_eq!(
         received["devices"],
         json!([{ "kind": "cpu", "device_id": 0 }])
@@ -910,6 +995,88 @@ async fn stopping_a_replica_ends_the_replacement_of_its_adapter() {
     assert!(engine.actual_memory().allocations.is_empty());
     let log = fixture.adapter_log();
     assert!(!log.contains("start 2"), "{log}");
+}
+
+#[tokio::test]
+async fn a_backend_can_take_its_kv_memory_from_the_engine() {
+    const BASE: &str = "kapsl-demo-7-2";
+    let fixture = Fixture::with_kv(true, quick());
+    let coordinator = kv_coordinator();
+    fixture.host.install_kv(Arc::clone(&coordinator)).unwrap();
+    // The same coordinator again is fine, another one is not.
+    fixture.host.install_kv(Arc::clone(&coordinator)).unwrap();
+    assert!(fixture.host.install_kv(kv_coordinator()).is_err());
+
+    // The adapter is told where the KV control plane is and under which
+    // name its backend registers.
+    let mut engine = fixture
+        .serving(json!({ "first_start": { "exit_on_infer": true } }))
+        .await;
+    let socket = fixture.runtime_root().join("kv-control.sock");
+    assert_eq!(
+        received_by(&*engine)["kv_connection"],
+        json!({
+            "kapsl_control_endpoint": format!("unix://{}", socket.display()),
+            "kapsl_participant_id": BASE,
+            "lease_ttl_ms": 30_000,
+            "target_concurrency": 1
+        })
+    );
+    assert!(fixture.host.has_kv_participant(BASE));
+    assert!(!fixture.host.has_kv_participant("kapsl-demo-7-20"));
+    // The backend says how it takes part. This one runs a pool of its own
+    // and does not show its layout.
+    assert_eq!(
+        engine.kv_capabilities(),
+        KvBackendCapabilities::opaque_connected()
+    );
+    assert_eq!(engine.kv_topology(), None);
+
+    // The backend's pool is charged to an owner of its own, which the
+    // runtime's ledger reads through the host.
+    assert!(fixture.host.external_kv_owners().is_empty());
+    coordinator.register(&kv_registration(BASE)).unwrap();
+    let owner = coordinator
+        .managed_participant_owner(BASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.host.external_kv_owners(), [(MODEL, REPLICA, owner)]);
+
+    // An adapter that is replaced starts without what the old backend
+    // registered.
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the model serves again", || engine.health_check().is_ok());
+    assert_eq!(coordinator.managed_participant_owner(BASE).unwrap(), None);
+
+    // And a replica that is stopped leaves nothing registered.
+    coordinator.register(&kv_registration(BASE)).unwrap();
+    assert_eq!(fixture.host.external_kv_owners().len(), 1);
+    engine.unload();
+    assert_eq!(coordinator.managed_participant_owner(BASE).unwrap(), None);
+    assert!(fixture.host.external_kv_owners().is_empty());
+    assert!(!fixture.host.has_kv_participant(BASE));
+
+    // A pack that does not say it takes part is told nothing of the KV
+    // control plane: the protocol refuses it the connection.
+    let fixture = Fixture::with_kv(false, quick());
+    fixture.host.install_kv(kv_coordinator()).unwrap();
+    let engine = fixture.serving(json!({})).await;
+    assert_eq!(received_by(&*engine)["kv_connection"], Value::Null);
+    assert!(!fixture.host.has_kv_participant(BASE));
+    assert_eq!(engine.kv_capabilities(), KvBackendCapabilities::unmanaged());
+
+    // Nor is any pack on a host without a KV control plane. Such a host
+    // takes a coordinator and has no use for it.
+    let fixture = Fixture::build(
+        |manifest| manifest.capabilities.kv_participation = true,
+        |_| {},
+        quick(),
+        false,
+    );
+    fixture.host.install_kv(kv_coordinator()).unwrap();
+    let engine = fixture.serving(json!({})).await;
+    assert_eq!(received_by(&*engine)["kv_connection"], Value::Null);
+    assert!(!fixture.host.has_kv_participant(BASE));
 }
 
 #[tokio::test]
