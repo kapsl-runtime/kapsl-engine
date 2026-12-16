@@ -137,9 +137,10 @@ pair matches before it signs or uploads `backend-index.json`.
 
 Publishing flow:
 
-1. Create a version tag such as `v0.1.1`
-2. Push the tag to GitHub
-3. The installer workflow builds platform installers and uploads them to the matching GitHub Release
+1. Publish a beta from the commit to release and run the GPU tests on it by hand; no workflow uses a GPU
+2. Create a version tag such as `v0.1.1`
+3. Push the tag to GitHub
+4. The installer workflow builds platform installers and uploads them to the matching GitHub Release
 
 Example:
 
