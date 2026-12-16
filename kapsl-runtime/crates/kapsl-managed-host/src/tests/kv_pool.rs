@@ -77,9 +77,9 @@ fn a_trim_candidate_says_when_its_pool_last_grew() {
 
 fn backing_gauge(metrics: &kapsl_monitor::metrics::KapslMetrics) -> i64 {
     metrics
-        .managed_vllm
+        .managed_backend
         .kv_backing_bytes
-        .with_label_values(&["m", "0", "0"])
+        .with_label_values(&["vllm", "m", "0", "0"])
         .get()
 }
 
@@ -137,9 +137,9 @@ fn a_scrape_asks_the_coordinator_about_each_replica_by_its_own_participant() {
     });
     let gauge = |replica: &str| {
         metrics
-            .managed_vllm
+            .managed_backend
             .kv_backing_bytes
-            .with_label_values(&["m", replica, "0"])
+            .with_label_values(&["vllm", "m", replica, "0"])
             .get()
     };
     assert_eq!((gauge("0"), gauge("1")), (31_457_280, 18_874_368));

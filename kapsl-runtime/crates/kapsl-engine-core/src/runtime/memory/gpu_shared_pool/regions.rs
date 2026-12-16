@@ -6,7 +6,7 @@ use crate::runtime::memory::gpu_pool::{
 use crate::runtime::memory::gpu_regions::GpuRegionIsolation;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use cudarc::driver::CudaDevice;
+use cudarc::driver::CudaStream;
 use kapsl_hal::gpu_ipc_region::GpuIpcRegion;
 use kapsl_hal::gpu_region::{GpuRegion, GpuRegionError};
 use kapsl_hal::gpu_vmm_region::{GpuVmmRegion, GpuVmmSegment};
@@ -112,7 +112,7 @@ pub(super) struct GpuVmmPoolAllocation {
 }
 
 impl GpuVmmPoolAllocation {
-    pub(super) fn granularity(device: &Arc<CudaDevice>) -> Result<usize, KvContractError> {
+    pub(super) fn granularity(device: &Arc<CudaStream>) -> Result<usize, KvContractError> {
         GpuVmmRegion::allocation_granularity(device).map_err(hal_error)
     }
 

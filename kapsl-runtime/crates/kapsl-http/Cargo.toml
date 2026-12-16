@@ -15,14 +15,14 @@ test-util = []
 
 [dependencies]
 kapsl-core = "=0.4.1"
-kapsl-hal = "=0.3.4"
-kapsl-engine-api = "0.3.0"
-kapsl-scheduler = "0.5.1"
+kapsl-hal = "=0.4.0"
+kapsl-engine-api = "0.3.2"
+kapsl-scheduler = "0.6.0"
 # The OpenAI routes apply the request size limit of the wire transports.
 kapsl-communication = "0.6.1"
-kapsl-monitor = "0.3.1"
+kapsl-monitor = "0.4.0"
 # Prompt templates, RAG prompts and model paths only: no inference engines.
-kapsl-llm = { version = "0.4.1", default-features = false }
+kapsl-llm = { version = "0.6.0", default-features = false }
 kapsl-rag = "0.4.0"
 kapsl-rag-sdk = "0.4.0"
 kapsl-engine-core = { path = "../kapsl-engine-core" }

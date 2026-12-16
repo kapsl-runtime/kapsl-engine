@@ -22,8 +22,8 @@ gpu-device-pool = ["kapsl-engine-core/gpu-device-pool"]
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-core = "=0.4.1"
-kapsl-engine-api = "0.3.0"
-kapsl-monitor = "0.3.1"
+kapsl-engine-api = "0.3.2"
+kapsl-monitor = "0.4.0"
 kapsl-kv-abi = "0.6.4"
 # The protocol a managed pack's adapter speaks.
 kapsl-managed-abi = "=0.1.1"
@@ -50,6 +50,6 @@ kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 hyper = { version = "0.14", features = ["server"] }
 # The tests describe devices, read their own metrics registry and write
 # model directories.
-kapsl-hal = "=0.3.4"
+kapsl-hal = "=0.4.0"
 prometheus = "0.14"
 tempfile = "3.10"

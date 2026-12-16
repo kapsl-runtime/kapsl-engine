@@ -94,7 +94,7 @@ pub(crate) fn preliminary_memory_admission(
     };
     let allowed_ids = &manifest.hardware_requirements.gpu_device_ids;
     let requested_id = manifest.hardware_requirements.device_id;
-    let cuda_map = kapsl_llm::cuda_ordinal::installed();
+    let cuda_map = kapsl_hal::cuda_ordinal::installed();
     check_requested_device_usable(
         &manifest.hardware_requirements,
         device_info,

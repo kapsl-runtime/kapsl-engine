@@ -1,7 +1,9 @@
 //! In-process inference dispatch and scheduler adaptation.
 
 use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
-use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
+use crate::runtime::model::{
+    IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager, ResolvedServingBackend,
+};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
 #[cfg(any(test, feature = "test-util"))]
 use crate::runtime::serving::admission::DEFAULT_LATENCY_SLOTS_PER_CALLER;
@@ -121,9 +123,15 @@ impl InferenceService {
     pub fn observe_managed_vllm_ingress(&self, model: &str, mode: &'static str, elapsed: Duration) {
         if let Some(metrics) = &self.metrics {
             metrics
-                .managed_vllm
+                .managed_backend
                 .bridge_stage_seconds
-                .with_label_values(&[model, "ingress", mode, "ingress_parse_validation"])
+                .with_label_values(&[
+                    ResolvedServingBackend::Vllm.as_str(),
+                    model,
+                    "ingress",
+                    mode,
+                    "ingress_parse_validation",
+                ])
                 .observe(elapsed.as_secs_f64());
         }
     }

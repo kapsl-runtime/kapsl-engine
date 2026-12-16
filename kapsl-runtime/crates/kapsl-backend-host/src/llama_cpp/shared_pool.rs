@@ -256,13 +256,13 @@ impl PoolTableLayout {
 #[cfg(feature = "gpu-device-pool")]
 mod cuda {
     use super::*;
-    use cudarc::driver::{result, sys, CudaDevice};
+    use cudarc::driver::{result, sys, CudaStream};
     use kapsl_engine_core::runtime::memory::gpu_pool::{
         GpuAllocationLease, GpuDevicePool, GpuRegionLease, LocalArenaBinding,
     };
     use kapsl_engine_core::runtime::memory::{
         ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
-        ElasticKvRequest,
+        ElasticKvRequest, GGUF_POOL_BACKEND,
     };
     use kapsl_hal::gpu_arena::{GpuKvPoolView, PoolAllocationClass, PoolOwner};
     use kapsl_hal::gpu_arena_region::GpuArenaRegion;
@@ -308,7 +308,12 @@ mod cuda {
             model_id: u32,
             replica_id: u32,
         ) -> Result<Self, String> {
-            let owner = PoolOwner::gguf(model_id, replica_id, PoolAllocationClass::KvCache);
+            let owner = PoolOwner::new(
+                GGUF_POOL_BACKEND,
+                model_id,
+                replica_id,
+                PoolAllocationClass::KvCache,
+            );
             let arena = regions.bind_local_arena(owner).map_err(|error| {
                 format!(
                     "llama.cpp CUDA pack requires the runtime-owned pool for device {device_id}: {error}"
@@ -521,7 +526,7 @@ mod cuda {
 
     /// The device block table and its CPU mirror.
     struct BlockTable {
-        device: Arc<CudaDevice>,
+        device: Arc<CudaStream>,
         storage: TableStorage,
         bytes: usize,
         book: Mutex<ReservationBook>,
@@ -568,6 +573,7 @@ mod cuda {
                 return Err("runtime shared KV block table has no device memory".to_string());
             }
             self.device
+                .context()
                 .bind_to_thread()
                 .map_err(|error| format!("bind CUDA device for shared KV table upload: {error}"))?;
             // SAFETY: the table's memory holds at least combined_host.len()
@@ -633,7 +639,7 @@ mod cuda {
                 .and_then(|value| value.checked_mul(max_blocks_per_sequence))
                 .and_then(|entries| entries.checked_mul(std::mem::size_of::<u32>()))
                 .ok_or_else(|| "shared KV block-table size overflow".to_string())?;
-            let new_table = |device: &Arc<CudaDevice>, storage: TableStorage| {
+            let new_table = |device: &Arc<CudaStream>, storage: TableStorage| {
                 Arc::new(BlockTable {
                     device: Arc::clone(device),
                     storage,
@@ -1144,11 +1150,17 @@ mod tests {
         use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
             pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
         };
+        use kapsl_engine_core::runtime::memory::{GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
         use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
         let (regions, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
         admissions.admit(
-            PoolOwner::onnx(0, 0, PoolAllocationClass::PersistentWeights),
+            PoolOwner::new(
+                ONNX_POOL_BACKEND,
+                0,
+                0,
+                PoolAllocationClass::PersistentWeights,
+            ),
             GATE_ORT_GUARANTEED_BYTES,
         );
         let host = LlamaCppSharedPoolHost::new(&regions, 0, 1, 0)
@@ -1161,7 +1173,12 @@ mod tests {
 
         // What load admission (DeviceMemoryManager::admit_pool) does next.
         admissions.admit(
-            PoolOwner::gguf(1, 0, PoolAllocationClass::PersistentWeights),
+            PoolOwner::new(
+                GGUF_POOL_BACKEND,
+                1,
+                0,
+                PoolAllocationClass::PersistentWeights,
+            ),
             GATE_POOL_BYTES / 4,
         );
         let lease = host
@@ -1169,7 +1186,7 @@ mod tests {
             .expect("an admitted model's KV pool leases the arena");
         let table = lease
             .allocate(
-                PoolOwner::gguf(1, 0, PoolAllocationClass::BlockTable),
+                PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::BlockTable),
                 4096,
                 std::mem::align_of::<u32>(),
             )
@@ -1185,19 +1202,30 @@ mod tests {
         use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
             pool_with_admission_arena, GATE_POOL_BYTES,
         };
+        use kapsl_engine_core::runtime::memory::GGUF_POOL_BACKEND;
         use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
         let (regions, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
         let first = LlamaCppSharedPoolHost::new(&regions, 0, 1, 0).unwrap();
         let second = LlamaCppSharedPoolHost::new(&regions, 0, 2, 0).unwrap();
         admissions.admit(
-            PoolOwner::gguf(2, 0, PoolAllocationClass::PersistentWeights),
+            PoolOwner::new(
+                GGUF_POOL_BACKEND,
+                2,
+                0,
+                PoolAllocationClass::PersistentWeights,
+            ),
             GATE_POOL_BYTES / 4,
         );
         assert!(second.lease_arena().is_ok());
         assert!(first.lease_arena().is_err());
         admissions.admit(
-            PoolOwner::gguf(1, 0, PoolAllocationClass::PersistentWeights),
+            PoolOwner::new(
+                GGUF_POOL_BACKEND,
+                1,
+                0,
+                PoolAllocationClass::PersistentWeights,
+            ),
             GATE_POOL_BYTES / 4,
         );
         assert!(first.lease_arena().is_ok());

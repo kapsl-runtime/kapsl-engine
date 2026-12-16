@@ -322,7 +322,7 @@ pub(super) fn build_model_load_plan(
     check_requested_device_usable(
         &loader.manifest.hardware_requirements,
         device_info,
-        kapsl_llm::cuda_ordinal::installed().as_deref(),
+        kapsl_hal::cuda_ordinal::installed().as_deref(),
     )?;
     // Default placement: one visible GPU by available room, not a replica on
     // each. A pack built for the CPU takes no GPU.
@@ -330,7 +330,7 @@ pub(super) fn build_model_load_plan(
         pin_default_cuda_device(
             &mut loader.manifest.hardware_requirements,
             device_info,
-            kapsl_llm::cuda_ordinal::installed().as_deref(),
+            kapsl_hal::cuda_ordinal::installed().as_deref(),
             base_model_id,
         );
     }

@@ -8,13 +8,13 @@ use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::gpu_pool::GpuDevicePool;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::memory::NATIVE_POOL_BACKEND;
 use kapsl_engine_core::runtime::memory::{
     MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_hal::gpu_arena::PoolBackend;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "gpu-device-pool")]
 use std::ffi::c_void;
@@ -747,7 +747,7 @@ fn allocation_profiling_preserves_failed_free_ownership_and_successful_sync() {
 #[test]
 #[ignore = "manual CUDA driver regression; hosted PR checks remain CPU-only"]
 fn native_context_fence_waits_for_nonblocking_backend_stream() {
-    use cudarc::driver::{sys, CudaDevice};
+    use cudarc::driver::{sys, CudaContext};
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
@@ -771,7 +771,7 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
         pending.completed.store(true, Ordering::Release);
     }
 
-    let device = CudaDevice::new(0).unwrap();
+    let device = CudaContext::new(0).unwrap().default_stream();
     let pool = GpuDevicePool::new(device.clone(), 0);
     let _arena = pool
         .install_arena(Arc::new(
@@ -780,7 +780,7 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
         .unwrap();
     let allocator = GpuAllocator {
         pool,
-        backend: PoolBackend::Native,
+        backend: NATIVE_POOL_BACKEND,
         model_id: 0,
         replica_id: 0,
     };
@@ -792,28 +792,25 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
     // SAFETY: the retained primary context is current. This stream is destroyed
     // only after its callback completes, including when an assertion fails.
     unsafe {
-        let driver = sys::lib();
         let mut stream = std::ptr::null_mut();
-        driver
-            .cuStreamCreate(
-                &mut stream,
-                sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
-            )
-            .result()
-            .unwrap();
-        let submitted = driver
-            .cuLaunchHostFunc(
-                stream,
-                Some(pending_work),
-                (&mut *pending as *mut PendingWork).cast(),
-            )
-            .result();
+        sys::cuStreamCreate(
+            &mut stream,
+            sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+        )
+        .result()
+        .unwrap();
+        let submitted = sys::cuLaunchHostFunc(
+            stream,
+            Some(pending_work),
+            (&mut *pending as *mut PendingWork).cast(),
+        )
+        .result();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             submitted.unwrap();
             // Demonstrate the old primitive leaves the backend stream pending.
             device.synchronize().unwrap();
             assert_eq!(
-                driver.cuStreamQuery(stream),
+                sys::cuStreamQuery(stream),
                 sys::CUresult::CUDA_ERROR_NOT_READY
             );
             assert!(!pending.completed.load(Ordering::Acquire));
@@ -824,13 +821,13 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
                 });
                 allocator.synchronize().unwrap();
                 assert!(pending.completed.load(Ordering::Acquire));
-                assert_eq!(driver.cuStreamQuery(stream), sys::CUresult::CUDA_SUCCESS);
+                assert_eq!(sys::cuStreamQuery(stream), sys::CUresult::CUDA_SUCCESS);
             });
             assert!(!pending.timed_out.load(Ordering::Acquire));
         }));
         pending.release.store(true, Ordering::Release);
-        driver.cuCtxSynchronize().result().unwrap();
-        driver.cuStreamDestroy_v2(stream).result().unwrap();
+        sys::cuCtxSynchronize().result().unwrap();
+        sys::cuStreamDestroy_v2(stream).result().unwrap();
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }

@@ -168,33 +168,33 @@ async fn telemetry_tracks_connection_stream_bytes_and_terminal_release() {
     assert_eq!(connections.load(Ordering::Relaxed), 1);
     assert_eq!(
         metrics
-            .managed_vllm
+            .managed_backend
             .bridge_connection_attempts_total
-            .with_label_values(&["model-a", "3", "async"])
+            .with_label_values(&["vllm", "model-a", "3", "async"])
             .get(),
         1
     );
     assert_eq!(
         metrics
-            .managed_vllm
+            .managed_backend
             .bridge_active_streams
-            .with_label_values(&["model-a", "3", "wire"])
+            .with_label_values(&["vllm", "model-a", "3", "wire"])
             .get(),
         0
     );
     assert_eq!(
         metrics
-            .managed_vllm
+            .managed_backend
             .bridge_relayed_chunks_total
-            .with_label_values(&["model-a", "3", "wire"])
+            .with_label_values(&["vllm", "model-a", "3", "wire"])
             .get(),
         2
     );
     assert_eq!(
         metrics
-            .managed_vllm
+            .managed_backend
             .bridge_relayed_bytes_total
-            .with_label_values(&["model-a", "3", "wire"])
+            .with_label_values(&["vllm", "model-a", "3", "wire"])
             .get(),
         25
     );

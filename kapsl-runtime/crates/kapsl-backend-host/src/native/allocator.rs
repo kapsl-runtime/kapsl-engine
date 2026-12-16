@@ -965,14 +965,18 @@ use kapsl_engine_core::runtime::memory::gpu_pool::{
     GpuAllocationLease, GpuDevicePool, GpuRegionRequest,
 };
 #[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::memory::{
+    GGUF_POOL_BACKEND, NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
+};
+#[cfg(feature = "gpu-device-pool")]
 use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
 
 #[cfg(feature = "gpu-device-pool")]
 fn pool_backend(backend: &str) -> PoolBackend {
     match backend.trim().to_ascii_lowercase().as_str() {
-        "onnx" | "ort" | "onnxruntime" => PoolBackend::Onnx,
-        "llama.cpp" | "llama_cpp" | "llama-cpp" => PoolBackend::Gguf,
-        _ => PoolBackend::Native,
+        "onnx" | "ort" | "onnxruntime" => ONNX_POOL_BACKEND,
+        "llama.cpp" | "llama_cpp" | "llama-cpp" => GGUF_POOL_BACKEND,
+        _ => NATIVE_POOL_BACKEND,
     }
 }
 
@@ -1018,13 +1022,14 @@ impl DeviceAllocator for GpuAllocator {
     fn synchronize(&self) -> Result<(), String> {
         self.pool
             .device()
+            .context()
             .bind_to_thread()
             .map_err(|e| e.to_string())?;
-        // CudaDevice::synchronize waits only for the pool's stream. Native
+        // The stream's own synchronize waits only for the pool's stream. Native
         // backends may use independent nonblocking streams in this context;
         // every preceding use must finish before governed memory is reusable.
         // SAFETY: bind_to_thread above made the retained pool context current.
-        unsafe { cudarc::driver::sys::lib().cuCtxSynchronize() }
+        unsafe { cudarc::driver::sys::cuCtxSynchronize() }
             .result()
             .map_err(|e| e.to_string())
     }

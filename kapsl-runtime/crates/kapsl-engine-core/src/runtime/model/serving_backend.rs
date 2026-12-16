@@ -248,9 +248,10 @@ impl kapsl_scheduler::SchedulerObserver for ManagedVllmSchedulerMetrics {
         elapsed: Duration,
     ) {
         self.metrics
-            .managed_vllm
+            .managed_backend
             .bridge_stage_seconds
             .with_label_values(&[
+                ResolvedServingBackend::Vllm.as_str(),
                 self.model.as_str(),
                 self.replica.as_str(),
                 operation,

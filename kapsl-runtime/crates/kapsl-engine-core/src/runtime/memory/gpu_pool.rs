@@ -7,7 +7,7 @@ use super::gpu_regions::{
     GpuRegionId, GpuRegionIsolation, GpuRegionKind, GpuRegionRegistry, GpuRegionSnapshot,
     GpuRegionSource, GpuRegionUsage,
 };
-use cudarc::driver::CudaDevice;
+use cudarc::driver::CudaStream;
 use kapsl_hal::gpu_arena::{GpuAllocation, PoolOwner, PoolWorkload};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -124,17 +124,17 @@ pub struct GpuDevicePool {
     /// CUDA runtime ordinal of the opened device (differs from `device_id` when
     /// CUDA numbers the GPUs differently from the inventory).
     ordinal: usize,
-    device: Option<Arc<CudaDevice>>,
+    device: Option<Arc<CudaStream>>,
     registry: GpuRegionRegistry,
     regions: Mutex<BTreeMap<GpuRegionId, Arc<RegionRecord>>>,
     next_allocation: AtomicU64,
 }
 
 impl GpuDevicePool {
-    pub fn new(device: Arc<CudaDevice>, device_id: usize) -> Arc<Self> {
+    pub fn new(device: Arc<CudaStream>, device_id: usize) -> Arc<Self> {
         Arc::new(Self {
             device_id,
-            ordinal: device.ordinal(),
+            ordinal: device.context().ordinal(),
             registry: GpuRegionRegistry::new(device_id),
             device: Some(device),
             regions: Mutex::new(BTreeMap::new()),
@@ -142,7 +142,7 @@ impl GpuDevicePool {
         })
     }
 
-    pub fn device(&self) -> &Arc<CudaDevice> {
+    pub fn device(&self) -> &Arc<CudaStream> {
         self.device
             .as_ref()
             .expect("production pool owns its CUDA context")
@@ -173,7 +173,7 @@ impl GpuDevicePool {
         self: &Arc<Self>,
         arena: Arc<GpuArenaRegion>,
     ) -> Result<GpuRegionLease, String> {
-        if arena.device().ordinal() != self.ordinal {
+        if arena.device().context().ordinal() != self.ordinal {
             return Err("arena belongs to another CUDA device".into());
         }
         Ok(self.insert(

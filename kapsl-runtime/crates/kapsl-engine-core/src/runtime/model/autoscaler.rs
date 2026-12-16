@@ -55,40 +55,47 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                     as u32;
 
                 // Calculate pool state and update metrics.
-                let (total_queue_depth, healthy_replicas, pool_metrics) =
-                    if let Some(pool) = models_for_scaler.pool(base_model_id) {
-                        let (high, low) = pool.get_queue_depth();
-                        let healthy = pool.get_healthy_replica_count();
-                        let metrics = pool.get_metrics();
+                let (total_queue_depth, healthy_replicas, pool_metrics) = if let Some(pool) =
+                    models_for_scaler.pool(base_model_id)
+                {
+                    let (high, low) = pool.get_queue_depth();
+                    let healthy = pool.get_healthy_replica_count();
+                    let metrics = pool.get_metrics();
 
-                        // Update pool metrics
-                        let model_id_str = base_model_id.to_string();
-                        shared_metrics_for_scaler
-                            .pool_active_replicas
-                            .with_label_values(&[&model_id_str])
-                            .set(current_replicas as i64);
-                        shared_metrics_for_scaler
-                            .pool_queue_depth_high
-                            .with_label_values(&[&model_id_str])
-                            .set(high as i64);
-                        shared_metrics_for_scaler
-                            .pool_queue_depth_low
-                            .with_label_values(&[&model_id_str])
-                            .set(low as i64);
-                        shared_metrics_for_scaler
-                            .pool_healthy_replicas
-                            .with_label_values(&[&model_id_str])
-                            .set(healthy as i64);
+                    // Update pool metrics
+                    let model_id_str = base_model_id.to_string();
+                    shared_metrics_for_scaler
+                        .pool_active_replicas
+                        .with_label_values(&[&model_id_str])
+                        .set(current_replicas as i64);
+                    shared_metrics_for_scaler
+                        .pool_queue_depth_high
+                        .with_label_values(&[&model_id_str])
+                        .set(high as i64);
+                    shared_metrics_for_scaler
+                        .pool_queue_depth_low
+                        .with_label_values(&[&model_id_str])
+                        .set(low as i64);
+                    shared_metrics_for_scaler
+                        .pool_healthy_replicas
+                        .with_label_values(&[&model_id_str])
+                        .set(healthy as i64);
 
-                        // kapsl-monitor owns the EngineMetrics -> Prometheus mapping.
-                        // Keeping that translation in one place makes newly added
-                        // engine fields visible to every runtime caller together.
-                        shared_metrics_for_scaler.set_kv_cache_metrics(&model_id_str, &metrics);
+                    // kapsl-monitor owns the EngineMetrics -> Prometheus mapping.
+                    // Keeping that translation in one place makes newly added
+                    // engine fields visible to every runtime caller together.
+                    // Some series carry the backend: the pack that serves the
+                    // model, or the package's framework where no pack
+                    // manifest describes the route.
+                    let backend = models_for_scaler
+                        .serving_pack(base_model_id)
+                        .map_or_else(|| model_info.framework.clone(), |pack| pack.backend.clone());
+                    shared_metrics_for_scaler.set_engine_metrics(&backend, &model_id_str, &metrics);
 
-                        (high + low, healthy as u32, Some(metrics))
-                    } else {
-                        (0, 0, None)
-                    };
+                    (high + low, healthy as u32, Some(metrics))
+                } else {
+                    (0, 0, None)
+                };
                 let metrics_available = pool_metrics.is_some();
 
                 // Check for scale-up

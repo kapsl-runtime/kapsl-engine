@@ -297,7 +297,7 @@ impl MemoryAuthority {
     pub(crate) fn cuda_device(
         &self,
         device_id: usize,
-    ) -> Result<Arc<cudarc::driver::CudaDevice>, String> {
+    ) -> Result<Arc<cudarc::driver::CudaStream>, String> {
         self.cuda
             .as_ref()
             .ok_or_else(|| "runtime has no CUDA memory authority".to_string())?

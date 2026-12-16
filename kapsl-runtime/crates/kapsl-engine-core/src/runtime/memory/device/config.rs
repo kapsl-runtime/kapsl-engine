@@ -8,7 +8,7 @@ use crate::runtime::env::{
 };
 use crate::runtime::memory::device::DevicePoolMode;
 use crate::runtime::memory::device_limits::parse_cuda_memory_limit;
-use cudarc::driver::{result as cuda_result, CudaDevice};
+use cudarc::driver::{result as cuda_result, CudaStream};
 use std::sync::Arc;
 
 pub(super) fn configured_bytes(name: &str, device_id: usize) -> Result<Option<usize>, String> {
@@ -151,11 +151,12 @@ fn strict_device_vram_cap_bytes(device_id: usize) -> Result<Option<usize>, Strin
 pub(super) fn auto_safe_budget(
     device_id: usize,
     physical_bytes: usize,
-    cuda: &Arc<CudaDevice>,
+    cuda: &Arc<CudaStream>,
 ) -> Result<(usize, usize), String> {
     let declared_bytes = strict_device_vram_cap_bytes(device_id)?
         .map_or(physical_bytes, |cap| physical_bytes.min(cap));
-    cuda.bind_to_thread()
+    cuda.context()
+        .bind_to_thread()
         .map_err(|error| format!("failed to bind CUDA device {device_id}: {error}"))?;
     let (free_bytes, _total_bytes) = cuda_result::mem_get_info()
         .map_err(|error| format!("failed to query CUDA device {device_id} memory: {error}"))?;

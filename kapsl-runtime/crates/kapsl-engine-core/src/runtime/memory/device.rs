@@ -10,11 +10,11 @@ use crate::runtime::memory::gpu_regions::GpuRegionSnapshot;
 #[cfg(test)]
 use crate::runtime::memory::MemoryAllocationClass;
 use crate::runtime::memory::{MemoryClaim, MemoryDomain, MemoryOwner};
-use cudarc::driver::CudaDevice;
+use cudarc::driver::{CudaContext, CudaStream};
+use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::gpu_arena::{PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
-use kapsl_llm::cuda_ordinal::CudaMatch;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -43,11 +43,18 @@ use config::*;
 use pool_owner::*;
 use quota::*;
 
+/// The three groups device-pool owners fall into. A group has its quota
+/// settings and its metric label. They stand until the pool is labelled by
+/// the backend pack that serves a model.
+pub const ONNX_POOL_BACKEND: PoolBackend = PoolBackend::from_static("onnx");
+pub const GGUF_POOL_BACKEND: PoolBackend = PoolBackend::from_static("gguf");
+pub const NATIVE_POOL_BACKEND: PoolBackend = PoolBackend::from_static("native");
+
 const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const RELEASE_RETRY_ATTEMPTS: usize = 400;
 
 struct DeviceAuthority {
-    cuda: Arc<CudaDevice>,
+    cuda: Arc<CudaStream>,
     regions: Arc<GpuDevicePool>,
     load_lock: Arc<AsyncMutex<()>>,
     pool_init_lock: Mutex<()>,
@@ -80,11 +87,7 @@ fn arena_region_usage(snapshot: kapsl_hal::gpu_arena::GpuDevicePoolSnapshot) -> 
                     .model_id()
                     .zip(entry.owner.replica_id())
                     .map(|(model, replica)| MemoryOwner::new(model, replica)),
-                backend: match entry.owner.backend() {
-                    PoolBackend::Onnx => "onnx",
-                    PoolBackend::Gguf => "gguf",
-                    PoolBackend::Native => "native",
-                },
+                backend: entry.owner.backend().name(),
                 class: memory_class(entry.owner.class()),
                 logical_bytes: entry.usage_bytes,
             })
@@ -153,7 +156,7 @@ impl DeviceMemoryManager {
         // Startup installs the map before models are planned (so a request for a
         // hidden device is denied at admission); build it here only if it is absent.
         let cuda_map =
-            kapsl_llm::cuda_ordinal::installed().or_else(|| install_cuda_ordinal_map(device_info));
+            kapsl_hal::cuda_ordinal::installed().or_else(|| install_cuda_ordinal_map(device_info));
         for device in &device_info.devices {
             if !device.backend.to_string().eq_ignore_ascii_case("cuda") {
                 continue;
@@ -188,12 +191,16 @@ impl DeviceMemoryManager {
                 device.id,
                 device.pci_bus_id.as_deref(),
                 || {
-                    CudaDevice::new(ordinal).map_err(|error| {
-                        format!(
-                            "failed to open CUDA device {} (ordinal {ordinal}): {error}",
-                            device.id
-                        )
-                    })
+                    // The device's handle is the default stream of its
+                    // context, as kapsl-hal's pools take it.
+                    CudaContext::new(ordinal)
+                        .map(|context| context.default_stream())
+                        .map_err(|error| {
+                            format!(
+                                "failed to open CUDA device {} (ordinal {ordinal}): {error}",
+                                device.id
+                            )
+                        })
                 },
                 |cuda| super::runtime_overhead::sample_process_gpu_bytes(cuda),
             )?;
@@ -357,7 +364,7 @@ impl DeviceMemoryManager {
     /// outside the process-wide suballocator (for example exportable CUDA IPC
     /// regions). Callers still reserve those bytes through `MemoryAuthority`.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn cuda_device(&self, device_id: usize) -> Result<Arc<CudaDevice>, String> {
+    pub(crate) fn cuda_device(&self, device_id: usize) -> Result<Arc<CudaStream>, String> {
         self.devices
             .get(&device_id)
             .map(|authority| Arc::clone(&authority.cuda))

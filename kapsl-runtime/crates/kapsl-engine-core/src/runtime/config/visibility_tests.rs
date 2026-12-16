@@ -9,8 +9,8 @@ use crate::runtime::config::{
     without_cuda_when_none_usable, MeshDeviceSelection,
 };
 use crate::runtime::resources::{ignored_cuda_notice, no_cuda_reason, restrict_to_build};
+use kapsl_hal::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
-use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
 const PCI_0: &str = "00000000:02:00.0";
 const PCI_1: &str = "00000000:03:00.0";

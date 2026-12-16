@@ -302,7 +302,8 @@ The CUDA device pool is sampled at scrape time:
 Rows of unloaded owners disappear on the next scrape.
 `kapsl_device_memory_pooled_bytes` is the fixed pool capacity, not its use.
 
-Managed vLLM adds `kapsl_managed_vllm_*` series: requested, granted, minimum,
+A backend that runs as a managed server adds `kapsl_managed_backend_*` series,
+labelled by `backend`: requested, granted, minimum,
 backing, leased, and quarantined KV bytes; total, allocated, active, and idle
 blocks; effective concurrency; provisional reservation state and age; planning
 reductions and rejections; restart generation; and bridge stage latency,
@@ -310,6 +311,13 @@ requests, relayed bytes and chunks, active streams, connections,
 cancellations, and upstream errors by wire or translated mode. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
 usage stays separate.
+
+Until 0.3.2 these series existed for managed vLLM only, as
+`kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
+as `kapsl_onnx_session_pool_*`. Both old names are still exported in this
+release with the same values (the first for the backend `vllm`, without the
+`backend` label) and are removed in the next one. The new session-pool series
+are `kapsl_backend_session_pool_*`, by `backend` and `model`.
 
 ## Package management
 

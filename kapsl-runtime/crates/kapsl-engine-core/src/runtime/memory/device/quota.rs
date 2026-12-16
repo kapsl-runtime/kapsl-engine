@@ -6,8 +6,8 @@ use crate::runtime::env::{
     GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV, GPU_ONNX_GUARANTEED_BYTES_ENV,
     GPU_ONNX_MAX_BYTES_ENV,
 };
-use crate::runtime::memory::device::configured_bytes;
-use kapsl_hal::gpu_arena::{GpuDevicePoolSnapshot, PoolBackend, PoolOwner};
+use crate::runtime::memory::device::{configured_bytes, GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
+use kapsl_hal::gpu_arena::{GpuDevicePoolSnapshot, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 
 /// The pool quota an operator configured for a workload's backend.
@@ -25,10 +25,15 @@ pub(super) fn configured_quota(
     owner: PoolOwner,
     device_id: usize,
 ) -> Result<ConfiguredQuota, String> {
-    let (guaranteed_name, max_name) = match owner.backend() {
-        PoolBackend::Onnx => (GPU_ONNX_GUARANTEED_BYTES_ENV, GPU_ONNX_MAX_BYTES_ENV),
-        PoolBackend::Gguf => (GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV),
-        PoolBackend::Native => (GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV),
+    // An owner outside the first two groups has the settings of the third,
+    // as every backend that is neither of them had.
+    let backend = owner.backend();
+    let (guaranteed_name, max_name) = if backend == ONNX_POOL_BACKEND {
+        (GPU_ONNX_GUARANTEED_BYTES_ENV, GPU_ONNX_MAX_BYTES_ENV)
+    } else if backend == GGUF_POOL_BACKEND {
+        (GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV)
+    } else {
+        (GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV)
     };
     let capacity = pool.capacity_bytes();
     let max = configured_bytes(max_name, device_id)?.unwrap_or(capacity);
@@ -111,10 +116,13 @@ pub(super) fn unprotected_free_bytes(snapshot: &GpuDevicePoolSnapshot, owner: Po
 }
 
 pub(super) fn pool_workload_label(owner: PoolOwner) -> String {
-    let backend = match owner.backend() {
-        PoolBackend::Onnx => "ONNX",
-        PoolBackend::Gguf => "GGUF",
-        PoolBackend::Native => "native",
+    let backend = owner.backend();
+    let backend = if backend == ONNX_POOL_BACKEND {
+        "ONNX"
+    } else if backend == GGUF_POOL_BACKEND {
+        "GGUF"
+    } else {
+        backend.name()
     };
     match (owner.model_id(), owner.replica_id()) {
         (Some(model_id), Some(replica_id)) => {
