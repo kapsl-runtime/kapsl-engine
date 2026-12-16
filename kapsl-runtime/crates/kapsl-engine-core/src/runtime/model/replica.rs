@@ -1,3 +1,4 @@
+use crate::paths::display_path;
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
 #[cfg(feature = "gpu-device-pool")]
@@ -359,7 +360,7 @@ pub(super) fn model_info_for_plan(
     // The registry's path is the persisted runtime asset, whose directory also
     // contains package-side tokenizer/config files. ModelManager separately
     // retains `absolute_path` for lifecycle reloads and autoscaling.
-    let path = plan.model_file_path.to_string_lossy().to_string();
+    let path = display_path(&plan.model_file_path);
     let device = selected_provider.to_string();
 
     let model_info = match role {
@@ -547,5 +548,18 @@ mod tests {
         assert_eq!(info.format.as_deref(), Some("onnx"));
         assert_eq!(info.model_type.as_deref(), Some("embedding"));
         assert_eq!(info.task.as_deref(), Some("embed"));
+    }
+
+    #[test]
+    fn model_info_shows_a_canonical_windows_path_in_its_plain_form() {
+        let mut plan = test_plan();
+        plan.model_file_path = PathBuf::from(r"\\?\F:\models\.kapsl-model-cache\1f3c\model.gguf");
+
+        let info = model_info_for_plan(&plan, ReplicaLoadRole::Primary, "cpu");
+
+        assert_eq!(
+            info.model_path,
+            r"F:\models\.kapsl-model-cache\1f3c\model.gguf"
+        );
     }
 }
