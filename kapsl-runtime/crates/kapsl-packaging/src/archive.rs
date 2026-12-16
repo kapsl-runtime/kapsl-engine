@@ -4,9 +4,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::paths::display_path;
-use kapsl_engine_core::runtime::model::{
-    validate_model_contract, validate_serving_backend_declaration,
-};
+use kapsl_engine_core::runtime::model::validate_package;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -51,8 +49,7 @@ pub(super) fn write_package_archive(
         source_metadata_path,
     } = plan;
 
-    validate_model_contract(&manifest)?;
-    validate_serving_backend_declaration(&manifest)?;
+    validate_package(&manifest)?;
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {

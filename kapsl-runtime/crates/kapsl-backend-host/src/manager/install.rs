@@ -172,7 +172,7 @@ impl BackendManager {
             .join(&pack.profile))
     }
 
-    pub(super) fn installed_pack_is_valid(
+    pub(crate) fn installed_pack_is_valid(
         &self,
         expected: &BackendPackManifest,
     ) -> ManagerResult<bool> {

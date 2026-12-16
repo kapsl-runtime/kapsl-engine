@@ -25,6 +25,9 @@ mod validate;
 
 pub use cache::BackendCacheEntry;
 pub(crate) use cache::*;
+/// A signed index of backend contract v1 packs, for the tests of this crate.
+#[cfg(test)]
+pub(crate) use catalog::tests as contract_index_fixture;
 pub use catalog::SignedPackCatalog;
 pub use command::*;
 pub(crate) use extract::*;

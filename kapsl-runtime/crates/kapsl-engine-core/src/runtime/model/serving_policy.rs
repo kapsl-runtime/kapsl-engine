@@ -145,10 +145,7 @@ impl ServingBackendDecision {
 ///
 /// `requested` is the policy the load request names. A package whose
 /// `metadata.serving` cannot be read stays here, where it is reported.
-pub(super) fn legacy_route_keeps(
-    manifest: &Manifest,
-    requested: Option<ServingBackendPolicy>,
-) -> bool {
+pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<ServingBackendPolicy>) -> bool {
     let own_format = || {
         matches!(
             kapsl_core::ModelContract::from_manifest(manifest)
@@ -236,6 +233,36 @@ pub fn validate_model_contract(manifest: &Manifest) -> Result<(), String> {
             manifest.model_file
         )),
     }
+}
+
+/// Check a package before it is written, when no backend is chosen yet.
+///
+/// A package for the routes of this module is checked as they demand: the
+/// model contract and the serving declaration. A package for a backend pack
+/// (it declares another format, or names another backend) only has to state
+/// a model contract a pack manifest can list and a backend that can be read;
+/// which pack serves it is decided where it is loaded. A package that
+/// declares no format and names no backend stays with the model contract
+/// here, which explains an unknown framework and a PyTorch weight file.
+pub fn validate_package(manifest: &Manifest) -> Result<(), String> {
+    let declares_format = manifest
+        .format
+        .as_deref()
+        .is_some_and(|format| !format.trim().is_empty());
+    let names_a_backend = || {
+        super::package_backend_request(manifest)
+            .is_ok_and(|request| request.is_some_and(|request| request.pack_id().is_some()))
+    };
+    let for_a_pack =
+        !serving_policy_keeps(manifest, None) && (declares_format || names_a_backend());
+    if !for_a_pack {
+        validate_model_contract(manifest)?;
+        return validate_serving_backend_declaration(manifest);
+    }
+    kapsl_core::ModelContract::from_manifest(manifest)
+        .validate()
+        .map_err(|error| format!("model `{}`: {error}", manifest.project_name))?;
+    super::package_backend_request(manifest).map(|_| ())
 }
 
 /// Read the optional policy without treating its absence as `auto`.
@@ -702,38 +729,38 @@ mod tests {
             ("safetensors", "causal-lm", "generate"),
         ] {
             let mut package = manifest(format, model_type, task);
-            assert!(legacy_route_keeps(&package, None), "{format}");
-            assert!(legacy_route_keeps(&package, Some(Auto)), "{format}");
+            assert!(serving_policy_keeps(&package, None), "{format}");
+            assert!(serving_policy_keeps(&package, Some(Auto)), "{format}");
             set_policy(&mut package, "auto");
-            assert!(legacy_route_keeps(&package, None), "{format}");
+            assert!(serving_policy_keeps(&package, None), "{format}");
             // A pack pin is not `metadata.serving.backend`: the ONNX route
             // reads it.
             set_pack_pin(&mut package, "onnxruntime");
-            assert!(legacy_route_keeps(&package, None), "{format}");
+            assert!(serving_policy_keeps(&package, None), "{format}");
 
             set_policy(&mut package, "another-backend");
-            assert!(!legacy_route_keeps(&package, None), "{format}");
+            assert!(!serving_policy_keeps(&package, None), "{format}");
             // The load request replaces what the package names.
-            assert!(legacy_route_keeps(&package, Some(LlamaCpp)), "{format}");
-            assert!(legacy_route_keeps(&package, Some(Auto)), "{format}");
+            assert!(serving_policy_keeps(&package, Some(LlamaCpp)), "{format}");
+            assert!(serving_policy_keeps(&package, Some(Auto)), "{format}");
         }
         // A package from before the format axis.
         let mut legacy = manifest("gguf", "causal-lm", "generate");
         legacy.format = None;
-        assert!(legacy_route_keeps(&legacy, None));
+        assert!(serving_policy_keeps(&legacy, None));
 
         // A model in another format, only when it names one of their
         // backends.
         let mut other = manifest("kapsl-fake", "fake-echo", "generate");
-        assert!(!legacy_route_keeps(&other, None));
-        assert!(!legacy_route_keeps(&other, Some(Auto)));
-        assert!(legacy_route_keeps(&other, Some(Vllm)));
+        assert!(!serving_policy_keeps(&other, None));
+        assert!(!serving_policy_keeps(&other, Some(Auto)));
+        assert!(serving_policy_keeps(&other, Some(Vllm)));
         set_pack_pin(&mut other, "fake-native");
-        assert!(!legacy_route_keeps(&other, None));
+        assert!(!serving_policy_keeps(&other, None));
         for name in ["vllm", "sglang", "llama_cpp", "llama.cpp"] {
             set_policy(&mut other, name);
-            assert!(legacy_route_keeps(&other, None), "{name}");
-            assert!(!legacy_route_keeps(&other, Some(Auto)), "{name}");
+            assert!(serving_policy_keeps(&other, None), "{name}");
+            assert!(!serving_policy_keeps(&other, Some(Auto)), "{name}");
         }
 
         // A policy that cannot be read stays, and is reported here.
@@ -743,8 +770,60 @@ mod tests {
             "serving:\n  backend: 'not an id!'\n",
         ] {
             other.metadata = Some(serde_yaml::from_str(unreadable).unwrap());
-            assert!(legacy_route_keeps(&other, None), "{unreadable}");
+            assert!(serving_policy_keeps(&other, None), "{unreadable}");
         }
+    }
+
+    #[test]
+    fn a_package_is_checked_for_the_route_that_will_serve_it() {
+        // A package for the routes of the serving policy: their checks.
+        let mut gguf = manifest("gguf", "causal-lm", "generate");
+        assert!(validate_package(&gguf).is_ok());
+        set_policy(&mut gguf, "vllm");
+        let error = validate_package(&gguf).unwrap_err();
+        assert!(
+            error.contains("requires explicit format=`safetensors`"),
+            "{error}"
+        );
+
+        // A package in another format, or one that names another backend,
+        // is for a backend pack: it states a contract and a readable
+        // backend, and nothing says here which pack serves it.
+        let mut fake = manifest("kapsl-fake", "fake-echo", "generate");
+        fake.framework = "kapsl-fake".to_string();
+        fake.model_file = "model.json".to_string();
+        assert!(validate_package(&fake).is_ok());
+        set_policy(&mut fake, "fake-native");
+        assert!(validate_package(&fake).is_ok());
+        let mut renamed = manifest("onnx", "embedding", "embed");
+        set_policy(&mut renamed, "another-backend");
+        assert!(validate_package(&renamed).is_ok());
+
+        fake.model_type = Some("Not A Value".to_string());
+        let error = validate_package(&fake).unwrap_err();
+        assert!(
+            error.contains("model_type `not a value` is not a contract value"),
+            "{error}"
+        );
+        fake.model_type = Some("fake-echo".to_string());
+        fake.metadata = Some(
+            serde_yaml::from_str("serving:\n  backend: fake-native\n  backend_pack: other\n")
+                .unwrap(),
+        );
+        let error = validate_package(&fake).unwrap_err();
+        assert!(error.contains("name different backends"), "{error}");
+
+        // A package that declares no format and names no backend stays with
+        // the model contract, which explains what it is not.
+        let mut pytorch = manifest("gguf", "causal-lm", "generate");
+        pytorch.format = None;
+        pytorch.framework = "pytorch".to_string();
+        pytorch.model_file = "model.pt".to_string();
+        let error = validate_package(&pytorch).unwrap_err();
+        assert!(error.contains("unsupported framework `pytorch`"), "{error}");
+        set_policy(&mut pytorch, "auto");
+        let error = validate_package(&pytorch).unwrap_err();
+        assert!(error.contains("unsupported framework `pytorch`"), "{error}");
     }
 
     #[test]

@@ -529,6 +529,77 @@ fn linux_gguf_offline_bundle_installs_its_llama_cpp_pack() {
 }
 
 #[test]
+fn a_bundle_carries_the_backend_pack_of_a_model_for_another_backend() {
+    use crate::manager::contract_index_fixture::{contract_pack, manager_of, signing_key};
+
+    // The index holds one backend contract v1 pack, for this release.
+    let root = tempfile::tempdir().unwrap();
+    let signing = signing_key();
+    let runtime = runtime_release_version();
+    let mut pack = contract_pack(root.path(), &signing, "example-native", false);
+    pack["compatible_kapsl"] = serde_json::json!(format!("={runtime}"));
+    let manager = manager_of(root.path(), &runtime, vec![pack], &signing, false);
+
+    // No route of the serving policy keeps a package that names that
+    // backend: the pack manifests choose its pack.
+    let weights = root.path().join("model.safetensors");
+    fs::write(&weights, "dummy weights").unwrap();
+    let package = root.path().join("model.aimod");
+    let manifest = kapsl_core::Manifest {
+        project_name: "for-a-pack".to_string(),
+        framework: "safetensors".to_string(),
+        version: "1.0.0".to_string(),
+        created_at: "0".to_string(),
+        model_file: "model.safetensors".to_string(),
+        format: Some("safetensors".to_string()),
+        model_type: Some("causal-lm".to_string()),
+        task: Some("generate".to_string()),
+        metadata: Some(serde_yaml::from_str("serving:\n  backend: example-native\n").unwrap()),
+        hardware_requirements: kapsl_core::HardwareRequirements::default(),
+        cron_jobs: Vec::new(),
+    };
+    write_test_package(&package, &manifest, &[(weights, "model.safetensors")]);
+
+    let output = root.path().join("model.kapsl-bundle");
+    let info = DeviceInfo::probe();
+    create_bundle(
+        &BundleRequest {
+            model: vec![package],
+            output: output.clone(),
+            target: Some(format!("{}-cpu", current_platform())),
+            backend_artifacts_dir: None,
+        },
+        &info,
+        &manager,
+    )
+    .unwrap();
+    let bundled = inspect_bundle_manifest(&output).unwrap();
+    let backends: Vec<(&str, &str)> = bundled
+        .backends
+        .iter()
+        .map(|backend| (backend.backend.as_str(), backend.profile.as_str()))
+        .collect();
+    assert_eq!(backends, [("example-native", "cpu")]);
+
+    // Activation checks the same closure and installs the pack the bundle
+    // carries.
+    assert!(manager.list().unwrap().is_empty());
+    let models =
+        activate_bundle_with_manager(&output, &info, &root.path().join("bundle-cache"), &manager)
+            .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(
+        inspect_serving_manifest(&models[0]).unwrap().project_name,
+        "for-a-pack"
+    );
+    let installed = manager.list().unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].backend, "example-native");
+    assert_eq!(installed[0].profile, "cpu");
+    assert!(installed[0].valid);
+}
+
+#[test]
 fn multi_model_bundle_deduplicates_required_backend_pack() {
     let (root, manager) = bundle_manager_fixture();
     let model_a = package_model(

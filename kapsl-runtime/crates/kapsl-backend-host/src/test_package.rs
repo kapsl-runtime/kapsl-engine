@@ -5,19 +5,16 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kapsl_core::Manifest;
-use kapsl_engine_core::runtime::model::{
-    validate_model_contract, validate_serving_backend_declaration,
-};
+use kapsl_engine_core::runtime::model::validate_package;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use tar::{Builder, Header};
 
 /// Writes a package at `output` that holds `manifest` and, for each entry, the
 /// file at the first path under the second path. The manifest has to pass the
-/// two checks `kapsl build` makes before it writes a package.
+/// check `kapsl build` makes before it writes a package.
 pub(crate) fn write_test_package(output: &Path, manifest: &Manifest, entries: &[(PathBuf, &str)]) {
-    validate_model_contract(manifest).unwrap();
-    validate_serving_backend_declaration(manifest).unwrap();
+    validate_package(manifest).unwrap();
     let manifest_bytes = serde_json::to_vec_pretty(manifest).unwrap();
     let mut archive = Builder::new(GzEncoder::new(
         File::create(output).unwrap(),

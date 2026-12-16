@@ -535,7 +535,7 @@ fn a_cpu_pack_serves_a_cpu_host() {
         )
         .unwrap();
     assert_eq!(decision.selected.profile(), "cpu");
-    // And never a CUDA host: a load there must not fall back to the CPU.
+    // A CUDA host takes the backend's CUDA pack.
     let decision = selector(cuda_host())
         .select(
             &packs,
@@ -545,6 +545,120 @@ fn a_cpu_pack_serves_a_cpu_host() {
         )
         .unwrap();
     assert_eq!(decision.selected.profile(), "cu12");
+}
+
+#[test]
+fn a_cpu_pack_serves_an_accelerator_host_only_for_a_backend_without_accelerator_packs() {
+    // A backend that is built for the CPU alone runs on every host of its
+    // platform: its pack needs no accelerator.
+    let cpu_only = [pack("gamma", "cpu", |manifest| {
+        on_accelerator(manifest, "cpu")
+    })];
+    for host in [
+        cuda_host(),
+        BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap(),
+    ] {
+        let decision = selector(host)
+            .select(
+                &cpu_only,
+                &causal_lm(),
+                &BackendRequest::Auto,
+                BackendSource::Auto,
+            )
+            .unwrap();
+        assert_eq!(decision.selected.profile(), "cpu");
+    }
+    // Not on another platform.
+    let arm = BackendTarget {
+        platform: "linux-aarch64".to_string(),
+        architecture: "aarch64".to_string(),
+        ..cuda_host()
+    };
+    let error = selector(arm)
+        .select(
+            &cpu_only,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("gamma/cpu: platform linux-x86_64 does not match linux-aarch64"),
+        "{error}"
+    );
+
+    // A backend that has a CUDA pack is not served from its CPU pack on a
+    // CUDA host the CUDA pack does not fit: the load is refused, with both
+    // reasons, and does not land on the CPU.
+    let both = [
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+    ];
+    let old_cuda = BackendTarget {
+        cuda_version: Some("11.8".to_string()),
+        ..cuda_host()
+    };
+    assert_eq!(
+        selector(old_cuda)
+            .select(
+                &both,
+                &causal_lm(),
+                &BackendRequest::Auto,
+                BackendSource::Auto
+            )
+            .unwrap_err(),
+        "automatic backend selection found no backend pack that can serve format=safetensors \
+         model_type=causal-lm task=generate on linux-x86_64 (cuda); rejected: alpha/cu12: CUDA \
+         12.0 or newer is required; detected 11.8; alpha/cpu: is built for the CPU, and a load \
+         on a cuda host does not fall back to the CPU of a backend that has packs for an \
+         accelerator"
+    );
+    // The CUDA pack of another model does not count: for this model the
+    // backend is built for the CPU alone.
+    let other_model = [
+        pack("alpha", "cu12", |manifest| {
+            manifest["formats"] = json!(["gguf"])
+        }),
+        pack("alpha", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+    ];
+    let decision = selector(cuda_host())
+        .select(
+            &other_model,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cpu");
+
+    // Between two backends only the priority ranks, whatever they are built
+    // for.
+    let two_backends = [
+        pack("alpha", "cu12", |_| {}),
+        pack("gamma", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+    ];
+    let error = selector(cuda_host())
+        .select(
+            &two_backends,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("ambiguous between equally ranked packs")
+            && error.contains("alpha/cu12, gamma/cpu"),
+        "{error}"
+    );
+    let decision = selector(cuda_host())
+        .select(
+            &two_backends,
+            &causal_lm(),
+            &named("gamma"),
+            BackendSource::Package,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cpu");
 }
 
 #[test]
