@@ -175,7 +175,7 @@ impl ModelRuntime {
     pub(crate) async fn reclaim_for_kv_growth(
         &self,
         demand: &KvGrowthDemand,
-    ) -> Vec<ReclaimOutcome> {
+    ) -> Result<Vec<ReclaimOutcome>, NoGrowthRoom> {
         reclaim_for_kv_growth(demand, &self.models, &self.resources).await
     }
 

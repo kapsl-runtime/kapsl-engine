@@ -16,6 +16,7 @@ use crate::{
     DEFAULT_KV_GROW_UTILIZATION_PERCENT, DEFAULT_KV_SHRINK_IDLE_SECONDS,
     DEFAULT_KV_SHRINK_UTILIZATION_PERCENT,
 };
+use kapsl_engine_core::notice::RepeatingNotice;
 use kapsl_engine_core::runtime::kv::{
     ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
 };
@@ -107,6 +108,19 @@ impl From<&KvLiveResize> for ResizePolicy {
 #[derive(Default)]
 pub(super) struct ResizeWatch {
     low_utilization_since: Option<Instant>,
+    /// Which obstacle to a growth was logged last. A step runs each time a
+    /// reservation is turned away, many times a second.
+    pub(super) obstacle: RepeatingNotice<Obstacle>,
+}
+
+/// What keeps a pool that should grow from growing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Obstacle {
+    Maximum,
+    /// No room for a waiting reservation.
+    NoRoom,
+    /// No room for a pool that is filling up.
+    NoSpareRoom,
 }
 
 /// What a resize step did.
@@ -116,9 +130,16 @@ pub(super) enum Resize {
     Nothing,
     /// A resize to `target` blocks was started.
     Started { generation: u64, target: u64 },
-    /// A reservation waits for the pool to grow and the devices had no room
-    /// for it. These bytes are missing, by device.
-    GrowthRefused(Vec<(MemoryDomain, usize)>),
+    /// A reservation waits for `unmet` blocks and the pool already holds its
+    /// maximum.
+    AtMaximum { maximum: u64, unmet: u64 },
+    /// The devices had no room for the pool to grow. `missing` is what a
+    /// waiting reservation needs at least, by device. It is empty when none
+    /// waits and the pool is only filling up.
+    GrowthRefused {
+        missing: Vec<(MemoryDomain, usize)>,
+        reason: String,
+    },
 }
 
 /// Read the pool registered under `participant_base` and start the resize
@@ -173,6 +194,15 @@ pub(super) fn step(
         sequence_blocks: 0,
     };
 
+    log::debug!(
+        "KV pool of {participant_base}: {} of {} blocks leased ({utilization_percent}%), {} more \
+         wanted, {} to {} allowed",
+        reading.active,
+        reading.current,
+        reading.unmet,
+        reading.floor,
+        reading.maximum,
+    );
     // A reservation the pool turned away is demand that leased blocks do not
     // show, so the pool grows for it without waiting for the threshold.
     let targets = if (utilization_percent >= policy.grow_utilization_percent
@@ -205,7 +235,7 @@ pub(super) fn step(
         Vec::new()
     };
 
-    let mut refused_target = None;
+    let mut refused = None;
     for target in targets {
         match control.request_resize(participant_base, target) {
             Ok(generation) => {
@@ -213,22 +243,32 @@ pub(super) fn step(
                 return Ok(Resize::Started { generation, target });
             }
             Err(error) if error.contains("resize was not admitted") => {
-                refused_target = Some(target);
+                refused = Some((target, error));
             }
             Err(error) => return Err(error),
         }
     }
+    let Some((target, reason)) = refused.filter(|(target, _)| *target > reading.current) else {
+        // No growth was asked for. A refused shrink is tried again at the
+        // next step.
+        return Ok(
+            if reading.unmet != 0 && reading.current >= reading.maximum {
+                Resize::AtMaximum {
+                    maximum: reading.maximum,
+                    unmet: reading.unmet,
+                }
+            } else {
+                Resize::Nothing
+            },
+        );
+    };
     // Every growth was refused. What the waiting reservation needs at least
     // is what reclaim is asked for.
     let missing = reading
-        .reclaim_growth(refused_target)
+        .reclaim_growth(Some(target))
         .map(|blocks| kv_block_bytes(&devices, blocks))
         .unwrap_or_default();
-    Ok(if missing.is_empty() {
-        Resize::Nothing
-    } else {
-        Resize::GrowthRefused(missing)
-    })
+    Ok(Resize::GrowthRefused { missing, reason })
 }
 
 #[cfg(test)]
@@ -238,6 +278,7 @@ mod tests {
 
     const BASE: &str = "kapsl-demo-7-2";
     const BLOCK_BYTES: u64 = 4096;
+    const FULL: &str = "managed KV resize was not admitted: the device is full";
 
     /// A control plane with one pool on one device. It admits a resize to
     /// at most `room` blocks.
@@ -309,7 +350,7 @@ mod tests {
         ) -> Result<u64, String> {
             self.asked.borrow_mut().push(target_block_count);
             if target_block_count > self.room {
-                return Err("managed KV resize was not admitted: the device is full".to_string());
+                return Err(FULL.to_string());
             }
             Ok(41)
         }
@@ -374,10 +415,13 @@ mod tests {
         let mut watch = ResizeWatch::default();
         assert_eq!(
             pool.step(&ResizePolicy::default(), &mut watch),
-            Ok(Resize::GrowthRefused(vec![(
-                MemoryDomain::Cuda { device_id: 3 },
-                64 * BLOCK_BYTES as usize
-            )]))
+            Ok(Resize::GrowthRefused {
+                missing: vec![(
+                    MemoryDomain::Cuda { device_id: 3 },
+                    64 * BLOCK_BYTES as usize
+                )],
+                reason: FULL.to_string(),
+            })
         );
         assert_eq!(pool.asked(), [384, 352]);
 
@@ -387,9 +431,42 @@ mod tests {
         pool.room = 288;
         assert_eq!(
             pool.step(&ResizePolicy::default(), &mut watch),
-            Ok(Resize::Nothing)
+            Ok(Resize::GrowthRefused {
+                missing: Vec::new(),
+                reason: FULL.to_string(),
+            })
         );
         assert_eq!(pool.asked(), [384]);
+    }
+
+    #[test]
+    fn a_reservation_that_waits_at_the_maximum_is_reported() {
+        let pool = Pool::new(9_856, 9_800, 64);
+        let mut watch = ResizeWatch::default();
+        assert_eq!(
+            pool.step(&ResizePolicy::default(), &mut watch),
+            Ok(Resize::AtMaximum {
+                maximum: 9_856,
+                unmet: 64,
+            })
+        );
+        // A full pool that turned nothing away is no news.
+        let full = Pool::new(9_856, 9_856, 0);
+        assert_eq!(
+            full.step(&ResizePolicy::default(), &mut watch),
+            Ok(Resize::Nothing)
+        );
+        assert!(pool.asked().is_empty() && full.asked().is_empty());
+
+        // A reservation that never fits does not keep an unused pool large.
+        let unused = Pool::new(9_856, 0, 9_900);
+        assert_eq!(
+            unused.step(&at_once(), &mut watch),
+            Ok(Resize::Started {
+                generation: 41,
+                target: 288
+            })
+        );
     }
 
     #[test]
@@ -427,6 +504,11 @@ mod tests {
                 target: 288
             })
         );
+        // A shrink that is refused waits, and is no growth to report.
+        let mut held = Pool::new(1024, 0, 0);
+        held.room = 0;
+        assert_eq!(held.step(&at_once(), &mut watch), Ok(Resize::Nothing));
+        assert_eq!(held.asked(), [288]);
         // A pool at its floor has nothing to give.
         let floor = Pool::new(288, 0, 0);
         assert_eq!(floor.step(&at_once(), &mut watch), Ok(Resize::Nothing));
