@@ -6,12 +6,14 @@
 //! starting the backend's own processes. The engine owns the adapter's
 //! process group, its deadlines and its memory admission.
 //!
-//! This module holds the two parts that know no backend: the adapter process
-//! and the connection to it.
-
-// The managed pack host is the caller of this module. It comes with the next
-// change; until then only the tests here use it.
-#![allow(dead_code)]
+//! This module knows no backend. It holds the adapter process, the
+//! connection to it, the calls the engine makes on it, the `Engine` of one
+//! replica and the host the runtime asks for such engines.
 
 mod channel;
+mod engine;
+mod host;
 mod process;
+mod session;
+
+pub use host::ManagedPackHost;

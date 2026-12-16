@@ -1,0 +1,737 @@
+//! The host against a real adapter process: the example
+//! `managed_test_adapter`, installed as a pack in a temporary directory.
+
+use super::*;
+use futures::StreamExt;
+use kapsl_core::Manifest;
+use kapsl_engine_api::{
+    BatchingMode, BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest,
+    MemoryDomain, OpenAiWireEndpoint, OpenAiWireFormat, OpenAiWireRequest, RequestMemoryAdmission,
+    RequestMetadata, TensorDtype,
+};
+use kapsl_engine_core::runtime::model::{
+    InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
+};
+use kapsl_hal::device::DeviceInfo;
+use kapsl_managed_abi::{Capabilities, Descriptor, Method};
+use kapsl_monitor::metrics::KapslMetrics;
+use kapsl_pack_manifest::PackManifest;
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
+
+const MODEL: u32 = 7;
+const REPLICA: u32 = 2;
+
+/// The example Cargo builds next to the tests.
+fn adapter_binary() -> PathBuf {
+    let tests = std::env::current_exe().unwrap();
+    let binary = tests
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("examples")
+        .join(format!(
+            "managed_test_adapter{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+    assert!(
+        binary.is_file(),
+        "Cargo builds the example {} with this crate's tests unless they run with `--lib`",
+        binary.display()
+    );
+    binary
+}
+
+fn signed_manifest() -> PackManifest {
+    let entrypoint = format!("bin/adapter{}", std::env::consts::EXE_SUFFIX);
+    let digest = "0".repeat(64);
+    PackManifest::from_value(json!({
+        "schema_version": 1,
+        "backend": "fake-managed",
+        "aliases": ["fake"],
+        "profile": "cpu",
+        "pack_version": "1.0.0",
+        "runtime_abi": 1,
+        "adapter_abi": "kapsl-managed-v1",
+        "compatible_kapsl": "*",
+        "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "accelerator_profile": "cpu",
+        "accelerator_requirements": { "kind": "cpu" },
+        "execution_mode": "managed",
+        "formats": ["onnx"],
+        "tasks": ["forward"],
+        "capabilities": {
+            "batching": true,
+            "streaming": true,
+            "cancellation": true,
+            "memory_reporting": true,
+            "governed_device_allocator": false,
+            "scoped_device_allocator": false,
+            "kv_participation": false,
+            "concurrent_inference": true,
+            "openai_wire": true
+        },
+        "memory_behavior": {
+            "planned_reporting": true,
+            "live_reporting": true,
+            "request_reporting": true,
+            "synchronize_before_free": false
+        },
+        "limits": { "tensor_parallel": 2 },
+        "entrypoint": entrypoint,
+        "installed_bytes": 1,
+        "files": { (entrypoint.as_str()): digest, "LICENSE": digest },
+        "licenses": [{ "name": "Apache-2.0", "path": "LICENSE" }]
+    }))
+    .unwrap()
+}
+
+/// What an adapter that keeps the manifest's promises says about itself.
+fn descriptor_of(manifest: &PackManifest) -> Descriptor {
+    let capabilities = Capabilities {
+        batching: manifest.capabilities.batching,
+        streaming: manifest.capabilities.streaming,
+        cancellation: manifest.capabilities.cancellation,
+        memory_reporting: manifest.capabilities.memory_reporting,
+        concurrent_inference: manifest.capabilities.concurrent_inference,
+        openai_wire: manifest.capabilities.openai_wire,
+        kv_participation: manifest.capabilities.kv_participation,
+    };
+    let mut methods = vec![
+        Method::Describe,
+        Method::Initialize,
+        Method::PlannedMemory,
+        Method::Load,
+        Method::PlannedRequestMemory,
+        Method::Infer,
+        Method::ActualMemory,
+        Method::Metrics,
+        Method::ModelInfo,
+        Method::BatchingPolicy,
+        Method::Health,
+        Method::Unload,
+        Method::Shutdown,
+    ];
+    for (declared, method) in [
+        (capabilities.batching, Method::InferBatch),
+        (capabilities.streaming, Method::InferStream),
+        (capabilities.cancellation, Method::Cancel),
+    ] {
+        if declared {
+            methods.push(method);
+        }
+    }
+    Descriptor {
+        schema_version: 1,
+        protocol_version: 1,
+        execution_mode: "managed".to_string(),
+        backend: manifest.backend.clone(),
+        profile: manifest.profile.clone(),
+        pack_version: manifest.pack_version.clone(),
+        formats: manifest.formats.clone(),
+        model_types: manifest.model_types.clone(),
+        tasks: manifest.tasks.clone(),
+        capabilities,
+        methods: methods.into_iter().collect(),
+    }
+}
+
+/// An installed pack, the host that runs it and a runtime to run it for.
+struct Fixture {
+    directory: tempfile::TempDir,
+    pack: InstalledPack,
+    host: Arc<ManagedPackHost>,
+    resources: Arc<RuntimeResources>,
+    metrics: KapslMetrics,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(|_| {}, |_| {})
+    }
+
+    /// A pack whose signed manifest and whose adapter's description are the
+    /// defaults with these changes. The description follows the manifest
+    /// unless `describe` makes it differ.
+    fn with(sign: impl FnOnce(&mut PackManifest), describe: impl FnOnce(&mut Descriptor)) -> Self {
+        let mut manifest = signed_manifest();
+        sign(&mut manifest);
+        let mut descriptor = descriptor_of(&manifest);
+        describe(&mut descriptor);
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("pack");
+        let entrypoint = root.join(&manifest.entrypoint);
+        std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        // The adapter finds its description next to the path it is started
+        // by, so a link is enough where the system has them.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(adapter_binary(), &entrypoint).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(adapter_binary(), &entrypoint).unwrap();
+        std::fs::write(
+            entrypoint.with_file_name("descriptor.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        let host = ManagedPackHost::new(Some(&directory.path().join("state"))).unwrap();
+        let resources = RuntimeResources::new(
+            &DeviceInfo {
+                cpu_cores: 1,
+                total_memory: 64 * 1024 * 1024,
+                os_type: "test".to_string(),
+                os_release: "test".to_string(),
+                has_cuda: false,
+                has_metal: false,
+                has_rocm: false,
+                has_directml: false,
+                devices: Vec::new(),
+            },
+            NoBackendPacks::shared(),
+        )
+        .unwrap();
+        Self {
+            directory,
+            pack: InstalledPack { manifest, root },
+            host,
+            resources,
+            metrics: KapslMetrics::new(&Arc::new(prometheus::Registry::new())),
+        }
+    }
+
+    fn create(&self, settings: Value) -> Result<Box<dyn Engine>, String> {
+        self.create_replica(MODEL, REPLICA, settings, 1)
+    }
+
+    fn create_replica(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+        settings: Value,
+        tensor_parallel_size: usize,
+    ) -> Result<Box<dyn Engine>, String> {
+        let package: Manifest = serde_json::from_value(json!({
+            "project_name": "demo", "framework": "onnx", "version": "1.0",
+            "created_at": "2026-09-10", "model_file": "model.onnx"
+        }))
+        .unwrap();
+        let overrides = settings
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| SettingOverride {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>();
+        let settings = PackSettings::for_pack(&package, &self.pack.manifest, &overrides).unwrap();
+        Arc::clone(&self.host).create_engine(
+            &self.resources,
+            PackReplicaRequest {
+                pack: &self.pack,
+                settings: &settings,
+                manifest: &package,
+                model_path: Path::new("model.onnx"),
+                model_id,
+                replica_id,
+                device_ids: &[],
+                tensor_parallel_size,
+                target_concurrency: 1,
+                metrics: &self.metrics,
+            },
+        )
+    }
+
+    /// A loaded engine on the pack.
+    async fn serving(&self, settings: Value) -> Box<dyn Engine> {
+        let mut engine = self.create(settings).unwrap();
+        engine.planned_memory(Path::new("model.onnx")).unwrap();
+        engine.load(Path::new("model.onnx")).await.unwrap();
+        engine
+    }
+
+    fn adapter_log(&self) -> String {
+        std::fs::read_to_string(
+            self.directory
+                .path()
+                .join("state/managed-packs")
+                .join(std::process::id().to_string())
+                .join(format!("model-{MODEL}-replica-{REPLICA}/adapter.log")),
+        )
+        .unwrap()
+    }
+}
+
+fn create_error(fixture: &Fixture, settings: Value) -> String {
+    fixture.create(settings).err().unwrap()
+}
+
+fn tensor(bytes: &[u8]) -> InferenceRequest {
+    InferenceRequest::new(
+        BinaryTensorPacket::new(vec![bytes.len() as i64], TensorDtype::Uint8, bytes.to_vec())
+            .unwrap(),
+    )
+}
+
+/// Counts what the runtime's memory admission would see.
+#[derive(Clone, Default)]
+struct Admissions {
+    acquired: Arc<AtomicUsize>,
+    released: Arc<AtomicUsize>,
+}
+
+impl Admissions {
+    fn admission(&self) -> RequestMemoryAdmission {
+        struct Release(Arc<AtomicUsize>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (acquired, released) = (Arc::clone(&self.acquired), Arc::clone(&self.released));
+        RequestMemoryAdmission::new(move || {
+            acquired.fetch_add(1, Ordering::SeqCst);
+            Ok(Release(Arc::clone(&released)))
+        })
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.acquired.load(Ordering::SeqCst),
+            self.released.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Wait until every admission that was acquired is released again.
+    fn wait_released(&self, within: Duration) -> Duration {
+        let started = Instant::now();
+        while self.counts().0 != self.counts().1 {
+            assert!(
+                started.elapsed() < within,
+                "the request still holds its memory: {:?}",
+                self.counts()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        started.elapsed()
+    }
+}
+
+#[tokio::test]
+async fn a_replica_is_started_initialized_loaded_and_served() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.host.execution_mode(), ExecutionMode::Managed);
+    let mut engine = fixture.create(json!({ "planned_bytes": 1000 })).unwrap();
+    let model = Path::new("model.onnx");
+
+    // Before the load: a plan, no memory, and a pack that may not be asked
+    // for a batch yet.
+    let planned = engine.planned_memory(model).unwrap();
+    assert_eq!(planned.bytes_for_domain(&MemoryDomain::Host), 1000);
+    assert!(engine.actual_memory().allocations.is_empty());
+    assert_eq!(engine.max_batch(), 1);
+    assert!(engine.model_info().is_none());
+    engine.health_check().unwrap();
+
+    engine.load(model).await.unwrap();
+    assert_eq!(
+        engine.actual_memory().bytes_for_domain(&MemoryDomain::Host),
+        1000
+    );
+    assert_eq!(
+        engine.batching_policy().mode,
+        BatchingMode::RequestCoalescing
+    );
+    assert_eq!(engine.max_batch(), 4);
+    assert!(!engine.self_batches());
+    assert!(engine.supports_openai_wire());
+
+    // What the adapter was initialized with.
+    let info = engine.model_info().unwrap();
+    let received: Value = serde_json::from_str(info.model_version.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        received["devices"],
+        json!([{ "kind": "cpu", "device_id": 0 }])
+    );
+    assert_eq!(received["options"], json!({ "planned_bytes": 1000 }));
+    assert_eq!(received["manifest"]["project_name"], "demo");
+    assert_eq!(received["kv_connection"], Value::Null);
+    assert!(
+        received["working_directory"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("model-{MODEL}-replica-{REPLICA}")),
+        "{received}"
+    );
+
+    // Requests, with and without the runtime's admission.
+    assert_eq!(engine.infer(&tensor(&[1, 2, 3])).unwrap().data, [3, 2, 1]);
+    let admissions = Admissions::default();
+    let request = tensor(&[4, 5, 6, 7]);
+    let plan = engine.planned_request_memory(&request);
+    assert_eq!(plan.bytes_for_domain(&MemoryDomain::Host), 4);
+    let output = engine
+        .infer_with_memory_admission(&request, admissions.admission())
+        .unwrap();
+    assert_eq!(output.data, [7, 6, 5, 4]);
+    // The request's memory is back when the caller has its answer.
+    assert_eq!(admissions.counts(), (1, 1));
+
+    let batch = engine
+        .infer_batch(&[tensor(&[1, 2]), tensor(&[3, 4, 5])])
+        .unwrap();
+    assert_eq!(batch[0].data, [2, 1]);
+    assert_eq!(batch[1].data, [5, 4, 3]);
+
+    engine.health_check().unwrap();
+    assert_eq!(engine.metrics().generated_tokens_total, 2);
+
+    engine.unload();
+    assert!(engine.actual_memory().allocations.is_empty());
+    assert!(engine.health_check().is_err());
+    assert!(
+        fixture
+            .adapter_log()
+            .contains("started as fake-managed/cpu"),
+        "{}",
+        fixture.adapter_log()
+    );
+}
+
+#[tokio::test]
+async fn a_stream_delivers_its_chunks_and_a_dropped_stream_is_cancelled() {
+    let fixture = Fixture::new();
+    let engine = fixture.serving(json!({ "chunk_delay_ms": 20 })).await;
+
+    let chunks: Vec<_> = engine.infer_stream(&tensor(&[1, 2, 3])).collect().await;
+    let chunks: Vec<_> = chunks
+        .into_iter()
+        .map(|chunk| chunk.unwrap().data)
+        .collect();
+    assert_eq!(chunks, [[1], [2], [3]]);
+
+    // Two hundred chunks would take four seconds. The consumer leaves after
+    // the first one, and the request's memory stays admitted until the
+    // adapter has ended the stream, which the cancel makes it do at once.
+    let admissions = Admissions::default();
+    let mut stream =
+        engine.infer_stream_with_memory_admission(&tensor(&[9; 200]), admissions.admission());
+    assert_eq!(stream.next().await.unwrap().unwrap().data, [9]);
+    assert_eq!(admissions.counts(), (1, 0));
+    drop(stream);
+    assert!(admissions.wait_released(Duration::from_secs(10)) < Duration::from_secs(3));
+
+    // A request that is cancelled ends with the adapter's own answer.
+    let cancellation = CancellationToken::new();
+    let mut request = tensor(&[9; 200]);
+    request.cancellation = Some(cancellation.clone());
+    let mut stream = engine.infer_stream(&request);
+    assert_eq!(stream.next().await.unwrap().unwrap().data, [9]);
+    cancellation.cancel();
+    let mut last = None;
+    while let Some(item) = stream.next().await {
+        last = Some(item);
+    }
+    assert!(
+        matches!(&last, Some(Err(EngineError::Cancelled { .. }))),
+        "{last:?}"
+    );
+}
+
+#[tokio::test]
+async fn openai_requests_pass_through_unchanged() {
+    let fixture = Fixture::new();
+    let engine = fixture.serving(json!({})).await;
+    let body = br#"{"model":"demo","prompt":"hello"}"#.to_vec();
+
+    let unary = OpenAiWireRequest::new(
+        OpenAiWireEndpoint::Completions,
+        OpenAiWireFormat::Json,
+        body.clone(),
+    );
+    let admissions = Admissions::default();
+    let plan = engine.planned_openai_wire_request_memory(&unary);
+    assert_eq!(plan.bytes_for_domain(&MemoryDomain::Host), body.len());
+    let response = engine
+        .infer_openai_wire_with_memory_admission(&unary, admissions.admission())
+        .await
+        .unwrap();
+    assert_eq!(response.head.status, 200);
+    assert_eq!(response.body, body);
+    assert_eq!(admissions.counts(), (1, 1));
+
+    let streamed = OpenAiWireRequest::new(
+        OpenAiWireEndpoint::Completions,
+        OpenAiWireFormat::ServerSentEvents,
+        body.clone(),
+    );
+    let response = engine.infer_openai_wire_stream(&streamed).await.unwrap();
+    assert_eq!(response.head.status, 200);
+    let chunks: Vec<_> = response.body.collect().await;
+    assert_eq!(chunks.len(), 2);
+    let relayed: Vec<u8> = chunks.into_iter().flat_map(Result::unwrap).collect();
+    assert_eq!(relayed, body);
+
+    // Each call takes the format it answers in.
+    assert!(matches!(
+        engine.infer_openai_wire(&streamed).await,
+        Err(EngineError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        engine.infer_openai_wire_stream(&unary).await,
+        Err(EngineError::InvalidInput { .. })
+    ));
+
+    // A pack that does not take OpenAI requests is not sent any.
+    let fixture = Fixture::with(|manifest| manifest.capabilities.openai_wire = false, |_| {});
+    let engine = fixture.serving(json!({})).await;
+    assert!(!engine.supports_openai_wire());
+    let error = engine.infer_openai_wire(&unary).await.err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("does not serve OpenAI requests as they are"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_pack_that_serves_one_request_at_a_time_gets_one_at_a_time() {
+    for concurrent in [false, true] {
+        let fixture = Fixture::with(
+            |manifest| manifest.capabilities.concurrent_inference = concurrent,
+            |_| {},
+        );
+        let engine = fixture.serving(json!({ "infer_delay_ms": 150 })).await;
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..4_u8)
+                .map(|value| {
+                    let engine = &engine;
+                    scope.spawn(move || engine.infer(&tensor(&[value, 0])).unwrap().data)
+                })
+                .collect();
+            for (value, caller) in callers.into_iter().enumerate() {
+                assert_eq!(caller.join().unwrap(), [0, value as u8]);
+            }
+        });
+        // The adapter counts the requests it worked on at the same time.
+        let peak = engine.metrics().queue_depth;
+        assert_eq!(peak > 1, concurrent, "at most {peak} at the same time");
+    }
+}
+
+#[tokio::test]
+async fn a_request_ends_when_it_is_cancelled_or_its_deadline_passes() {
+    let fixture = Fixture::new();
+    let engine = fixture.serving(json!({ "infer_delay_ms": 30_000 })).await;
+
+    let cancellation = CancellationToken::new();
+    let mut request = tensor(&[1]);
+    request.cancellation = Some(cancellation.clone());
+    let admissions = Admissions::default();
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            cancellation.cancel();
+        });
+        engine.infer_with_memory_admission(&request, admissions.admission())
+    });
+    assert!(
+        matches!(outcome, Err(EngineError::Cancelled { .. })),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(admissions.counts(), (1, 1));
+
+    // A request that was cancelled before its dispatch never reaches the
+    // adapter.
+    let outcome = engine.infer_with_memory_admission(&request, admissions.admission());
+    assert!(
+        matches!(outcome, Err(EngineError::Cancelled { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(admissions.counts(), (1, 1));
+
+    // After the deadline the caller has its error, and the request's memory
+    // stays admitted until the adapter has ended the request.
+    let request = tensor(&[1]).with_metadata(RequestMetadata {
+        timeout_ms: Some(100),
+        ..RequestMetadata::default()
+    });
+    let admissions = Admissions::default();
+    let started = Instant::now();
+    let outcome = engine.infer_with_memory_admission(&request, admissions.admission());
+    assert!(
+        matches!(outcome, Err(EngineError::TimeoutError { .. })),
+        "{outcome:?}"
+    );
+    admissions.wait_released(Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(admissions.counts(), (1, 1));
+
+    // The same for a caller that goes away while its request runs.
+    let request = OpenAiWireRequest::new(
+        OpenAiWireEndpoint::Completions,
+        OpenAiWireFormat::Json,
+        b"{}".to_vec(),
+    );
+    let admissions = Admissions::default();
+    let started = Instant::now();
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(100),
+        engine.infer_openai_wire_with_memory_admission(&request, admissions.admission()),
+    )
+    .await;
+    assert!(abandoned.is_err());
+    assert_eq!(admissions.counts().0, 1);
+    admissions.wait_released(Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn a_pack_that_cannot_serve_is_refused_with_its_reason() {
+    // Not a pack for this host.
+    let fixture = Fixture::new();
+    let mut native = Fixture::new();
+    native.pack.manifest.execution_mode = ExecutionMode::Native;
+    assert_eq!(
+        create_error(&native, json!({})),
+        "backend pack fake-managed/cpu is native, not a managed pack"
+    );
+    assert_eq!(
+        fixture
+            .create_replica(MODEL, REPLICA, json!({}), 3)
+            .err()
+            .unwrap(),
+        "backend pack fake-managed/cpu runs a replica on at most 2 device(s), and 3 were asked for"
+    );
+
+    // An adapter that is not what its signed manifest says.
+    let other_version = Fixture::with(
+        |_| {},
+        |descriptor| descriptor.pack_version = "2.0.0".into(),
+    );
+    assert_eq!(
+        create_error(&other_version, json!({})),
+        "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
+         `pack_version` is `2.0.0`, the manifest says `1.0.0`"
+    );
+    let claims_less = Fixture::with(
+        |_| {},
+        |descriptor| {
+            descriptor.capabilities.batching = false;
+            descriptor.methods.remove(&Method::InferBatch);
+        },
+    );
+    assert_eq!(
+        create_error(&claims_less, json!({})),
+        "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
+         capability `batching` is false, the manifest says true"
+    );
+    let other_tasks = Fixture::with(
+        |_| {},
+        |descriptor| descriptor.tasks = vec!["generate".into()],
+    );
+    let error = create_error(&other_tasks, json!({}));
+    assert!(
+        error.ends_with("`tasks` is [\"generate\"], the manifest says [\"forward\"]"),
+        "{error}"
+    );
+
+    // No adapter at the entrypoint.
+    let mut missing = Fixture::new();
+    missing.pack.manifest.entrypoint = "bin/missing".to_string();
+    let error = create_error(&missing, json!({}));
+    assert!(
+        error.starts_with("start the adapter of fake-managed/cpu model 7 replica 2 ("),
+        "{error}"
+    );
+
+    // Settings the pack does not have.
+    let error = create_error(&fixture, json!({ "window": 4 }));
+    assert!(
+        error.starts_with(
+            "fake-managed/cpu model 7 replica 2 refused to initialize: the adapter answered \
+             invalid_argument: this pack does not have that setting"
+        ),
+        "{error}"
+    );
+
+    // A load the backend fails, and a backend that says it is not healthy.
+    let mut engine = fixture
+        .create(json!({ "load_error": "the weights are damaged", "unhealthy": "no disk" }))
+        .unwrap();
+    engine.planned_memory(Path::new("model.onnx")).unwrap();
+    let error = engine.load(Path::new("model.onnx")).await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Backend error: fake-managed/cpu model 7 replica 2: the adapter answered backend_error: \
+         the weights are damaged"
+    );
+    assert_eq!(
+        engine.health_check().err().unwrap().to_string(),
+        "Backend error: fake-managed/cpu model 7 replica 2 reports that it is not healthy: no disk"
+    );
+    // Nothing was loaded, so nothing serves.
+    let error = engine.infer(&tensor(&[1])).err().unwrap();
+    assert!(error.to_string().contains("not_ready"), "{error}");
+    engine.unload();
+}
+
+#[tokio::test]
+async fn an_adapter_that_dies_fails_its_requests_and_its_health() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.serving(json!({ "exit_on_infer": true })).await;
+    let admissions = Admissions::default();
+    let error = engine
+        .infer_with_memory_admission(&tensor(&[1]), admissions.admission())
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Backend error: fake-managed/cpu model 7 replica 2: the adapter connection is closed: \
+         the adapter closed its output"
+    );
+    assert_eq!(admissions.counts(), (1, 1));
+    assert!(engine.health_check().is_err());
+    // The last report stands until the process group is proven gone.
+    assert_eq!(
+        engine.actual_memory().bytes_for_domain(&MemoryDomain::Host),
+        4096
+    );
+    engine.unload();
+    assert!(engine.actual_memory().allocations.is_empty());
+}
+
+#[tokio::test]
+async fn stopping_a_model_stops_the_adapters_of_its_replicas() {
+    let fixture = Fixture::new();
+    let create = |model_id, replica_id| {
+        fixture
+            .create_replica(model_id, replica_id, json!({}), 1)
+            .unwrap()
+    };
+    let (first, second, other) = (create(7, 0), create(7, 1), create(8, 0));
+    for engine in [&first, &second, &other] {
+        engine.health_check().unwrap();
+    }
+
+    assert_eq!(fixture.host.shutdown_model(7), Ok(2));
+    assert!(first.health_check().is_err());
+    assert!(second.health_check().is_err());
+    other.health_check().unwrap();
+    // Nothing of the model is left to stop.
+    assert_eq!(fixture.host.shutdown_model(7), Ok(0));
+
+    // An engine that is dropped stops its adapter itself.
+    let dropped = create(9, 0);
+    drop(dropped);
+    assert_eq!(fixture.host.shutdown_model(9), Ok(0));
+
+    assert_eq!(fixture.host.shutdown_all(), Ok(1));
+    assert!(other.health_check().is_err());
+}
