@@ -3,7 +3,7 @@
 
 use crate::runtime::kv::control::tests::{
     allowed_test_profiles, kv_snapshot_bytes, provisional_request, registration_with_grant,
-    test_memory, TestSharedBacking, TestSharedProvisioner,
+    shared_attachment, shared_registration, test_memory, TestSharedBacking, TestSharedProvisioner,
 };
 use crate::runtime::kv::control::{
     ExternalKvCoordinator, ProvisionalKvCandidate, ProvisionalKvLauncher, ProvisionedSharedPools,
@@ -11,8 +11,8 @@ use crate::runtime::kv::control::{
 };
 use crate::runtime::memory::{MemoryAuthority, MemoryLease, MemoryOwner};
 use kapsl_kv_abi::{
-    KvContractError, KvCoordinator as _, KvMemoryDomain, KvParticipantRegistration,
-    KvProvisionalCandidate, KvProvisionalGrantRequest,
+    KvAdapterProfile, KvContractError, KvCoordinator as _, KvMemoryDomain,
+    KvParticipantRegistration, KvProvisionalCandidate, KvProvisionalGrantRequest,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -22,6 +22,12 @@ use std::time::Duration;
 const TOO_MANY_BLOCKS: u64 = 1_000_000_000_000;
 
 fn coordinator() -> (Arc<MemoryAuthority>, Arc<ExternalKvCoordinator>) {
+    coordinator_that_allows(allowed_test_profiles())
+}
+
+fn coordinator_that_allows(
+    profiles: BTreeSet<KvAdapterProfile>,
+) -> (Arc<MemoryAuthority>, Arc<ExternalKvCoordinator>) {
     let memory = test_memory();
     let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
         memory.clone(),
@@ -29,7 +35,7 @@ fn coordinator() -> (Arc<MemoryAuthority>, Arc<ExternalKvCoordinator>) {
         Some(Arc::new(TestSharedProvisioner {
             backing: Arc::new(TestSharedBacking::default()),
         })),
-        allowed_test_profiles(),
+        profiles,
     )
     .unwrap();
     (memory, coordinator)
@@ -100,6 +106,67 @@ fn a_backend_gets_a_grant_over_the_control_protocol_once_its_host_announced_it()
 
     drop(permit);
     assert_eq!(coordinator.provisional_launcher_count(), 0);
+}
+
+#[test]
+fn a_backend_the_engine_started_needs_no_allowlisted_profile() {
+    let (_memory, coordinator) = coordinator_that_allows(BTreeSet::new());
+    let permit = coordinator.allow_provisional_launcher(launcher()).unwrap();
+    let grant = coordinator
+        .reserve_provisional(&wire_request(&[4]))
+        .unwrap();
+    let registration = registration_with_grant(grant.proof);
+    let receipt = coordinator.register(&registration).unwrap();
+
+    // Its workers attach with the profile it registered, and with no other.
+    let attachment = shared_attachment(&receipt);
+    let mut other_profile = attachment.clone();
+    other_profile.profile.backend_version = "untested-build".to_string();
+    assert_eq!(
+        coordinator
+            .attach("vllm:engine-1", &other_profile)
+            .unwrap_err(),
+        KvContractError::invalid_request(
+            "attachment profile does not match the profile declared before provisioning"
+        )
+    );
+    coordinator.attach("vllm:engine-1", &attachment).unwrap();
+    coordinator
+        .activate("vllm:engine-1", receipt.participant_epoch)
+        .unwrap();
+
+    // Once the host stopped the replica nobody registers in its name.
+    drop(permit);
+    assert!(matches!(
+        coordinator.register(&shared_registration()),
+        Err(KvContractError::InvalidCapabilities { .. })
+    ));
+}
+
+#[test]
+fn the_allowlist_holds_for_what_no_announcement_covers() {
+    let (_memory, coordinator) = coordinator_that_allows(BTreeSet::new());
+    let _permit = coordinator.allow_provisional_launcher(launcher()).unwrap();
+    let refused = |change: fn(&mut KvParticipantRegistration)| {
+        let mut registration = shared_registration();
+        change(&mut registration);
+        matches!(
+            coordinator.register(&registration),
+            Err(KvContractError::InvalidCapabilities { .. })
+        )
+    };
+    assert!(refused(|registration| {
+        registration.participant_id = "vllm-2:test:scheduler".to_string();
+    }));
+    assert!(refused(|registration| {
+        registration.backend = "sglang".to_string();
+    }));
+    assert!(refused(|registration| {
+        registration.capacity_model.groups[0].memory_domains =
+            vec![KvMemoryDomain::Cuda { device_id: 0 }];
+    }));
+    assert_eq!(coordinator.participant_count(), 0);
+    coordinator.register(&shared_registration()).unwrap();
 }
 
 #[test]
