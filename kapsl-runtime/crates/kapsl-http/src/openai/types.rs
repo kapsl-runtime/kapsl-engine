@@ -4,6 +4,7 @@
 use crate::reply::reply_into_response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use kapsl_engine_api::{CancellationToken, GenerationFinishReason};
 use kapsl_llm::prompt_adapter::{chat_template_from_model_identifiers, ChatTurn};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -224,10 +225,9 @@ pub(crate) fn completion_id() -> String {
 
 /// Approximate token count.
 ///
-/// The scheduler returns generated text, not token counts, so `usage` on the
-/// non-streaming path is an estimate. The streaming path counts emitted tokens
-/// exactly and uses that instead. Roughly four characters per token matches
-/// common BPE vocabularies far better than counting whitespace-delimited words.
+/// Only for a backend that does not report its token counts (see [`ReplyEnd`]).
+/// Roughly four characters per token matches common BPE vocabularies far better
+/// than counting whitespace-delimited words.
 pub(crate) fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
@@ -273,6 +273,42 @@ impl Usage {
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.prompt_tokens + self.completion_tokens,
         })
+    }
+}
+
+/// Whether the token limit cut a reply, and its token counts.
+pub(crate) struct ReplyEnd {
+    pub(crate) truncated: bool,
+    pub(crate) usage: Usage,
+}
+
+impl ReplyEnd {
+    /// What the backend reported on the request's handle. A backend that
+    /// reports nothing gets the estimated counts and a reply that is taken to
+    /// be complete.
+    pub(crate) fn new(request: &CancellationToken, estimated: Usage) -> Self {
+        match request.generation() {
+            Some(outcome) => Self {
+                truncated: outcome.finish_reason == GenerationFinishReason::Length,
+                usage: Usage {
+                    prompt_tokens: outcome.prompt_tokens,
+                    completion_tokens: outcome.completion_tokens,
+                },
+            },
+            None => Self {
+                truncated: false,
+                usage: estimated,
+            },
+        }
+    }
+
+    /// The `finish_reason` of a chat completion.
+    pub(crate) fn finish_reason(&self) -> &'static str {
+        if self.truncated {
+            "length"
+        } else {
+            "stop"
+        }
     }
 }
 

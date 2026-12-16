@@ -351,6 +351,11 @@ async fn handle_response(
         &request,
         RequestLoad::generation(response_request.stream, response_request.max_output_tokens),
     );
+    // The backend reports how the reply ended on this handle.
+    let cancellation = request
+        .cancellation
+        .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
+        .clone();
     let prompt_tokens = estimate_tokens(&prompt);
     let context = ResponseContext {
         response_id,
@@ -370,6 +375,7 @@ async fn handle_response(
         return stream_response(StreamResponseArgs {
             inference: inference.clone(),
             request,
+            cancellation,
             scheduler_priority,
             model_id: resolved.id,
             context,
@@ -384,15 +390,14 @@ async fn handle_response(
     {
         Ok(output) => {
             let content = String::from_utf8_lossy(&output.data).to_string();
-            let usage = response_usage(prompt_tokens, estimate_tokens(&content));
-            reply_into_response(warp::reply::json(&response_object(
-                &context,
-                "completed",
-                Some(now_unix_seconds()),
-                Some(&content),
-                Some(usage),
-                None,
-            )))
+            let end = ReplyEnd::new(
+                &cancellation,
+                Usage {
+                    prompt_tokens,
+                    completion_tokens: estimate_tokens(&content),
+                },
+            );
+            reply_into_response(warp::reply::json(&ended_response(&context, &content, &end)))
         }
         Err(error) => {
             let status = status_code_for_engine_error(&error);
@@ -568,6 +573,20 @@ fn response_usage(input_tokens: u64, output_tokens: u64) -> serde_json::Value {
     })
 }
 
+/// The status of a response, and of its message, that the token limit cut.
+const INCOMPLETE: &str = "incomplete";
+
+/// The response object of a generation that ended.
+fn ended_response(context: &ResponseContext, text: &str, end: &ReplyEnd) -> serde_json::Value {
+    let usage = response_usage(end.usage.prompt_tokens, end.usage.completion_tokens);
+    let (status, completed_at) = if end.truncated {
+        (INCOMPLETE, None)
+    } else {
+        ("completed", Some(now_unix_seconds()))
+    };
+    response_object(context, status, completed_at, Some(text), Some(usage), None)
+}
+
 fn response_object(
     context: &ResponseContext,
     status: &str,
@@ -576,9 +595,12 @@ fn response_object(
     usage: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
 ) -> serde_json::Value {
+    let incomplete = status == INCOMPLETE;
+    let message_status = if incomplete { INCOMPLETE } else { "completed" };
     let output = content
-        .map(|text| vec![output_message(context, "completed", Some(text))])
+        .map(|text| vec![output_message(context, message_status, Some(text))])
         .unwrap_or_default();
+    let incomplete_details = incomplete.then(|| serde_json::json!({"reason": "max_output_tokens"}));
     serde_json::json!({
         "id": context.response_id,
         "object": "response",
@@ -586,7 +608,7 @@ fn response_object(
         "completed_at": completed_at,
         "status": status,
         "error": error,
-        "incomplete_details": serde_json::Value::Null,
+        "incomplete_details": incomplete_details,
         "instructions": context.instructions,
         "max_output_tokens": context.max_output_tokens,
         "model": context.model,
@@ -615,6 +637,8 @@ fn response_object(
 struct StreamResponseArgs {
     inference: Arc<InferenceService>,
     request: InferenceRequest,
+    /// The request's handle, where the backend reports how the reply ended.
+    cancellation: kapsl_engine_api::CancellationToken,
     scheduler_priority: kapsl_engine_core::runtime::serving::AdmittedPriority,
     model_id: u32,
     context: ResponseContext,
@@ -625,6 +649,7 @@ async fn stream_response(args: StreamResponseArgs) -> warp::reply::Response {
     let StreamResponseArgs {
         inference,
         request,
+        cancellation,
         scheduler_priority,
         model_id,
         context,
@@ -670,6 +695,7 @@ async fn stream_response(args: StreamResponseArgs) -> warp::reply::Response {
     // generation when a client disconnects and drops the response body.
     let events = futures::stream::unfold((stream, state), move |(mut stream, mut state)| {
         let context = context_for_events.clone();
+        let cancellation = cancellation.clone();
         async move {
             if state.finished {
                 return None;
@@ -722,11 +748,17 @@ async fn stream_response(args: StreamResponseArgs) -> warp::reply::Response {
                     ))
                 }
                 None => {
-                    let usage = response_usage(prompt_tokens, state.output_tokens);
+                    let end = ReplyEnd::new(
+                        &cancellation,
+                        Usage {
+                            prompt_tokens,
+                            completion_tokens: state.output_tokens,
+                        },
+                    );
                     let payload = closing_events(
                         &context,
                         &state.output_text,
-                        usage,
+                        &end,
                         &mut state.sequence_number,
                     );
                     state.finished = true;
@@ -793,9 +825,12 @@ fn opening_events(context: &ResponseContext, sequence_number: &mut u64) -> Strin
 fn closing_events(
     context: &ResponseContext,
     text: &str,
-    usage: serde_json::Value,
+    end: &ReplyEnd,
     sequence_number: &mut u64,
 ) -> String {
+    let response = ended_response(context, text, end);
+    let status = response["status"].clone();
+    let status = status.as_str().unwrap_or("completed");
     let mut output = sse_event(
         serde_json::json!({
             "type": "response.output_text.done",
@@ -824,21 +859,14 @@ fn closing_events(
         serde_json::json!({
             "type": "response.output_item.done",
             "output_index": 0,
-            "item": output_message(context, "completed", Some(text)),
+            "item": output_message(context, status, Some(text)),
         }),
         sequence_number,
     ));
     output.push_str(&sse_event(
         serde_json::json!({
-            "type": "response.completed",
-            "response": response_object(
-                context,
-                "completed",
-                Some(now_unix_seconds()),
-                Some(text),
-                Some(usage),
-                None,
-            ),
+            "type": format!("response.{status}"),
+            "response": response,
         }),
         sequence_number,
     ));
@@ -988,6 +1016,40 @@ mod tests {
         assert_eq!(response["usage"]["total_tokens"], 3);
     }
 
+    fn end(truncated: bool) -> ReplyEnd {
+        ReplyEnd {
+            truncated,
+            usage: Usage {
+                prompt_tokens: 2,
+                completion_tokens: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_by_the_token_limit_is_incomplete() {
+        let complete = ended_response(&context(), "hello", &end(false));
+        assert_eq!(complete["status"], "completed");
+        assert!(complete["completed_at"].is_u64());
+        assert!(complete["incomplete_details"].is_null());
+        assert_eq!(complete["output"][0]["status"], "completed");
+
+        let cut = ended_response(&context(), "hello", &end(true));
+        assert_eq!(cut["status"], "incomplete");
+        assert!(cut["completed_at"].is_null());
+        assert_eq!(cut["incomplete_details"]["reason"], "max_output_tokens");
+        assert_eq!(cut["output"][0]["status"], "incomplete");
+        assert_eq!(cut["usage"]["output_tokens"], 1);
+
+        let mut sequence = 0;
+        let payload = closing_events(&context(), "hello", &end(true), &mut sequence);
+        let events = sse_data(&payload);
+        let last = events.last().expect("closing event");
+        assert_eq!(last["type"], "response.incomplete");
+        assert_eq!(last["response"]["status"], "incomplete");
+        assert_eq!(events[2]["item"]["status"], "incomplete");
+    }
+
     #[test]
     fn stream_events_follow_the_responses_lifecycle() {
         let mut sequence = 0;
@@ -1005,7 +1067,7 @@ mod tests {
         payload.push_str(&closing_events(
             &context(),
             "hello",
-            response_usage(2, 1),
+            &end(false),
             &mut sequence,
         ));
 

@@ -1,15 +1,17 @@
 //! Streaming: the callback an adapter pushes chunks through and the
 //! receiver the engine reads them from.
 
-use crate::native::{copy_single_result, NativeCancelTarget};
+use crate::native::{copy_single_result, generation_outcome, NativeCancelTarget};
 use kapsl_backend_abi::*;
-use kapsl_engine_api::{BinaryTensorPacket, EngineError};
+use kapsl_engine_api::{BinaryTensorPacket, CancellationToken, EngineError};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(super) struct NativeStreamCallbackContext {
     pub(super) request_id: u64,
+    /// Where the request's sender reads how the generation ended.
+    pub(super) caller: Option<CancellationToken>,
     pub(super) sender: async_channel::Sender<Result<BinaryTensorPacket, EngineError>>,
     pub(super) callback_error: Option<EngineError>,
     pub(super) consumer_closed: bool,
@@ -43,7 +45,18 @@ pub(super) unsafe extern "C" fn native_stream_chunk(
             ))
         } else {
             // SAFETY: stream chunks are borrowed for this callback invocation.
-            copy_single_result(unsafe { &*result })
+            let result = unsafe { &*result };
+            if result.output_count == 0 {
+                // The last chunk of a generation carries its report instead of
+                // an output.
+                if let Some(outcome) = generation_outcome(result) {
+                    if let Some(caller) = context.caller.as_ref() {
+                        caller.report_generation(outcome);
+                    }
+                    return KAPSL_STATUS_OK;
+                }
+            }
+            copy_single_result(result)
         };
         match packet {
             Ok(packet) => match context.sender.send_blocking(Ok(packet)) {

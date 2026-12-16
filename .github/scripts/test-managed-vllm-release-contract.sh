@@ -81,10 +81,10 @@ fi
 require_literal "$wheel_verifier" '"planner_entry_point": "kapsl_vllm_connector.plan:main"'
 require_literal "$index_generator" 'kapsl-backend-index-v1\0'
 require_literal "$index_generator" 'kapsl-backend-artifact-v1\0'
-require_literal "$rust_sdk_verifier" '"kapsl-engine-api": "0.3.2"'
+require_literal "$rust_sdk_verifier" '"kapsl-engine-api": "0.3.3"'
 require_literal "$rust_sdk_verifier" '"kapsl-communication": "0.6.1"'
 require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.4"'
-require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.6.0"'
+require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.6.1"'
 require_literal "$rust_sdk_verifier" 'package.get("source") != CRATES_IO'
 
 for workflow in \
