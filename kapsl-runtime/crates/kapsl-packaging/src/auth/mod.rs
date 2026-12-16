@@ -3,7 +3,7 @@
 use crate::transfer::RemoteHttpRequestError;
 use kapsl_engine_core::http_client::{format_remote_http_error, native_tls_http_agent};
 use kapsl_engine_core::runtime::config::optional_env_var;
-use kapsl_terminal::Ansi;
+use kapsl_terminal::{print_message, Ansi};
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -152,13 +152,17 @@ pub fn perform_browser_login_flow(
 
     let a = Ansi::new();
     if no_browser {
-        eprintln!("  {}  {}", a.dim("Sign in at:"), a.teal(&login_url));
+        print_message(&format!(
+            "  {}  {}",
+            a.dim("Sign in at:"),
+            a.teal(&login_url)
+        ));
     } else if !open_browser(&login_url) {
-        eprintln!(
+        print_message(&format!(
             "  {}  {}",
             a.dim("Browser could not open. Sign in at:"),
             a.teal(&login_url)
-        );
+        ));
     }
 
     let timeout = Duration::from_secs(timeout_seconds.max(1));
@@ -255,24 +259,31 @@ pub fn perform_device_code_login_flow(
         let trimmed = complete_url.trim();
         if !trimmed.is_empty() {
             if no_browser {
-                eprintln!("  {}  {}", a.dim("Authorize at:"), a.teal(trimmed));
+                print_message(&format!(
+                    "  {}  {}",
+                    a.dim("Authorize at:"),
+                    a.teal(trimmed)
+                ));
             } else if !open_browser(trimmed) {
-                eprintln!(
+                print_message(&format!(
                     "  {}  {}",
                     a.dim("Browser could not open. Authorize at:"),
                     a.teal(trimmed)
-                );
+                ));
             }
         }
     }
-    eprintln!(
+    print_message(&format!(
         "  {}  {}  {}  {}",
         a.dim("Enter code"),
         a.bold(user_code),
         a.dim("at"),
         a.teal(verification_uri)
-    );
-    eprintln!("  {}", a.dim("Waiting for authorization approval..."));
+    ));
+    print_message(&format!(
+        "  {}",
+        a.dim("Waiting for authorization approval...")
+    ));
 
     let started_at = Instant::now();
     let timeout = Duration::from_secs(timeout_seconds.max(1));
@@ -403,7 +414,11 @@ pub(crate) fn maybe_auto_login_for_remote(
     }
 
     let a = Ansi::new();
-    eprintln!("  {}  {}", a.dim("Authenticating with"), a.teal(remote_url));
+    print_message(&format!(
+        "  {}  {}",
+        a.dim("Authenticating with"),
+        a.teal(remote_url)
+    ));
     let browser_login = perform_browser_login_flow(
         remote_url,
         OAuthProvider::GitHub,
@@ -413,10 +428,9 @@ pub(crate) fn maybe_auto_login_for_remote(
         false,
     );
     if let Err(error) = browser_login {
-        println!(
-            "Browser login flow failed ({}). Falling back to device code flow...",
-            error
-        );
+        print_message(&format!(
+            "  Browser login flow failed ({error}). Falling back to device code flow..."
+        ));
         let _ = perform_device_code_login_flow(remote_url, OAuthProvider::GitHub, 600, true)?;
     }
     *remote_token = resolved_remote_token(remote_url, None);

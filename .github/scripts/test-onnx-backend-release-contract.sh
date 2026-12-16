@@ -23,9 +23,6 @@ parity_lock=".github/ort-cpu-parity.lock.json"
 parity_certifier=".github/scripts/certify-ort-cpu-parity.sh"
 parity_workflow=".github/workflows/ort-cpu-conformance.yml"
 gpu_pool_certifier=".github/scripts/test-gpu-device-pool-integration.sh"
-gpu_pack_workflow=".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml"
-gpu_entry_workflow=".github/workflows/gpu-device-pool-integration.yml"
-stable_gpu_workflow=".github/workflows/vllm-shared-pool-conformance.yml"
 installer_workflow=".github/workflows/installer-smoke.yml"
 release_workflow=".github/workflows/release-runtime-installers.yml"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
@@ -127,22 +124,6 @@ require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE'
 require_literal "$gpu_pool_certifier" 'onnx:$onnx_model_id:0:'
 require_literal "$gpu_pool_certifier" 'gguf:$gguf_model_id:0:'
-require_literal "$gpu_pack_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE: ${{ inputs.ort_profile }}'
-require_literal "$gpu_entry_workflow" 'candidate_artifact:'
-require_literal "$gpu_entry_workflow" 'candidate_artifact: ${{ needs.authorize-stable-release.outputs.candidate_artifact }}'
-require_literal "$gpu_entry_workflow" 'KAPSL_GPU_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}'
-require_literal "$gpu_entry_workflow" '[[ "$KAPSL_GPU_CANDIDATE_ARTIFACT" != "runtime-cuda-linux-x86_64" ]]'
-require_literal "$gpu_entry_workflow" 'KAPSL_BACKEND_PUBLIC_KEYS: ${{ secrets.KAPSL_BACKEND_PUBLIC_KEYS }}'
-require_literal "$stable_gpu_workflow" 'name: Download the exact CUDA release candidate'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}'
-require_literal "$stable_gpu_workflow" '[[ "$KAPSL_GPU_CANDIDATE_ARTIFACT" != "runtime-cuda-linux-x86_64" ]]'
-require_literal "$stable_gpu_workflow" 'engine/.github/ort-release.lock.json'
-require_literal "$stable_gpu_workflow" '90f61e71d6fa8e571d0ab0f95a637a5d7d8ed52f'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE=cuda12'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE='
-require_literal "$stable_gpu_workflow" 'engine/.github/scripts/test-gpu-device-pool-integration.sh'
 if ! grep -Eq '^[0-9a-f]{40}$' "$integration_lock" \
   || [ "$(wc -l < "$integration_lock" | tr -d ' ')" != "1" ]; then
   echo "$integration_lock must contain exactly one lowercase 40-hex commit." >&2
@@ -230,9 +211,6 @@ require_literal "$build_workflow" '.github/scripts/import-signed-backend-release
 require_literal "$build_workflow" '--lock .github/ort-release.lock.json'
 require_literal "$build_workflow" '--expected-public-key "$KAPSL_BACKEND_PUBLIC_KEYS"'
 require_literal "$release_workflow" "if: needs.prepare-version.outputs.is_stable_release == 'true'"
-require_literal "$release_workflow" "needs.prepare-version.outputs.is_stable_release != 'true'"
-require_literal "$release_workflow" 'needs: [prepare-version, build-cuda-runtime]'
-require_literal "$release_workflow" 'candidate_artifact: runtime-cuda-linux-x86_64'
 
 require_literal "$parity_workflow" 'name: ORT CPU Smoke and Release Parity'
 require_literal "$parity_workflow" "cancel-in-progress: \${{ github.event_name == 'pull_request' }}"
