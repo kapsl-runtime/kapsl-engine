@@ -88,7 +88,9 @@ pub(crate) unsafe fn open_pack_library(
         use libloading::os::windows::{
             Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
         };
-        let path = without_verbatim_prefix(path);
+        // The DLL search of `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` takes its
+        // directory from the plain form of the path.
+        let path = kapsl_engine_core::paths::without_verbatim_prefix(path);
         // SAFETY: the caller's contract.
         unsafe {
             Library::load_with_flags(
@@ -102,23 +104,6 @@ pub(crate) unsafe fn open_pack_library(
     {
         // SAFETY: the caller's contract.
         unsafe { libloading::Library::new(path) }
-    }
-}
-
-/// `path` without the `\\?\` prefix `canonicalize` gives on Windows. The DLL
-/// search of `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` takes its directory from the
-/// plain form of the path.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
-    let Some(text) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path.to_path_buf(),
     }
 }
 
