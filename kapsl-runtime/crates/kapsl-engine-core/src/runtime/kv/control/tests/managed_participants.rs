@@ -1,5 +1,5 @@
 //! Managed participants: retirement after the backend exits, readiness
-//! fences, and the vLLM snapshot.
+//! fences, and the pool snapshot.
 
 use crate::runtime::kv::control::tests::{
     activate_shared, allowed_test_profiles, registration, reservation, shared_attachment,
@@ -271,7 +271,7 @@ fn managed_participant_readiness_requires_one_active_generation() {
 }
 
 #[test]
-fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
+fn the_pool_snapshot_distinguishes_backing_active_and_idle_blocks() {
     use kapsl_kv_abi::KvCoordinator as _;
 
     let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
@@ -302,9 +302,7 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
         None
     );
 
-    let initial = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let initial = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].backing_bytes, 4 * 4096);
     assert_eq!(initial[0].total_blocks, 4);
@@ -315,9 +313,7 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
     let lease = coordinator
         .reserve(&registration.participant_id, &reservation(None))
         .unwrap();
-    let occupied = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let occupied = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(occupied[0].active_blocks, 2);
     assert_eq!(occupied[0].idle_blocks, 2);
     assert_eq!(occupied[0].logical_leased_bytes, 2 * 4096);
@@ -330,9 +326,7 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
             Some(&KvReleaseCompletion::BackendSynchronized),
         )
         .unwrap();
-    let released = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let released = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(released[0].active_blocks, 0);
     assert_eq!(released[0].idle_blocks, 4);
     assert_eq!(released[0].active_sequences, 0);

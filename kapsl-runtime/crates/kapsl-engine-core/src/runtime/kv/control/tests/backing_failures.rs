@@ -20,7 +20,7 @@ fn failed_physical_growth_rolls_back_the_provisional_authority_charge() {
     backing.fail_grow.store(true, Ordering::Release);
 
     let error = coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .expect_err("injected physical growth must fail");
     assert!(error
         .to_string()
@@ -29,7 +29,7 @@ fn failed_physical_growth_rolls_back_the_provisional_authority_charge() {
     assert_eq!(backing.released_to_blocks.load(Ordering::Acquire), 4);
     assert_eq!(kv_snapshot_bytes(&memory), (4 * 4096, 4 * 4096));
     assert!(coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .is_some_and(|snapshot| snapshot.pending_target_block_count.is_none()));
 }
@@ -41,7 +41,7 @@ fn ambiguous_growth_rollback_retains_the_authority_charge_until_retirement() {
     backing.fail_tail_release.store(true, Ordering::Release);
 
     let error = coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .expect_err("ambiguous physical growth must fail closed");
     assert!(error.contains("rollback retained the charge/backing"));
     assert_eq!(backing.mapped_blocks.load(Ordering::Acquire), 4);
@@ -66,7 +66,7 @@ fn live_resize_timeout_fences_participant_and_retains_ambiguous_capacity() {
         .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
         .unwrap();
     coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .unwrap();
     {
         let mut state = coordinator.state.lock();
@@ -80,7 +80,7 @@ fn live_resize_timeout_fences_participant_and_retains_ambiguous_capacity() {
 
     assert_eq!(coordinator.expire_stale(), 1);
     let failed = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .unwrap();
     assert!(failed

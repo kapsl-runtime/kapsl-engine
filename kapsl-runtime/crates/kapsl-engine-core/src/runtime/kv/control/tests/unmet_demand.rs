@@ -14,7 +14,7 @@ fn reservation_an_elastic_pool_cannot_fit_asks_for_growth() {
     let (_memory, coordinator, _backing, registration, _receipt) = elastic_coordinator();
     let unmet = || {
         coordinator
-            .managed_vllm_resize_snapshot("vllm")
+            .managed_resize_snapshot("vllm")
             .unwrap()
             .unwrap()
             .unmet_demand_blocks
@@ -42,7 +42,7 @@ fn reservation_an_elastic_pool_cannot_fit_asks_for_growth() {
 
     // Growth answers the demand recorded so far.
     coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .unwrap();
     assert_eq!(unmet(), 0);
 

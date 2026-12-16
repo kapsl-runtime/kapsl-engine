@@ -225,7 +225,7 @@ fn a_grant_binds_its_backend_and_stripe_layout() {
     assert_eq!(coordinator.provisional_grant_count(), 1);
     coordinator
         .register(&registration_with_grant(grant.proof))
-        .expect("the vLLM registration the grant was planned for");
+        .expect("the registration the grant was planned for");
 
     // A grant planned for stripes refuses a participant that cannot map
     // them, and stays reserved for the one that can.

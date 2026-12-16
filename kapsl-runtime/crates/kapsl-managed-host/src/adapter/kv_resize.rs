@@ -18,7 +18,7 @@ use crate::{
 };
 use kapsl_engine_core::notice::RepeatingNotice;
 use kapsl_engine_core::runtime::kv::{
-    ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
+    ExternalKvCoordinator, ManagedKvDeviceSnapshot, ManagedKvResizeSnapshot,
 };
 use kapsl_engine_core::runtime::memory::{KvLiveResize, MemoryDomain};
 use std::time::{Duration, Instant};
@@ -31,13 +31,13 @@ pub(super) trait ResizeControl {
     fn resize_snapshot(
         &self,
         participant_base: &str,
-    ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String>;
+    ) -> Result<Option<ManagedKvResizeSnapshot>, String>;
 
     /// The pool's blocks on each of its devices.
     fn device_snapshots(
         &self,
         participant_base: &str,
-    ) -> Result<Vec<ManagedVllmKvDeviceSnapshot>, String>;
+    ) -> Result<Vec<ManagedKvDeviceSnapshot>, String>;
 
     /// Start a resize to `target_block_count` and return its generation.
     fn request_resize(
@@ -51,15 +51,15 @@ impl ResizeControl for ExternalKvCoordinator {
     fn resize_snapshot(
         &self,
         participant_base: &str,
-    ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String> {
-        self.managed_vllm_resize_snapshot(participant_base)
+    ) -> Result<Option<ManagedKvResizeSnapshot>, String> {
+        self.managed_resize_snapshot(participant_base)
     }
 
     fn device_snapshots(
         &self,
         participant_base: &str,
-    ) -> Result<Vec<ManagedVllmKvDeviceSnapshot>, String> {
-        self.managed_vllm_kv_snapshot(participant_base)
+    ) -> Result<Vec<ManagedKvDeviceSnapshot>, String> {
+        self.managed_kv_snapshot(participant_base)
     }
 
     fn request_resize(
@@ -69,7 +69,7 @@ impl ResizeControl for ExternalKvCoordinator {
     ) -> Result<u64, String> {
         // Nothing tells the host that a pack's backend drains a tail its
         // sequences still use, so a shrink waits until it holds no lease.
-        self.request_managed_vllm_resize(participant_base, target_block_count, false)
+        self.request_managed_resize(participant_base, target_block_count, false)
     }
 }
 
@@ -283,7 +283,7 @@ mod tests {
     /// A control plane with one pool on one device. It admits a resize to
     /// at most `room` blocks.
     struct Pool {
-        resize: Option<ManagedVllmKvResizeSnapshot>,
+        resize: Option<ManagedKvResizeSnapshot>,
         active: u64,
         room: u64,
         asked: RefCell<Vec<u64>>,
@@ -295,7 +295,7 @@ mod tests {
         /// blocks away.
         fn new(current: u64, active: u64, unmet: u64) -> Self {
             Self {
-                resize: Some(ManagedVllmKvResizeSnapshot {
+                resize: Some(ManagedKvResizeSnapshot {
                     minimum_block_count: 288,
                     current_block_count: current,
                     maximum_block_count: 9_856,
@@ -322,7 +322,7 @@ mod tests {
         fn resize_snapshot(
             &self,
             participant_base: &str,
-        ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String> {
+        ) -> Result<Option<ManagedKvResizeSnapshot>, String> {
             assert_eq!(participant_base, BASE);
             Ok(self.resize.clone())
         }
@@ -330,9 +330,9 @@ mod tests {
         fn device_snapshots(
             &self,
             _participant_base: &str,
-        ) -> Result<Vec<ManagedVllmKvDeviceSnapshot>, String> {
+        ) -> Result<Vec<ManagedKvDeviceSnapshot>, String> {
             let current = self.resize.as_ref().unwrap().current_block_count;
-            Ok(vec![ManagedVllmKvDeviceSnapshot {
+            Ok(vec![ManagedKvDeviceSnapshot {
                 device_id: 3,
                 total_blocks: 9_856,
                 allocated_blocks: current,
@@ -522,14 +522,14 @@ mod tests {
             fn resize_snapshot(
                 &self,
                 _participant_base: &str,
-            ) -> Result<Option<ManagedVllmKvResizeSnapshot>, String> {
+            ) -> Result<Option<ManagedKvResizeSnapshot>, String> {
                 Pool::new(288, 100, 64).resize_snapshot(BASE)
             }
 
             fn device_snapshots(
                 &self,
                 _participant_base: &str,
-            ) -> Result<Vec<ManagedVllmKvDeviceSnapshot>, String> {
+            ) -> Result<Vec<ManagedKvDeviceSnapshot>, String> {
                 Pool::new(288, 100, 64).device_snapshots(BASE)
             }
 

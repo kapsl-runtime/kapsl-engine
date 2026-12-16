@@ -2,7 +2,7 @@
 //! counting them.
 
 use crate::runtime::kv::control::{
-    ManagedVllmKvDeviceSnapshot, PoolBlockUsage, SharedPoolLeaseAllocation, SharedPoolSet,
+    ManagedKvDeviceSnapshot, PoolBlockUsage, SharedPoolLeaseAllocation, SharedPoolSet,
 };
 use kapsl_kv_abi::{
     KvBlockHandle, KvContractError, KvGroupLease, KvGroupReservation, KvMemoryDomain,
@@ -204,9 +204,9 @@ impl SharedPoolSet {
         &self,
         active_sequences: u64,
         participant_active: bool,
-    ) -> Vec<ManagedVllmKvDeviceSnapshot> {
+    ) -> Vec<ManagedKvDeviceSnapshot> {
         let allocator = self.state.lock();
-        let mut devices = BTreeMap::<u32, ManagedVllmKvDeviceSnapshot>::new();
+        let mut devices = BTreeMap::<u32, ManagedKvDeviceSnapshot>::new();
         for (pool_id, bindings) in &self.bindings_by_pool {
             let PoolBlockUsage {
                 mapped_blocks,
@@ -221,7 +221,7 @@ impl SharedPoolSet {
                 let snapshot =
                     devices
                         .entry(*device_id)
-                        .or_insert_with(|| ManagedVllmKvDeviceSnapshot {
+                        .or_insert_with(|| ManagedKvDeviceSnapshot {
                             device_id: *device_id,
                             active_sequences,
                             participant_active,

@@ -3,7 +3,7 @@
 //! resizes through the engine's one KV coordinator.
 
 use kapsl_engine_core::runtime::kv::{
-    ExternalKvCoordinator, ManagedVllmKvDeviceSnapshot, ManagedVllmKvResizeSnapshot,
+    ExternalKvCoordinator, ManagedKvDeviceSnapshot, ManagedKvResizeSnapshot,
 };
 use kapsl_engine_core::runtime::memory::KvTrimCandidate;
 use std::sync::Arc;
@@ -22,14 +22,14 @@ pub(crate) async fn trim_kv_pool(
     let request_coordinator = coordinator.clone();
     let participant = participant_id.to_string();
     let generation = tokio::task::spawn_blocking(move || {
-        request_coordinator.request_managed_vllm_resize(&participant, target_block_count, false)
+        request_coordinator.request_managed_resize(&participant, target_block_count, false)
     })
     .await
     .map_err(|error| format!("KV trim task failed: {error}"))??;
     let deadline = Instant::now() + timeout;
     loop {
         let snapshot = coordinator
-            .managed_vllm_resize_snapshot(participant_id)?
+            .managed_resize_snapshot(participant_id)?
             .ok_or_else(|| format!("KV participant '{participant_id}' is gone"))?;
         if let Some(failure) = snapshot.failure {
             return Err(format!("KV trim generation {generation} failed: {failure}"));
@@ -49,7 +49,7 @@ pub(crate) async fn trim_kv_pool(
 
 /// Bytes that `blocks` KV blocks take on each device of a pool.
 pub(crate) fn kv_block_bytes(
-    devices: &[ManagedVllmKvDeviceSnapshot],
+    devices: &[ManagedKvDeviceSnapshot],
     blocks: u64,
 ) -> Vec<(kapsl_engine_core::runtime::memory::MemoryDomain, usize)> {
     devices
@@ -74,8 +74,8 @@ pub(crate) fn kv_block_bytes(
 /// it no further than the need calls for.
 pub(crate) fn kv_trim_candidate(
     participant_id: &str,
-    resize: &ManagedVllmKvResizeSnapshot,
-    devices: &[ManagedVllmKvDeviceSnapshot],
+    resize: &ManagedKvResizeSnapshot,
+    devices: &[ManagedKvDeviceSnapshot],
 ) -> Option<KvTrimCandidate> {
     if resize.pending_generation.is_some() || resize.failure.is_some() || devices.is_empty() {
         return None;
@@ -108,8 +108,8 @@ pub(crate) fn kv_trim_candidate(
 mod tests {
     use super::*;
 
-    fn kv_snapshot(backing_bytes: u64) -> ManagedVllmKvDeviceSnapshot {
-        ManagedVllmKvDeviceSnapshot {
+    fn kv_snapshot(backing_bytes: u64) -> ManagedKvDeviceSnapshot {
+        ManagedKvDeviceSnapshot {
             device_id: 0,
             total_blocks: 320,
             allocated_blocks: backing_bytes / 196_608,
@@ -119,8 +119,8 @@ mod tests {
         }
     }
 
-    fn resize_shape(minimum: u64, current: u64, alignment: u64) -> ManagedVllmKvResizeSnapshot {
-        ManagedVllmKvResizeSnapshot {
+    fn resize_shape(minimum: u64, current: u64, alignment: u64) -> ManagedKvResizeSnapshot {
+        ManagedKvResizeSnapshot {
             minimum_block_count: minimum,
             current_block_count: current,
             maximum_block_count: 320,
@@ -150,14 +150,14 @@ mod tests {
     #[test]
     fn a_pool_in_use_resizing_or_at_its_floor_is_not_trimmed() {
         let shape = resize_shape(30, 100, 16);
-        let busy = [ManagedVllmKvDeviceSnapshot {
+        let busy = [ManagedKvDeviceSnapshot {
             active_sequences: 1,
             ..kv_snapshot(100 * 196_608)
         }];
         assert!(kv_trim_candidate("p", &shape, &busy).is_none());
 
         let idle = [kv_snapshot(100 * 196_608)];
-        let resizing = ManagedVllmKvResizeSnapshot {
+        let resizing = ManagedKvResizeSnapshot {
             pending_generation: Some(4),
             ..shape.clone()
         };
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_trim_candidate_says_when_its_pool_last_grew() {
-        let grew = ManagedVllmKvResizeSnapshot {
+        let grew = ManagedKvResizeSnapshot {
             since_last_growth: Some(Duration::from_secs(2)),
             ..resize_shape(30, 100, 16)
         };
