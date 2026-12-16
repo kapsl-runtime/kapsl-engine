@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::native::allocator::tests::FakePool;
-use crate::native::{pack_capabilities_from_abi, NativePackInstance, NativePackedEngine};
+use crate::native::{
+    pack_capabilities_from_abi, NativeOptions, NativePackInstance, NativePackedEngine,
+};
 use crate::{current_platform, SignedBackendPacks, ONNX_CUDA12_PACK_PROFILE};
 use kapsl_core::Manifest;
 use kapsl_engine_core::runtime::model::{PackSettings, SettingOverride};
@@ -146,7 +148,7 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
         0,
         9,
         1,
-        settings.as_object(),
+        NativeOptions::Settings(settings.as_object()),
     )
     .unwrap();
     let engine = NativePackedEngine { instance };
@@ -154,9 +156,12 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
         .instance
         .call_json_report(engine.instance.pack.api.model_info.unwrap())
         .unwrap();
-    assert_eq!(received["options"]["strategy"], "paged");
-    assert_eq!(received["options"]["window"], 4);
-    assert_eq!(received["options"]["descriptor"]["backend"], "fake-native");
+    // The pack's settings and nothing of the engine's: a pack refuses a
+    // setting it does not declare.
+    assert_eq!(
+        received["options"],
+        json!({ "strategy": "paged", "window": 4 })
+    );
 }
 
 #[test]

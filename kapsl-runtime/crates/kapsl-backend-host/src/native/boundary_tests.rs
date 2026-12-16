@@ -4,7 +4,7 @@
 use crate::native::{
     allocator, load_native_backend_pack, pack_capabilities_from_abi, tests,
     validate_native_backend_api, validate_native_backend_descriptor, ActiveNativePack,
-    NativePackInstance, NativePackedEngine,
+    NativeOptions, NativePackInstance, NativePackedEngine,
 };
 use allocator::tests::FakePool;
 use futures::StreamExt;
@@ -71,7 +71,7 @@ fn engine_with_options(
         0,
         owner.0,
         owner.1,
-        options,
+        NativeOptions::Route(options),
     )
     .map(|instance| NativePackedEngine { instance })
 }
@@ -133,7 +133,7 @@ async fn packaged_assets_reach_the_adapter_after_source_and_extraction_cleanup()
         0,
         7,
         2,
-        &serde_json::Map::new(),
+        NativeOptions::Route(&serde_json::Map::new()),
     )
     .unwrap();
     drop(loader);
