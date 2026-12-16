@@ -1,0 +1,858 @@
+use super::*;
+use kapsl_core::loader::Manifest;
+use kapsl_core::ModelContract;
+use kapsl_pack_manifest::{ExecutionMode, PackManifest};
+use serde_json::{json, Value};
+
+/// A package of a SafeTensors causal LM with `metadata` as its metadata YAML
+/// (none when empty).
+fn package(metadata: &str) -> Manifest {
+    Manifest {
+        project_name: "test-model".to_string(),
+        framework: "safetensors".to_string(),
+        version: "1.0.0".to_string(),
+        created_at: String::new(),
+        model_file: "model.safetensors".to_string(),
+        format: Some("safetensors".to_string()),
+        model_type: Some("causal-lm".to_string()),
+        task: Some("generate".to_string()),
+        metadata: (!metadata.is_empty())
+            .then(|| serde_yaml::from_str(metadata).expect("metadata YAML")),
+        hardware_requirements: kapsl_core::HardwareRequirements::default(),
+        cron_jobs: Vec::new(),
+    }
+}
+
+/// A valid manifest of a managed CUDA pack that serves SafeTensors causal-LM
+/// generation at priority 50. `edit` changes the JSON before it is parsed
+/// and validated.
+fn pack(backend: &str, profile: &str, edit: impl FnOnce(&mut Value)) -> PackManifest {
+    let mut manifest = json!({
+        "schema_version": 1,
+        "backend": backend,
+        "profile": profile,
+        "pack_version": "1.0.0",
+        "runtime_abi": 1,
+        "adapter_abi": "kapsl-managed-v1",
+        "compatible_kapsl": "=0.3.3",
+        "platform": "linux-x86_64",
+        "architecture": "x86_64",
+        "accelerator_profile": "cuda",
+        "accelerator_requirements": { "kind": "cuda" },
+        "minimum_cuda": "12.0",
+        "execution_mode": "managed",
+        "formats": ["safetensors"],
+        "model_types": ["causal-lm"],
+        "tasks": ["generate"],
+        "capabilities": {
+            "batching": true,
+            "streaming": true,
+            "cancellation": true,
+            "memory_reporting": true,
+            "governed_device_allocator": false,
+            "scoped_device_allocator": false,
+            "kv_participation": true,
+            "concurrent_inference": true
+        },
+        "memory_behavior": {
+            "planned_reporting": true,
+            "live_reporting": true,
+            "request_reporting": true,
+            "synchronize_before_free": false
+        },
+        "priority": 50,
+        "entrypoint": "bin/adapter",
+        "installed_bytes": 1024,
+        "files": {
+            "bin/adapter": "1".repeat(64),
+            "LICENSE": "2".repeat(64)
+        },
+        "licenses": [{ "name": "Apache-2.0", "path": "LICENSE" }]
+    });
+    edit(&mut manifest);
+    PackManifest::from_value(manifest).expect("a valid pack manifest")
+}
+
+/// `pack`, built for `accelerator` instead of CUDA.
+fn on_accelerator(manifest: &mut Value, accelerator: &str) {
+    manifest["accelerator_profile"] = json!(accelerator);
+    manifest["accelerator_requirements"]["kind"] = json!(accelerator);
+    if accelerator == "cpu" {
+        manifest.as_object_mut().unwrap().remove("minimum_cuda");
+    }
+}
+
+fn cuda_host() -> BackendTarget {
+    BackendTarget {
+        platform: "linux-x86_64".to_string(),
+        architecture: "x86_64".to_string(),
+        accelerator: BackendAccelerator::Cuda,
+        cuda_version: Some("12.4".to_string()),
+        driver_version: Some("550.54".to_string()),
+    }
+}
+
+fn selector(target: BackendTarget) -> BackendSelector {
+    BackendSelector::new(target, "0.3.3").unwrap()
+}
+
+fn causal_lm() -> ModelContract {
+    ModelContract::from_manifest(&package(""))
+}
+
+fn contract(format: &str, model_type: &str, task: &str) -> ModelContract {
+    ModelContract {
+        format: format.to_string(),
+        model_type: model_type.to_string(),
+        task: task.to_string(),
+    }
+}
+
+fn named(id: &str) -> BackendRequest {
+    BackendRequest::Pack(id.to_string())
+}
+
+const SERVES: &str = "format=safetensors model_type=causal-lm task=generate on linux-x86_64 (cuda)";
+
+// --- The request ---
+
+#[test]
+fn a_backend_request_is_auto_or_a_backend_id() {
+    assert_eq!(BackendRequest::parse("auto"), Ok(BackendRequest::Auto));
+    assert_eq!(BackendRequest::parse(" Auto "), Ok(BackendRequest::Auto));
+    assert_eq!(BackendRequest::parse("vLLM"), Ok(named("vllm")));
+    // Ids are opaque: three spellings are three ids until a pack lists them
+    // as its aliases.
+    for id in ["llama_cpp", "llama-cpp", "llama.cpp", "0day"] {
+        assert_eq!(BackendRequest::parse(id), Ok(named(id)), "{id}");
+    }
+    let too_long = "a".repeat(129);
+    for invalid in [
+        "",
+        "  ",
+        "-vllm",
+        ".vllm",
+        "a b",
+        "a/b",
+        "ünï",
+        too_long.as_str(),
+    ] {
+        let error = BackendRequest::parse(invalid).unwrap_err();
+        assert!(error.contains("is not a backend"), "{invalid:?}: {error}");
+    }
+    assert_eq!(
+        BackendRequest::parse(&"a".repeat(128)),
+        Ok(named(&"a".repeat(128)))
+    );
+
+    assert_eq!(BackendRequest::Auto.pack_id(), None);
+    assert_eq!(named("vllm").pack_id(), Some("vllm"));
+}
+
+#[test]
+fn a_backend_request_reads_and_writes_as_its_text() {
+    assert_eq!(named("vllm").to_string(), "vllm");
+    assert_eq!(BackendRequest::Auto.to_string(), "auto");
+    assert_eq!("SGLang".parse::<BackendRequest>(), Ok(named("sglang")));
+
+    assert_eq!(serde_json::to_value(named("vllm")).unwrap(), json!("vllm"));
+    assert_eq!(
+        serde_json::to_value(BackendRequest::Auto).unwrap(),
+        json!("auto")
+    );
+    let read = |value: Value| serde_json::from_value::<BackendRequest>(value);
+    assert_eq!(read(json!("AUTO")).unwrap(), BackendRequest::Auto);
+    assert_eq!(read(json!("llama.cpp")).unwrap(), named("llama.cpp"));
+    assert!(read(json!("not a backend")).is_err());
+    assert!(read(json!(3)).is_err());
+}
+
+#[test]
+fn the_load_request_decides_then_the_package_then_auto() {
+    let silent = package("");
+    assert_eq!(
+        backend_request_for(&silent, None),
+        Ok((BackendRequest::Auto, BackendSource::Auto))
+    );
+    assert_eq!(
+        backend_request_for(&silent, Some(&named("vllm"))),
+        Ok((named("vllm"), BackendSource::LoadRequest))
+    );
+
+    let names_one = package("serving:\n  backend: SGLang\n");
+    assert_eq!(
+        backend_request_for(&names_one, None),
+        Ok((named("sglang"), BackendSource::Package))
+    );
+    assert_eq!(
+        backend_request_for(&names_one, Some(&named("vllm"))),
+        Ok((named("vllm"), BackendSource::LoadRequest))
+    );
+    // A requested `auto` undoes the package's choice.
+    assert_eq!(
+        backend_request_for(&names_one, Some(&BackendRequest::Auto)),
+        Ok((BackendRequest::Auto, BackendSource::LoadRequest))
+    );
+
+    // Metadata that says nothing about the backend leaves it to the engine.
+    let other_metadata = package("serving:\n  vllm:\n    max_num_seqs: 8\nauthor: someone\n");
+    assert_eq!(
+        backend_request_for(&other_metadata, None),
+        Ok((BackendRequest::Auto, BackendSource::Auto))
+    );
+
+    assert_eq!(BackendSource::LoadRequest.as_str(), "load_request");
+    assert_eq!(BackendSource::Package.as_str(), "package");
+    assert_eq!(BackendSource::Auto.as_str(), "auto");
+}
+
+#[test]
+fn backend_pack_is_the_same_request_as_backend() {
+    let request = |metadata: &str| package_backend_request(&package(metadata));
+    assert_eq!(
+        request("serving:\n  backend_pack: onnxruntime\n"),
+        Ok(Some(named("onnxruntime")))
+    );
+    assert_eq!(
+        request("serving:\n  backend: vllm\n  backend_pack: VLLM\n"),
+        Ok(Some(named("vllm")))
+    );
+    // A named backend stands over `auto` in the other key.
+    assert_eq!(
+        request("serving:\n  backend: auto\n  backend_pack: onnxruntime\n"),
+        Ok(Some(named("onnxruntime")))
+    );
+    assert_eq!(
+        request("serving:\n  backend: vllm\n  backend_pack: auto\n"),
+        Ok(Some(named("vllm")))
+    );
+    // The package asked for `auto` itself: that is still its request.
+    assert_eq!(
+        request("serving:\n  backend: auto\n"),
+        Ok(Some(BackendRequest::Auto))
+    );
+    assert_eq!(
+        request("serving:\n  backend: auto\n  backend_pack: auto\n"),
+        Ok(Some(BackendRequest::Auto))
+    );
+    assert_eq!(request(""), Ok(None));
+
+    assert_eq!(
+        request("serving:\n  backend: vllm\n  backend_pack: sglang\n"),
+        Err(
+            "metadata.serving.backend `vllm` and metadata.serving.backend_pack `sglang` name \
+             different backends; keep one of them"
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn a_package_request_that_cannot_be_read_is_refused() {
+    let refused = |metadata: &str| backend_request_for(&package(metadata), None).unwrap_err();
+    assert_eq!(
+        refused("serving: vllm\n"),
+        "metadata.serving must be an object"
+    );
+    assert_eq!(
+        refused("serving:\n  backend: 3\n"),
+        "metadata.serving.backend must be a string: `auto` or a backend id"
+    );
+    let invalid = refused("serving:\n  backend_pack: 'not a backend'\n");
+    assert!(
+        invalid.starts_with("metadata.serving.backend_pack: `not a backend` is not a backend"),
+        "{invalid}"
+    );
+
+    // The load request replaces the package's request whole, so it also
+    // stands in for one that cannot be read.
+    let two_backends = package("serving:\n  backend: vllm\n  backend_pack: sglang\n");
+    assert!(backend_request_for(&two_backends, None).is_err());
+    assert_eq!(
+        backend_request_for(&two_backends, Some(&named("vllm"))),
+        Ok((named("vllm"), BackendSource::LoadRequest))
+    );
+}
+
+// --- The selector ---
+
+#[test]
+fn auto_takes_the_compatible_pack_with_the_highest_priority() {
+    let packs = [
+        // Nothing but the priority ranks one backend against another.
+        pack("beta", "cu12", |manifest| {
+            manifest["priority"] = json!(40);
+            manifest["pack_version"] = json!("9.0.0");
+        }),
+        pack("alpha", "cu12", |_| {}),
+        pack("delta", "cu12", |manifest| manifest["priority"] = json!(-5)),
+    ];
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.requested, BackendRequest::Auto);
+    assert_eq!(decision.source, BackendSource::Auto);
+    assert_eq!(decision.selected.pack_id(), "alpha");
+    assert_eq!(decision.selected.profile(), "cu12");
+    assert_eq!(decision.selected.execution_mode(), ExecutionMode::Managed);
+    assert_eq!(decision.selected.manifest, packs[1]);
+    assert_eq!(
+        decision.reason,
+        format!("automatic backend selection: alpha/cu12 version 1.0.0 serves {SERVES}")
+    );
+    assert_eq!(decision.load_request(), None);
+}
+
+#[test]
+fn a_named_backend_is_chosen_whatever_its_priority() {
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("beta", "cu12", |manifest| manifest["priority"] = json!(40)),
+    ];
+    let selector = selector(cuda_host());
+    let requested = selector
+        .select(
+            &packs,
+            &causal_lm(),
+            &named("beta"),
+            BackendSource::LoadRequest,
+        )
+        .unwrap();
+    assert_eq!(requested.selected.pack_id(), "beta");
+    assert_eq!(
+        requested.reason,
+        format!("the load request names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
+    );
+    assert_eq!(requested.load_request(), Some(&named("beta")));
+
+    let packaged = selector
+        .select(&packs, &causal_lm(), &named("beta"), BackendSource::Package)
+        .unwrap();
+    assert_eq!(packaged.selected.pack_id(), "beta");
+    assert_eq!(
+        packaged.reason,
+        format!("the package names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
+    );
+    // Only a load request is handed on: a worker reads the package itself.
+    assert_eq!(packaged.load_request(), None);
+}
+
+#[test]
+fn an_alias_names_the_backend() {
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("gamma", "cu12", |manifest| {
+            manifest["aliases"] = json!(["gamma_cpp", "gamma.cpp"]);
+            manifest["priority"] = json!(10);
+        }),
+    ];
+    for id in ["gamma", "gamma_cpp", "gamma.cpp"] {
+        let decision = selector(cuda_host())
+            .select(&packs, &causal_lm(), &named(id), BackendSource::Package)
+            .unwrap();
+        assert_eq!(decision.selected.pack_id(), "gamma", "{id}");
+        assert_eq!(decision.requested, named(id));
+    }
+}
+
+#[test]
+fn an_unknown_backend_is_refused_with_the_known_ones() {
+    let packs = [
+        pack("beta", "cu12", |_| {}),
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cu13", |_| {}),
+    ];
+    let selector = selector(cuda_host());
+    let refused = |packs: &[PackManifest], source| {
+        selector
+            .select(packs, &causal_lm(), &named("nope"), source)
+            .unwrap_err()
+    };
+    assert_eq!(
+        refused(&packs, BackendSource::LoadRequest),
+        "the load request names backend `nope`, but no backend pack has that id or alias; the \
+         backends are: alpha, beta"
+    );
+    assert_eq!(
+        refused(&packs, BackendSource::Package),
+        "the package names backend `nope`, but no backend pack has that id or alias; the \
+         backends are: alpha, beta"
+    );
+    assert_eq!(
+        refused(&[], BackendSource::LoadRequest),
+        "the load request names backend `nope`, but no backend pack has that id or alias; \
+         there are no backend packs"
+    );
+}
+
+#[test]
+fn a_pack_must_serve_the_format_the_model_type_and_the_task() {
+    let packs = [pack("alpha", "cu12", |manifest| {
+        manifest["tasks"] = json!(["generate", "embed"]);
+    })];
+    let selector = selector(cuda_host());
+    let auto = |contract: &ModelContract| {
+        selector.select(&packs, contract, &BackendRequest::Auto, BackendSource::Auto)
+    };
+    assert!(auto(&contract("safetensors", "causal-lm", "embed")).is_ok());
+
+    // Under `auto` a pack that does not serve the model never was a candidate.
+    assert_eq!(
+        auto(&contract("gguf", "causal-lm", "generate")).unwrap_err(),
+        "automatic backend selection found no backend pack that can serve format=gguf \
+         model_type=causal-lm task=generate on linux-x86_64 (cuda); no backend pack serves \
+         this model"
+    );
+    assert!(auto(&contract("safetensors", "embedding", "embed")).is_err());
+    assert!(auto(&contract("safetensors", "causal-lm", "classify")).is_err());
+
+    // A named backend says why each of its packs was refused.
+    let pinned = |contract: &ModelContract| {
+        selector
+            .select(
+                &packs,
+                contract,
+                &named("alpha"),
+                BackendSource::LoadRequest,
+            )
+            .unwrap_err()
+    };
+    assert_eq!(
+        pinned(&contract("gguf", "causal-lm", "generate")),
+        "the load request names backend `alpha`, but none of its packs can serve format=gguf \
+         model_type=causal-lm task=generate on linux-x86_64 (cuda); rejected: alpha/cu12: does \
+         not serve format `gguf`"
+    );
+    assert!(pinned(&contract("safetensors", "embedding", "embed"))
+        .ends_with("rejected: alpha/cu12: does not serve model type `embedding`"));
+    assert!(pinned(&contract("safetensors", "causal-lm", "classify"))
+        .ends_with("rejected: alpha/cu12: does not serve task `classify`"));
+}
+
+#[test]
+fn a_pack_without_model_types_serves_every_type_of_its_formats() {
+    let packs = [pack("opaque", "cu12", |manifest| {
+        manifest.as_object_mut().unwrap().remove("model_types");
+        manifest["formats"] = json!(["onnx"]);
+        manifest["tasks"] = json!(["forward"]);
+    })];
+    let selector = selector(cuda_host());
+    for model_type in ["opaque", "detector", "anything-else"] {
+        let decision = selector.select(
+            &packs,
+            &contract("onnx", model_type, "forward"),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        );
+        assert_eq!(
+            decision.unwrap().selected.pack_id(),
+            "opaque",
+            "{model_type}"
+        );
+    }
+}
+
+#[test]
+fn a_pack_must_run_on_this_host() {
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cu13", |manifest| {
+            manifest["minimum_cuda"] = json!("13.0")
+        }),
+        pack("alpha", "arm", |manifest| {
+            manifest["platform"] = json!("linux-aarch64");
+            manifest["architecture"] = json!("aarch64");
+        }),
+    ];
+    // The CUDA 12.4 host runs only the first pack.
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cu12");
+
+    // A CPU host runs none, and hears why for each pack that serves the model.
+    let cpu_host = BackendTarget::from_triple("linux-x86_64-cpu").unwrap();
+    assert_eq!(
+        selector(cpu_host)
+            .select(
+                &packs,
+                &causal_lm(),
+                &BackendRequest::Auto,
+                BackendSource::Auto
+            )
+            .unwrap_err(),
+        "automatic backend selection found no backend pack that can serve format=safetensors \
+         model_type=causal-lm task=generate on linux-x86_64 (cpu); rejected: alpha/cu12: \
+         accelerator profile cuda does not match cpu; alpha/cu13: accelerator profile cuda does \
+         not match cpu; alpha/arm: platform linux-aarch64 does not match linux-x86_64"
+    );
+
+    let old_cuda = BackendTarget {
+        cuda_version: Some("11.8".to_string()),
+        ..cuda_host()
+    };
+    let error = selector(old_cuda)
+        .select(
+            &packs,
+            &causal_lm(),
+            &named("alpha"),
+            BackendSource::Package,
+        )
+        .unwrap_err();
+    assert!(
+        error.starts_with("the package names backend `alpha`, but none of its packs can serve"),
+        "{error}"
+    );
+    assert!(
+        error.contains("alpha/cu12: CUDA 12.0 or newer is required; detected 11.8"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_cpu_pack_serves_a_cpu_host() {
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+    ];
+    let cpu_host = BackendTarget::from_triple("linux-x86_64-cpu").unwrap();
+    let decision = selector(cpu_host)
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cpu");
+    // And never a CUDA host: a load there must not fall back to the CPU.
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cu12");
+}
+
+#[test]
+fn a_pack_must_accept_this_engine_version() {
+    let packs = [
+        pack("alpha", "next", |manifest| {
+            manifest["compatible_kapsl"] = json!("=0.3.4");
+            manifest["priority"] = json!(90);
+        }),
+        pack("alpha", "broken", |manifest| {
+            manifest["compatible_kapsl"] = json!("not a requirement");
+            manifest["priority"] = json!(80);
+        }),
+        pack("alpha", "range", |manifest| {
+            manifest["compatible_kapsl"] = json!(">=0.3.3, <0.4.0");
+        }),
+    ];
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "range");
+
+    let error = BackendSelector::new(cuda_host(), "0.3.2")
+        .unwrap()
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("alpha/next: requires Kapsl `=0.3.4`, runtime is 0.3.2"),
+        "{error}"
+    );
+    assert!(
+        error.contains("alpha/broken: invalid compatible_kapsl requirement `not a requirement`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("alpha/range: requires Kapsl `>=0.3.3, <0.4.0`, runtime is 0.3.2"),
+        "{error}"
+    );
+
+    let error = BackendSelector::new(cuda_host(), "0.3").unwrap_err();
+    assert!(
+        error.starts_with("runtime version `0.3` is not valid semver: "),
+        "{error}"
+    );
+}
+
+#[test]
+fn one_backend_prefers_the_exact_accelerator_then_the_newest_pack() {
+    // On a TensorRT target a CUDA pack runs too, but the TensorRT pack is
+    // the exact match, even when it is the older one.
+    let packs = [
+        pack("ort", "cuda12", |manifest| {
+            manifest["pack_version"] = json!("2.0.0")
+        }),
+        pack("ort", "tensorrt10", |manifest| {
+            on_accelerator(manifest, "tensorrt")
+        }),
+    ];
+    let tensorrt = BackendTarget::from_triple("linux-x86_64-tensorrt").unwrap();
+    let decision = selector(tensorrt)
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "tensorrt10");
+    // A CUDA target cannot run the TensorRT pack.
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cuda12");
+
+    let packs = [
+        pack("alpha", "cu126", |manifest| {
+            manifest["pack_version"] = json!("1.9.0")
+        }),
+        pack("alpha", "cu124", |manifest| {
+            manifest["pack_version"] = json!("1.10.0")
+        }),
+    ];
+    let decision = selector(cuda_host())
+        .select(
+            &packs,
+            &causal_lm(),
+            &named("alpha"),
+            BackendSource::LoadRequest,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cu124");
+}
+
+#[test]
+fn equally_ranked_packs_are_refused_as_ambiguous() {
+    let packs = [
+        // Not even a newer version ranks one backend above another.
+        pack("beta", "cu12", |manifest| {
+            manifest["pack_version"] = json!("2.0.0")
+        }),
+        pack("alpha", "cu12", |_| {}),
+        pack("delta", "cu12", |manifest| manifest["priority"] = json!(10)),
+    ];
+    let selector = selector(cuda_host());
+    assert_eq!(
+        selector
+            .select(
+                &packs,
+                &causal_lm(),
+                &BackendRequest::Auto,
+                BackendSource::Auto
+            )
+            .unwrap_err(),
+        format!(
+            "backend selection is ambiguous between equally ranked packs for {SERVES}: \
+             beta/cu12, alpha/cu12; name one backend, or give the packs distinct priorities"
+        )
+    );
+    // Naming one of them settles it.
+    for id in ["alpha", "beta"] {
+        let decision = selector
+            .select(&packs, &causal_lm(), &named(id), BackendSource::LoadRequest)
+            .unwrap();
+        assert_eq!(decision.selected.pack_id(), id);
+    }
+
+    // Two builds of one backend that nothing tells apart stay ambiguous even
+    // when the backend is named.
+    let packs = [
+        pack("alpha", "cu124", |_| {}),
+        pack("alpha", "cu126", |_| {}),
+    ];
+    assert_eq!(
+        selector
+            .select(
+                &packs,
+                &causal_lm(),
+                &named("alpha"),
+                BackendSource::LoadRequest
+            )
+            .unwrap_err(),
+        format!(
+            "backend selection is ambiguous between equally ranked packs for {SERVES}: \
+             alpha/cu124, alpha/cu126; name one backend, or give the packs distinct priorities"
+        )
+    );
+}
+
+// --- The settings ---
+
+#[test]
+fn an_override_is_a_key_and_a_json_value() {
+    let read = |text: &str| text.parse::<SettingOverride>().unwrap();
+    for (text, key, value) in [
+        ("max_num_seqs=8", "max_num_seqs", json!(8)),
+        ("enforce_eager=true", "enforce_eager", json!(true)),
+        ("ratio=0.5", "ratio", json!(0.5)),
+        ("devices=[0, 1]", "devices", json!([0, 1])),
+        ("limits={\"rss\": 1}", "limits", json!({ "rss": 1 })),
+        // Anything that is not JSON is a string, as written.
+        ("dtype=bfloat16", "dtype", json!("bfloat16")),
+        ("prompt=hello world", "prompt", json!("hello world")),
+        ("quoted=\"8\"", "quoted", json!("8")),
+        ("empty=", "empty", json!("")),
+        ("expr=a=b", "expr", json!("a=b")),
+        (" spaced =1", "spaced", json!(1)),
+        ("unset=null", "unset", Value::Null),
+    ] {
+        let setting = read(text);
+        assert_eq!(
+            (setting.key.as_str(), &setting.value),
+            (key, &value),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        "max_num_seqs".parse::<SettingOverride>().unwrap_err(),
+        "pack setting `max_num_seqs` must be written <key>=<value>"
+    );
+    assert_eq!(
+        " =3".parse::<SettingOverride>().unwrap_err(),
+        "pack setting ` =3` has no key"
+    );
+}
+
+#[test]
+fn settings_come_from_the_packs_section_of_the_package() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["aliases"] = json!(["gamma_cpp"]);
+    });
+    let settings = |metadata: &str| PackSettings::for_pack(&package(metadata), &gamma, &[]);
+
+    let declared = settings(
+        "serving:\n  backend: gamma\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n    \
+         stop: [a, b]\n  other:\n    n_ctx: 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        Value::Object(declared.as_object().clone()),
+        json!({ "n_ctx": 4096, "flash_attention": true, "stop": ["a", "b"] })
+    );
+    assert_eq!(declared.get("n_ctx"), Some(&json!(4096)));
+    assert_eq!(declared.get("missing"), None);
+    assert!(!declared.is_empty());
+
+    // An alias names the section as well as the backend id does.
+    let by_alias = settings("serving:\n  gamma_cpp:\n    n_ctx: 2048\n").unwrap();
+    assert_eq!(
+        by_alias.into_object(),
+        json!({ "n_ctx": 2048 }).as_object().unwrap().clone()
+    );
+
+    // No metadata, no `serving`, or no section for this pack: no settings.
+    for metadata in [
+        "",
+        "author: someone\n",
+        "serving:\n  other:\n    n_ctx: 1\n",
+    ] {
+        assert_eq!(
+            settings(metadata),
+            Ok(PackSettings::default()),
+            "{metadata:?}"
+        );
+    }
+}
+
+#[test]
+fn a_settings_section_that_cannot_be_read_is_refused() {
+    let gamma = pack("gamma", "cu12", |manifest| {
+        manifest["aliases"] = json!(["gamma_cpp"]);
+    });
+    let refused =
+        |metadata: &str| PackSettings::for_pack(&package(metadata), &gamma, &[]).unwrap_err();
+    assert_eq!(
+        refused("serving:\n  gamma: 3\n"),
+        "metadata.serving.gamma must be an object of settings for backend `gamma`"
+    );
+    assert_eq!(
+        refused("serving:\n  gamma:\n    n_ctx: 1\n  gamma_cpp:\n    n_ctx: 2\n"),
+        "metadata.serving.gamma and metadata.serving.gamma_cpp both hold settings for backend \
+         `gamma`; keep one of them"
+    );
+    assert_eq!(
+        refused("serving: gamma\n"),
+        "metadata.serving must be an object"
+    );
+    let error = refused("serving:\n  gamma:\n    ? [1, 2]\n    : 3\n");
+    assert!(
+        error.starts_with("metadata.serving.gamma cannot be read as settings: "),
+        "{error}"
+    );
+}
+
+#[test]
+fn overrides_replace_add_and_remove_settings() {
+    let gamma = pack("gamma", "cu12", |_| {});
+    let model = package("serving:\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n");
+    let overrides: Vec<SettingOverride> = [
+        "n_ctx=8192",
+        "threads=4",
+        "flash_attention=null",
+        // The last override of a key stands.
+        "threads=6",
+        "never_set=null",
+    ]
+    .iter()
+    .map(|text| text.parse().unwrap())
+    .collect();
+    let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
+    assert_eq!(
+        Value::Object(settings.into_object()),
+        json!({ "n_ctx": 8192, "threads": 6 })
+    );
+
+    // Overrides alone are the settings of a package that declares none.
+    let settings = PackSettings::for_pack(&package(""), &gamma, &overrides[..2]).unwrap();
+    assert_eq!(
+        Value::Object(settings.into_object()),
+        json!({ "n_ctx": 8192, "threads": 4 })
+    );
+}
+
+#[test]
+fn the_keys_that_name_the_backend_are_never_a_settings_section() {
+    // `backend` is a valid backend id, and `metadata.serving.backend` is the
+    // package's request, not this pack's settings.
+    let backend = pack("backend", "cu12", |manifest| {
+        manifest["aliases"] = json!(["backend_pack"]);
+    });
+    let model = package("serving:\n  backend: backend\n  backend_pack: backend\n");
+    assert_eq!(
+        PackSettings::for_pack(&model, &backend, &[]),
+        Ok(PackSettings::default())
+    );
+    assert_eq!(package_backend_request(&model), Ok(Some(named("backend"))));
+}
