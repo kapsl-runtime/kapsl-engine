@@ -31,7 +31,7 @@ From the repository root:
 
 ```sh
 cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl-backend-host native --locked
-cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers --features gpu-device-pool --locked -- --test-threads=1
+cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http -p kapsl-managed-host --features gpu-device-pool --locked -- --test-threads=1
 ```
 
 Neither needs a GPU, driver, or CUDA toolkit; the second compiles the

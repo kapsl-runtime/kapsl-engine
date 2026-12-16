@@ -1,16 +1,25 @@
-//! The managed server backends of kapsl-engine.
+//! The managed backends of kapsl-engine: backends that run in processes of
+//! their own, which the engine starts, watches and stops.
 //!
-//! A managed server is a serving backend (vLLM, SGLang) that Kapsl runs as
-//! a supervised child process: this crate plans its launch, starts and
-//! watches it, sizes and resizes its KV pool with the runtime's KV
-//! coordinator, and bridges inference requests to its HTTP API.
+//! [`ManagedPackHost`] is the host of managed backend packs. Such a pack
+//! brings an adapter, an executable that speaks `kapsl-managed-v1` and owns
+//! everything about its backend. The host knows no backend: it is the
+//! core's `PackHost` for packs whose manifest says `execution_mode:
+//! managed`.
 //!
-//! It is built on `kapsl-engine-core`, which does not depend on it. The
-//! model lifecycle reaches a deployment through the core's
+//! The rest of the crate is the managed servers from before the backend
+//! contract: a serving backend (vLLM, SGLang) that Kapsl runs as a
+//! supervised child process. For these the crate plans the launch, starts
+//! and watches the server, sizes and resizes its KV pool with the
+//! runtime's KV coordinator, and bridges inference requests to its HTTP
+//! API. The model lifecycle reaches a deployment through the core's
 //! `ManagedDeployment` port, which [`ManagedVllmDeployment`] and
 //! `ManagedServerDeployment` implement, and asks [`ManagedVllmPreflight`]
-//! before a deployment exists. The process entry point builds the
-//! deployments and installs them in the runtime's resources.
+//! before a deployment exists.
+//!
+//! The crate is built on `kapsl-engine-core`, which does not depend on it.
+//! The process entry point builds the host and the deployments and
+//! installs them in the runtime's resources.
 
 use std::time::Duration;
 

@@ -39,7 +39,7 @@ use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
 };
-use kapsl_managed_servers::{
+use kapsl_managed_host::{
     certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
     validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
     CertifiedManagedVllmSource, ManagedPackHost, ManagedVllmDeployment, ManagedVllmPreflight,

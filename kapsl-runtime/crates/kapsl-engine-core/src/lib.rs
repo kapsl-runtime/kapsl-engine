@@ -9,8 +9,8 @@
 //! protocol adapters (HTTP, gRPC, MCP) on this crate. Two more crates are
 //! built on it and reached through ports it defines: the host of signed
 //! backend packs (`kapsl-backend-host`) through
-//! [`runtime::model::BackendPacks`], and the managed server backends
-//! (`kapsl-managed-servers`) through
+//! [`runtime::model::BackendPacks`], and the managed backends
+//! (`kapsl-managed-host`) through [`runtime::resources::PackHost`] and
 //! [`runtime::resources::ManagedDeployment`]. Nothing here depends on them.
 
 pub mod http_client;
