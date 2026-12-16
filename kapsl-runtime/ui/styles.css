@@ -512,6 +512,9 @@ body.auth-locked {
 }
 
 .stat-chip-value {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     color: var(--text);
     font-weight: 700;
 }
@@ -700,6 +703,10 @@ body.auth-locked {
     color: var(--text-3);
 }
 
+.panel-header p.note-warn {
+    color: var(--warn);
+}
+
 .panel-title-row {
     display: flex;
     align-items: center;
@@ -835,6 +842,15 @@ body.auth-locked {
     gap: 10px;
     align-items: center;
     flex-wrap: wrap;
+}
+
+.remote-transfer-form {
+    margin-top: 10px;
+}
+
+.remote-transfer-form .input {
+    flex: 1 1 220px;
+    width: auto;
 }
 
 .remote-artifacts-meta {
@@ -1064,6 +1080,25 @@ code {
     border: 1px solid var(--border);
     background: var(--surface-2);
     color: var(--text-2);
+}
+
+/* Why a model that is down is down. */
+.model-note {
+    margin-top: var(--space-2);
+    font-size: 12px;
+    color: var(--text-2);
+    overflow-wrap: anywhere;
+}
+
+.model-note.error {
+    color: var(--bad);
+}
+
+.model-card .model-note {
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
 }
 
 .model-metrics {
