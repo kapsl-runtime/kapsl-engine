@@ -23,6 +23,9 @@ from managed_vllm_gpu_conformance import parse_prometheus
 METRICS_SAMPLE_INTERVAL_SECONDS = 0.01
 METRICS_REQUEST_TIMEOUT_SECONDS = 2.0
 RELEASE_TIMEOUT_SECONDS = 10.0
+# A llama.cpp model runs from its signed pack, and the device pool labels the
+# pack's allocations with the pack id: `llama-cpp:<model>:<replica>:<class>`.
+LLAMA_POOL_OWNER = "llama-cpp"
 
 
 @dataclass(frozen=True)
@@ -235,8 +238,8 @@ def validate_mixed_memory(
     # Admission is established with the model-load representative while the
     # persistent shared KV allocation is charged to the same workload under
     # its exact class. Bind both samples to the selected primary replica so an
-    # unrelated GGUF model cannot satisfy this gate.
-    workload = f"gguf:{llama_model_id}:0"
+    # unrelated llama.cpp model cannot satisfy this gate.
+    workload = f"{LLAMA_POOL_OWNER}:{llama_model_id}:0"
     admission_owner = f"{workload}:persistent-weights"
     kv_owner = f"{workload}:kv-cache"
     llama_admitted = _integral_by_device(
@@ -346,7 +349,7 @@ def idle_pool_baseline(metrics_text: str, *, llama_model_id: int) -> dict[str, i
     to zero.
     """
     metrics = parse_prometheus(metrics_text)
-    workload = f"gguf:{llama_model_id}:0"
+    workload = f"{LLAMA_POOL_OWNER}:{llama_model_id}:0"
     admitted = _integral_by_device(
         metrics,
         "kapsl_gpu_device_pool_owner_admitted",
@@ -387,7 +390,7 @@ def validate_released_mixed_memory(
             f"{baseline_allocated}"
         )
     metrics = parse_prometheus(metrics_text)
-    workload = f"gguf:{llama_model_id}:0"
+    workload = f"{LLAMA_POOL_OWNER}:{llama_model_id}:0"
     admission_owner = f"{workload}:persistent-weights"
     kv_owner = f"{workload}:kv-cache"
     admitted = _integral_by_device(
