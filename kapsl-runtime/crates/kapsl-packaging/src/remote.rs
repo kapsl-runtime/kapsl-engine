@@ -4,6 +4,7 @@ use crate::transfer::{
     artifact_url_for_remote, ArtifactTransport, HttpArtifactTransport, RemoteHttpRequestError,
 };
 use crate::types::{PullKapslRequest, PullKapslResponse, PushKapslRequest, PushKapslResponse};
+use kapsl_engine_core::paths::display_path;
 use std::fs;
 use std::path::PathBuf;
 
@@ -143,7 +144,7 @@ fn pull_kapsl_from_remote_with_transport(
         status: "ok".to_string(),
         remote_url,
         artifact_url,
-        kapsl_path: absolute_output_path.to_string_lossy().to_string(),
+        kapsl_path: display_path(&absolute_output_path),
         bytes_downloaded,
     })
 }
@@ -188,9 +189,10 @@ mod tests {
             &self,
             _artifact_url: &str,
             _authorization_header: Option<&str>,
-            _output_path: &Path,
+            output_path: &Path,
         ) -> Result<u64, RemoteHttpRequestError> {
-            unreachable!()
+            fs::write(output_path, b"package").expect("write pulled package");
+            Ok(7)
         }
     }
 
@@ -220,5 +222,31 @@ mod tests {
             "https://example.invalid/api/v1/aimod/team/model:latest"
         );
         assert_eq!(uploads[0].2.as_deref(), Some("Bearer secret"));
+    }
+
+    #[test]
+    fn pull_reports_an_absolute_path_without_the_windows_verbatim_prefix() {
+        let temporary =
+            TempDirGuard::new("kapsl-pulled-package-path").expect("create temporary directory");
+        let request = PullKapslRequest {
+            target: "team/model:latest".to_string(),
+            destination_dir: Some(temporary.path().to_string_lossy().to_string()),
+            remote_url: Some("https://example.invalid/api/v1".to_string()),
+            remote_token: Some("secret".to_string()),
+            interactive_login: false,
+        };
+
+        let response =
+            pull_kapsl_from_remote_with_transport(&request, &RecordingTransport::default())
+                .expect("pull through injected transport");
+
+        let path = Path::new(&response.kapsl_path);
+        assert!(path.is_absolute(), "{}", response.kapsl_path);
+        assert!(path.is_file(), "{}", response.kapsl_path);
+        assert!(
+            !response.kapsl_path.starts_with(r"\\?\"),
+            "{}",
+            response.kapsl_path
+        );
     }
 }

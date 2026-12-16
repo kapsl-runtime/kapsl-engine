@@ -25,7 +25,11 @@ env:
 jobs:
   prepare-version:
     name: Resolve beta version
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
+    # develop, or a release/* branch whose fixes must be checked before the
+    # stable tag.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
