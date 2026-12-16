@@ -8,7 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
-use super::replica::{ManagedReplica, ModelReports, Phase, Sampled};
+use super::replica::{ManagedReplica, ModelReports, Phase, Sampled, KV_ACTIVATION_POLL};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
 use crate::{
     MAX_CONSECUTIVE_HEALTH_FAILURES, MAX_RESTARTS, SUPERVISOR_BACKOFF, SUPERVISOR_INTERVAL,
@@ -179,7 +179,7 @@ impl ManagedReplica {
                 policy.cancel_grace
             ));
         }
-        let health = session.health();
+        let health = session.health().and_then(|()| self.confirm_kv());
         let failure = health.clone().err();
         self.state.lock().health = Sampled::now(health);
         let Some(failure) = failure else {
@@ -194,6 +194,24 @@ impl ManagedReplica {
             "{} health checks in a row failed, the last with: {failure}",
             *health_failures
         ))
+    }
+
+    /// Find the backend of a healthy adapter ready on the KV control plane
+    /// and publish that, so the replica is given requests. A backend whose
+    /// KV memory was taken away is not ready, and that counts like a failed
+    /// health check: the adapter is replaced when it lasts.
+    fn confirm_kv(&self) -> Result<(), String> {
+        let was_registered = self
+            .state
+            .lock()
+            .kv_gate
+            .is_some_and(|gate| gate.registered);
+        let gate = self.kv_gate(was_registered)?;
+        let mut state = self.state.lock();
+        if state.loaded.is_some() {
+            state.kv_gate = gate;
+        }
+        Ok(())
     }
 
     /// Stop the failed adapter, start a new one and load the model again.
@@ -329,8 +347,17 @@ impl ManagedReplica {
             return Err(EngineError::resource_exhausted(reason));
         }
         session.load_blocking(model_path, self.grant(session, Vec::new(), planned))?;
+        let loaded_at = Instant::now();
+        let kv_gate = loop {
+            if let Some(gate) = self.kv_gate_of_load(loaded_at) {
+                break gate.map_err(EngineError::backend)?;
+            }
+            std::thread::sleep(KV_ACTIVATION_POLL);
+        };
         let reports = ModelReports::read(session)?;
-        reports.store(&mut self.state.lock());
+        let mut state = self.state.lock();
+        state.kv_gate = kv_gate;
+        reports.store(&mut state);
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 use super::kv::KvLink;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
-use kapsl_engine_core::runtime::kv::ProvisionalKvLauncherPermit;
+use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
 use kapsl_pack_manifest::PackManifest;
 use parking_lot::Mutex;
@@ -33,6 +33,9 @@ pub(crate) struct Launch {
     /// of its registration. It lasts over the replica's restarts and ends
     /// when the replica is stopped or given up.
     pub(crate) kv_launcher: Mutex<Option<ProvisionalKvLauncherPermit>>,
+    /// Advanced by the KV control plane before it takes KV memory away from
+    /// the replica's backend. It lasts over the replica's restarts.
+    pub(crate) kv_fence: Option<Arc<ManagedKvReadinessFence>>,
 }
 
 impl Launch {

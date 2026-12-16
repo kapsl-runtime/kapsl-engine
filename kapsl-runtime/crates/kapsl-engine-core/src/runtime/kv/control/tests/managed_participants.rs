@@ -2,10 +2,12 @@
 //! fences, and the vLLM snapshot.
 
 use crate::runtime::kv::control::tests::{
-    activate_shared, allowed_test_profiles, reservation, shared_attachment, shared_registration,
-    test_memory, TestSharedBacking, TestSharedProvisioner,
+    activate_shared, allowed_test_profiles, registration, reservation, shared_attachment,
+    shared_registration, test_memory, TestSharedBacking, TestSharedProvisioner,
 };
-use crate::runtime::kv::control::{ExternalKvCoordinator, ManagedKvReadinessFence};
+use crate::runtime::kv::control::{
+    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedParticipantState,
+};
 use kapsl_kv_abi::{KvMemoryDomain, KvReleaseCompletion, KvSharedPoolDetachRequest};
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,6 +156,58 @@ fn validated_detach_fences_managed_readiness_but_invalid_detach_does_not() {
         .unwrap();
     assert_eq!(fence.snapshot(), 1);
     assert_eq!(coordinator.participant_count(), 0);
+}
+
+#[test]
+fn a_managed_participant_s_state_follows_its_registration_and_its_pool() {
+    use kapsl_kv_abi::KvCoordinator as _;
+
+    let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
+        test_memory(),
+        Duration::from_secs(30),
+        Some(Arc::new(TestSharedProvisioner {
+            backing: Arc::new(TestSharedBacking::default()),
+        })),
+        allowed_test_profiles(),
+    )
+    .unwrap();
+    let state = |base: &str| coordinator.managed_participant_state(base).unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Absent);
+
+    // A shared pool serves no lease until the backend attached it and the
+    // coordinator activated it.
+    let mut shared = shared_registration();
+    shared.participant_id = "kapsl-model-1:engine-a".to_string();
+    let receipt = coordinator.register(&shared).unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Inactive);
+    let attachment = shared_attachment(&receipt);
+    coordinator
+        .attach(&shared.participant_id, &attachment)
+        .unwrap();
+    coordinator
+        .activate(&shared.participant_id, receipt.participant_epoch)
+        .unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Active);
+    // Another backend's name that starts the same way is another name.
+    assert_eq!(state("kapsl-model-10"), ManagedParticipantState::Absent);
+
+    // A participant that runs its own pool has nothing to activate.
+    let mut opaque = registration();
+    opaque.participant_id = "kapsl-model-2:scheduler".to_string();
+    coordinator.register(&opaque).unwrap();
+    assert_eq!(state("kapsl-model-2"), ManagedParticipantState::Connected);
+
+    // Two live participants under one name are refused, not guessed at.
+    opaque.participant_id = "kapsl-model-2:other".to_string();
+    coordinator.register(&opaque).unwrap();
+    assert!(coordinator
+        .managed_participant_state("kapsl-model-2")
+        .is_err());
+
+    coordinator
+        .retire_participants_after_backend_exit("kapsl-model-1")
+        .unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Absent);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use kapsl_engine_api::{
     BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology,
     MemoryReport,
 };
+use kapsl_engine_core::runtime::kv::ManagedParticipantState;
 use kapsl_managed_abi::{Admission, Capabilities};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -25,6 +26,23 @@ use tokio::sync::Semaphore;
 /// How old a sampled report may be before the adapter is asked again. The
 /// runtime reads the reports far more often than they change.
 const SAMPLE_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// How long the shared KV pool of a backend gets to become active once the
+/// adapter answered the load.
+const KV_ACTIVATION_WAIT: Duration = Duration::from_secs(10);
+pub(super) const KV_ACTIVATION_POLL: Duration = Duration::from_millis(50);
+
+/// What the engine's KV control plane held for a replica's backend when the
+/// replica was last found ready to serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KvGate {
+    /// The revision of the replica's fence then. The control plane advances
+    /// the fence before it takes KV memory away from the backend, so a
+    /// gate with an older revision is closed.
+    epoch: u64,
+    /// Whether the backend had registered a KV participant.
+    pub(super) registered: bool,
+}
 
 /// A value the adapter reported, and when.
 pub(super) struct Sampled<T> {
@@ -78,6 +96,9 @@ pub(super) struct ReplicaState {
     /// How the loaded model takes part in the engine's KV memory, for a
     /// pack that declares it does.
     pub(super) kv: Option<(KvBackendCapabilities, Option<KvTopology>)>,
+    /// The loaded model's standing with the KV control plane, for a replica
+    /// whose backend may register there.
+    pub(super) kv_gate: Option<KvGate>,
     /// Adapters that were started and never served, and whose process
     /// groups could not be proven gone.
     pub(super) orphans: Vec<Arc<AdapterSession>>,
@@ -174,6 +195,7 @@ impl ManagedReplica {
                 model_info: None,
                 batching: BatchingPolicy::none(),
                 kv: None,
+                kv_gate: None,
                 orphans: Vec::new(),
             }),
             slot,
@@ -255,10 +277,75 @@ impl ManagedReplica {
     /// The adapter, if the replica serves.
     pub(super) fn serving(&self) -> Result<Arc<AdapterSession>, EngineError> {
         let state = self.state.lock();
-        match self.unavailable(&state.phase) {
+        match self
+            .unavailable(&state.phase)
+            .or_else(|| self.kv_withdrawn(&state))
+        {
             None => Ok(self.current()),
             Some(reason) => Err(EngineError::backend(reason)),
         }
+    }
+
+    /// What the KV control plane holds for the replica's backend now.
+    ///
+    /// Returns the gate to publish when the backend may be given requests,
+    /// and the reason when it may not: its shared pool is not active, or
+    /// the participant it had registered (`was_registered`) is gone.
+    /// `None` for a replica the KV control plane does not know.
+    pub(super) fn kv_gate(&self, was_registered: bool) -> Result<Option<KvGate>, String> {
+        let (Some(fence), Some(kv)) = (&self.launch.kv_fence, &self.launch.kv) else {
+            return Ok(None);
+        };
+        let Some(coordinator) = kv.coordinator() else {
+            return Ok(None);
+        };
+        // Read before the participant: what is taken away after this line
+        // advances the fence, and the gate published from here is closed.
+        let epoch = fence.snapshot();
+        let registered = match coordinator
+            .managed_participant_state(&self.launch.participant_base)?
+        {
+            ManagedParticipantState::Absent if was_registered => {
+                return Err("the KV participant of its backend is no longer registered".to_string());
+            }
+            ManagedParticipantState::Absent => false,
+            ManagedParticipantState::Inactive => {
+                return Err("the shared KV pool of its backend is not active".to_string());
+            }
+            ManagedParticipantState::Connected | ManagedParticipantState::Active => true,
+        };
+        Ok(Some(KvGate { epoch, registered }))
+    }
+
+    /// The gate of a model the adapter has just loaded, or `None` while the
+    /// backend's shared pool still has time to become active.
+    pub(super) fn kv_gate_of_load(
+        &self,
+        loaded_at: Instant,
+    ) -> Option<Result<Option<KvGate>, String>> {
+        match self.kv_gate(false) {
+            Err(_) if loaded_at.elapsed() < KV_ACTIVATION_WAIT => None,
+            gate => Some(
+                gate.map_err(|reason| format!("{} loaded the model, but {reason}", self.label())),
+            ),
+        }
+    }
+
+    /// Why a loaded model is given no request although its adapter runs:
+    /// the KV control plane took KV memory away from the backend, or
+    /// fenced it, after the replica was last found ready. The supervisor's
+    /// next look opens the gate again or counts a failed health check.
+    pub(super) fn kv_withdrawn(&self, state: &ReplicaState) -> Option<String> {
+        let fence = self.launch.kv_fence.as_ref()?;
+        state.loaded.as_ref()?;
+        let published = state.kv_gate.map(|gate| gate.epoch);
+        (published != Some(fence.snapshot())).then(|| {
+            format!(
+                "{} is given no requests: the engine's KV control plane changed what its \
+                 backend holds, and the replica was not found ready since",
+                self.label()
+            )
+        })
     }
 
     /// The engine's error for a command `session` did not answer. A closed
@@ -414,6 +501,13 @@ impl ManagedReplica {
         session
             .load(model_path, self.grant(&session, Vec::new(), limits))
             .await?;
+        let loaded_at = Instant::now();
+        let kv_gate = loop {
+            if let Some(gate) = self.kv_gate_of_load(loaded_at) {
+                break gate.map_err(EngineError::backend)?;
+            }
+            tokio::time::sleep(KV_ACTIVATION_POLL).await;
+        };
         let reports = ModelReports::read(&session)?;
         let mut state = self.state.lock();
         if let Some(reason) = self.unavailable(&state.phase) {
@@ -421,6 +515,7 @@ impl ManagedReplica {
         }
         // The model serves, and the supervisor watches it from now on.
         state.loaded = Some(model_path.to_path_buf());
+        state.kv_gate = kv_gate;
         reports.store(&mut state);
         Ok(())
     }
@@ -484,7 +579,10 @@ impl ManagedReplica {
             session
         };
         let health = session.health();
-        self.state.lock().health.value = health.clone();
+        let mut state = self.state.lock();
+        // A healthy adapter whose backend lost its KV memory does not serve.
+        let health = health.and_then(|()| self.kv_withdrawn(&state).map_or(Ok(()), Err));
+        state.health.value = health.clone();
         health.map_err(EngineError::backend)
     }
 }

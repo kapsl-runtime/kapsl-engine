@@ -7,9 +7,10 @@ use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
+use crate::deployment::{kv_trim_candidate, trim_kv_pool};
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
-use kapsl_engine_core::runtime::memory::MemoryOwner;
+use kapsl_engine_core::runtime::memory::{KvTrimCandidate, MemoryOwner};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
@@ -19,6 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 /// Runs every managed pack of this engine: one adapter process per replica.
 ///
@@ -117,6 +119,12 @@ impl ManagedPackHost {
             .filter_map(Weak::upgrade)
             .filter(|replica| !replica.is_stopped())
             .collect()
+    }
+
+    /// The engine's KV coordinator, once the runtime has installed it in a
+    /// host that is connected to the KV control plane.
+    fn coordinator(&self) -> Option<Arc<ExternalKvCoordinator>> {
+        self.kv.as_ref().and_then(|kv| kv.coordinator())
     }
 
     /// The replicas whose backends may register with the KV control plane.
@@ -268,6 +276,12 @@ impl PackHost for ManagedPackHost {
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
         };
+        let kv_fence = match &kv {
+            Some(kv) => kv
+                .fence(&participant_base)
+                .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
+            None => None,
+        };
         let launch = Launch {
             spec,
             manifest: manifest.clone(),
@@ -293,6 +307,7 @@ impl PackHost for ManagedPackHost {
             participant_base,
             kv,
             kv_launcher: Mutex::new(kv_launcher),
+            kv_fence,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);
@@ -310,7 +325,7 @@ impl PackHost for ManagedPackHost {
     }
 
     fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
-        let Some(coordinator) = self.kv.as_ref().and_then(|kv| kv.coordinator()) else {
+        let Some(coordinator) = self.coordinator() else {
             return Vec::new();
         };
         self.kv_replicas()
@@ -324,10 +339,47 @@ impl PackHost for ManagedPackHost {
             .collect()
     }
 
+    /// The KV pools of the model's replicas that can give memory back right
+    /// now, each with the floor it may be trimmed to. A pool qualifies
+    /// when the coordinator can resize it and its backend holds no
+    /// sequence: only then is its tail known to be free.
+    fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
+        let Some(coordinator) = self.coordinator() else {
+            return Vec::new();
+        };
+        self.kv_replicas()
+            .into_iter()
+            .filter(|replica| replica.model_id() == model_id)
+            .filter_map(|replica| {
+                let base = replica.participant_base();
+                let resize = coordinator.managed_vllm_resize_snapshot(base).ok()??;
+                let devices = coordinator.managed_vllm_kv_snapshot(base).ok()?;
+                let candidate = kv_trim_candidate(base, &resize, &devices)?;
+                Some((replica.replica_id(), candidate))
+            })
+            .collect()
+    }
+
     fn has_kv_participant(&self, participant_id: &str) -> bool {
         self.kv_replicas()
             .iter()
             .any(|replica| replica.participant_base() == participant_id)
+    }
+
+    /// Shrink the pool of one replica's backend to `target_block_count`
+    /// and wait until the memory is unmapped and its charge released.
+    /// Returns the block count reached. A trim never drains a busy tail:
+    /// it fails when a sequence started in the meantime.
+    async fn trim_kv(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let coordinator = self.coordinator().ok_or_else(|| {
+            "the host of managed packs has no KV coordinator installed".to_string()
+        })?;
+        trim_kv_pool(coordinator, participant_id, target_block_count, timeout).await
     }
 
     /// Stop the adapters of a model's replicas at the lifecycle boundary,

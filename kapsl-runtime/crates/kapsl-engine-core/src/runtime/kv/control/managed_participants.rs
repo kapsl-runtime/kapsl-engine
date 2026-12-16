@@ -3,7 +3,7 @@
 
 use crate::runtime::kv::control::{
     managed_bases_overlap, managed_participant_id_locked, participant_matches_managed_base,
-    CoordinatorState, ExternalKvCoordinator, ManagedKvReadinessFence,
+    CoordinatorState, ExternalKvCoordinator, ManagedKvReadinessFence, ManagedParticipantState,
 };
 use crate::runtime::memory::MemoryOwner;
 use std::sync::Weak;
@@ -163,6 +163,35 @@ impl ExternalKvCoordinator {
             )
         })?;
         Ok(activation.active)
+    }
+
+    /// How far the one participant registered under a managed backend's
+    /// base ID is. Unlike [`Self::managed_participant_is_active`] this also
+    /// answers for a participant without a shared pool.
+    ///
+    /// More than one live participant under the base is a lifecycle
+    /// violation and an error, as it is there.
+    pub fn managed_participant_state(
+        &self,
+        participant_base: &str,
+    ) -> Result<ManagedParticipantState, String> {
+        let state = self.state.lock();
+        let mut matches = state.participants.iter().filter(|(participant_id, _)| {
+            participant_matches_managed_base(participant_id, participant_base)
+        });
+        let Some((_, participant)) = matches.next() else {
+            return Ok(ManagedParticipantState::Absent);
+        };
+        if matches.next().is_some() {
+            return Err(format!(
+                "multiple live KV participants match managed base '{participant_base}'"
+            ));
+        }
+        Ok(match &participant.shared_activation {
+            None => ManagedParticipantState::Connected,
+            Some(activation) if activation.active => ManagedParticipantState::Active,
+            Some(_) => ManagedParticipantState::Inactive,
+        })
     }
 
     /// The ledger owner the managed participant's KV is charged to, or

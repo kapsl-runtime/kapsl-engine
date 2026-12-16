@@ -9,7 +9,8 @@
 use crate::{absolute_path, sanitize_identifier};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::kv::{
-    ExternalKvCoordinator, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
+    ExternalKvCoordinator, ManagedKvReadinessFence, ProvisionalKvLauncher,
+    ProvisionalKvLauncherPermit,
 };
 use parking_lot::RwLock;
 use serde_json::{json, Value};
@@ -76,6 +77,22 @@ impl KvLink {
         self.coordinator()
             .map(|coordinator| coordinator.allow_provisional_launcher(launcher))
             .transpose()
+    }
+
+    /// A fence the coordinator advances before it takes KV memory away from
+    /// what registers under `participant_base`: on a detach, a retirement
+    /// or a failed resize. The coordinator keeps it for as long as the
+    /// caller does. Without a coordinator nothing can be taken away.
+    pub(crate) fn fence(
+        &self,
+        participant_base: &str,
+    ) -> Result<Option<Arc<ManagedKvReadinessFence>>, String> {
+        let Some(coordinator) = self.coordinator() else {
+            return Ok(None);
+        };
+        let fence = Arc::new(ManagedKvReadinessFence::new());
+        coordinator.register_managed_readiness_fence(participant_base, Arc::downgrade(&fence))?;
+        Ok(Some(fence))
     }
 
     /// Retire every KV participant registered under `participant_base`,
