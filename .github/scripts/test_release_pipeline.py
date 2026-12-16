@@ -1179,7 +1179,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         )
         self.assertIn('run_case bundle "$candidate_port" "$bundle_path"', certify)
         self.assertIn("--offline", certify)
-        self.assertIn("Activated signed llama.cpp backend pack llama-cpp/cpu", certify)
+        self.assertIn("on backend pack llama-cpp/cpu version", certify)
         self.assertIn("Downloading Kapsl backend", certify)
         # The default feature set is the one portable installers ship.
         build = certify.split("cargo build", 1)[1].split("\n\n", 1)[0]

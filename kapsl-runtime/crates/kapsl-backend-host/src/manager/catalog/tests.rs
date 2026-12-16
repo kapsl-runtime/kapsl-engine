@@ -137,7 +137,8 @@ pub(crate) fn contract_build(
         "installed_bytes": 4096,
         "files": { (entrypoint): sha256(ENTRYPOINT), "LICENSE": sha256(LICENSE) },
         "licenses": [{ "name": "Apache-2.0", "path": "LICENSE" }],
-        "artifact": format!("file://{}", artifact.display()),
+        // A URL separates with `/`, also for a Windows path.
+        "artifact": format!("file://{}", artifact.display()).replace('\\', "/"),
         "download_bytes": fs::metadata(&artifact).unwrap().len(),
         "sha256": digest,
         "signature": sign_artifact(signing, &digest)

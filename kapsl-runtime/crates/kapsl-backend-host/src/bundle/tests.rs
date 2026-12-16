@@ -309,7 +309,7 @@ fn single_model_offline_bundle_round_trips_from_cache() {
 }
 
 #[test]
-fn linux_multi_model_bundle_deduplicates_onnx_cpu_pack() {
+fn multi_model_bundle_deduplicates_onnx_cpu_pack() {
     let (root, manager) = bundle_manager_fixture();
     let model_a = package_model(root.path(), "onnx-a", false, None);
     let model_b = package_model(root.path(), "onnx-b", false, None);
@@ -318,7 +318,7 @@ fn linux_multi_model_bundle_deduplicates_onnx_cpu_pack() {
         &BundleRequest {
             model: vec![model_a, model_b],
             output: output.clone(),
-            target: Some("linux-x86_64-cpu".to_string()),
+            target: Some(format!("{}-cpu", current_platform())),
             backend_artifacts_dir: Some(root.path().to_path_buf()),
         },
         &DeviceInfo::probe(),
@@ -334,7 +334,7 @@ fn linux_multi_model_bundle_deduplicates_onnx_cpu_pack() {
 }
 
 #[test]
-fn linux_multi_model_bundle_deduplicates_llama_cpp_cpu_pack() {
+fn multi_model_bundle_deduplicates_llama_cpp_cpu_pack() {
     let (root, manager) = bundle_manager_fixture();
     let model_a = package_gguf_model(root.path(), "gguf-a");
     let model_b = package_gguf_model(root.path(), "gguf-b");
@@ -343,7 +343,7 @@ fn linux_multi_model_bundle_deduplicates_llama_cpp_cpu_pack() {
         &BundleRequest {
             model: vec![model_a, model_b],
             output: output.clone(),
-            target: Some("linux-x86_64-cpu".to_string()),
+            target: Some(format!("{}-cpu", current_platform())),
             backend_artifacts_dir: Some(root.path().to_path_buf()),
         },
         &DeviceInfo::probe(),
