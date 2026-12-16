@@ -80,25 +80,88 @@ fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
     (runtime, model)
 }
 
+/// A value that cannot be a backend id, and pack settings that are not an
+/// object, are refused before anything is loaded.
 #[tokio::test]
-async fn an_unknown_serving_backend_is_a_bad_request() {
+async fn a_serving_backend_that_is_no_backend_id_is_a_bad_request() {
     let (runtime, model) = runtime_and_model("start-unknown-backend");
     let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
         model_runtime: runtime.clone(),
     });
 
+    for request in [
+        serde_json::json!({"serving_backend": "not a backend!"}),
+        serde_json::json!({"serving_backend": 7}),
+        serde_json::json!({"pack_settings": ["threads=4"]}),
+    ] {
+        let mut body = request.clone();
+        body["model_path"] = model.to_string_lossy().into();
+        let response = local_request()
+            .method("POST")
+            .path("/api/models/start?wait=true")
+            .json(&body)
+            .reply(&routes)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{request}");
+        assert!(runtime.models().registry().list().is_empty(), "{request}");
+    }
+}
+
+/// The reply of a start request whose load failed, and its error.
+async fn failed_start(name: &str, request: serde_json::Value) -> String {
+    let (runtime, model) = runtime_and_model(name);
+    let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
+        model_runtime: runtime.clone(),
+    });
+    let mut body = request;
+    body["model_path"] = model.to_string_lossy().into();
+
     let response = local_request()
         .method("POST")
         .path("/api/models/start?wait=true")
-        .json(&serde_json::json!({
-            "model_path": model.to_string_lossy(),
-            "serving_backend": "tensorrt",
-        }))
+        .json(&body)
         .reply(&routes)
         .await;
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(runtime.models().registry().list().is_empty());
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("JSON reply");
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{body}"
+    );
+    assert_eq!(body["status"], "failed", "{body}");
+    body["error"].as_str().expect("error message").to_string()
+}
+
+/// Any backend id is a request for the backend pack that declares it. This
+/// runtime has no pack index to find one in, and the load says so.
+#[tokio::test]
+async fn a_requested_backend_pack_needs_a_pack_index() {
+    let error = failed_start(
+        "start-pack-backend",
+        serde_json::json!({"serving_backend": "tensorrt"}),
+    )
+    .await;
+    assert!(
+        error.contains("the requested serving backend `tensorrt` is served by a backend pack"),
+        "{error}"
+    );
+}
+
+/// Pack settings are for a backend pack chosen from the pack manifests: a
+/// load that no such pack serves does not drop them silently.
+#[tokio::test]
+async fn pack_settings_are_refused_for_a_load_no_backend_pack_serves() {
+    let error = failed_start(
+        "start-pack-settings",
+        serde_json::json!({"pack_settings": {"threads": 4}}),
+    )
+    .await;
+    assert!(
+        error.contains("`threads` was given as a pack setting"),
+        "{error}"
+    );
 }
 
 /// The request decides instead of the package, and is held to the model's
@@ -218,4 +281,23 @@ async fn starting_a_failed_model_again_keeps_its_options() {
     let (status, error) = start(&runtime, other).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
     assert!(!error.contains(vllm), "{error}");
+}
+
+/// The pack settings a model was started with come back with it.
+#[tokio::test]
+async fn starting_a_failed_model_again_keeps_its_pack_settings() {
+    let (runtime, model) = runtime_and_model("start-again-pack-settings");
+    let refused = "`threads` was given as a pack setting";
+
+    let first = serde_json::json!({
+        "model_id": 7,
+        "model_path": model.to_string_lossy(),
+        "pack_settings": {"threads": 4},
+    });
+    let (_, error) = start(&runtime, first).await;
+    assert!(error.contains(refused), "{error}");
+
+    let (status, error) = start(&runtime, serde_json::json!({"model_id": 7})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    assert!(error.contains(refused), "{error}");
 }

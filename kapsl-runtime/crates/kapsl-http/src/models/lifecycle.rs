@@ -4,7 +4,7 @@ use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
 use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
-use kapsl_engine_core::runtime::model::{ModelRuntime, ServingBackendPolicy};
+use kapsl_engine_core::runtime::model::{BackendRequest, ModelRuntime, SettingOverride};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,10 +122,15 @@ pub(crate) fn build_model_lifecycle_routes(
         /// Idle timeout for this model only; 0 keeps it loaded. Omitted
         /// means the runtime's configured timeout applies.
         idle_unload_seconds: Option<u64>,
-        /// Engine to serve this model with, in place of the package's
-        /// `metadata.serving.backend`: `auto`, `llama_cpp`, `vllm` or
-        /// `sglang`. Omitted means the package decides.
-        serving_backend: Option<ServingBackendPolicy>,
+        /// Backend to serve this model with, in place of the package's
+        /// `metadata.serving.backend`: `auto`, `llama_cpp`, `vllm`, `sglang`,
+        /// or another backend by pack id or alias. Omitted means the package
+        /// decides.
+        serving_backend: Option<BackendRequest>,
+        /// Settings for the backend pack that serves this model, on top of
+        /// the ones the package holds for it. `null` removes a setting.
+        #[serde(default)]
+        pack_settings: serde_json::Map<String, serde_json::Value>,
     }
 
     /// `?wait=true` holds the response until the load is admitted and active,
@@ -242,8 +247,17 @@ pub(crate) fn build_model_lifecycle_routes(
                         StatusCode::BAD_REQUEST,
                     );
                 };
-                let options =
-                    options.overridden_by(req.topology, req.tp_degree, req.serving_backend);
+                let pack_settings = req
+                    .pack_settings
+                    .into_iter()
+                    .map(|(key, value)| SettingOverride { key, value })
+                    .collect();
+                let options = options.overridden_by(
+                    req.topology,
+                    req.tp_degree,
+                    req.serving_backend,
+                    pack_settings,
+                );
                 log::info!(
                     "Attempting to start model {} from path: {:?}",
                     model_id,

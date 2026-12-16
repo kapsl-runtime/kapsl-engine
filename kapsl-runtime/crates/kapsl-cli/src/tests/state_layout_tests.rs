@@ -36,6 +36,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         topology: "data-parallel".to_string(),
         tp_degree: 1,
         serving_backend: None,
+        pack_setting: Vec::new(),
         idle_unload_seconds: None,
         idle_unload_model: Vec::new(),
         idle_reload: false,

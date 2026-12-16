@@ -15,9 +15,9 @@ use crate::runtime::model::BackendPacks;
 use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::model::{
     inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, PackRoute, PackRouteRefusal,
-    PackRouting, ResolvedServingBackend, ServingBackendDecision, ServingBackendPolicy,
-    ServingBackendSource,
+    validate_model_contract, validate_runtime_serving_backend, BackendRequest, PackRoute,
+    PackRouteRefusal, PackRouting, ResolvedServingBackend, ServingBackendDecision,
+    ServingBackendPolicy, ServingBackendSource, SettingOverride,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -56,9 +56,13 @@ pub struct ModelLoadDefaults {
 pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
-    /// The serving backend this load asks for, replacing the package's
-    /// `metadata.serving.backend`. `None` lets the package decide.
-    pub(crate) serving_backend: Option<ServingBackendPolicy>,
+    /// The backend this load asks for, replacing the package's
+    /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
+    /// `None` lets the package decide.
+    pub(crate) serving_backend: Option<BackendRequest>,
+    /// The operator's settings for the backend pack that serves this load,
+    /// on top of the ones the package holds for it.
+    pub(crate) pack_settings: Vec<SettingOverride>,
 }
 
 impl ModelLoadOptions {
@@ -67,26 +71,44 @@ impl ModelLoadOptions {
             topology: topology.into(),
             tp_degree,
             serving_backend: None,
+            pack_settings: Vec::new(),
         }
     }
 
     /// Ask for `backend` instead of the package's own serving backend.
-    pub fn with_serving_backend(mut self, backend: Option<ServingBackendPolicy>) -> Self {
+    pub fn with_serving_backend(mut self, backend: Option<BackendRequest>) -> Self {
         self.serving_backend = backend;
         self
     }
 
-    /// Replace the options a request names and keep the others.
+    /// Override settings of the backend pack that serves the load. Only a
+    /// load served by a backend pack chosen from the pack manifests takes
+    /// them; any other load is refused.
+    pub fn with_pack_settings(mut self, settings: Vec<SettingOverride>) -> Self {
+        self.pack_settings = settings;
+        self
+    }
+
+    /// Replace the options a request names and keep the others. Pack settings
+    /// are kept one by one, but only for the same backend: what one backend's
+    /// pack takes means nothing to another's.
     pub fn overridden_by(
         self,
         topology: Option<String>,
         tp_degree: Option<usize>,
-        serving_backend: Option<ServingBackendPolicy>,
+        serving_backend: Option<BackendRequest>,
+        pack_settings: Vec<SettingOverride>,
     ) -> Self {
+        let same_backend = serving_backend.is_none() || serving_backend == self.serving_backend;
+        let mut settings = self.pack_settings;
+        settings
+            .retain(|kept| same_backend && pack_settings.iter().all(|named| named.key != kept.key));
+        settings.extend(pack_settings);
         Self {
             topology: topology.unwrap_or(self.topology),
             tp_degree: tp_degree.unwrap_or(self.tp_degree),
             serving_backend: serving_backend.or(self.serving_backend),
+            pack_settings: settings,
         }
     }
 }
@@ -438,8 +460,9 @@ fn resolve_load_backend(
     let policy_rejected =
         |error: String| format!("Serving backend policy rejected {replica}: {error}");
 
+    let requested = options.serving_backend.as_ref();
     if let Some(routed) =
-        packs.and_then(|packs| packs.route_load(manifest, options.serving_backend))
+        packs.and_then(|packs| packs.route_load(manifest, requested, &options.pack_settings))
     {
         return match routed {
             Ok(route) => Ok(LoadBackend {
@@ -458,10 +481,26 @@ fn resolve_load_backend(
         };
     }
 
+    // What is left is a load for one of the serving policy's routes.
+    let requested = match requested {
+        Some(request) => Some(ServingBackendPolicy::of_request(request).ok_or_else(|| {
+            policy_rejected(format!(
+                "the requested serving backend `{request}` is served by a backend pack, and \
+                 this engine has no pack index to choose one from"
+            ))
+        })?),
+        None => None,
+    };
+    if let Some(setting) = options.pack_settings.first() {
+        return Err(format!(
+            "Pack settings rejected {replica}: `{}` was given as a pack setting, but this load \
+             is not served by a backend pack that takes settings",
+            setting.key
+        ));
+    }
     validate_model_contract(manifest).map_err(contract_rejected)?;
-    let serving_backend =
-        resolve_serving_backend(manifest, options.serving_backend, device_info.has_cuda)
-            .map_err(policy_rejected)?;
+    let serving_backend = resolve_serving_backend(manifest, requested, device_info.has_cuda)
+        .map_err(policy_rejected)?;
     validate_runtime_serving_backend(manifest, serving_backend).map_err(policy_rejected)?;
     Ok(LoadBackend {
         serving_backend,
@@ -1243,5 +1282,45 @@ mod device_memory_plan_tests {
             weights.saturating_mul(2).saturating_add(scratch)
         );
         assert!(planned_native_pool_bytes(weights) > 4 * GIB);
+    }
+}
+
+#[cfg(test)]
+mod load_options_tests {
+    use super::*;
+
+    fn settings(pairs: &[&str]) -> Vec<SettingOverride> {
+        pairs.iter().map(|pair| pair.parse().unwrap()).collect()
+    }
+
+    fn kept() -> ModelLoadOptions {
+        ModelLoadOptions::new("tensor-parallel", 2)
+            .with_serving_backend(Some(BackendRequest::Pack("vllm".to_string())))
+            .with_pack_settings(settings(&["threads=4", "batch=8"]))
+    }
+
+    #[test]
+    fn a_request_replaces_only_the_options_it_names() {
+        let same = kept().overridden_by(None, None, None, Vec::new());
+        assert_eq!(same.topology, "tensor-parallel");
+        assert_eq!(same.tp_degree, 2);
+        assert_eq!(same.serving_backend, kept().serving_backend);
+        assert_eq!(same.pack_settings, kept().pack_settings);
+
+        let named = kept().overridden_by(None, Some(4), None, settings(&["threads=6"]));
+        assert_eq!(named.tp_degree, 4);
+        assert_eq!(named.pack_settings, settings(&["batch=8", "threads=6"]));
+    }
+
+    #[test]
+    fn pack_settings_are_kept_only_for_the_same_backend() {
+        let vllm = kept().serving_backend;
+        let same = kept().overridden_by(None, None, vllm, Vec::new());
+        assert_eq!(same.pack_settings, kept().pack_settings);
+
+        let sglang = Some(BackendRequest::Pack("sglang".to_string()));
+        let other = kept().overridden_by(None, None, sglang.clone(), settings(&["batch=2"]));
+        assert_eq!(other.serving_backend, sglang);
+        assert_eq!(other.pack_settings, settings(&["batch=2"]));
     }
 }

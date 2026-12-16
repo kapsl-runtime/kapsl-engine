@@ -80,7 +80,8 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "topology": "data-parallel",
   "tp_degree": 1,
   "idle_unload_seconds": 600,
-  "serving_backend": "vllm"
+  "serving_backend": "vllm",
+  "pack_settings": {}
 }
 ```
 
@@ -89,7 +90,8 @@ giving the ID of an inactive model loads `model_path` under that ID.
 
 To start a stopped model again, send its `model_id` without `model_path`. It
 loads the package it last had, with the same options unless the request names
-others. Do not send the `model_path` listed by `GET /api/models` instead: for a
+others. `pack_settings` then changes only the settings it names, and naming
+another `serving_backend` drops the settings kept for the old one. Do not send the `model_path` listed by `GET /api/models` instead: for a
 loaded package that is the extracted model file, which has no manifest.
 
 The request returns `202` once the load is queued. With `?wait=true` it waits:
@@ -97,10 +99,14 @@ The request returns `202` once the load is queued. With `?wait=true` it waits:
 the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
 is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
 idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
-`serving_backend` (`auto`, `llama_cpp`, `vllm` or `sglang`) chooses the engine
-for this load instead of the package's `metadata.serving.backend`. An unknown
-value is `400`; one the model cannot use fails the load
-([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`serving_backend` (`auto`, `llama_cpp`, `vllm`, `sglang`, or another backend
+by the ID or an alias of its pack) chooses the backend for this load instead
+of the package's `metadata.serving.backend`. A value that cannot be a backend
+ID is `400`; a backend no pack declares, or one the model cannot use, fails
+the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`pack_settings` is an object of settings for the backend pack that serves the
+load, on top of the package's; a `null` value removes a setting. A load that
+no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has

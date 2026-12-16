@@ -13,8 +13,8 @@ use kapsl_core::EngineKind;
 use kapsl_engine_core::runtime::config::check_requested_device_usable;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, looks_like_model_file_path, resolve_serving_backend,
-    serving_policy_keeps, validate_model_contract, ResolvedServingBackend, ServingBackendDecision,
-    ServingBackendPolicy,
+    serving_policy_keeps, validate_model_contract, BackendRequest, ResolvedServingBackend,
+    ServingBackendDecision, ServingBackendPolicy,
 };
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
@@ -34,9 +34,9 @@ pub struct BackendPlanRequest {
     pub cuda: Option<bool>,
     /// Do not fetch a backend index; use only a previously verified cached copy.
     pub offline: bool,
-    /// Engine the load would ask for, in place of the package's
-    /// `metadata.serving.backend`.
-    pub serving_backend: Option<ServingBackendPolicy>,
+    /// Backend the load would ask for, in place of the package's
+    /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
+    pub serving_backend: Option<BackendRequest>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -295,7 +295,8 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
             .any(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"));
     // A model that no route of the serving policy keeps is planned on the
     // backend pack the pack manifests choose for it.
-    if !serving_policy_keeps(&manifest, args.serving_backend) {
+    let requested = args.serving_backend.as_ref();
+    if !serving_policy_keeps(&manifest, requested) {
         let mut target = BackendTarget::current(&planned_device_info);
         match args.cuda {
             Some(true) => {
@@ -313,7 +314,7 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
             None => {}
         }
         let manager = BackendManager::from_env(args.offline)?;
-        if let Some(routed) = routed_pack(&manager, &target, &manifest, args.serving_backend)? {
+        if let Some(routed) = routed_pack(&manager, &target, &manifest, requested)? {
             let plan = pack_plan(&manager, &routed, &manifest, has_cuda, cuda_source);
             println!(
                 "{}",
@@ -324,7 +325,9 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         }
     }
     validate_model_contract(&manifest)?;
-    let decision = resolve_serving_backend(&manifest, args.serving_backend, has_cuda)?;
+    // What is left names `auto` or one of the serving policy's backends.
+    let requested = requested.and_then(ServingBackendPolicy::of_request);
+    let decision = resolve_serving_backend(&manifest, requested, has_cuda)?;
     planned_device_info.has_cuda = has_cuda;
     let mut memory =
         preliminary_memory_admission(&absolute_path, &manifest, decision, &planned_device_info)?;

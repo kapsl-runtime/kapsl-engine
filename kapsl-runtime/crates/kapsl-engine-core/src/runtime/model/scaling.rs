@@ -307,7 +307,7 @@ mod tests {
             runtime.models().remember_load_options(
                 MODEL_ID,
                 ModelLoadOptions::new("data-parallel", 1)
-                    .with_serving_backend(Some(ServingBackendPolicy::Vllm)),
+                    .with_serving_backend(Some(ServingBackendPolicy::Vllm.into())),
             );
             let error = runtime
                 .plan_scale_up_replica(MODEL_ID, 2, 1002, &model)
@@ -324,7 +324,7 @@ mod tests {
             runtime.models().remember_load_options(
                 MODEL_ID,
                 ModelLoadOptions::new("data-parallel", 1)
-                    .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp)),
+                    .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp.into())),
             );
             let plan = runtime
                 .plan_scale_up_replica(MODEL_ID, 3, 1003, &model)

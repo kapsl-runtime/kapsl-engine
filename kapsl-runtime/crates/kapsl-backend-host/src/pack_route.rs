@@ -6,9 +6,7 @@
 
 use crate::manager::{BackendManager, BackendPackManifest, BackendTarget, SignedPackCatalog};
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::runtime::model::{
-    BackendSelector, PackRoute, PackRouting, ServingBackendPolicy,
-};
+use kapsl_engine_core::runtime::model::{BackendRequest, BackendSelector, PackRoute, PackRouting};
 use std::sync::Arc;
 
 /// The backend pack chosen for one model from the pack manifests.
@@ -29,17 +27,18 @@ impl RoutedPack {
 /// Choose the backend pack of `manifest` on `target` from the signed index of
 /// `manager`. `None` when a route of the serving policy keeps the load.
 ///
-/// `requested` is the policy a load request names. Nothing is installed.
+/// `requested` is the backend a load request names. Nothing is installed, and
+/// the settings of a load play no part in the choice.
 pub(crate) fn routed_pack(
     manager: &BackendManager,
     target: &BackendTarget,
     manifest: &Manifest,
-    requested: Option<ServingBackendPolicy>,
+    requested: Option<&BackendRequest>,
 ) -> Result<Option<RoutedPack>, String> {
     let catalog = Arc::new(SignedPackCatalog::new(manager.clone()));
     let selector = BackendSelector::new(target.clone(), manager.runtime_version())?;
     let routing = PackRouting::new(catalog.clone(), selector);
-    let Some(routed) = routing.route_load(manifest, requested) else {
+    let Some(routed) = routing.route_load(manifest, requested, &[]) else {
         return Ok(None);
     };
     let route = routed.map_err(|refusal| refusal.to_string())?;

@@ -22,9 +22,9 @@ pub struct BackendEnsureRequest {
     pub offline: bool,
     /// Install the pack for this target without probing hardware.
     pub target: Option<String>,
-    /// Engine the models will be loaded with, in place of each package's
-    /// `metadata.serving.backend`.
-    pub serving_backend: Option<kapsl_engine_core::runtime::model::ServingBackendPolicy>,
+    /// Backend the models will be loaded with, in place of each package's
+    /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
+    pub serving_backend: Option<kapsl_engine_core::runtime::model::BackendRequest>,
 }
 
 /// A backend whose pack `kapsl backend install` fetches without a model.
@@ -114,6 +114,7 @@ pub fn ensure_backends(
     let has_cuda = ensure_has_cuda(&device_info, requested.as_ref());
     let model_paths = crate::expand_run_bundles(&args.model, &device_info)?;
     let manager = BackendManager::from_env(args.offline)?;
+    let named_backend = args.serving_backend.as_ref();
     let mut ensured = HashSet::<(String, String)>::new();
     for model in model_paths {
         let absolute = model.canonicalize().map_err(|error| {
@@ -123,7 +124,7 @@ pub fn ensure_backends(
         // A model that no route of the serving policy keeps needs the
         // backend pack the pack manifests choose for it.
         if let Some(routed) =
-            crate::pack_route::routed_pack(&manager, &target, &manifest, args.serving_backend)?
+            crate::pack_route::routed_pack(&manager, &target, &manifest, named_backend)?
         {
             if ensured.insert(routed.identity()) {
                 report(EnsuredBackend {
@@ -141,7 +142,9 @@ pub fn ensure_backends(
         kapsl_engine_core::runtime::model::validate_model_contract(&manifest)?;
         let decision = kapsl_engine_core::runtime::model::resolve_serving_backend(
             &manifest,
-            args.serving_backend,
+            // What is left names `auto` or one of the serving policy's backends.
+            named_backend
+                .and_then(kapsl_engine_core::runtime::model::ServingBackendPolicy::of_request),
             has_cuda,
         )?;
         kapsl_engine_core::runtime::model::validate_runtime_serving_backend(&manifest, decision)?;

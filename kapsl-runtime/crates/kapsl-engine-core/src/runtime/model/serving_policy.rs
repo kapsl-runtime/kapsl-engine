@@ -6,7 +6,8 @@
 
 use crate::runtime::model::model_path::looks_like_model_file_path;
 use crate::runtime::model::{
-    normalize_backend_id, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY, SERVING_METADATA_KEY,
+    normalize_backend_id, BackendRequest, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY,
+    SERVING_METADATA_KEY,
 };
 use crate::runtime::resources::{no_cuda_reason, BUILD_USES_CUDA};
 use flate2::read::GzDecoder;
@@ -44,6 +45,16 @@ impl ServingBackendPolicy {
         }
     }
 
+    /// The policy a load request names, when it names `auto` or one of the
+    /// backends of this policy. `None` for any other backend: that request
+    /// is for a backend pack chosen from the pack manifests.
+    pub fn of_request(request: &BackendRequest) -> Option<Self> {
+        match request {
+            BackendRequest::Auto => Some(Self::Auto),
+            BackendRequest::Pack(id) => Self::parse_manifest_value(id).ok(),
+        }
+    }
+
     fn parse_manifest_value(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
@@ -53,6 +64,16 @@ impl ServingBackendPolicy {
             other => Err(format!(
                 "unknown metadata.serving.backend `{other}`; expected `auto`, `llama_cpp`, `vllm`, or `sglang`"
             )),
+        }
+    }
+}
+
+/// The request that names `policy`, as a user or a package writes it.
+impl From<ServingBackendPolicy> for BackendRequest {
+    fn from(policy: ServingBackendPolicy) -> Self {
+        match policy {
+            ServingBackendPolicy::Auto => Self::Auto,
+            named => Self::Pack(named.as_str().to_string()),
         }
     }
 }
@@ -143,9 +164,9 @@ impl ServingBackendDecision {
 /// ([`PackRouting`](super::PackRouting)). This is the border between the two
 /// until each backend here is such a pack.
 ///
-/// `requested` is the policy the load request names. A package whose
+/// `requested` is the backend the load request names. A package whose
 /// `metadata.serving` cannot be read stays here, where it is reported.
-pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<ServingBackendPolicy>) -> bool {
+pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<&BackendRequest>) -> bool {
     let own_format = || {
         matches!(
             kapsl_core::ModelContract::from_manifest(manifest)
@@ -154,10 +175,12 @@ pub fn serving_policy_keeps(manifest: &Manifest, requested: Option<ServingBacken
             "onnx" | "gguf" | "safetensors"
         )
     };
-    match requested {
+    match requested.map(ServingBackendPolicy::of_request) {
         // A requested `auto` undoes the backend the package names.
-        Some(ServingBackendPolicy::Auto) => return own_format(),
-        Some(_) => return true,
+        Some(Some(ServingBackendPolicy::Auto)) => return own_format(),
+        Some(Some(_)) => return true,
+        // The request names another backend.
+        Some(None) => return false,
         None => {}
     }
     let Some(serving) = manifest
@@ -505,10 +528,11 @@ pub fn validate_runtime_serving_backend(
     Ok(())
 }
 
-/// Merge a CLI policy override into an arbitrary package metadata object.
+/// Merge the backend `kapsl build --serving-backend` names into an arbitrary
+/// package metadata object, as its `metadata.serving.backend`.
 pub fn apply_serving_backend_override(
     metadata: Option<serde_json::Value>,
-    backend: Option<ServingBackendPolicy>,
+    backend: Option<&BackendRequest>,
 ) -> Result<Option<serde_json::Value>, String> {
     let Some(backend) = backend else {
         return Ok(metadata);
@@ -730,7 +754,10 @@ mod tests {
         ] {
             let mut package = manifest(format, model_type, task);
             assert!(serving_policy_keeps(&package, None), "{format}");
-            assert!(serving_policy_keeps(&package, Some(Auto)), "{format}");
+            assert!(
+                serving_policy_keeps(&package, Some(&Auto.into())),
+                "{format}"
+            );
             set_policy(&mut package, "auto");
             assert!(serving_policy_keeps(&package, None), "{format}");
             // A pack pin is not `metadata.serving.backend`: the ONNX route
@@ -741,8 +768,14 @@ mod tests {
             set_policy(&mut package, "another-backend");
             assert!(!serving_policy_keeps(&package, None), "{format}");
             // The load request replaces what the package names.
-            assert!(serving_policy_keeps(&package, Some(LlamaCpp)), "{format}");
-            assert!(serving_policy_keeps(&package, Some(Auto)), "{format}");
+            assert!(
+                serving_policy_keeps(&package, Some(&LlamaCpp.into())),
+                "{format}"
+            );
+            assert!(
+                serving_policy_keeps(&package, Some(&Auto.into())),
+                "{format}"
+            );
         }
         // A package from before the format axis.
         let mut legacy = manifest("gguf", "causal-lm", "generate");
@@ -753,14 +786,14 @@ mod tests {
         // backends.
         let mut other = manifest("kapsl-fake", "fake-echo", "generate");
         assert!(!serving_policy_keeps(&other, None));
-        assert!(!serving_policy_keeps(&other, Some(Auto)));
-        assert!(serving_policy_keeps(&other, Some(Vllm)));
+        assert!(!serving_policy_keeps(&other, Some(&Auto.into())));
+        assert!(serving_policy_keeps(&other, Some(&Vllm.into())));
         set_pack_pin(&mut other, "fake-native");
         assert!(!serving_policy_keeps(&other, None));
         for name in ["vllm", "sglang", "llama_cpp", "llama.cpp"] {
             set_policy(&mut other, name);
             assert!(serving_policy_keeps(&other, None), "{name}");
-            assert!(!serving_policy_keeps(&other, Some(Auto)), "{name}");
+            assert!(!serving_policy_keeps(&other, Some(&Auto.into())), "{name}");
         }
 
         // A policy that cannot be read stays, and is reported here.
@@ -1116,10 +1149,12 @@ mod tests {
             "owner": "test",
             "serving": {"max_context": 4096, "backend": "auto"}
         });
-        let merged =
-            apply_serving_backend_override(Some(metadata), Some(ServingBackendPolicy::LlamaCpp))
-                .expect("merge")
-                .expect("metadata");
+        let merged = apply_serving_backend_override(
+            Some(metadata),
+            Some(&ServingBackendPolicy::LlamaCpp.into()),
+        )
+        .expect("merge")
+        .expect("metadata");
         assert_eq!(merged["owner"], "test");
         assert_eq!(merged["serving"]["max_context"], 4096);
         assert_eq!(merged["serving"]["backend"], "llama_cpp");

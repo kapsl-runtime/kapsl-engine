@@ -100,6 +100,22 @@ package's policy (a requested `auto` included) and is checked against the
 same table; `metadata.serving.backend_pack` still applies. An idle reload or
 a scaled-out replica keeps the request.
 
+A value outside the table names a backend by the ID, or an alias, that its
+signed pack declares. The pack's manifest is checked against the model's
+format, model type and task and against the host, and the load is refused
+with the reason when they do not fit. Settings for that pack are an object
+under `metadata.serving.<backend id>`; `kapsl run --pack-setting
+<key>=<value>`, the same flag on `kapsl add-model`, and `pack_settings` in
+`POST /api/models/start` change them for one load:
+
+```yaml
+metadata:
+  serving:
+    backend: vendor.backend-1
+    vendor.backend-1:
+      threads: 4
+```
+
 Inspect the decision for this host, or for another host with `--cuda`:
 
 ```bash

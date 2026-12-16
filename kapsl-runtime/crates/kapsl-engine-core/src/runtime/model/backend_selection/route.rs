@@ -2,11 +2,9 @@
 
 use super::{
     backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
-    PackCatalog, PackSettings,
+    PackCatalog, PackSettings, SettingOverride,
 };
-use crate::runtime::model::serving_policy::{
-    serving_policy_keeps, validate_model_contract, ServingBackendPolicy,
-};
+use crate::runtime::model::serving_policy::{serving_policy_keeps, validate_model_contract};
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::PackManifest;
@@ -61,34 +59,31 @@ impl PackRouting {
     /// serving policy keeps it. `None` for a load the policy keeps: it is
     /// planned and loaded there.
     ///
-    /// `requested` is the policy the load request names. Only a requested
-    /// `auto` reaches a pack: every backend a load request can name today
-    /// is one of the serving policy.
+    /// `requested` is the backend the load request names: `auto`, or a
+    /// backend by pack id or alias. `overrides` are the operator's pack
+    /// settings for this load.
     pub fn route_load(
         &self,
         manifest: &Manifest,
-        requested: Option<ServingBackendPolicy>,
+        requested: Option<&BackendRequest>,
+        overrides: &[SettingOverride],
     ) -> Option<Result<PackRoute, PackRouteRefusal>> {
         if serving_policy_keeps(manifest, requested) {
             return None;
         }
-        let load_request = requested.map(|_| BackendRequest::Auto);
-        Some(
-            self.route(manifest, load_request.as_ref())
-                .map_err(|error| {
-                    // A load that names no backend, for a model no pack is made
-                    // for, may be for a file the model contract refuses with a
-                    // better explanation.
-                    let names_a_backend = backend_request_for(manifest, load_request.as_ref())
-                        .is_ok_and(|(request, _)| request.pack_id().is_some());
-                    if !names_a_backend && !self.serves(manifest) {
-                        if let Err(contract) = validate_model_contract(manifest) {
-                            return PackRouteRefusal::Contract(contract);
-                        }
-                    }
-                    PackRouteRefusal::Selection(error)
-                }),
-        )
+        Some(self.route(manifest, requested, overrides).map_err(|error| {
+            // A load that names no backend, for a model no pack is made
+            // for, may be for a file the model contract refuses with a
+            // better explanation.
+            let names_a_backend = backend_request_for(manifest, requested)
+                .is_ok_and(|(request, _)| request.pack_id().is_some());
+            if !names_a_backend && !self.serves(manifest) {
+                if let Err(contract) = validate_model_contract(manifest) {
+                    return PackRouteRefusal::Contract(contract);
+                }
+            }
+            PackRouteRefusal::Selection(error)
+        }))
     }
 
     /// Choose the pack that serves the model of `manifest`, and read the
@@ -96,11 +91,12 @@ impl PackRouting {
     ///
     /// `load_request` is the backend the load request names. Without one the
     /// package decides, and a package that names none leaves the choice to
-    /// the engine.
+    /// the engine. `overrides` go on top of the settings the package holds.
     pub(in crate::runtime::model) fn route(
         &self,
         manifest: &Manifest,
         load_request: Option<&BackendRequest>,
+        overrides: &[SettingOverride],
     ) -> Result<PackRoute, String> {
         let contract = ModelContract::from_manifest(manifest);
         contract
@@ -114,7 +110,7 @@ impl PackRouting {
         let decision = self
             .selector
             .select(&candidates, &contract, &request, source)?;
-        let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, &[])?;
+        let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
         Ok(PackRoute {
             decision,
             settings,

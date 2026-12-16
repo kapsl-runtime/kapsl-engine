@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 
-use super::ServingBackendArg;
+use super::{parse_serving_backend, ServingBackendArg};
 use kapsl_backend_host::{
     BackendEnsureRequest, BackendInstallRequest, BackendPlanRequest, BackendPruneRequest,
     InstallableBackend,
@@ -24,10 +24,10 @@ pub(crate) struct BackendPlanCommandArgs {
     #[arg(long)]
     pub(crate) offline: bool,
 
-    /// Plan for this engine instead of the package's
+    /// Plan for this backend instead of the package's
     /// metadata.serving.backend, as `kapsl run --serving-backend` would load
-    /// it: auto, llama_cpp, vllm, or sglang.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    /// it: auto, llama_cpp, vllm, sglang, or another backend by pack id.
+    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
@@ -37,7 +37,7 @@ impl From<BackendPlanCommandArgs> for BackendPlanRequest {
             model: args.model,
             cuda: args.cuda,
             offline: args.offline,
-            serving_backend: args.serving_backend.map(Into::into),
+            serving_backend: args.serving_backend,
         }
     }
 }
@@ -76,10 +76,10 @@ pub(crate) struct BackendEnsureCommandArgs {
     #[arg(long, value_name = "TARGET")]
     pub(crate) target: Option<String>,
 
-    /// Prepare the backends for this engine instead of each package's
+    /// Prepare this backend instead of each package's
     /// metadata.serving.backend, as `kapsl run --serving-backend` would load
-    /// them: auto, llama_cpp, vllm, or sglang.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    /// them: auto, llama_cpp, vllm, sglang, or another backend by pack id.
+    #[arg(long, value_name = "BACKEND", value_parser = parse_serving_backend)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 }
 
@@ -156,7 +156,7 @@ impl From<BackendEnsureCommandArgs> for BackendEnsureRequest {
             model: args.model,
             offline: args.offline,
             target: args.target,
-            serving_backend: args.serving_backend.map(Into::into),
+            serving_backend: args.serving_backend,
         }
     }
 }
