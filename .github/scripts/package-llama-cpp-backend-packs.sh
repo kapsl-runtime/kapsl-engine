@@ -595,7 +595,7 @@ template.update(
             "governed_device_allocator": False,
             "scoped_device_allocator": False,
             "kv_participation": shared_pool,
-            "concurrent_inference": not shared_pool,
+            "concurrent_inference": True,
         },
         "accelerator_requirements": {
             "kind": accelerator,
