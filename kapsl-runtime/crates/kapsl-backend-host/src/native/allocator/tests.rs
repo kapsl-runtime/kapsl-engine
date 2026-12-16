@@ -378,7 +378,8 @@ fn governed_cpu_packs_get_a_host_only_allocator() {
         SignedBackendPacks::shared(),
     )
     .unwrap();
-    let host = NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true).unwrap();
+    let host =
+        NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true, false).unwrap();
     let governed = host.allocator.as_ref().expect("governed host");
     assert!(governed.device.is_none());
     assert!(governed.host_memory.is_some());

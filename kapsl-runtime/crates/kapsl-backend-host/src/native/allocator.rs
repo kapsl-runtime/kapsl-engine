@@ -162,6 +162,7 @@ impl NativeBackendHost {
         replica_id: u32,
         require_governed: bool,
         require_scoped: bool,
+        labelled_by_pack_id: bool,
     ) -> Result<Self, String> {
         let device_id = u32::try_from(device_id).map_err(|_| "device ID exceeds native ABI")?;
         if !require_governed {
@@ -193,7 +194,11 @@ impl NativeBackendHost {
             let pool = resources.memory().gpu_device_pool(device_id as usize)?;
             let allocator = Arc::new(GpuAllocator {
                 pool,
-                backend: pool_backend(backend),
+                backend: if labelled_by_pack_id {
+                    PoolBackend::named(backend)
+                } else {
+                    pool_backend(backend)
+                },
                 model_id,
                 replica_id,
             });
@@ -208,7 +213,7 @@ impl NativeBackendHost {
         }
         #[cfg(not(feature = "gpu-device-pool"))]
         {
-            let _ = (backend, host_memory);
+            let _ = (backend, host_memory, labelled_by_pack_id);
             Err("native pack requires governed device memory, but this runtime was built without GPU pool authority".into())
         }
     }

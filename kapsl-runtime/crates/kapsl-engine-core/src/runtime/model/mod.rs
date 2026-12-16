@@ -474,7 +474,7 @@ impl ModelRuntime {
             .resources
             .memory()
             // Managed vLLM takes nothing from the device pool.
-            .begin_load(&plan, EngineKind::Native, false)
+            .begin_load(&plan, EngineKind::Native, false, None)
             .await
             .map_err(|error| {
                 format!(

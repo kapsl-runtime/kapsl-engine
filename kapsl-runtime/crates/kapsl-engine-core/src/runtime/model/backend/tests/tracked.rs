@@ -447,7 +447,7 @@ async fn live_backend_reports_resize_the_persistent_lease() {
     .report();
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::OnnxGenerate, true)
+        .begin_load(&plan, EngineKind::OnnxGenerate, true, None)
         .await
         .unwrap();
     admission.reconcile(&initial).unwrap();
@@ -639,7 +639,7 @@ async fn swap_resamples_and_contracts_activation_peak_before_returning() {
     let plan = MemoryPlan::from_backend_report(owner, &initial_report);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::Native, true)
+        .begin_load(&plan, EngineKind::Native, true, None)
         .await
         .unwrap();
     admission.reconcile(&initial_report).unwrap();

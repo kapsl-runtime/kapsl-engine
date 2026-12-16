@@ -9,6 +9,8 @@ use crate::runtime::config::{
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::select_managed_server_device_ids;
 use crate::runtime::model::serving_backend::serving_backend_strategy;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::BackendPacks;
@@ -543,8 +545,8 @@ pub fn device_memory_bootstrap_plan<'a>(
 ) -> Result<DeviceMemoryBootstrapPlan, String> {
     let mut bootstrap = DeviceMemoryBootstrapPlan::default();
     for plan in plans {
-        // A backend pack takes nothing from the device pool.
-        if plan.pack.is_some() {
+        if let Some(route) = &plan.pack {
+            plan_pack_device_demand(&mut bootstrap, plan, route, device_info)?;
             continue;
         }
         let selection =
@@ -660,6 +662,65 @@ pub fn device_memory_bootstrap_plan<'a>(
         }
     }
     Ok(bootstrap)
+}
+
+/// The device-pool demand of a load on a backend pack. A pack that draws
+/// from the pool needs it on the device its replica is placed on: its fixed
+/// accelerator bytes, the model's weights and their workspace, as the
+/// pack's manifest estimates them. Any other pack takes nothing from it.
+#[cfg(feature = "gpu-device-pool")]
+fn plan_pack_device_demand(
+    bootstrap: &mut DeviceMemoryBootstrapPlan,
+    plan: &ModelLoadPlan,
+    route: &PackRoute,
+    device_info: &DeviceInfo,
+) -> Result<(), String> {
+    let pack = route.pack();
+    if !super::pack_replica::takes_device_pool(pack) {
+        return Ok(());
+    }
+    let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
+    let Ok(device_ids) = select_managed_server_device_ids(&selection.devices, 1, plan.replica_id)
+    else {
+        // No CUDA device to place on: the load itself says why.
+        return Ok(());
+    };
+    let model_bytes = std::fs::metadata(&plan.model_file_path)
+        .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
+        .len();
+    let bytes = pack_device_demand_bytes(&pack.memory, model_bytes);
+    for device_id in device_ids {
+        bootstrap.mark_pool_consumer(device_id);
+        bootstrap.add_pooled_allocation(
+            device_id,
+            format!(
+                "bootstrap-pack:{}:{}:{}:{device_id}",
+                pack.backend, plan.base_model_id, plan.replica_id
+            ),
+            usize::try_from(bytes).unwrap_or(usize::MAX),
+        );
+    }
+    Ok(())
+}
+
+/// The device bytes a pack's manifest estimates for a model of
+/// `model_bytes`: its fixed accelerator bytes, the weights, and the
+/// workspace for them, at least the pack's minimum.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn pack_device_demand_bytes(
+    memory: &kapsl_pack_manifest::MemoryEstimate,
+    model_bytes: u64,
+) -> u64 {
+    let workspace = u64::try_from(
+        u128::from(model_bytes) * u128::from(memory.workspace_weight_ppm.unwrap_or(0)) / 1_000_000,
+    )
+    .unwrap_or(u64::MAX)
+    .max(memory.minimum_workspace_bytes.unwrap_or(0));
+    memory
+        .accelerator_bytes
+        .unwrap_or(0)
+        .saturating_add(model_bytes)
+        .saturating_add(workspace)
 }
 
 /// Mark the model's devices as pool consumers when its route allocates from

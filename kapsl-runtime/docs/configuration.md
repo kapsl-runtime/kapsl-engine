@@ -336,14 +336,26 @@ pooled model targets the device.
 A model is pooled when its route allocates from the runtime pool: GGUF on the
 compiled shared-KV backend or the signed `llama-cpp/cuda12` pack (KV, unless
 the model uses [`live_resize`](#elastic-llamacpp-kv)), native
-SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, and ONNX on a signed
-`onnx/cuda12` or `onnx/tensorrt10` pack. Embedded ONNX Runtime without the
-opt-in keeps its own arena.
+SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, ONNX on a signed
+`onnx/cuda12` or `onnx/tensorrt10` pack, and a model on any native backend
+pack for an accelerator whose manifest declares
+`capabilities.governed_device_allocator`, for the device memory its memory
+plan leaves to the runtime. At startup such a pack's model counts toward the
+pool with the pack's `memory` estimate: its accelerator bytes, the model's
+weights and their workspace. Embedded ONNX Runtime without the opt-in keeps
+its own arena.
 
 Only a pooled model is admitted to the pool, with a guarantee: up to a
-quarter of the pool, unless `KAPSL_GPU_GGUF_GUARANTEED_BYTES`,
-`KAPSL_GPU_ONNX_GUARANTEED_BYTES` or `KAPSL_GPU_NATIVE_GUARANTEED_BYTES` sets
-it. Other models, managed vLLM and SGLang servers and isolated workers
+quarter of the pool, unless `KAPSL_GPU_PACK_GUARANTEED_BYTES` sets it for the
+model's backend pack. `KAPSL_GPU_PACK_MAX_BYTES` caps what the pack's models
+may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
+suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
+them for device `N`, and a pack the device's list does not name takes the
+value of the list for every device. The 0.3.2 settings
+`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` still apply to a pack
+the new lists do not name (ONNX to `onnx`, GGUF to `llama-cpp`, NATIVE to
+every other pack), with a warning; the release after 0.3.3 stops reading
+them. Other models, managed vLLM and SGLang servers and isolated workers
 reserve their memory on the device but hold no share of the pool, so they do
 not shrink what pooled models can use.
 
@@ -352,6 +364,8 @@ not shrink what pooled models can use.
 | `KAPSL_GPU_DEVICE_POOL_MODE[_N]` | `auto`, `fixed`, or `off`; a per-device value wins. Omitted: `auto` in the CUDA release build, `fixed` when bytes are given, `off` in other builds. |
 | `KAPSL_GPU_DEVICE_POOL_BYTES[_N]` | Exact fixed pool size, with optional `k`, `m`, or `g` suffix. Never resized. |
 | `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_N]` | Reserve for automatic mode; same suffixes, `0` allowed, never reduced. |
+| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`. |
+| `KAPSL_GPU_PACK_MAX_BYTES[_N]` | Most of the pool per backend pack, written the same way. |
 | `CUDA_DEVICE_MEMORY_LIMIT[_N]` | Strict process/device VRAM cap used by automatic sizing (also set by HAMi). A malformed value fails startup. |
 | `KAPSL_GPU_MEMORY_LIMIT_MB` | Process VRAM cap in MiB when no CUDA-specific cap is set. |
 | `KAPSL_PROVIDER_MEMORY_LIMITS` | Limits for non-CPU, non-CUDA provider domains as `provider[:device]=size`, for example `metal=8g,directml:0=6g`. Device entries win over provider-wide ones. |
