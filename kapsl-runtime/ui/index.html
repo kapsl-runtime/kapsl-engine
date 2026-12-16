@@ -208,7 +208,10 @@
                             <section class="panel">
                                 <div class="panel-header">
                                     <h3>Start Model</h3>
-                                    <p>Load a local .aimod package.</p>
+                                    <p>
+                                        Load an .aimod package or a model file
+                                        from this server.
+                                    </p>
                                 </div>
                                 <form id="start-model-form" class="form-grid">
                                     <label class="field field-wide">
@@ -238,7 +241,7 @@
                                             id="start-model-id"
                                             class="input"
                                             type="number"
-                                            min="1"
+                                            min="0"
                                             step="1"
                                             placeholder="auto"
                                         />
@@ -272,6 +275,37 @@
                                             value="1"
                                         />
                                     </label>
+                                    <label class="field">
+                                        <span>Serving Backend</span>
+                                        <select
+                                            id="start-model-backend"
+                                            class="select"
+                                        >
+                                            <option value="">
+                                                package default
+                                            </option>
+                                            <option value="auto">auto</option>
+                                            <option value="llama_cpp">
+                                                llama_cpp
+                                            </option>
+                                            <option value="vllm">vllm</option>
+                                            <option value="sglang">
+                                                sglang
+                                            </option>
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Unload When Idle (seconds)</span>
+                                        <input
+                                            id="start-model-idle"
+                                            class="input"
+                                            type="number"
+                                            min="0"
+                                            step="1"
+                                            placeholder="runtime default"
+                                            title="0 keeps the model loaded"
+                                        />
+                                    </label>
                                     <div class="form-actions">
                                         <button
                                             class="btn btn-primary"
@@ -297,7 +331,7 @@
                             <section class="panel">
                                 <div class="panel-header">
                                     <h3>Hardware</h3>
-                                    <p>Detected providers and devices.</p>
+                                    <p>Devices detected when the runtime started.</p>
                                 </div>
                                 <div class="kv-list">
                                     <div class="kv-row">
@@ -313,7 +347,7 @@
                                         <strong id="hw-gpus">-</strong>
                                     </div>
                                     <div class="kv-row">
-                                        <span>Providers</span>
+                                        <span>Accelerators</span>
                                         <strong id="hw-providers">-</strong>
                                     </div>
                                 </div>
@@ -328,8 +362,9 @@
                             <div class="panel-header">
                                 <h3>Remote Artifacts</h3>
                                 <p>
-                                    Push and pull <code>.aimod</code> packages
-                                    via the deployed backend endpoint.
+                                    Push and pull <code>.aimod</code> packages.
+                                    Sign in to the registry on the server with
+                                    <code>kapsl login</code>.
                                 </p>
                             </div>
                             <div class="inline-form">
@@ -337,7 +372,7 @@
                                     id="engine-remote-url"
                                     class="input"
                                     type="text"
-                                    placeholder="http://idx-controller.local/v1 (optional)"
+                                    placeholder="registry URL (default: https://api.kapsl.net/v1)"
                                 />
                                 <input
                                     id="engine-pull-destination"
@@ -353,6 +388,52 @@
                                     Refresh
                                 </button>
                             </div>
+                            <form
+                                id="engine-pull-form"
+                                class="inline-form remote-transfer-form"
+                            >
+                                <input
+                                    id="engine-pull-target"
+                                    class="input"
+                                    type="text"
+                                    placeholder="pull: [repo/]model[:label]"
+                                    autocomplete="off"
+                                    required
+                                />
+                                <button class="btn btn-primary" type="submit">
+                                    Pull
+                                </button>
+                            </form>
+                            <form
+                                id="engine-push-form"
+                                class="inline-form remote-transfer-form"
+                            >
+                                <input
+                                    id="engine-push-path"
+                                    class="input"
+                                    type="text"
+                                    placeholder="push: /path/to/model.aimod"
+                                    autocomplete="off"
+                                    required
+                                />
+                                <button
+                                    id="browse-push-path-btn"
+                                    class="btn btn-secondary"
+                                    type="button"
+                                    title="Browse server filesystem"
+                                >Browse…</button>
+                                <input
+                                    id="engine-push-target"
+                                    class="input"
+                                    type="text"
+                                    placeholder="to: [repo/]model[:label]"
+                                    autocomplete="off"
+                                    required
+                                />
+                                <button class="btn btn-secondary" type="submit">
+                                    Push
+                                </button>
+                            </form>
                             <div class="remote-artifacts-meta">
                                 <div class="metric">
                                     <div class="metric-label">
@@ -404,7 +485,7 @@
 
                         <div class="section-header">
                             <div class="section-title">
-                                <h2>Running Models</h2>
+                                <h2>Models</h2>
                                 <p>
                                     Primary models only (replicas are grouped).
                                 </p>
@@ -438,7 +519,7 @@
                             class="empty-state"
                             style="display: none"
                         >
-                            <h3>No Models Running</h3>
+                            <h3>No Models</h3>
                             <p>
                                 Start the runtime with models, or use Start
                                 Model.
@@ -521,6 +602,16 @@
                                 </div>
                                 <canvas
                                     id="chart-throughput"
+                                    class="spark"
+                                    width="360"
+                                    height="120"
+                                ></canvas>
+                            </div>
+                            <div class="metric-card">
+                                <div class="metric-label">Generated Tokens</div>
+                                <div class="metric-value" id="sys-tokens">-</div>
+                                <canvas
+                                    id="chart-tokens"
                                     class="spark"
                                     width="360"
                                     height="120"
@@ -630,6 +721,14 @@
                                         <strong id="sys-foreign-gpu-mem">-</strong>
                                     </div>
                                     <div class="kv-row">
+                                        <span>GPU Sampling</span>
+                                        <strong id="sys-gpu-sampling">-</strong>
+                                    </div>
+                                    <div class="kv-row">
+                                        <span>CUDA</span>
+                                        <strong id="sys-cuda">-</strong>
+                                    </div>
+                                    <div class="kv-row">
                                         <span>Collected</span>
                                         <strong id="sys-collected">-</strong>
                                     </div>
@@ -638,6 +737,56 @@
                                     id="system-feedback"
                                     class="status-line"
                                 ></div>
+                            </section>
+                        </div>
+
+                        <div class="grid-2 system-detail-grid">
+                            <section class="panel">
+                                <div class="panel-header">
+                                    <h3>Memory Domains</h3>
+                                    <p id="memory-domains-note">
+                                        What each memory domain holds and what a
+                                        new allocation could still get.
+                                    </p>
+                                </div>
+                                <div class="table-wrap">
+                                    <table class="access-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Domain</th>
+                                                <th>Used</th>
+                                                <th>Budget</th>
+                                                <th>Available</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="memory-domains-body"></tbody>
+                                    </table>
+                                </div>
+                            </section>
+
+                            <section class="panel">
+                                <div class="panel-header">
+                                    <h3>Releasable Memory</h3>
+                                    <p id="memory-reclaim-note">
+                                        What Kapsl could free from loaded models
+                                        when memory is short.
+                                    </p>
+                                </div>
+                                <div class="table-wrap">
+                                    <table class="access-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Model</th>
+                                                <th>Priority</th>
+                                                <th>Idle</th>
+                                                <th>Idle KV</th>
+                                                <th>Unload</th>
+                                                <th>Reload Time</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="memory-reclaim-body"></tbody>
+                                    </table>
+                                </div>
                             </section>
                         </div>
                     </section>
@@ -967,7 +1116,8 @@
                                         id="new-key-scopes"
                                         class="access-input"
                                         type="text"
-                                        placeholder="scopes (comma-separated, optional)"
+                                        placeholder="scopes, e.g. read, priority:latency (optional)"
+                                        title="read, write, admin or priority:latency, separated by commas. Empty gives the key everything its user's role allows."
                                     />
                                     <input
                                         id="new-key-expiry"
@@ -999,7 +1149,7 @@
                                             <tr>
                                                 <th>Name</th>
                                                 <th>Prefix</th>
-                                                <th>Role</th>
+                                                <th>Scopes</th>
                                                 <th>Status</th>
                                                 <th>Expires</th>
                                                 <th>Action</th>

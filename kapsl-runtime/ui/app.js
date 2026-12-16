@@ -29,6 +29,7 @@ class KapslApp {
       gpuUtilPct: [],
       gpuMemPct: [],
       throughput: [],
+      tokensPerSec: [],
       active: [],
       queue: [],
     };
@@ -249,6 +250,7 @@ class KapslApp {
     const setDetail = (value) => {
       if (detail) {
         detail.textContent = value;
+        detail.parentElement.title = value;
       }
     };
     if (!status) {
@@ -634,6 +636,27 @@ class KapslApp {
       .addEventListener("click", () => this.refreshRemoteArtifacts());
 
     document
+      .getElementById("engine-pull-form")
+      .addEventListener("submit", (event) => {
+        event.preventDefault();
+        this.pullRemoteArtifact(
+          document.getElementById("engine-pull-target").value,
+        );
+      });
+
+    document
+      .getElementById("engine-push-form")
+      .addEventListener("submit", (event) => this.handlePushKapsl(event));
+
+    document
+      .getElementById("browse-push-path-btn")
+      .addEventListener("click", () =>
+        this.openFileBrowser((path) => {
+          document.getElementById("engine-push-path").value = path;
+        }),
+      );
+
+    document
       .getElementById("engine-remote-grid")
       .addEventListener("click", (event) => this.handleRemoteArtifactsClick(event));
 
@@ -932,16 +955,12 @@ class KapslApp {
       const backend = String(dev.backend || "").toLowerCase() || "unknown";
       const name = String(dev.name || "device");
       const mem = dev.memory_mb ? `${dev.memory_mb} MB` : "unknown mem";
-      const util =
-        dev.utilization_gpu_pct !== undefined &&
-        dev.utilization_gpu_pct !== null
-          ? ` util=${dev.utilization_gpu_pct}%`
-          : "";
-      const temp =
-        dev.temperature_c !== undefined && dev.temperature_c !== null
-          ? ` temp=${dev.temperature_c}C`
-          : "";
-      lines.push(`${backend}: ${name} (${mem})${util}${temp}`);
+      const id = backend === "cpu" ? "" : `:${dev.id}`;
+      const compute = dev.compute_capability
+        ? ` compute=${dev.compute_capability}`
+        : "";
+      const driver = dev.driver_version ? ` driver=${dev.driver_version}` : "";
+      lines.push(`${backend}${id}: ${name} (${mem})${compute}${driver}`);
     }
     detailEl.textContent = lines.join("\n");
   }
@@ -966,6 +985,10 @@ class KapslApp {
       : reportedModelMemBytes;
     const totalThroughput = primaryModels.reduce(
       (sum, m) => sum + Number(m.throughput || 0),
+      0,
+    );
+    const totalTokensPerSec = primaryModels.reduce(
+      (sum, m) => sum + Number(m.generated_tokens_per_sec || 0),
       0,
     );
     const totalActive = primaryModels.reduce(
@@ -1002,6 +1025,8 @@ class KapslApp {
       this.formatPercent(gpuUtilPct);
     document.getElementById("sys-throughput").textContent =
       `${totalThroughput.toFixed(2)} req/s`;
+    document.getElementById("sys-tokens").textContent =
+      `${totalTokensPerSec.toFixed(1)} tok/s`;
     document.getElementById("sys-active").textContent = String(totalActive);
     document.getElementById("sys-queue").textContent = String(totalQueue);
 
@@ -1045,6 +1070,9 @@ class KapslApp {
         ? this.formatBytes(authorityHeadroom)
         : "n/a";
     this.updateMemoryAuthorityView(memoryAuthority);
+    this.updateMemoryDomainsView(memoryAuthority);
+    this.updateMemoryReclaimView(stats?.memory_reclaim);
+    this.updateGpuHealthView(stats);
 
     const gpuMemBytes = stats?.gpu_memory_bytes ?? null;
     const gpuMemTotalBytes = Number(stats?.gpu_memory_total_bytes) || 0;
@@ -1084,6 +1112,7 @@ class KapslApp {
     this.pushHistory(this.history.gpuUtilPct, gpuUtilPct);
     this.pushHistory(this.history.gpuMemPct, gpuMemPct);
     this.pushHistory(this.history.throughput, totalThroughput);
+    this.pushHistory(this.history.tokensPerSec, totalTokensPerSec);
     this.pushHistory(this.history.active, totalActive);
     this.pushHistory(this.history.queue, totalQueue);
 
@@ -1097,6 +1126,7 @@ class KapslApp {
     );
     this.drawSparkline("chart-gpu-mem", this.history.gpuMemPct, "#6a3ec2", 100);
     this.drawSparkline("chart-throughput", this.history.throughput, "#ef5b25");
+    this.drawSparkline("chart-tokens", this.history.tokensPerSec, "#0a9b7c");
     this.drawSparkline("chart-active", this.history.active, "#0b6bcb");
     this.drawSparkline("chart-queue", this.history.queue, "#b26a00");
 
@@ -1109,6 +1139,119 @@ class KapslApp {
     } else {
       this.setAccessFeedback(feedbackId, "", false);
     }
+  }
+
+  updateGpuHealthView(stats) {
+    const sampling = String(stats?.gpu_sampling || "").toLowerCase();
+    const hasGpu = Number(stats?.gpu_memory_total_bytes) > 0;
+    const age = stats?.gpu_sampling_age_secs;
+    const since =
+      age === undefined || age === null ? "" : ` for ${this.formatDuration(age)}`;
+    let samplingText = "n/a";
+    if (sampling === "stale") {
+      samplingText = `stale${since}, safety margin applied`;
+    } else if (sampling === "failed") {
+      samplingText = `failed${since}, no new CUDA memory granted`;
+    } else if (sampling && hasGpu) {
+      samplingText = sampling;
+    }
+    document.getElementById("sys-gpu-sampling").textContent = samplingText;
+
+    const cuda = stats?.cuda || {};
+    const versions = [];
+    if (cuda.driver_cuda_version) versions.push(cuda.driver_cuda_version);
+    if (cuda.driver_version) versions.push(`driver ${cuda.driver_version}`);
+    if (cuda.runtime_version) versions.push(`runtime ${cuda.runtime_version}`);
+    document.getElementById("sys-cuda").textContent = versions.length
+      ? versions.join(" · ")
+      : "n/a";
+  }
+
+  updateMemoryDomainsView(authority) {
+    const body = document.getElementById("memory-domains-body");
+    const note = document.getElementById("memory-domains-note");
+    const squeezed = Boolean(authority?.foreign_pressure_active);
+    note.textContent = squeezed
+      ? "A process outside Kapsl is squeezing GPU memory."
+      : "What each memory domain holds and what a new allocation could still get.";
+    note.classList.toggle("note-warn", squeezed);
+
+    const domains = (
+      Array.isArray(authority?.domains) ? authority.domains : []
+    ).filter(
+      (domain) =>
+        Number(domain.budget_bytes) > 0 || Number(domain.used_bytes) > 0,
+    );
+    if (!domains.length) {
+      body.innerHTML = `<tr><td colspan="4" class="empty-table">${
+        authority
+          ? "No memory domain is in use."
+          : "Memory authority data is unavailable."
+      }</td></tr>`;
+      return;
+    }
+    body.innerHTML = domains
+      .map((domain) => {
+        const budget = Number(domain.budget_bytes);
+        return `
+          <tr>
+            <td>${this.escapeHtml(domain.domain)}</td>
+            <td>${this.formatBytes(domain.used_bytes)}</td>
+            <td>${budget > 0 ? this.formatBytes(budget) : "-"}</td>
+            <td>${this.formatBytes(domain.available_bytes)}</td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  updateMemoryReclaimView(reclaim) {
+    const body = document.getElementById("memory-reclaim-body");
+    const note = document.getElementById("memory-reclaim-note");
+    if (!reclaim) {
+      note.textContent = "Reclaim data is unavailable.";
+      body.innerHTML =
+        '<tr><td colspan="6" class="empty-table">Reclaim data is unavailable.</td></tr>';
+      return;
+    }
+
+    const floor = reclaim.equal_weight_idle_floor_seconds;
+    const order =
+      floor === undefined || floor === null
+        ? "Only models with a lower priority weight are unloaded for another."
+        : `Lower priority weights are unloaded first, an equal one only after ${this.formatDuration(floor)} idle.`;
+    const trigger = reclaim.on_pressure
+      ? "Memory pressure also triggers a release."
+      : "Only a load or a growing KV pool triggers a release (--reclaim-on-pressure is off).";
+    note.textContent = `${order} ${trigger}`;
+
+    const models = Array.isArray(reclaim.models) ? reclaim.models : [];
+    if (!models.length) {
+      body.innerHTML =
+        '<tr><td colspan="6" class="empty-table">No loaded model has memory to release.</td></tr>';
+      return;
+    }
+    const bytes = (value) =>
+      Number(value) > 0 ? this.formatBytes(value) : "-";
+    body.innerHTML = models
+      .map((row) => {
+        const model = this.findModel(row.model_id);
+        let idle = "in use";
+        if (row.queued) {
+          idle = "requests queued";
+        } else if (row.idle_seconds !== undefined && row.idle_seconds !== null) {
+          idle = this.formatDuration(row.idle_seconds);
+        }
+        return `
+          <tr>
+            <td>${this.escapeHtml(model?.name || "Model")} (${this.escapeHtml(row.model_id)})</td>
+            <td>${this.escapeHtml(row.priority_weight)}</td>
+            <td>${idle}</td>
+            <td>${bytes(row.releasable_bytes?.kv)}</td>
+            <td>${bytes(row.releasable_bytes?.unload)}</td>
+            <td>~${this.formatDuration(Math.max(1, row.reload_seconds))}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   updateMemoryAuthorityView(authority) {
@@ -1171,13 +1314,21 @@ class KapslApp {
       const name = String(model.name || `Model ${model.model_id ?? "-"}`);
       labels.push(`${name}: ${percentage.toFixed(1)}%`);
       const replicaCount = Math.max(1, Number(model.replica_count) || 1);
-      const replicaLabel = `${replicaCount} replica${replicaCount === 1 ? "" : "s"}`;
+      // Runtime overhead and external KV participants are owners too, under
+      // synthetic IDs that mean nothing to a reader.
+      const ownerLabels = {
+        runtime: "shared by all models",
+        external_kv_participant: "outside this runtime",
+      };
+      const ownerLabel =
+        ownerLabels[model.owner_kind] ||
+        `model ${model.model_id} · ${replicaCount} replica${replicaCount === 1 ? "" : "s"}`;
       return `
         <div class="memory-legend-row" title="${this.escapeHtml(name)}">
           <span class="memory-legend-swatch" style="background:${color}"></span>
           <div class="memory-legend-copy">
             <div class="memory-legend-name">${this.escapeHtml(name)}</div>
-            <div class="memory-legend-meta">model ${this.escapeHtml(model.model_id)} · ${replicaLabel}</div>
+            <div class="memory-legend-meta">${this.escapeHtml(ownerLabel)}</div>
           </div>
           <div class="memory-legend-value">
             <strong>${percentage.toFixed(1)}%</strong>
@@ -2148,7 +2299,9 @@ class KapslApp {
 
   renderAccessStatus(status) {
     document.getElementById("access-auth-enabled").textContent =
-      status.auth_enabled ? "yes" : "no";
+      status.auth_enabled
+        ? `yes${status.role_token_auth_enabled ? " (role tokens)" : ""}`
+        : "no";
     document.getElementById("access-user-count").textContent =
       status.user_count ?? 0;
     document.getElementById("access-active-key-count").textContent =
@@ -2398,8 +2551,8 @@ class KapslApp {
           <tr>
             <td>${this.escapeHtml(key.name)}</td>
             <td><code>${this.escapeHtml(key.key_prefix)}</code></td>
-            <td>${this.escapeHtml(key.user_role)}</td>
-            <td>${key.active ? "active" : "inactive"}</td>
+            <td>${this.escapeHtml((key.scopes || []).join(", ") || "all for role")}</td>
+            <td title="Last used: ${this.escapeHtml(this.formatTimestamp(key.last_used_at))}">${key.active ? "active" : "inactive"}</td>
             <td>${this.formatTimestamp(key.expires_at)}</td>
             <td>
               <button class="btn-table danger revoke-key-btn" data-key-id="${this.escapeHtml(key.id)}" type="button" ${key.revoked_at ? "disabled" : ""}>
@@ -2574,7 +2727,8 @@ class KapslApp {
 
   updateSystemStatus(healthData) {
     const statusElement = document.getElementById("system-status");
-    const { status } = healthData;
+    const { status, failed_models: failed, unhealthy_models: unhealthy } =
+      healthData;
 
     const normalized = String(status || "").toLowerCase();
     let statusClass = "status-loading";
@@ -2586,6 +2740,11 @@ class KapslApp {
     } else if (normalized === "degraded") {
       statusClass = "status-degraded";
       statusText = "Degraded";
+      if (failed > 0) {
+        statusText += ` (${failed} failed to load)`;
+      } else if (unhealthy > 0) {
+        statusText += ` (${unhealthy} unhealthy)`;
+      }
     } else if (normalized === "error") {
       statusClass = "status-error";
       statusText = "Error";
@@ -2646,28 +2805,110 @@ class KapslApp {
       .join("");
   }
 
-  createModelCard(model, replicas) {
-    const status = String(model.status || "").toLowerCase();
-    const isHealthy = Boolean(model.healthy);
+  findModel(modelId) {
+    const models = Array.isArray(this.modelsData) ? this.modelsData : [];
+    return models.find((model) => Number(model.id) === Number(modelId)) || null;
+  }
 
-    let statusText = "Unknown";
-    let statusDotClass = "status-degraded";
-    if (status === "active") {
-      statusText = isHealthy ? "Healthy" : "Unhealthy";
-      statusDotClass = isHealthy ? "status-healthy" : "status-error";
-    } else if (status === "inactive") {
-      statusText = "Stopped";
-      statusDotClass = "status-degraded";
-    } else if (status === "starting") {
-      statusText = "Starting";
-      statusDotClass = "status-starting";
-    } else if (status === "loading") {
-      statusText = "Loading";
-      statusDotClass = "status-starting";
-    } else if (status === "stopping") {
-      statusText = "Stopping";
-      statusDotClass = "status-stopping";
+  // What a model's status means. `note` says why a model that is down is down:
+  // its load failed, or it was unloaded while idle.
+  describeModelState(model) {
+    const status = String(model.status || "").toLowerCase();
+    const state = (text, dotClass, note = "", isError = false) => ({
+      text,
+      dotClass,
+      note,
+      isError,
+    });
+    switch (status) {
+      case "active":
+        return model.healthy
+          ? state("Healthy", "status-healthy")
+          : state("Unhealthy", "status-error");
+      case "starting":
+        return state("Starting", "status-starting");
+      case "loading":
+        return state("Loading", "status-starting");
+      case "stopping":
+        return state("Stopping", "status-stopping");
+      case "inactive":
+        if (model.load_error) {
+          return state("Load failed", "status-error", model.load_error, true);
+        }
+        if (model.idle_unloaded) {
+          return state(
+            "Idle",
+            "status-degraded",
+            model.reloads_on_request
+              ? "Unloaded while idle. The next request loads it again."
+              : "Unloaded while idle. Start it to use it again.",
+          );
+        }
+        return state("Stopped", "status-degraded");
+      default:
+        return state("Unknown", "status-degraded");
     }
+  }
+
+  renderModelNote(state) {
+    return state.note
+      ? `<div class="model-note${state.isError ? " error" : ""}">${this.escapeHtml(state.note)}</div>`
+      : "";
+  }
+
+  renderModelActions(model, state) {
+    const status = String(model.status || "").toLowerCase();
+    const button = (kind, action, label, title = "") =>
+      `<button class="btn ${kind}" type="button" title="${title}" onclick="event.stopPropagation(); app.${action}(${model.id})">${label}</button>`;
+    const disabled = (label, title = "") =>
+      `<button class="btn btn-disabled" type="button" disabled title="${title}">${this.escapeHtml(label)}</button>`;
+
+    if (status === "active") {
+      return (
+        button("btn-danger", "stopModel", "Stop") +
+        disabled("Remove", "Stop the model before removing it")
+      );
+    }
+    if (status !== "inactive") {
+      return (
+        disabled(state.text) +
+        disabled("Remove", "Stop the model before removing it")
+      );
+    }
+    return (
+      button("btn-primary", "startModel", "Start") +
+      (model.reloads_on_request
+        ? button(
+            "btn-secondary",
+            "stopModel",
+            "Keep Stopped",
+            "Do not load it again for the next request",
+          )
+        : "") +
+      button("btn-danger", "removeModel", "Remove")
+    );
+  }
+
+  renderMetric(label, value) {
+    return `
+          <div class="metric">
+            <div class="metric-label">${label}</div>
+            <div class="metric-value">${this.escapeHtml(value)}</div>
+          </div>`;
+  }
+
+  generatesTokens(model) {
+    return model.task === "generate" || Number(model.generated_tokens_total) > 0;
+  }
+
+  // A model that never loaded has no manifest values yet.
+  knownValue(value) {
+    const text = String(value ?? "").trim();
+    return !text || text === "unknown" || text === "pending" ? "-" : text;
+  }
+
+  createModelCard(model, replicas) {
+    const state = this.describeModelState(model);
 
     const queueDepth = Array.isArray(model.queue_depth)
       ? model.queue_depth
@@ -2683,19 +2924,6 @@ class KapslApp {
     const throughput = Number(model.throughput || 0);
     const queueLabel = `${queuePending}/${queueProcessing}`;
 
-    let startStopButton = "";
-    if (status === "active") {
-      startStopButton = `<button class="btn btn-danger" type="button" onclick="event.stopPropagation(); app.stopModel(${model.id})">Stop</button>`;
-    } else if (status === "inactive") {
-      startStopButton = `<button class="btn btn-primary" type="button" onclick="event.stopPropagation(); app.startModel(${model.id})">Start</button>`;
-    } else {
-      startStopButton = `<button class="btn btn-disabled" type="button" disabled>${this.escapeHtml(statusText)}</button>`;
-    }
-    const removeButton =
-      status === "inactive"
-        ? `<button class="btn btn-danger" type="button" onclick="event.stopPropagation(); app.removeModel(${model.id})">Remove</button>`
-        : `<button class="btn btn-disabled" type="button" disabled title="Stop the model before removing it">Remove</button>`;
-
     return `
       <div class="model-card" onclick="app.showModelDetail(${model.id})">
         <div class="model-header">
@@ -2704,10 +2932,11 @@ class KapslApp {
             <div class="model-id">ID: ${model.id}</div>
           </div>
           <div class="model-status">
-            <span class="status-dot ${statusDotClass}"></span>
-            ${this.escapeHtml(statusText)}
+            <span class="status-dot ${state.dotClass}"></span>
+            ${this.escapeHtml(state.text)}
           </div>
         </div>
+        ${this.renderModelNote(state)}
 
         <div class="model-metrics">
           <div class="metric">
@@ -2726,6 +2955,22 @@ class KapslApp {
             <div class="metric-label">RPS</div>
             <div class="metric-value">${throughput.toFixed(1)}</div>
           </div>
+          ${
+            this.generatesTokens(model)
+              ? this.renderMetric(
+                  "Tokens/s",
+                  Number(model.generated_tokens_per_sec || 0).toFixed(1),
+                )
+              : ""
+          }
+          ${
+            Number(model.p99_latency_ms) > 0
+              ? this.renderMetric(
+                  "P99 Latency",
+                  this.formatMilliseconds(model.p99_latency_ms),
+                )
+              : ""
+          }
           <div class="metric">
             <div class="metric-label">Replicas</div>
             <div class="metric-value">${activeReplicas}/${totalReplicas}</div>
@@ -2734,23 +2979,26 @@ class KapslApp {
 
         <div class="model-details">
           <div class="detail-row">
-            <span class="detail-label">Framework:</span>
-            <span class="detail-value">${this.escapeHtml(model.framework)}</span>
+            <span class="detail-label">Task:</span>
+            <span class="detail-value">${this.escapeHtml(this.knownValue(model.task))}</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Format:</span>
+            <span class="detail-value">${this.escapeHtml(this.knownValue(model.format || model.framework))}</span>
           </div>
           <div class="detail-row">
             <span class="detail-label">Version:</span>
-            <span class="detail-value">${this.escapeHtml(model.version)}</span>
+            <span class="detail-value">${this.escapeHtml(this.knownValue(model.version))}</span>
           </div>
           <div class="detail-row">
             <span class="detail-label">Device:</span>
-            <span class="detail-value">${this.escapeHtml(model.device)}</span>
+            <span class="detail-value">${this.escapeHtml(this.knownValue(model.device))}</span>
           </div>
         </div>
 
         <div class="model-actions">
           <button class="btn btn-secondary" type="button" onclick="event.stopPropagation(); app.showModelDetail(${model.id})">Details</button>
-          ${startStopButton}
-          ${removeButton}
+          ${this.renderModelActions(model, state)}
         </div>
       </div>
     `;
@@ -2869,6 +3117,8 @@ class KapslApp {
     document.getElementById("start-model-id").value = "";
     document.getElementById("start-model-topology").value = "data-parallel";
     document.getElementById("start-model-tp-degree").value = "1";
+    document.getElementById("start-model-backend").value = "";
+    document.getElementById("start-model-idle").value = "";
     this.setAccessFeedback("start-model-feedback", "", false);
   }
 
@@ -2981,7 +3231,7 @@ class KapslApp {
         : "Remote Repository Unavailable";
       empty.querySelector("p").textContent = this.remoteArtifacts.repo
         ? "This repository does not have any published models yet."
-        : "Configure a reachable remote URL and authenticate with the remote backend.";
+        : "Sign in on the server with `kapsl login`, or set a registry URL it can reach.";
       grid.style.display = "none";
       grid.innerHTML = "";
       return;
@@ -3227,6 +3477,8 @@ class KapslApp {
         `Pulled ${target} (${downloadedBytes.toLocaleString()} bytes) to ${kapslPath}.`,
         false,
       );
+      // Offer the package as a Start Model suggestion.
+      this.addRecentPath(result.data?.kapsl_path);
       this.updateEngineRemoteResult(result.data);
     } catch (error) {
       this.setAccessFeedback("engine-remote-feedback", error.message, true);
@@ -3241,7 +3493,7 @@ class KapslApp {
     if (!target) {
       this.setAccessFeedback(
         "engine-remote-feedback",
-        "Push requires a target in the form repo/model:label.",
+        "Push requires a target in the form [repo/]model[:label].",
         true,
       );
       return;
@@ -3293,70 +3545,6 @@ class KapslApp {
     }
   }
 
-  async handlePullKapsl(event) {
-    event.preventDefault();
-
-    const target = document.getElementById("engine-pull-target").value.trim();
-    const destinationDir = document
-      .getElementById("engine-pull-destination")
-      .value.trim();
-    const reference = document
-      .getElementById("engine-pull-reference")
-      .value.trim();
-
-    if (!target) {
-      this.setAccessFeedback(
-        "engine-remote-feedback",
-        "Pull requires a target in the form repo/model:label.",
-        true,
-      );
-      return;
-    }
-
-    const remoteUrl = this.currentRemoteUrl();
-    const payload = { target };
-    if (destinationDir) {
-      payload.destination_dir = destinationDir;
-    }
-    if (reference) {
-      payload.reference = reference;
-    }
-    if (remoteUrl) {
-      payload.remote_url = remoteUrl;
-    }
-
-    this.setAccessFeedback(
-      "engine-remote-feedback",
-      "Pulling package...",
-      false,
-    );
-    this.updateEngineRemoteResult(null);
-
-    try {
-      const result = await this.requestJson("/api/engine/pull", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (!result.ok) {
-        throw new Error(
-          result.data?.error || `Pull failed (HTTP ${result.status})`,
-        );
-      }
-
-      const downloadedBytes = Number(result.data?.bytes_downloaded || 0);
-      this.setAccessFeedback(
-        "engine-remote-feedback",
-        `Pull completed (${downloadedBytes.toLocaleString()} bytes).`,
-        false,
-      );
-      this.updateEngineRemoteResult(result.data);
-    } catch (error) {
-      this.setAccessFeedback("engine-remote-feedback", error.message, true);
-    }
-  }
-
   async handleStartModel(event) {
     event.preventDefault();
 
@@ -3394,10 +3582,10 @@ class KapslApp {
 
     if (modelIdRaw) {
       const modelId = Number.parseInt(modelIdRaw, 10);
-      if (!Number.isFinite(modelId) || modelId < 1) {
+      if (!Number.isFinite(modelId) || modelId < 0) {
         this.setAccessFeedback(
           "start-model-feedback",
-          "Model ID must be >= 1.",
+          "Model ID must be >= 0.",
           true,
         );
         return;
@@ -3405,8 +3593,34 @@ class KapslApp {
       payload.model_id = modelId;
     }
 
+    const servingBackend = document.getElementById("start-model-backend").value;
+    if (servingBackend) {
+      payload.serving_backend = servingBackend;
+    }
+    const idleRaw = document.getElementById("start-model-idle").value.trim();
+    if (idleRaw) {
+      const idleSeconds = Number(idleRaw);
+      if (!Number.isInteger(idleSeconds) || idleSeconds < 0) {
+        this.setAccessFeedback(
+          "start-model-feedback",
+          "Unload when idle must be a whole number of seconds, 0 or more.",
+          true,
+        );
+        return;
+      }
+      payload.idle_unload_seconds = idleSeconds;
+    }
+
+    // Wait for the outcome: a model with an automatic ID that fails to load is
+    // not listed afterwards, so this reply is the only place that says why.
+    const label = modelPath.split(/[\\/]/).pop() || modelPath;
+    this.setAccessFeedback(
+      "start-model-feedback",
+      `Loading ${label}. A large model can take several minutes.`,
+      false,
+    );
     try {
-      const result = await this.requestJson("/api/models/start", {
+      const result = await this.requestJson("/api/models/start?wait=true", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -3418,59 +3632,36 @@ class KapslApp {
         );
       }
 
-      const startedId = result.data?.model_id;
-      const idText =
-        startedId !== undefined && startedId !== null ? startedId : "unknown";
       this.setAccessFeedback(
         "start-model-feedback",
-        `Model load started (id=${idText}).`,
+        `Loaded ${label} (id=${result.data?.model_id ?? "unknown"}).`,
         false,
       );
 
       // Persist path to recent list so next time it autocompletes.
       this.addRecentPath(modelPath);
-
-      // The model loads asynchronously; refresh quickly.
-      this.fetchData();
     } catch (error) {
-      this.setAccessFeedback("start-model-feedback", error.message, true);
+      this.setAccessFeedback(
+        "start-model-feedback",
+        error instanceof TypeError
+          ? `Lost the connection while loading ${label}. If it is still loading, it is listed under Models.`
+          : `${label}: ${error.message}`,
+        true,
+      );
     }
+    this.fetchData();
   }
 
+  // Start a stopped model again. The runtime kept its package and load
+  // options; the listed model_path is the extracted file, not the package.
   async startModel(modelId) {
     try {
-      const numericId = Number(modelId);
-      const cached = (
-        Array.isArray(this.modelsData) ? this.modelsData : []
-      ).find((m) => Number(m.id) === numericId);
-      let modelPath = cached?.model_path || cached?.modelPath || null;
-
-      if (!modelPath) {
-        const modelResult = await this.requestJson(
-          `/api/models/${encodeURIComponent(modelId)}`,
-        );
-        if (!modelResult.ok) {
-          throw new Error(
-            modelResult.data?.error ||
-              `Failed to load model details (HTTP ${modelResult.status})`,
-          );
-        }
-        modelPath = modelResult.data?.model_path || null;
-      }
-
-      if (!modelPath) {
-        throw new Error("Model path unavailable.");
-      }
-
       const result = await this.requestJson("/api/models/start", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          model_id: modelId,
-          model_path: modelPath,
-        }),
+        body: JSON.stringify({ model_id: modelId }),
       });
 
       if (!result.ok) {
@@ -3568,7 +3759,9 @@ class KapslApp {
     }
   }
 
-  renderModalContent(model, scalingPolicy) {
+  renderModalContent(detail, scalingPolicy) {
+    // Latency figures are only in the model list.
+    const model = { ...this.findModel(detail.id), ...detail };
     const modalTitle = document.getElementById("modal-title");
     const modalBody = document.getElementById("modal-body");
 
@@ -3576,27 +3769,7 @@ class KapslApp {
     const policy = scalingPolicy || this.currentScalingPolicy;
     this.currentScalingPolicy = policy || null;
 
-    const status = String(model.status || "").toLowerCase();
-    const isHealthy = Boolean(model.healthy);
-
-    let statusText = "Unknown";
-    let statusDotClass = "status-degraded";
-    if (status === "active") {
-      statusText = isHealthy ? "Healthy" : "Unhealthy";
-      statusDotClass = isHealthy ? "status-healthy" : "status-error";
-    } else if (status === "inactive") {
-      statusText = "Stopped";
-      statusDotClass = "status-degraded";
-    } else if (status === "starting") {
-      statusText = "Starting";
-      statusDotClass = "status-starting";
-    } else if (status === "loading") {
-      statusText = "Loading";
-      statusDotClass = "status-starting";
-    } else if (status === "stopping") {
-      statusText = "Stopping";
-      statusDotClass = "status-stopping";
-    }
+    const state = this.describeModelState(model);
 
     const queueDepth = Array.isArray(model.queue_depth)
       ? model.queue_depth
@@ -3644,32 +3817,62 @@ class KapslApp {
       (r) => String(r.status || "").toLowerCase() !== "inactive",
     ).length;
 
-    let startStopButton = "";
-    if (status === "active") {
-      startStopButton = `<button class="btn btn-danger" type="button" onclick="app.stopModel(${model.id})">Stop</button>`;
-    } else if (status === "inactive") {
-      startStopButton = `<button class="btn btn-primary" type="button" onclick="app.startModel(${model.id})">Start</button>`;
-    } else {
-      startStopButton = `<button class="btn btn-disabled" type="button" disabled>${this.escapeHtml(statusText)}</button>`;
+    const extraMetrics = [];
+    if (this.generatesTokens(model)) {
+      extraMetrics.push(
+        ["Tokens/s", Number(model.generated_tokens_per_sec || 0).toFixed(1)],
+        ["Prompt Tokens", this.formatNumber(model.prompt_tokens_total)],
+        ["Generated Tokens", this.formatNumber(model.generated_tokens_total)],
+      );
     }
-    const removeButton =
-      status === "inactive"
-        ? `<button class="btn btn-danger" type="button" onclick="app.removeModel(${model.id})">Remove</button>`
-        : `<button class="btn btn-disabled" type="button" disabled title="Stop the model before removing it">Remove</button>`;
+    for (const [label, value] of [
+      ["Avg Latency", model.avg_latency_ms],
+      ["P99 Latency", model.p99_latency_ms],
+      ["First Token", model.time_to_first_token_ms],
+    ]) {
+      if (Number(value) > 0) {
+        extraMetrics.push([label, this.formatMilliseconds(value)]);
+      }
+    }
+    if (model.kv_partial_reuse_hits_total > 0) {
+      extraMetrics.push(
+        ["KV Reuse Hits", this.formatNumber(model.kv_partial_reuse_hits_total)],
+        [
+          "KV Tokens Saved",
+          this.formatNumber(model.kv_partial_reuse_tokens_saved_total),
+        ],
+      );
+    }
+    if (model.onnx_session_pool_total > 0) {
+      extraMetrics.push(
+        [
+          "ONNX Sessions Idle",
+          `${model.onnx_session_pool_idle}/${model.onnx_session_pool_total}`,
+        ],
+        [
+          "ONNX Session Waits",
+          this.formatNumber(model.onnx_session_pool_waits_total),
+        ],
+      );
+    }
+
+    const idleUnload = model.idle_unload_seconds
+      ? `after ${this.formatDuration(model.idle_unload_seconds)}`
+      : "off";
 
     modalBody.innerHTML = `
       <div class="modal-section">
         <h3>Status & Actions</h3>
         <div class="modal-actions-row">
           <div class="model-status">
-            <span class="status-dot ${statusDotClass}"></span>
-            ${this.escapeHtml(statusText)}
+            <span class="status-dot ${state.dotClass}"></span>
+            ${this.escapeHtml(state.text)}
           </div>
           <div class="modal-actions-buttons">
-            ${startStopButton}
-            ${removeButton}
+            ${this.renderModelActions(model, state)}
           </div>
         </div>
+        ${this.renderModelNote(state)}
       </div>
 
       <div class="modal-section">
@@ -3719,6 +3922,7 @@ class KapslApp {
             <div class="metric-label">Failed</div>
             <div class="metric-value">${this.formatNumber(model.failed_inferences)}</div>
           </div>
+          ${extraMetrics.map(([label, value]) => this.renderMetric(label, value)).join("")}
         </div>
       </div>
 
@@ -3748,9 +3952,13 @@ class KapslApp {
         <div class="info-grid">
           <div class="info-row"><div class="info-label">Model ID</div><div class="info-value">${model.id}</div></div>
           <div class="info-row"><div class="info-label">Name</div><div class="info-value">${this.escapeHtml(model.name)}</div></div>
-          <div class="info-row"><div class="info-label">Framework</div><div class="info-value">${this.escapeHtml(model.framework)}</div></div>
-          <div class="info-row"><div class="info-label">Version</div><div class="info-value">${this.escapeHtml(model.version)}</div></div>
-          <div class="info-row"><div class="info-label">Device</div><div class="info-value">${this.escapeHtml(model.device)}</div></div>
+          <div class="info-row"><div class="info-label">Format</div><div class="info-value">${this.escapeHtml(this.knownValue(model.format || model.framework))}</div></div>
+          <div class="info-row"><div class="info-label">Model Type</div><div class="info-value">${this.escapeHtml(this.knownValue(model.model_type))}</div></div>
+          <div class="info-row"><div class="info-label">Task</div><div class="info-value">${this.escapeHtml(this.knownValue(model.task))}</div></div>
+          ${model.preprocess ? `<div class="info-row"><div class="info-label">Input</div><div class="info-value">${this.escapeHtml(model.preprocess)}</div></div>` : ""}
+          <div class="info-row"><div class="info-label">Version</div><div class="info-value">${this.escapeHtml(this.knownValue(model.version))}</div></div>
+          <div class="info-row"><div class="info-label">Device</div><div class="info-value">${this.escapeHtml(this.knownValue(model.device))}</div></div>
+          <div class="info-row"><div class="info-label">Unload When Idle</div><div class="info-value">${this.escapeHtml(idleUnload)}</div></div>
           <div class="info-row"><div class="info-label">Optimization</div><div class="info-value">${this.escapeHtml(model.optimization_level)}</div></div>
           <div class="info-row"><div class="info-label">Loaded</div><div class="info-value">${this.escapeHtml(loadedAtText)} (${this.escapeHtml(loadedSinceText)})</div></div>
           <div class="info-row"><div class="info-label">Model Path</div><div class="info-value">${this.escapeHtml(model.model_path)}</div></div>
@@ -3983,16 +4191,41 @@ class KapslApp {
     return `${sign}${value.toFixed(decimals)} ${units[idx]}`;
   }
 
+  // `value` is already a percentage: 0.5 is 0.5%, not 50%.
   formatPercent(value) {
+    const num = Number(value);
+    return Number.isFinite(num) ? `${num.toFixed(1)}%` : "-";
+  }
+
+  formatMilliseconds(value) {
     const num = Number(value);
     if (!Number.isFinite(num)) {
       return "-";
     }
-    let pct = num;
-    if (pct >= 0 && pct <= 1) {
-      pct *= 100;
+    return num >= 1000 ? `${(num / 1000).toFixed(2)} s` : `${num.toFixed(0)} ms`;
+  }
+
+  // The two largest units of a duration, such as "1h 5m" or "45s".
+  formatDuration(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds)));
+    if (!Number.isFinite(total)) {
+      return "-";
     }
-    return `${pct.toFixed(1)}%`;
+    const parts = [
+      [Math.floor(total / 86400), "d"],
+      [Math.floor((total % 86400) / 3600), "h"],
+      [Math.floor((total % 3600) / 60), "m"],
+      [total % 60, "s"],
+    ];
+    const first = parts.findIndex(([amount]) => amount > 0);
+    if (first < 0) {
+      return "0s";
+    }
+    return parts
+      .slice(first, first + 2)
+      .filter(([amount]) => amount > 0)
+      .map(([amount, unit]) => `${amount}${unit}`)
+      .join(" ");
   }
 
   formatSince(unixSeconds) {
@@ -4001,29 +4234,7 @@ class KapslApp {
       return "-";
     }
 
-    const nowSec = Date.now() / 1000;
-    let delta = Math.floor(nowSec - sec);
-    if (!Number.isFinite(delta) || delta < 0) {
-      delta = 0;
-    }
-
-    const days = Math.floor(delta / 86400);
-    delta -= days * 86400;
-    const hours = Math.floor(delta / 3600);
-    delta -= hours * 3600;
-    const minutes = Math.floor(delta / 60);
-    const seconds = delta - minutes * 60;
-
-    if (days > 0) {
-      return `${days}d ${hours}h ago`;
-    }
-    if (hours > 0) {
-      return `${hours}h ${minutes}m ago`;
-    }
-    if (minutes > 0) {
-      return `${minutes}m ${seconds}s ago`;
-    }
-    return `${seconds}s ago`;
+    return `${this.formatDuration(Date.now() / 1000 - sec)} ago`;
   }
 
   formatTimestamp(value) {

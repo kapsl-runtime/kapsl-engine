@@ -322,4 +322,9 @@ async fn test_engine_browse_route_lists_model_relevant_files() {
         .collect::<Vec<_>>();
     assert!(names.contains(&"model.gguf"));
     assert!(!names.contains(&"notes.txt"));
+    // On Windows `canonicalize` gives verbatim paths, which are not shown.
+    assert!(
+        !String::from_utf8_lossy(response.body()).contains(r"\\\\?\\"),
+        "{body}"
+    );
 }
