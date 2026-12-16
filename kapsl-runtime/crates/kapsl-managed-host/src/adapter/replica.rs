@@ -474,6 +474,10 @@ impl ManagedReplica {
                 self.watch.lock().take(),
             )
         };
+        // No scrape shows the pool of a backend that is being taken down.
+        if let Some(gauges) = &self.launch().kv_gauges {
+            gauges.clear();
+        }
         // From here on the supervisor publishes no adapter.
         self.launch.end_kv_launcher();
         let session = self.current();

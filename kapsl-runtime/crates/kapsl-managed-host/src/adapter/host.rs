@@ -3,6 +3,7 @@
 
 use super::engine::ManagedPackEngine;
 use super::kv::{participant_base, KvLink};
+use super::kv_gauges::KvGauges;
 use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
 use super::process::{AdapterProcessSpec, STOP_GRACE};
@@ -331,6 +332,14 @@ impl PackHost for ManagedPackHost {
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
         };
+        let kv_gauges = kv.as_ref().map(|_| {
+            KvGauges::new(
+                replica.metrics.clone(),
+                &manifest.backend,
+                &replica.manifest.project_name,
+                replica_id,
+            )
+        });
         let launch = Launch {
             spec,
             manifest: manifest.clone(),
@@ -367,6 +376,7 @@ impl PackHost for ManagedPackHost {
                 .as_ref()
                 .map(ResizePolicy::from)
                 .unwrap_or_default(),
+            kv_gauges,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
         self.register(&replica);
@@ -470,6 +480,23 @@ impl PackHost for ManagedPackHost {
             "the host of managed packs has no KV coordinator installed".to_string()
         })?;
         trim_kv_pool(coordinator, participant_id, target_block_count, timeout).await
+    }
+
+    /// Publish the KV pools of the replicas' backends. A scrape calls this,
+    /// so what it reports is what the control plane reports.
+    fn refresh_kv_gauges(&self) {
+        let Some(coordinator) = self.coordinator() else {
+            return;
+        };
+        for replica in self.kv_replicas() {
+            let Some(gauges) = &replica.launch().kv_gauges else {
+                continue;
+            };
+            let pool = coordinator
+                .managed_vllm_kv_snapshot(replica.participant_base())
+                .unwrap_or_default();
+            gauges.publish(&pool);
+        }
     }
 
     /// Stop the adapters of a model's replicas at the lifecycle boundary,

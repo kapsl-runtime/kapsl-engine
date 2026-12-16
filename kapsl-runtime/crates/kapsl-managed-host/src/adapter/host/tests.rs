@@ -1105,6 +1105,9 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
     );
     assert!(fixture.host.has_kv_participant(BASE));
     assert!(!fixture.host.has_kv_participant("kapsl-demo-7-20"));
+    // A scrape reads the pools of the host's backends. This one shows the
+    // engine no pool, which is nothing to publish and nothing to fail on.
+    fixture.host.refresh_kv_gauges();
     // The backend says how it takes part. This one runs a pool of its own
     // and does not show its layout.
     assert_eq!(

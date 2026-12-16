@@ -310,7 +310,9 @@ reductions and rejections; restart generation; and bridge stage latency,
 requests, relayed bytes and chunks, active streams, connections,
 cancellations, and upstream errors by wire or translated mode. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
-usage stays separate.
+usage stays separate. A backend pack that takes its KV memory from the engine
+has the pool series of these (backing, leased and quarantined bytes, and the
+block counts), read from the KV control plane at each scrape.
 
 Until 0.3.2 these series existed for managed vLLM only, as
 `kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
