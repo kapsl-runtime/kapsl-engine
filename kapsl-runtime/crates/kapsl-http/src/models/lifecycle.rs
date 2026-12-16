@@ -112,12 +112,13 @@ pub(crate) fn build_model_lifecycle_routes(
     // POST /api/models/start - Start a new model
     #[derive(Deserialize)]
     struct StartModelRequest {
-        model_path: String,
+        /// Omitted to start the stopped model `model_id` again: it then loads
+        /// the package it had, with the options it had unless the request
+        /// names others.
+        model_path: Option<String>,
         model_id: Option<u32>,
-        #[serde(default = "default_topology")]
-        topology: String,
-        #[serde(default = "default_tp_degree")]
-        tp_degree: usize,
+        topology: Option<String>,
+        tp_degree: Option<usize>,
         /// Idle timeout for this model only; 0 keeps it loaded. Omitted
         /// means the runtime's configured timeout applies.
         idle_unload_seconds: Option<u64>,
@@ -134,14 +135,6 @@ pub(crate) fn build_model_lifecycle_routes(
     struct StartModelQuery {
         #[serde(default)]
         wait: bool,
-    }
-
-    fn default_topology() -> String {
-        "data-parallel".to_string()
-    }
-
-    fn default_tp_degree() -> usize {
-        1
     }
 
     let models_for_start = models.clone();
@@ -167,6 +160,17 @@ pub(crate) fn build_model_lifecycle_routes(
                 #[derive(Serialize)]
                 struct ErrorResponse {
                     error: String,
+                }
+
+                if req.model_path.is_none() && req.model_id.is_none() {
+                    return warp::reply::with_status(
+                        warp::reply::json(&ErrorResponse {
+                            error: "Provide `model_path`, or the `model_id` of a stopped model \
+                                    to start it again"
+                                .to_string(),
+                        }),
+                        StatusCode::BAD_REQUEST,
+                    );
                 }
 
                 // Assign ID if missing
@@ -220,7 +224,26 @@ pub(crate) fn build_model_lifecycle_routes(
                 }
 
                 // Load the model
-                let model_path = PathBuf::from(&req.model_path);
+                let load = match req.model_path {
+                    Some(path) => Some((
+                        PathBuf::from(path),
+                        ModelLoadOptions::new("data-parallel", 1),
+                    )),
+                    None => model_runtime.kept_load(model_id),
+                };
+                let Some((model_path, options)) = load else {
+                    return warp::reply::with_status(
+                        warp::reply::json(&ErrorResponse {
+                            error: format!(
+                                "Model ID {} has no package to start again; send `model_path`",
+                                model_id
+                            ),
+                        }),
+                        StatusCode::BAD_REQUEST,
+                    );
+                };
+                let options =
+                    options.overridden_by(req.topology, req.tp_degree, req.serving_backend);
                 log::info!(
                     "Attempting to start model {} from path: {:?}",
                     model_id,
@@ -288,8 +311,6 @@ pub(crate) fn build_model_lifecycle_routes(
                     let models = models.clone();
                     let model_registry = models.registry().clone();
                     let model_path = model_path.clone();
-                    let options = ModelLoadOptions::new(req.topology.clone(), req.tp_degree)
-                        .with_serving_backend(req.serving_backend);
                     let idle_unload_seconds = req.idle_unload_seconds;
                     let model_runtime = model_runtime.clone();
                     async move {
@@ -308,8 +329,16 @@ pub(crate) fn build_model_lifecycle_routes(
                                     models.release_model_id(model_id);
                                 } else {
                                     // The model stays listed as inactive;
-                                    // show why with it.
-                                    models.record_load_failure(model_id, None, e.to_string());
+                                    // show why with it. Starting it again
+                                    // repeats this load, except that a model
+                                    // the next request reloads keeps the
+                                    // package that reload loads.
+                                    let attempted = (!models.reloads_on_request(model_id))
+                                        .then_some(model_path);
+                                    if attempted.is_some() {
+                                        models.remember_load_options(model_id, options);
+                                    }
+                                    models.record_load_failure(model_id, attempted, e.to_string());
                                 }
                                 outcome
                             }
