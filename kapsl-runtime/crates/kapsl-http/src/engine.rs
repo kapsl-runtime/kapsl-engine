@@ -1,4 +1,5 @@
 use crate::reply::reply_into_response;
+use kapsl_engine_core::paths::display_path;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -198,7 +199,7 @@ pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> Eng
             if let Some(parent) = canonical.parent() {
                 entries.push(BrowseEntry {
                     name: "..".to_string(),
-                    path: parent.to_string_lossy().into_owned(),
+                    path: display_path(parent),
                     is_dir: true,
                     size: None,
                 });
@@ -230,7 +231,7 @@ pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> Eng
                 if name.starts_with('.') {
                     continue;
                 }
-                let path = entry.path().to_string_lossy().into_owned();
+                let path = display_path(&entry.path());
                 let is_dir = file_type.is_dir();
                 let size = if is_dir {
                     None
@@ -261,7 +262,7 @@ pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> Eng
 
             warp::reply::with_status(
                 warp::reply::json(&BrowseResponse {
-                    path: canonical.to_string_lossy().into_owned(),
+                    path: display_path(&canonical),
                     entries,
                 }),
                 StatusCode::OK,
