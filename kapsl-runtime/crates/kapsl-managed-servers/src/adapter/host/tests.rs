@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod runtime;
+
 const MODEL: u32 = 7;
 const REPLICA: u32 = 2;
 
@@ -464,7 +466,10 @@ impl Admissions {
 async fn a_replica_is_started_initialized_loaded_and_served() {
     let fixture = Fixture::new();
     assert_eq!(fixture.host.execution_mode(), ExecutionMode::Managed);
+    // A host that started no adapter left nothing on disk.
+    assert!(!fixture.runtime_root().exists());
     let mut engine = fixture.create(json!({ "planned_bytes": 1000 })).unwrap();
+    assert!(fixture.runtime_root().is_dir());
     let model = Path::new("model.onnx");
 
     // Before the load: a plan, no memory, and a pack that may not be asked
@@ -1065,8 +1070,8 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
     assert!(!fixture.host.has_kv_participant(BASE));
     assert_eq!(engine.kv_capabilities(), KvBackendCapabilities::unmanaged());
 
-    // Nor is any pack on a host without a KV control plane. Such a host
-    // takes a coordinator and has no use for it.
+    // A host without a KV control plane takes a coordinator and has no use
+    // for it. It refuses a pack that takes part before it starts anything.
     let fixture = Fixture::build(
         |manifest| manifest.capabilities.kv_participation = true,
         |_| {},
@@ -1074,8 +1079,13 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
         false,
     );
     fixture.host.install_kv(kv_coordinator()).unwrap();
-    let engine = fixture.serving(json!({})).await;
-    assert_eq!(received_by(&*engine)["kv_connection"], Value::Null);
+    assert_eq!(
+        fixture.create(json!({})).err().unwrap(),
+        "backend pack fake-managed/cpu takes its KV memory from the engine, and this engine \
+         runs no KV control plane for backend packs; start Kapsl with the model (`kapsl run \
+         --model ...`) or with `--kv-control-socket`"
+    );
+    assert!(!fixture.runtime_root().exists());
     assert!(!fixture.host.has_kv_participant(BASE));
 }
 

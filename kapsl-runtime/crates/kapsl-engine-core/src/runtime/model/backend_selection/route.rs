@@ -1,0 +1,108 @@
+//! Routing one load to the backend pack that serves it.
+
+use super::{
+    backend_request_for, BackendDecision, BackendRequest, BackendSelector, InstalledPack,
+    PackCatalog, PackSettings,
+};
+use kapsl_core::loader::Manifest;
+use kapsl_core::ModelContract;
+use kapsl_pack_manifest::PackManifest;
+use std::sync::Arc;
+
+/// The backend packs a load planner may route loads to, and how it chooses
+/// among them.
+#[derive(Clone)]
+pub struct PackRouting {
+    catalog: Arc<dyn PackCatalog>,
+    selector: BackendSelector,
+}
+
+impl PackRouting {
+    pub fn new(catalog: Arc<dyn PackCatalog>, selector: BackendSelector) -> Self {
+        Self { catalog, selector }
+    }
+
+    /// Whether some pack of the catalog is made for the model of `manifest`,
+    /// on this host or another. `false` when the catalog cannot be read.
+    pub(in crate::runtime::model) fn serves(&self, manifest: &Manifest) -> bool {
+        let contract = ModelContract::from_manifest(manifest);
+        self.catalog
+            .candidates()
+            .is_ok_and(|candidates| self.selector.any_pack_serves(&candidates, &contract))
+    }
+
+    /// Choose the pack that serves the model of `manifest`, and read the
+    /// settings the package holds for it.
+    ///
+    /// `load_request` is the backend the load request names. Without one the
+    /// package decides, and a package that names none leaves the choice to
+    /// the engine.
+    pub(in crate::runtime::model) fn route(
+        &self,
+        manifest: &Manifest,
+        load_request: Option<&BackendRequest>,
+    ) -> Result<PackRoute, String> {
+        let contract = ModelContract::from_manifest(manifest);
+        contract
+            .validate()
+            .map_err(|error| format!("model `{}`: {error}", manifest.project_name))?;
+        let (request, source) = backend_request_for(manifest, load_request)?;
+        let candidates = self
+            .catalog
+            .candidates()
+            .map_err(|error| format!("the backend packs of this engine cannot be read: {error}"))?;
+        let decision = self
+            .selector
+            .select(&candidates, &contract, &request, source)?;
+        let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, &[])?;
+        Ok(PackRoute {
+            decision,
+            settings,
+            catalog: Arc::clone(&self.catalog),
+        })
+    }
+}
+
+/// The backend pack one load runs on: which pack, why, and with which
+/// settings.
+#[derive(Clone)]
+pub struct PackRoute {
+    pub decision: BackendDecision,
+    pub settings: PackSettings,
+    /// The catalog the pack was chosen from. It makes the pack ready when
+    /// the model loads.
+    catalog: Arc<dyn PackCatalog>,
+}
+
+impl PackRoute {
+    /// The signed manifest of the pack.
+    pub fn pack(&self) -> &PackManifest {
+        &self.decision.selected.manifest
+    }
+
+    /// `<backend>/<profile>`, as messages name the pack.
+    pub fn pack_name(&self) -> String {
+        format!("{}/{}", self.pack().backend, self.pack().profile)
+    }
+
+    /// Make the pack ready for its host: verify it when it is installed and
+    /// install it when the catalog may.
+    pub(in crate::runtime::model) fn install(&self) -> Result<InstalledPack, String> {
+        self.catalog.ensure(&self.decision.selected)
+    }
+
+    /// Whether `other` is the same pack with the same settings.
+    pub(in crate::runtime::model) fn same_pack_and_settings(&self, other: &Self) -> bool {
+        self.decision.selected == other.decision.selected && self.settings == other.settings
+    }
+}
+
+impl std::fmt::Debug for PackRoute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PackRoute")
+            .field("decision", &self.decision)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}

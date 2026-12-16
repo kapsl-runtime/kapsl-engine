@@ -135,6 +135,58 @@ impl ServingBackendDecision {
     }
 }
 
+/// Whether the backend-specific routes of this module keep a load.
+///
+/// They keep a load that names one of their backends, and a load that names
+/// no backend for a model in one of their formats. Every other load is for a
+/// backend pack chosen from the pack manifests
+/// ([`PackRouting`](super::PackRouting)). This is the border between the two
+/// until each backend here is such a pack.
+///
+/// `requested` is the policy the load request names. A package whose
+/// `metadata.serving` cannot be read stays here, where it is reported.
+pub(super) fn legacy_route_keeps(
+    manifest: &Manifest,
+    requested: Option<ServingBackendPolicy>,
+) -> bool {
+    let own_format = || {
+        matches!(
+            kapsl_core::ModelContract::from_manifest(manifest)
+                .format
+                .as_str(),
+            "onnx" | "gguf" | "safetensors"
+        )
+    };
+    match requested {
+        // A requested `auto` undoes the backend the package names.
+        Some(ServingBackendPolicy::Auto) => return own_format(),
+        Some(_) => return true,
+        None => {}
+    }
+    let Some(serving) = manifest
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(SERVING_METADATA_KEY))
+    else {
+        return own_format();
+    };
+    let Some(serving) = serving.as_mapping() else {
+        return true;
+    };
+    let Some(backend) = serving.get(BACKEND_METADATA_KEY) else {
+        return own_format();
+    };
+    let Some(backend) = backend.as_str() else {
+        return true;
+    };
+    match ServingBackendPolicy::parse_manifest_value(backend) {
+        Ok(ServingBackendPolicy::Auto) => own_format(),
+        Ok(_) => true,
+        // Another backend's id leaves; anything else is not an id at all.
+        Err(_) => normalize_backend_id(backend).is_none(),
+    }
+}
+
 /// Validate the model format at the CLI boundary before either packaging or
 /// runtime dispatch. Released SDK versions historically treated unknown legacy
 /// frameworks as ONNX, so this guard is intentionally duplicated here until
@@ -637,6 +689,62 @@ mod tests {
             serde_yaml::from_str(&format!("serving:\n  backend_pack: {backend}\n"))
                 .expect("pack pin metadata"),
         );
+    }
+
+    #[test]
+    fn the_routes_keep_the_loads_for_their_backends_and_their_formats() {
+        use ServingBackendPolicy::{Auto, LlamaCpp, Vllm};
+
+        // A model in one of their formats, unless it names another backend.
+        for (format, model_type, task) in [
+            ("gguf", "causal-lm", "generate"),
+            ("onnx", "embedding", "embed"),
+            ("safetensors", "causal-lm", "generate"),
+        ] {
+            let mut package = manifest(format, model_type, task);
+            assert!(legacy_route_keeps(&package, None), "{format}");
+            assert!(legacy_route_keeps(&package, Some(Auto)), "{format}");
+            set_policy(&mut package, "auto");
+            assert!(legacy_route_keeps(&package, None), "{format}");
+            // A pack pin is not `metadata.serving.backend`: the ONNX route
+            // reads it.
+            set_pack_pin(&mut package, "onnxruntime");
+            assert!(legacy_route_keeps(&package, None), "{format}");
+
+            set_policy(&mut package, "another-backend");
+            assert!(!legacy_route_keeps(&package, None), "{format}");
+            // The load request replaces what the package names.
+            assert!(legacy_route_keeps(&package, Some(LlamaCpp)), "{format}");
+            assert!(legacy_route_keeps(&package, Some(Auto)), "{format}");
+        }
+        // A package from before the format axis.
+        let mut legacy = manifest("gguf", "causal-lm", "generate");
+        legacy.format = None;
+        assert!(legacy_route_keeps(&legacy, None));
+
+        // A model in another format, only when it names one of their
+        // backends.
+        let mut other = manifest("kapsl-fake", "fake-echo", "generate");
+        assert!(!legacy_route_keeps(&other, None));
+        assert!(!legacy_route_keeps(&other, Some(Auto)));
+        assert!(legacy_route_keeps(&other, Some(Vllm)));
+        set_pack_pin(&mut other, "fake-native");
+        assert!(!legacy_route_keeps(&other, None));
+        for name in ["vllm", "sglang", "llama_cpp", "llama.cpp"] {
+            set_policy(&mut other, name);
+            assert!(legacy_route_keeps(&other, None), "{name}");
+            assert!(!legacy_route_keeps(&other, Some(Auto)), "{name}");
+        }
+
+        // A policy that cannot be read stays, and is reported here.
+        for unreadable in [
+            "serving: 3\n",
+            "serving:\n  backend: 3\n",
+            "serving:\n  backend: 'not an id!'\n",
+        ] {
+            other.metadata = Some(serde_yaml::from_str(unreadable).unwrap());
+            assert!(legacy_route_keeps(&other, None), "{unreadable}");
+        }
     }
 
     #[test]

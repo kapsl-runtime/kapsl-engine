@@ -45,9 +45,10 @@ pub struct PreparedManagedPackHost {
 impl ManagedPackHost {
     /// A host whose adapters run below `state_dir`, the engine's state
     /// directory, or below the system's temporary directory without one.
+    /// The host creates its directory when it starts its first adapter.
     ///
-    /// The backends of this host take no KV memory from the engine: their
-    /// adapters are not told of a KV control plane.
+    /// This host is not connected to a KV control plane, so it refuses a
+    /// pack whose backend takes its KV memory from the engine.
     pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
         Self::build(state_dir, None, Supervision::default()).map(|prepared| prepared.host)
     }
@@ -55,8 +56,8 @@ impl ManagedPackHost {
     /// A host whose backends can take their KV memory from the engine.
     ///
     /// `requested_control_socket` is the operator's socket, or none: then
-    /// the host chooses one in its own directory. Leases of KV memory last
-    /// `lease_ttl_ms` unless they are renewed.
+    /// the host chooses one in its own directory, which it creates now.
+    /// Leases of KV memory last `lease_ttl_ms` unless they are renewed.
     pub fn prepare(
         state_dir: Option<&Path>,
         requested_control_socket: Option<&Path>,
@@ -81,11 +82,14 @@ impl ManagedPackHost {
             Some(state_dir) => state_dir.join("managed-packs").join(process.to_string()),
             None => std::env::temp_dir().join(format!("kapsl-managed-packs-{process}")),
         };
-        private_directory(&runtime_root)?;
         let control_socket = match kv {
             Some((Some(requested), _)) => requested.to_path_buf(),
             _ => runtime_root.join("kv-control.sock"),
         };
+        // The runtime binds the socket before any adapter starts.
+        if matches!(kv, Some((None, _))) {
+            private_directory(&runtime_root)?;
+        }
         let kv = match kv {
             Some((_, lease_ttl_ms)) => Some(Arc::new(KvLink::new(&control_socket, lease_ttl_ms)?)),
             None => None,
@@ -213,10 +217,18 @@ impl PackHost for ManagedPackHost {
         let participant_base = participant_base(replica.manifest, model_id, replica_id);
         // Only a pack that declares it takes part in the engine's KV memory
         // is told of the KV control plane. The protocol refuses it to others.
-        let kv = self
-            .kv
-            .clone()
-            .filter(|_| manifest.capabilities.kv_participation);
+        let kv = if manifest.capabilities.kv_participation {
+            Some(self.kv.clone().ok_or_else(|| {
+                format!(
+                    "backend pack {pack} takes its KV memory from the engine, and this engine \
+                     runs no KV control plane for backend packs; start Kapsl with the model \
+                     (`kapsl run --model ...`) or with `--kv-control-socket`"
+                )
+            })?)
+        } else {
+            None
+        };
+        private_directory(&self.runtime_root)?;
         let directory = self
             .runtime_root
             .join(format!("model-{model_id}-replica-{replica_id}"));

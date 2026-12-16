@@ -1,0 +1,755 @@
+//! A load that a backend pack serves, from the plan to the running replica.
+//!
+//! The packs here are made up: the planner and the loader only see their
+//! manifests, a catalog and a host.
+
+use super::*;
+use crate::runtime::model::load_plan::{
+    BackendLoadTuning, BackendTuningProvider, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
+};
+use crate::runtime::model::replica::load_replica;
+use crate::runtime::model::{
+    BackendSelector, BackendTarget, InstalledPack, NoBackendPacks, PackCatalog, PackRouting,
+    PackSelection, ResolvedServingBackend, ServingBackendPolicy,
+};
+use crate::runtime::resources::PackHost;
+use futures::stream;
+use kapsl_engine_api::{
+    BinaryTensorPacket, Engine, EngineError, EngineMetrics, EngineStream, InferenceRequest,
+    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
+    MemoryDomain as EngineMemoryDomain, MemoryReport,
+};
+use kapsl_hal::device::{Device, DeviceBackend};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const MODEL_ID: u32 = 7;
+
+struct NoTuning;
+
+impl BackendTuningProvider for NoTuning {
+    fn resolve(&self, _model_id: u32, _engine_kind: EngineKind) -> BackendLoadTuning {
+        BackendLoadTuning::None
+    }
+}
+
+/// A host with `cuda_devices` CUDA devices and 64 GiB of memory.
+fn host(cuda_devices: usize) -> DeviceInfo {
+    DeviceInfo {
+        cpu_cores: 8,
+        total_memory: 64 * 1024 * 1024,
+        os_type: "linux".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: cuda_devices > 0,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: (0..cuda_devices)
+            .map(|id| Device {
+                id,
+                name: format!("fake-cuda-{id}"),
+                backend: DeviceBackend::Cuda,
+                memory_mb: 24 * 1024,
+                compute_units: 1,
+                pci_bus_id: None,
+                partition_id: None,
+                driver_version: None,
+                cuda_version: Some("12.6".to_string()),
+                compute_capability: Some("8.6".to_string()),
+                utilization_gpu_pct: None,
+                temperature_c: None,
+                supports_fp16: true,
+                supports_int8: true,
+            })
+            .collect(),
+    }
+}
+
+/// The manifest of a pack that serves the made-up format `kapsl-fake`.
+/// `edit` changes the JSON before it is parsed and validated.
+fn pack(
+    backend: &str,
+    mode: &str,
+    accelerator: &str,
+    edit: impl FnOnce(&mut Value),
+) -> PackManifest {
+    let native = mode == "native";
+    let mut manifest = json!({
+        "schema_version": 1,
+        "backend": backend,
+        "profile": accelerator,
+        "pack_version": "1.0.0",
+        "runtime_abi": 1,
+        "adapter_abi": if native { "kapsl-backend-v1" } else { "kapsl-managed-v1" },
+        "compatible_kapsl": "=0.3.3",
+        "platform": "linux-x86_64",
+        "architecture": "x86_64",
+        "accelerator_profile": accelerator,
+        "accelerator_requirements": { "kind": accelerator },
+        "execution_mode": mode,
+        "formats": ["kapsl-fake"],
+        "model_types": ["fake-echo"],
+        "tasks": ["generate"],
+        "capabilities": {
+            "batching": true,
+            "streaming": true,
+            "cancellation": true,
+            "memory_reporting": true,
+            "governed_device_allocator": false,
+            "scoped_device_allocator": false,
+            "kv_participation": false,
+            "concurrent_inference": true
+        },
+        "memory_behavior": {
+            "planned_reporting": true,
+            "live_reporting": true,
+            "request_reporting": true,
+            "synchronize_before_free": false
+        },
+        "priority": 0,
+        "entrypoint": if native { "lib/libfake.so" } else { "bin/fake" },
+        "installed_bytes": 1024,
+        "files": {
+            (if native { "lib/libfake.so" } else { "bin/fake" }): "1".repeat(64),
+            "LICENSE": "2".repeat(64)
+        },
+        "licenses": [{ "name": "Apache-2.0", "path": "LICENSE" }]
+    });
+    if native {
+        manifest["kv_mode"] = json!("native");
+        manifest["memory_behavior"]["device_allocation"] = json!("none");
+        manifest["accelerator_requirements"] = json!({
+            "kind": accelerator,
+            "execution_providers": [accelerator],
+            "implicit_cpu_fallback": false
+        });
+        // A native pack for an accelerator allocates from the device pool.
+        manifest["capabilities"]["governed_device_allocator"] = json!(accelerator != "cpu");
+    }
+    if accelerator == "cuda" {
+        manifest["minimum_cuda"] = json!("12.0");
+    }
+    edit(&mut manifest);
+    PackManifest::from_value(manifest).expect("a valid pack manifest")
+}
+
+/// A catalog of the given manifests. Every pack is "installed" in `root`.
+struct ScriptedCatalog {
+    packs: Vec<PackManifest>,
+    root: PathBuf,
+    ensured: Mutex<Vec<String>>,
+}
+
+impl ScriptedCatalog {
+    fn new(packs: Vec<PackManifest>) -> Arc<Self> {
+        Arc::new(Self {
+            packs,
+            root: PathBuf::from("/packs/installed"),
+            ensured: Mutex::default(),
+        })
+    }
+}
+
+impl PackCatalog for ScriptedCatalog {
+    fn candidates(&self) -> Result<Vec<PackManifest>, String> {
+        Ok(self.packs.clone())
+    }
+
+    fn ensure(&self, selection: &PackSelection) -> Result<InstalledPack, String> {
+        self.ensured.lock().unwrap().push(format!(
+            "{}/{}",
+            selection.pack_id(),
+            selection.profile()
+        ));
+        Ok(InstalledPack {
+            manifest: selection.manifest.clone(),
+            root: self.root.clone(),
+        })
+    }
+}
+
+/// What a host was asked to build an engine for.
+#[derive(Clone, Debug, PartialEq)]
+struct Asked {
+    pack: String,
+    root: PathBuf,
+    settings: Value,
+    model: String,
+    replica: (u32, u32),
+    device_ids: Vec<usize>,
+    tensor_parallel_size: usize,
+    target_concurrency: usize,
+}
+
+/// A host of one execution mode whose engines only record what happens to
+/// them.
+struct ScriptedHost {
+    mode: ExecutionMode,
+    asked: Mutex<Vec<Asked>>,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl ScriptedHost {
+    fn new(mode: ExecutionMode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            asked: Mutex::default(),
+            events: Arc::default(),
+        })
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl PackHost for ScriptedHost {
+    fn execution_mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    fn create_engine(
+        self: Arc<Self>,
+        _resources: &RuntimeResources,
+        replica: PackReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        self.asked.lock().unwrap().push(Asked {
+            pack: format!(
+                "{}/{}",
+                replica.pack.manifest.backend, replica.pack.manifest.profile
+            ),
+            root: replica.pack.root.clone(),
+            settings: Value::Object(replica.settings.as_object().clone()),
+            model: replica.manifest.project_name.clone(),
+            replica: (replica.model_id, replica.replica_id),
+            device_ids: replica.device_ids.to_vec(),
+            tensor_parallel_size: replica.tensor_parallel_size,
+            target_concurrency: replica.target_concurrency,
+        });
+        Ok(Box::new(RecordingEngine {
+            events: Arc::clone(&self.events),
+        }))
+    }
+}
+
+struct RecordingEngine {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RecordingEngine {
+    fn report() -> MemoryReport {
+        MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "weights".to_string(),
+                domain: EngineMemoryDomain::Host,
+                class: MemoryAllocationClass::PersistentWeights,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes: 1024,
+            }],
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Engine for RecordingEngine {
+    fn planned_memory(&self, _path: &Path) -> Result<MemoryReport, EngineError> {
+        self.events.lock().unwrap().push("plan");
+        Ok(Self::report())
+    }
+
+    async fn load(&mut self, _path: &Path) -> Result<(), EngineError> {
+        self.events.lock().unwrap().push("load");
+        Ok(())
+    }
+
+    fn actual_memory(&self) -> MemoryReport {
+        Self::report()
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let output = request.input.clone();
+        Box::pin(stream::once(async move { Ok(output) }))
+    }
+
+    fn unload(&mut self) {
+        self.events.lock().unwrap().push("unload");
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// A `.aimod` package with `manifest` as its `metadata.json` and a small
+/// model file under the name the manifest gives.
+fn package(dir: &Path, manifest: Value) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let model_file = manifest["model_file"].as_str().unwrap().to_string();
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("model-{number}.aimod"));
+    let encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    let mut builder = tar::Builder::new(encoder);
+    for (name, data) in [
+        ("metadata.json", serde_json::to_vec(&manifest).unwrap()),
+        (model_file.as_str(), b"{\"kapsl_fake_model\": 1}".to_vec()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_path(name).unwrap();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, data.as_slice()).unwrap();
+    }
+    builder
+        .into_inner()
+        .unwrap()
+        .finish()
+        .unwrap()
+        .flush()
+        .unwrap();
+    path
+}
+
+/// The manifest of a model in the made-up format, with `serving` as its
+/// `metadata.serving`.
+fn fake_model(serving: Value) -> Value {
+    json!({
+        "project_name": "echo",
+        "framework": "kapsl-fake",
+        "version": "1.0.0",
+        "created_at": "2026-12-13",
+        "model_file": "fake-model.json",
+        "format": "kapsl-fake",
+        "model_type": "fake-echo",
+        "task": "generate",
+        "metadata": { "serving": serving },
+    })
+}
+
+fn planner(
+    device_info: &DeviceInfo,
+    packs: Option<(Arc<ScriptedCatalog>, &str)>,
+) -> ModelLoadPlanner {
+    let planner = ModelLoadPlanner::new(
+        Arc::new(device_info.clone()),
+        ModelLoadDefaults {
+            batch_size: 4,
+            scheduler_queue_size: 8,
+            scheduler_max_micro_batch: 1,
+            scheduler_queue_delay_ms: 0,
+            options: ModelLoadOptions::new("data-parallel", 1),
+        },
+        Arc::new(NoTuning),
+    );
+    match packs {
+        Some((catalog, target)) => planner.with_pack_routing(PackRouting::new(
+            catalog,
+            BackendSelector::new(BackendTarget::from_triple(target).unwrap(), "0.3.3").unwrap(),
+        )),
+        None => planner,
+    }
+}
+
+fn two_cpu_packs() -> Arc<ScriptedCatalog> {
+    ScriptedCatalog::new(vec![
+        pack("fake-managed", "managed", "cpu", |_| {}),
+        pack("fake-native", "native", "cpu", |_| {}),
+    ])
+}
+
+fn refusal(planner: &ModelLoadPlanner, model: &Path, options: Option<&ModelLoadOptions>) -> String {
+    planner
+        .prepare(MODEL_ID, MODEL_ID, 0, model, options)
+        .err()
+        .expect("the load is refused")
+        .to_string()
+}
+
+#[test]
+fn a_model_of_no_serving_policy_route_is_planned_on_the_pack_that_serves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = package(
+        dir.path(),
+        fake_model(json!({
+            "backend": "fake-managed",
+            "fake-managed": { "chunk_delay_ms": 20 },
+            "fake-native": { "chunk_delay_ms": 1 },
+        })),
+    );
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let route = plan.pack_route().expect("a backend pack serves the load");
+    assert_eq!(route.pack_name(), "fake-managed/cpu");
+    assert_eq!(route.pack().execution_mode, ExecutionMode::Managed);
+    assert_eq!(
+        Value::Object(route.settings.as_object().clone()),
+        json!({ "chunk_delay_ms": 20 })
+    );
+    assert!(
+        route
+            .decision
+            .reason
+            .starts_with("the package names backend `fake-managed`"),
+        "{}",
+        route.decision.reason
+    );
+    // None of the serving policy's backends is involved, and a managed pack
+    // sizes its own threads.
+    assert!(!plan.uses_managed_vllm() && !plan.uses_managed_sglang());
+    assert!(!plan.selects_cpu_provider(&device_info));
+    assert!(!plan.uses_managed_pack_kv());
+
+    // A managed pack that takes its KV memory from the engine needs the KV
+    // control plane.
+    let takes_kv = ScriptedCatalog::new(vec![pack("fake-managed", "managed", "cpu", |manifest| {
+        manifest["capabilities"]["kv_participation"] = json!(true);
+    })]);
+    let kv_plan = self::planner(&device_info, Some((takes_kv, "linux-x86_64-cpu")))
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    assert!(kv_plan.uses_managed_pack_kv());
+
+    // The other pack by its name: an in-process pack on the CPU.
+    let model = package(
+        dir.path(),
+        fake_model(json!({ "backend_pack": "fake-native" })),
+    );
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let route = plan.pack_route().unwrap();
+    assert_eq!(route.pack_name(), "fake-native/cpu");
+    assert!(route.settings.is_empty());
+    assert!(plan.selects_cpu_provider(&device_info));
+
+    // A requested `auto` undoes the package's choice. Two level packs serve
+    // the model, and the engine does not guess.
+    let auto = ModelLoadOptions::new("data-parallel", 1)
+        .with_serving_backend(Some(ServingBackendPolicy::Auto));
+    let error = refusal(&planner, &model, Some(&auto));
+    assert!(
+        error.starts_with(
+            "Backend selection rejected model 7 replica 0: backend selection is ambiguous"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_models_of_the_serving_policy_stay_on_its_routes_whatever_packs_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    // A pack that would serve every GGUF model, at the highest priority.
+    let catalog = ScriptedCatalog::new(vec![pack("eager", "native", "cpu", |manifest| {
+        manifest["formats"] = json!(["gguf", "kapsl-fake"]);
+        manifest["model_types"] = json!([]);
+        manifest["priority"] = json!(1000);
+    })]);
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cpu")));
+
+    let raw = dir.path().join("model.gguf");
+    std::fs::write(&raw, b"GGUF").unwrap();
+    let plan = planner.prepare(MODEL_ID, MODEL_ID, 0, &raw, None).unwrap();
+    assert!(plan.pack_route().is_none());
+    assert_eq!(
+        plan.serving_backend.selected,
+        ResolvedServingBackend::Builtin
+    );
+
+    // A requested backend of the serving policy stays there too.
+    let llama_cpp = ModelLoadOptions::new("data-parallel", 1)
+        .with_serving_backend(Some(ServingBackendPolicy::LlamaCpp));
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &raw, Some(&llama_cpp))
+        .unwrap();
+    assert!(plan.pack_route().is_none());
+    assert_eq!(
+        plan.serving_backend.selected,
+        ResolvedServingBackend::LlamaCpp
+    );
+
+    // So does a model that names one of them, in a format they do not have.
+    let model = package(dir.path(), fake_model(json!({ "backend": "llama_cpp" })));
+    let error = refusal(&planner, &model, None);
+    assert!(
+        error.starts_with("Model contract rejected model 7 replica 0:"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_model_that_no_pack_serves_is_refused_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let with_packs = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+
+    // A backend that no pack has.
+    let model = package(dir.path(), fake_model(json!({ "backend": "nope" })));
+    assert_eq!(
+        refusal(&with_packs, &model, None),
+        "Backend selection rejected model 7 replica 0: the package names backend `nope`, but no \
+         backend pack has that id or alias; the backends are: fake-managed, fake-native"
+    );
+
+    // A file the serving policy explains better than "no pack serves it".
+    let mut pytorch = fake_model(json!({}));
+    pytorch["framework"] = json!("pytorch");
+    pytorch["model_file"] = json!("weights.bin");
+    for axis in ["format", "model_type", "task"] {
+        pytorch.as_object_mut().unwrap().remove(axis);
+    }
+    let model = package(dir.path(), pytorch);
+    let error = refusal(&with_packs, &model, None);
+    assert!(
+        error.starts_with(
+            "Model contract rejected model 7 replica 0: unsupported framework `pytorch`"
+        ),
+        "{error}"
+    );
+
+    // An engine that was given no packs refuses the made-up format as before.
+    let without_packs = planner(&device_info, None);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+    let error = refusal(&without_packs, &model, None);
+    assert!(
+        error.starts_with("Model contract rejected model 7 replica 0:"),
+        "{error}"
+    );
+}
+
+/// The bytes the memory authority holds for `owner`.
+fn held(resources: &RuntimeResources, owner: crate::runtime::memory::MemoryOwner) -> usize {
+    resources
+        .memory()
+        .snapshot()
+        .rows
+        .iter()
+        .filter(|row| row.owner == owner)
+        .map(|row| row.used_bytes())
+        .sum()
+}
+
+fn metrics() -> kapsl_monitor::metrics::KapslMetrics {
+    kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(prometheus::Registry::new()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_is_loaded_on_the_host_of_its_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = package(
+        dir.path(),
+        fake_model(json!({
+            "backend": "fake-managed",
+            "fake-managed": { "chunk_delay_ms": 20 },
+        })),
+    );
+    let device_info = host(0);
+    let catalog = two_cpu_packs();
+    let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cpu")));
+    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let managed = ScriptedHost::new(ExecutionMode::Managed);
+    resources.install_pack_host(managed.clone()).unwrap();
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let replica = load_replica(
+        plan,
+        ReplicaLoadRole::Primary,
+        &device_info,
+        resources.clone(),
+        &metrics(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(*catalog.ensured.lock().unwrap(), ["fake-managed/cpu"]);
+    assert_eq!(
+        *managed.asked.lock().unwrap(),
+        [Asked {
+            pack: "fake-managed/cpu".to_string(),
+            root: PathBuf::from("/packs/installed"),
+            settings: json!({ "chunk_delay_ms": 20 }),
+            model: "echo".to_string(),
+            replica: (MODEL_ID, 0),
+            device_ids: vec![0],
+            tensor_parallel_size: 1,
+            target_concurrency: 4,
+        }]
+    );
+    assert_eq!(managed.events(), ["plan", "load"]);
+    assert_eq!(replica.model_info.device, "cpu");
+    assert_eq!(replica.model_info.format.as_deref(), Some("kapsl-fake"));
+    assert_eq!(replica.swap_handles.len(), 1);
+    replica.swap_handles[0].health_check().unwrap();
+
+    // The engine's memory was admitted for the model, and is given back with
+    // the replica.
+    let owner = crate::runtime::memory::MemoryOwner::new(MODEL_ID, 0);
+    assert!(held(&resources, owner) > 0);
+    drop(replica);
+    // The scheduler's workers let go of the engine as they end. An engine
+    // may be told to unload more than once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while held(&resources, owner) > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(held(&resources, owner), 0);
+    let events = managed.events();
+    assert_eq!(events[..2], ["plan", "load"]);
+    assert!(
+        events.len() > 2 && events[2..].iter().all(|event| *event == "unload"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let catalog = two_cpu_packs();
+    let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cpu")));
+    let native = ScriptedHost::new(ExecutionMode::Native);
+    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    resources.install_pack_host(native.clone()).unwrap();
+    let metrics = metrics();
+    let load = |plan| {
+        let resources = resources.clone();
+        let (device_info, metrics) = (&device_info, &metrics);
+        async move {
+            load_replica(
+                plan,
+                ReplicaLoadRole::Primary,
+                device_info,
+                resources,
+                metrics,
+            )
+            .await
+            .err()
+            .expect("the load is refused")
+            .to_string()
+        }
+    };
+
+    // No host of managed packs is installed.
+    let managed = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &managed, None)
+        .unwrap();
+    assert_eq!(
+        load(plan).await,
+        "backend pack fake-managed/cpu is a managed pack, and this engine runs no managed packs"
+    );
+
+    let in_process = package(dir.path(), fake_model(json!({ "backend": "fake-native" })));
+    let mut plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &in_process, None)
+        .unwrap();
+    plan.isolate_process = true;
+    assert_eq!(
+        load(plan).await,
+        "model `echo` asks for process isolation, which is not available for a model on the \
+         in-process backend pack fake-native/cpu"
+    );
+
+    let mut plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &in_process, None)
+        .unwrap();
+    plan.use_pipeline_backend = true;
+    assert_eq!(
+        load(plan).await,
+        "model `echo` asks for the multi-device pipeline executor, which backend pack \
+         fake-native/cpu does not provide"
+    );
+
+    // A native pack for an accelerator allocates from the device pool.
+    let gpu = ScriptedCatalog::new(vec![pack("fake-native", "native", "cuda", |_| {})]);
+    let gpu_info = host(1);
+    let gpu_planner = self::planner(&gpu_info, Some((gpu.clone(), "linux-x86_64-cuda")));
+    let plan = gpu_planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &in_process, None)
+        .unwrap();
+    assert_eq!(
+        load(plan).await,
+        "backend pack fake-native/cuda takes its device memory from the engine's device pool, \
+         which a model on a backend pack cannot use"
+    );
+
+    assert!(catalog.ensured.lock().unwrap().is_empty() && gpu.ensured.lock().unwrap().is_empty());
+    assert!(native.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_pack_for_an_accelerator_gets_its_devices_from_the_packages_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(4);
+    let catalog = ScriptedCatalog::new(vec![
+        pack("fake-managed", "managed", "cuda", |_| {}),
+        // A native pack that brings its own device memory does not exist
+        // under the contract, so this one is only placed, never loaded.
+        pack("fake-native", "native", "cuda", |_| {}),
+    ]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let model_on = |backend: &str| {
+        let mut manifest = fake_model(json!({ "backend": backend }));
+        manifest["hardware_requirements"] =
+            json!({ "preferred_provider": "cuda", "strategy": "pool" });
+        package(dir.path(), manifest)
+    };
+    let place = |model: &Path, replica_id: u32, ranks: usize| {
+        let options = ModelLoadOptions::new("tensor-parallel", ranks);
+        let mut plan = planner
+            .prepare(MODEL_ID, MODEL_ID, replica_id, model, Some(&options))
+            .unwrap();
+        // The topology a package may have is not the subject here.
+        plan.worker_tp_degree = ranks;
+        let role = if replica_id == 0 {
+            ReplicaLoadRole::Primary
+        } else {
+            ReplicaLoadRole::Autoscaled
+        };
+        place_pack_replica(&plan, role, &device_info, plan.pack_route().unwrap())
+    };
+    let cuda = |device_ids: &[usize]| PackPlacement {
+        device_ids: device_ids.to_vec(),
+        domains: device_ids
+            .iter()
+            .map(|&device_id| MemoryDomain::Cuda { device_id })
+            .collect(),
+        provider: "cuda",
+    };
+
+    // A managed pack runs its own ranks: one device each, and the next
+    // replica takes the next group.
+    let managed = model_on("fake-managed");
+    assert_eq!(place(&managed, 0, 2).unwrap(), cuda(&[0, 1]));
+    assert_eq!(place(&managed, 1, 2).unwrap(), cuda(&[2, 3]));
+    assert_eq!(
+        place(&managed, 0, 8).unwrap_err(),
+        "backend pack fake-managed/cuda needs 8 CUDA device(s) for model 7, and placement \
+         selected 4"
+    );
+
+    // A native pack runs a replica on one device.
+    let native = model_on("fake-native");
+    assert_eq!(place(&native, 0, 2).unwrap(), cuda(&[0]));
+    assert_eq!(place(&native, 1, 2).unwrap(), cuda(&[1]));
+}

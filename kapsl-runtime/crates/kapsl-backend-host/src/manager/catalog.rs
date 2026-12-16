@@ -2,10 +2,14 @@
 
 use crate::manager::{BackendManager, BackendManagerError, BackendPackManifest, ManagerResult};
 use kapsl_engine_core::runtime::model::{
-    normalize_architecture, InstalledPack, PackCatalog, PackSelection,
+    normalize_architecture, BackendSelector, BackendTarget, InstalledPack, PackCatalog,
+    PackRouting, PackSelection,
 };
+use kapsl_engine_core::runtime::release::runtime_release_version;
+use kapsl_hal::device::DeviceInfo;
 use kapsl_pack_manifest::{IndexEntry, PackManifest};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// The packs of this release's signed index that follow backend contract v1.
 ///
@@ -18,6 +22,24 @@ pub struct SignedPackCatalog {
 impl SignedPackCatalog {
     pub fn new(manager: BackendManager) -> Self {
         Self { manager }
+    }
+
+    /// The pack routing of an engine process on this host: the signed index
+    /// of this release as the catalog, and a selector for the host and the
+    /// release.
+    ///
+    /// An `offline` process uses only the packs that are installed. So does
+    /// one whose `KAPSL_LAZY_BACKENDS` turns installs at load time off.
+    /// Nothing is read or fetched here: the index is read when a load needs
+    /// a pack.
+    pub fn routing(device_info: &DeviceInfo, offline: bool) -> Result<PackRouting, String> {
+        let manager = BackendManager::from_env(crate::installed_packs_only(offline))
+            .map_err(|error| error.to_string())?;
+        let selector = BackendSelector::new(
+            BackendTarget::current(device_info),
+            &runtime_release_version(),
+        )?;
+        Ok(PackRouting::new(Arc::new(Self::new(manager)), selector))
     }
 }
 

@@ -168,6 +168,19 @@ impl BackendSelector {
         })
     }
 
+    /// Whether one of `packs` serves `contract` on some host and engine
+    /// version: the model is one a backend pack is made for, whether or not
+    /// that pack can be chosen here.
+    pub fn any_pack_serves<'a>(
+        &self,
+        packs: impl IntoIterator<Item = &'a PackManifest>,
+        contract: &ModelContract,
+    ) -> bool {
+        packs
+            .into_iter()
+            .any(|pack| !matches!(self.rejection(pack, contract), Some(Rejection::Model(_))))
+    }
+
     /// Why `pack` cannot serve `contract` here. `None` when it can.
     fn rejection(&self, pack: &PackManifest, contract: &ModelContract) -> Option<Rejection> {
         let serves = |declared: &[String], value: &str| declared.iter().any(|item| item == value);

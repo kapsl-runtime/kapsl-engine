@@ -11,7 +11,7 @@ use crate::transport::mcp::start_runtime_mcp_server;
 use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use futures::{stream, StreamExt};
-use kapsl_backend_host::{BackendManager, BackendTarget, SignedBackendPacks};
+use kapsl_backend_host::{BackendManager, BackendTarget, NativePackHost, SignedBackendPacks};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
@@ -42,7 +42,7 @@ use kapsl_http::server::{
 use kapsl_managed_servers::{
     certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
     validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
+    CertifiedManagedVllmSource, ManagedPackHost, ManagedVllmDeployment, ManagedVllmPreflight,
 };
 use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;
@@ -534,6 +534,40 @@ async fn prepare_managed_backends(
     if let Some(deployment) = managed_sglang {
         resources.install_managed_server(deployment)?;
     }
+    install_pack_hosts(config, startup_plans, resources)
+}
+
+/// Install the hosts of backend packs: one for the packs that load into this
+/// process, one for the packs that run as adapter processes.
+///
+/// The host of managed packs is connected to the KV control plane when one
+/// runs: the operator's, a managed server's, or the host's own when a model
+/// that starts with the runtime is on a pack that takes its KV memory from
+/// the engine. Without one the host refuses such a pack.
+fn install_pack_hosts(
+    config: &mut ResolvedRuntimeConfig,
+    startup_plans: &[(PathBuf, ModelLoadPlan)],
+    resources: &RuntimeResources,
+) -> Result<(), DynError> {
+    resources.install_pack_host(NativePackHost::shared())?;
+    let a_startup_pack_takes_kv = cfg!(unix)
+        && startup_plans
+            .iter()
+            .any(|(_, plan)| plan.uses_managed_pack_kv());
+    let managed = if config.kv_control.socket_path.is_some() || a_startup_pack_takes_kv {
+        let prepared = ManagedPackHost::prepare(
+            config.state_dir.as_deref(),
+            config.kv_control.socket_path.as_deref(),
+            config.kv_control.lease_ttl_ms,
+        )?;
+        config
+            .kv_control
+            .apply_managed_defaults(&prepared.control_socket, &[]);
+        prepared.host
+    } else {
+        ManagedPackHost::new(config.state_dir.as_deref())?
+    };
+    resources.install_pack_host(managed)?;
     Ok(())
 }
 

@@ -34,6 +34,7 @@ pub mod load_plan;
 mod manager;
 mod model_path;
 mod onnx_tuning;
+mod pack_replica;
 mod package_preflight;
 mod reclaim;
 mod replica;
