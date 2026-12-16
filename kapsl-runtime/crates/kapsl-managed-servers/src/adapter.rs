@@ -7,13 +7,17 @@
 //! process group, its deadlines and its memory admission.
 //!
 //! This module knows no backend. It holds the adapter process, the
-//! connection to it, the calls the engine makes on it, the `Engine` of one
-//! replica and the host the runtime asks for such engines.
+//! connection to it, the calls the engine makes on it, one replica with
+//! the supervisor that replaces a failed adapter, the `Engine` of a replica
+//! and the host the runtime asks for such engines.
 
 mod channel;
 mod engine;
 mod host;
+mod launch;
 mod process;
+mod replica;
 mod session;
+mod supervisor;
 
 pub use host::ManagedPackHost;

@@ -22,6 +22,24 @@ fn adapter(directory: &Path, script: &str, stop_grace: Duration) -> AdapterProce
     }
 }
 
+/// Start the adapter. Its script was just written, and a process that
+/// another test forks at that moment holds the script open for writing for
+/// an instant, which makes the system refuse to run it.
+fn spawn(spec: &AdapterProcessSpec) -> (AdapterProcess, ChildStdout, ChildStdin) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match AdapterProcess::spawn(spec) {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => return outcome.unwrap(),
+        }
+    }
+}
+
 fn wait_for_exit(process: &AdapterProcess) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -41,7 +59,7 @@ fn the_adapter_starts_with_the_protocol_argument_in_its_own_directory() {
         r#"echo "argument=$1 value=$KAPSL_TEST_VALUE" >&2; pwd; read line; echo "got $line"; exit 3"#,
         STOP_GRACE,
     );
-    let (process, answers, mut commands) = AdapterProcess::spawn(&spec).unwrap();
+    let (process, answers, mut commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     let working_dir = answers.next().unwrap().unwrap();
     assert_eq!(
@@ -72,7 +90,7 @@ fn stopping_the_adapter_stops_the_processes_it_started() {
         "sleep 600 &\necho started\nwait",
         STOP_GRACE,
     );
-    let (process, answers, _commands) = AdapterProcess::spawn(&spec).unwrap();
+    let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
     let group = process.id() as i32;
@@ -97,7 +115,7 @@ fn an_adapter_that_ignores_the_stop_signal_is_killed() {
         "trap '' TERM\necho started\nwhile :; do sleep 1; done",
         Duration::from_millis(200),
     );
-    let (process, answers, _commands) = AdapterProcess::spawn(&spec).unwrap();
+    let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
     let group = process.id() as i32;
@@ -111,7 +129,7 @@ fn an_adapter_that_ignores_the_stop_signal_is_killed() {
 fn dropping_the_adapter_stops_its_group() {
     let directory = tempfile::tempdir().unwrap();
     let spec = adapter(directory.path(), "echo started\nsleep 600", STOP_GRACE);
-    let (process, answers, _commands) = AdapterProcess::spawn(&spec).unwrap();
+    let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
     let group = process.id() as i32;

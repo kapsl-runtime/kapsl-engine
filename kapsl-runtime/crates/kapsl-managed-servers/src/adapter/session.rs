@@ -12,7 +12,9 @@ use kapsl_managed_abi::{
 };
 use kapsl_pack_manifest::PackManifest;
 use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -85,18 +87,17 @@ impl AdapterSession {
         })
     }
 
-    /// Names the adapter in messages, for example `vllm/cu130 model 3
-    /// replica 0`.
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-
     pub(crate) fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
     pub(crate) fn channel(&self) -> &ManagedChannel {
         &self.channel
+    }
+
+    /// The adapter's exit status, if it has exited.
+    pub(crate) fn exit_status(&self) -> io::Result<Option<ExitStatus>> {
+        self.process.try_wait()
     }
 
     /// The engine's error for a command that did not get its answer.
@@ -167,6 +168,19 @@ impl AdapterSession {
             .await
             .map(|_| ())
             .map_err(|error| self.engine_error(error))
+    }
+
+    /// [`Self::load`] for a thread that may wait.
+    pub(crate) fn load_blocking(
+        &self,
+        model_path: &Path,
+        admission: Admission,
+    ) -> Result<(), EngineError> {
+        let command = Command::Load {
+            model_path: self.model_path(model_path)?,
+            admission,
+        };
+        self.ask(command, LOAD_DEADLINE).map(|_| ())
     }
 
     /// What the adapter needs while it serves `request`.

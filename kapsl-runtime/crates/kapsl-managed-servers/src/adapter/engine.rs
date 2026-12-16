@@ -1,5 +1,5 @@
 //! The engine of one replica on a managed pack. It knows no backend: every
-//! `Engine` method is a command to the replica's adapter.
+//! `Engine` method is a command to the replica's adapter of the moment.
 //!
 //! The runtime admits memory, the adapter uses it. A model is loaded with the
 //! plan the adapter gave as the limits of its grant, and every request is
@@ -9,6 +9,7 @@
 //! completely, and not when the caller stops waiting.
 
 use super::channel::{ChannelError, Hold, StreamEvent};
+use super::replica::ManagedReplica;
 use super::session::{blocking, AdapterSession};
 use crate::DEFAULT_REQUEST_TIMEOUT;
 use futures::{stream, Stream, StreamExt};
@@ -17,54 +18,19 @@ use kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, EngineStream, InferenceRequest, MemoryReport, OpenAiWireFormat,
     OpenAiWireRequest, OpenAiWireResponse, OpenAiWireStreamResponse, RequestMemoryAdmission,
 };
-use kapsl_managed_abi::{Admission, Command, Input, Output, Request, Response};
+use kapsl_managed_abi::{Command, Input, Output, Request, Response};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 
-/// How old a sampled report may be before the adapter is asked again. The
-/// runtime reads the reports far more often than they change.
-const SAMPLE_MAX_AGE: Duration = Duration::from_secs(1);
 /// How often a blocked caller looks at its request's cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 /// Plans the runtime asked for and never dispatched are dropped beyond this.
 const MAX_REMEMBERED_PLANS: usize = 1024;
-
-/// A value the adapter reported, and when.
-struct Sampled<T> {
-    value: T,
-    taken: Option<Instant>,
-}
-
-impl<T> Sampled<T> {
-    fn never(value: T) -> Self {
-        Self { value, taken: None }
-    }
-
-    fn is_fresh(&self) -> bool {
-        self.taken
-            .is_some_and(|taken| taken.elapsed() < SAMPLE_MAX_AGE)
-    }
-}
-
-struct ReplicaState {
-    /// The plan the runtime admitted the model with: the limits of its load.
-    planned: Option<MemoryReport>,
-    loaded: bool,
-    /// The engine stopped the replica, or is stopping it.
-    stopped: bool,
-    actual: Sampled<MemoryReport>,
-    metrics: Sampled<EngineMetrics>,
-    /// The error is the message of the failed health check.
-    health: Sampled<Result<(), String>>,
-    model_info: Option<EngineModelInfo>,
-    batching: BatchingPolicy,
-}
 
 /// The adapter's plan for one request, under the id the request is
 /// dispatched with.
@@ -129,141 +95,41 @@ fn unmetered() -> RequestMemoryAdmission {
     RequestMemoryAdmission::new(|| Ok(()))
 }
 
-/// One replica of a model on a managed pack: its adapter and what the engine
-/// knows about it. The replica's engine and the pack host share it.
-pub(crate) struct ManagedReplica {
-    session: AdapterSession,
-    model_id: u32,
-    state: Mutex<ReplicaState>,
-    /// A plan, or why the adapter gave none, until its request is dispatched.
-    plans: Mutex<HashMap<PlanKey, Result<PlannedRequest, ChannelError>>>,
-    /// One place for a pack that serves one request at a time.
-    slot: Option<Arc<Semaphore>>,
-    next_request: AtomicU64,
-    next_grant: AtomicU64,
+/// The plans the runtime asked for, each until its request is dispatched: a
+/// plan, or why there is none.
+#[derive(Default)]
+struct Plans(Mutex<HashMap<PlanKey, Result<PlannedRequest, EngineError>>>);
+
+fn tensor(session: &AdapterSession, output: Output) -> Result<BinaryTensorPacket, EngineError> {
+    match output {
+        Output::Tensor(packet) => Ok(packet),
+        _ => Err(session.wrong_answer()),
+    }
 }
 
-impl ManagedReplica {
-    /// `session` is initialized: the adapter knows its devices, the model
-    /// package and its settings.
-    pub(crate) fn new(session: AdapterSession, model_id: u32) -> Arc<Self> {
-        let slot = (!session.descriptor().capabilities.concurrent_inference)
-            .then(|| Arc::new(Semaphore::new(1)));
-        Arc::new(Self {
-            session,
-            model_id,
-            state: Mutex::new(ReplicaState {
-                planned: None,
-                loaded: false,
-                stopped: false,
-                actual: Sampled::never(MemoryReport::default()),
-                metrics: Sampled::never(EngineMetrics::default()),
-                health: Sampled::never(Ok(())),
-                model_info: None,
-                batching: BatchingPolicy::none(),
-            }),
-            plans: Mutex::new(HashMap::new()),
-            slot,
-            next_request: AtomicU64::new(1),
-            next_grant: AtomicU64::new(1),
-        })
-    }
+/// The requests of one replica: each is planned by the adapter, admitted by
+/// the runtime and dispatched to the adapter of the moment.
+struct Requests {
+    replica: Arc<ManagedReplica>,
+    plans: Plans,
+}
 
-    pub(crate) fn model_id(&self) -> u32 {
-        self.model_id
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        self.session.label()
-    }
-
-    /// Unload the model, shut the adapter down and stop its process group.
-    ///
-    /// Returns whether the group is proven gone; only then is the replica's
-    /// memory known to be free. Stopping a stopped replica finds it gone.
-    pub(crate) fn stop(&self) -> bool {
-        let was_loaded = {
-            let mut state = self.state.lock();
-            state.stopped = true;
-            std::mem::replace(&mut state.loaded, false)
-        };
-        if was_loaded && self.session.channel().closed_reason().is_none() {
-            // The adapter waits for its requests and frees the model before
-            // it answers. One that does not answer is stopped all the same.
-            if let Err(error) = self.session.unload() {
-                log::warn!("unload before stopping the adapter failed: {error}");
-            }
-        }
-        let gone = self.session.stop();
-        if gone {
-            self.state.lock().actual = Sampled::never(MemoryReport::default());
-        }
-        gone
-    }
-
-    fn grant(&self, request_ids: Vec<u64>, limits: MemoryReport) -> Admission {
-        let owner = self.session.channel().owner();
-        Admission {
-            grant_id: format!(
-                "{}-grant-{}",
-                owner.instance_id,
-                self.next_grant.fetch_add(1, Ordering::Relaxed)
-            ),
-            request_ids,
-            limits,
-        }
-    }
-
-    async fn load(&self, model_path: &Path) -> Result<(), EngineError> {
-        let planned = self.state.lock().planned.clone();
-        let limits = match planned {
-            Some(report) => report,
-            None => self.planned_memory(model_path)?,
-        };
-        self.session
-            .load(model_path, self.grant(Vec::new(), limits))
-            .await?;
-        // The model serves. What the runtime reads on every request is read
-        // from the adapter once.
-        let batching = self.session.batching_policy()?;
-        let model_info = self.session.model_info()?;
-        let actual = self.session.actual_memory()?;
-        let mut state = self.state.lock();
-        state.loaded = true;
-        state.batching = batching;
-        state.model_info = Some(model_info);
-        state.actual = Sampled {
-            value: actual,
-            taken: Some(Instant::now()),
-        };
-        Ok(())
-    }
-
-    fn planned_memory(&self, model_path: &Path) -> Result<MemoryReport, EngineError> {
-        let report = self.session.planned_memory(model_path)?;
-        self.state.lock().planned = Some(report.clone());
-        Ok(report)
-    }
-
-    fn next_request_id(&self) -> u64 {
-        self.next_request.fetch_add(1, Ordering::Relaxed)
+impl Requests {
+    fn label(&self) -> &str {
+        self.replica.label()
     }
 
     /// Ask the adapter for the plan of a request the runtime is about to
     /// admit, and keep the answer for the dispatch.
     fn plan_for_admission(&self, key: PlanKey, input: Input) -> MemoryReport {
-        let request_id = self.next_request_id();
-        let planned = self
-            .session
-            .planned_request_memory(Request { request_id, input })
-            .map(|report| PlannedRequest { request_id, report });
+        let planned = self.plan_now(input);
         // Without a plan nothing is admitted, and the dispatch fails with
-        // the adapter's reason.
+        // the reason there is none.
         let report = planned
             .as_ref()
             .map(|planned| planned.report.clone())
             .unwrap_or_default();
-        let mut plans = self.plans.lock();
+        let mut plans = self.plans.0.lock();
         if plans.len() >= MAX_REMEMBERED_PLANS {
             plans.clear();
         }
@@ -274,38 +140,36 @@ impl ManagedReplica {
     /// The plan the runtime admitted the request with. `None` for a request
     /// that is dispatched without the runtime having asked.
     fn admitted_plan(&self, key: PlanKey) -> Result<Option<PlannedRequest>, EngineError> {
-        self.plans
-            .lock()
-            .remove(&key)
-            .transpose()
-            .map_err(|error| self.session.engine_error(error))
+        self.plans.0.lock().remove(&key).transpose()
     }
 
     fn plan_now(&self, input: Input) -> Result<PlannedRequest, EngineError> {
-        let request_id = self.next_request_id();
-        self.session
+        let session = self.replica.serving()?;
+        let request_id = self.replica.next_request_id();
+        session
             .planned_request_memory(Request { request_id, input })
             .map(|report| PlannedRequest { request_id, report })
-            .map_err(|error| self.session.engine_error(error))
+            .map_err(|error| self.replica.failed(&session, error))
     }
 
     async fn plan_now_async(&self, input: Input) -> Result<PlannedRequest, EngineError> {
-        let request_id = self.next_request_id();
-        self.session
+        let session = self.replica.serving()?;
+        let request_id = self.replica.next_request_id();
+        session
             .planned_request_memory_async(Request { request_id, input })
             .await
             .map(|report| PlannedRequest { request_id, report })
-            .map_err(|error| self.session.engine_error(error))
+            .map_err(|error| self.replica.failed(&session, error))
     }
 
     fn slot_blocking(&self) -> Option<OwnedSemaphorePermit> {
-        let slot = Arc::clone(self.slot.as_ref()?);
+        let slot = Arc::clone(self.replica.slot.as_ref()?);
         // The semaphore is never closed.
         blocking(|| futures::executor::block_on(slot.acquire_owned())).ok()
     }
 
     async fn slot(&self) -> Option<OwnedSemaphorePermit> {
-        let slot = Arc::clone(self.slot.as_ref()?);
+        let slot = Arc::clone(self.replica.slot.as_ref()?);
         slot.acquire_owned().await.ok()
     }
 
@@ -314,18 +178,19 @@ impl ManagedReplica {
     /// deadline passes.
     fn run(
         &self,
+        session: &AdapterSession,
         command: Command,
         request_ids: &[u64],
         deadline: Duration,
         cancellation: Option<&CancellationToken>,
         hold: Hold,
     ) -> Result<Response, EngineError> {
+        let replica = &self.replica;
         blocking(|| {
-            let call = self
-                .session
+            let call = session
                 .channel()
                 .begin(command, Some(hold))
-                .map_err(|error| self.session.engine_error(error))?;
+                .map_err(|error| replica.failed(session, error))?;
             let started = Instant::now();
             let mut cancellation = cancellation;
             loop {
@@ -336,16 +201,16 @@ impl ManagedReplica {
                     remaining
                 };
                 if let Some(answer) = call.wait(step) {
-                    return answer.map_err(|error| self.session.engine_error(error));
+                    return answer.map_err(|error| replica.failed(session, error));
                 }
                 if started.elapsed() >= deadline {
-                    self.session.cancel(request_ids.to_vec());
-                    return Err(self.session.engine_error(call.timed_out(deadline)));
+                    replica.cancel(session, request_ids.to_vec());
+                    return Err(session.engine_error(call.timed_out(deadline)));
                 }
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     // The adapter ends the request with its own answer.
                     cancellation = None;
-                    self.session.cancel(request_ids.to_vec());
+                    replica.cancel(session, request_ids.to_vec());
                 }
             }
         })
@@ -371,25 +236,32 @@ impl ManagedReplica {
             None => self.plan_now(tensor_input(request))?,
         };
         let slot = self.slot_blocking();
+        // The adapter of the moment: it may have been replaced while the
+        // request waited for its turn.
+        let session = self.replica.serving()?;
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
+        let in_flight = self.replica.in_flight(&[request_id]);
         let command = Command::Infer {
             request: Request {
                 request_id,
                 input: tensor_input(request),
             },
-            admission: self.grant(vec![request_id], planned.report),
+            admission: self
+                .replica
+                .grant(&session, vec![request_id], planned.report),
         };
         let response = self.run(
+            &session,
             command,
             &[request_id],
             tensor_deadline(request),
             request.cancellation.as_ref(),
-            Box::new((memory, slot)),
+            Box::new((memory, slot, in_flight)),
         )?;
         match response {
-            Response::Result { result } => self.tensor(result.output),
-            _ => Err(self.session.wrong_answer()),
+            Response::Result { result } => tensor(&session, result.output),
+            _ => Err(session.wrong_answer()),
         }
     }
 
@@ -420,23 +292,26 @@ impl ManagedReplica {
             deadline = deadline.max(tensor_deadline(request));
         }
         let slot = self.slot_blocking();
+        let session = self.replica.serving()?;
+        let in_flight = self.replica.in_flight(&request_ids);
         let command = Command::InferBatch {
             requests: batch,
-            admission: self.grant(request_ids.clone(), limits),
+            admission: self.replica.grant(&session, request_ids.clone(), limits),
         };
-        match self.run(command, &request_ids, deadline, None, Box::new(slot))? {
+        let response = self.run(
+            &session,
+            command,
+            &request_ids,
+            deadline,
+            None,
+            Box::new((slot, in_flight)),
+        )?;
+        match response {
             Response::BatchResult { results } => results
                 .into_iter()
-                .map(|result| self.tensor(result.output))
+                .map(|result| tensor(&session, result.output))
                 .collect(),
-            _ => Err(self.session.wrong_answer()),
-        }
-    }
-
-    fn tensor(&self, output: Output) -> Result<BinaryTensorPacket, EngineError> {
-        match output {
-            Output::Tensor(packet) => Ok(packet),
-            _ => Err(self.session.wrong_answer()),
+            _ => Err(session.wrong_answer()),
         }
     }
 
@@ -445,7 +320,7 @@ impl ManagedReplica {
         request: &OpenAiWireRequest,
         format: OpenAiWireFormat,
     ) -> Result<(), EngineError> {
-        if !self.session.descriptor().capabilities.openai_wire {
+        if !self.replica.capabilities().openai_wire {
             return Err(EngineError::backend(format!(
                 "{} does not serve OpenAI requests as they are",
                 self.label()
@@ -479,26 +354,31 @@ impl ManagedReplica {
             }
         };
         let slot = self.slot().await;
+        let session = self.replica.serving()?;
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
+        let in_flight = self.replica.in_flight(&[request_id]);
         let command = Command::Infer {
             request: Request {
                 request_id,
                 input: Input::OpenaiWire(request.clone()),
             },
-            admission: self.grant(vec![request_id], planned.report),
+            admission: self
+                .replica
+                .grant(&session, vec![request_id], planned.report),
         };
         // A caller that stops waiting, by its deadline or by going away,
         // cancels the request.
         let mut unanswered = Unanswered {
-            session: &self.session,
+            replica: &self.replica,
+            session: &session,
             request_id,
             cancel_sent: false,
         };
-        let answer = self.session.channel().call_async(
+        let answer = session.channel().call_async(
             command,
             wire_deadline(request),
-            Some(Box::new((memory, slot))),
+            Some(Box::new((memory, slot, in_flight))),
         );
         tokio::pin!(answer);
         let answer = match &request.cancellation {
@@ -516,26 +396,26 @@ impl ManagedReplica {
             unanswered.cancel_sent = true;
         }
         drop(unanswered);
-        match answer.map_err(|error| self.session.engine_error(error))? {
+        match answer.map_err(|error| self.replica.failed(&session, error))? {
             Response::Result { result } => match result.output {
                 Output::OpenaiWire(response) => Ok(response),
-                _ => Err(self.session.wrong_answer()),
+                _ => Err(session.wrong_answer()),
             },
-            _ => Err(self.session.wrong_answer()),
+            _ => Err(session.wrong_answer()),
         }
     }
 
     /// Open a stream. `planned` is the plan the runtime admitted the request
     /// with, if it asked for one.
     async fn open_stream(
-        self: Arc<Self>,
+        &self,
         planned: Result<Option<PlannedRequest>, EngineError>,
         input: Input,
         admission: RequestMemoryAdmission,
         cancellation: Option<CancellationToken>,
         deadline: Duration,
     ) -> Result<StreamRun, EngineError> {
-        if !self.session.descriptor().capabilities.streaming {
+        if !self.replica.capabilities().streaming {
             return Err(EngineError::backend(format!(
                 "{} does not stream",
                 self.label()
@@ -546,20 +426,24 @@ impl ManagedReplica {
             None => self.plan_now_async(input.clone()).await?,
         };
         let slot = self.slot().await;
+        let session = self.replica.serving()?;
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
+        let in_flight = self.replica.in_flight(&[request_id]);
         let command = Command::InferStream {
             request: Request { request_id, input },
-            admission: self.grant(vec![request_id], planned.report),
+            admission: self
+                .replica
+                .grant(&session, vec![request_id], planned.report),
         };
-        let events = self
-            .session
+        let events = session
             .channel()
-            .stream(command, Some(Box::new((memory, slot))))
-            .map_err(|error| self.session.engine_error(error))?;
+            .stream(command, Some(Box::new((memory, slot, in_flight))))
+            .map_err(|error| self.replica.failed(&session, error))?;
         Ok(StreamRun {
             events,
-            replica: self,
+            replica: Arc::clone(&self.replica),
+            session,
             request_id,
             cancellation,
             deadline: tokio::time::Instant::now() + deadline,
@@ -567,67 +451,11 @@ impl ManagedReplica {
             finished: false,
         })
     }
-
-    /// The model's live memory. A report that cannot be read leaves the last
-    /// one in place: a failure never reports memory as free.
-    fn actual_memory(&self) -> MemoryReport {
-        {
-            let mut state = self.state.lock();
-            if !state.loaded || state.actual.is_fresh() {
-                return state.actual.value.clone();
-            }
-            // Other callers use the last report while this one asks.
-            state.actual.taken = Some(Instant::now());
-        }
-        let report = self.session.actual_memory();
-        let mut state = self.state.lock();
-        if let (Ok(report), true) = (report, state.loaded) {
-            state.actual.value = report;
-        }
-        state.actual.value.clone()
-    }
-
-    fn metrics(&self) -> EngineMetrics {
-        {
-            let mut state = self.state.lock();
-            if state.metrics.is_fresh() {
-                return state.metrics.value.clone();
-            }
-            state.metrics.taken = Some(Instant::now());
-        }
-        let metrics = self.session.metrics();
-        let mut state = self.state.lock();
-        if let Ok(metrics) = metrics {
-            state.metrics.value = metrics;
-        }
-        state.metrics.value.clone()
-    }
-
-    fn health(&self) -> Result<(), EngineError> {
-        if let Some(reason) = self.session.channel().closed_reason() {
-            return Err(self.session.engine_error(ChannelError::Closed(reason)));
-        }
-        {
-            let mut state = self.state.lock();
-            if state.stopped {
-                return Err(EngineError::backend(format!(
-                    "{} was stopped",
-                    self.label()
-                )));
-            }
-            if state.health.is_fresh() {
-                return state.health.value.clone().map_err(EngineError::backend);
-            }
-            state.health.taken = Some(Instant::now());
-        }
-        let health = self.session.health();
-        self.state.lock().health.value = health.clone();
-        health.map_err(EngineError::backend)
-    }
 }
 
 /// A dispatched request with one answer, until the caller has that answer.
 struct Unanswered<'a> {
+    replica: &'a ManagedReplica,
     session: &'a AdapterSession,
     request_id: u64,
     cancel_sent: bool,
@@ -637,7 +465,7 @@ impl Unanswered<'_> {
     fn cancel(&mut self) {
         if !self.cancel_sent {
             self.cancel_sent = true;
-            self.session.cancel(vec![self.request_id]);
+            self.replica.cancel(self.session, vec![self.request_id]);
         }
     }
 }
@@ -652,6 +480,8 @@ impl Drop for Unanswered<'_> {
 struct StreamRun {
     events: UnboundedReceiver<StreamEvent>,
     replica: Arc<ManagedReplica>,
+    /// The adapter the stream was opened on.
+    session: Arc<AdapterSession>,
     request_id: u64,
     cancellation: Option<CancellationToken>,
     deadline: tokio::time::Instant,
@@ -663,7 +493,7 @@ impl StreamRun {
     fn cancel(&mut self) {
         if !self.cancel_sent {
             self.cancel_sent = true;
-            self.replica.session.cancel(vec![self.request_id]);
+            self.replica.cancel(&self.session, vec![self.request_id]);
         }
     }
 
@@ -690,7 +520,7 @@ impl StreamRun {
                         }
                         Some(StreamEvent::End(Some(error))) => {
                             self.finished = true;
-                            Some(Err(self.replica.session.engine_error(error)))
+                            Some(Err(self.replica.failed(&self.session, error)))
                         }
                         None => {
                             self.finished = true;
@@ -718,7 +548,7 @@ impl StreamRun {
     fn tensors(self) -> impl Stream<Item = Result<BinaryTensorPacket, EngineError>> + Send {
         stream::unfold(self, |mut run| async move {
             let item = run.next().await?;
-            let item = item.and_then(|output| run.replica.tensor(output));
+            let item = item.and_then(|output| tensor(&run.session, output));
             Some((item, run))
         })
     }
@@ -728,7 +558,7 @@ impl StreamRun {
             let item = run.next().await?;
             let item = item.and_then(|output| match output {
                 Output::OpenaiChunk(bytes) => Ok(bytes),
-                _ => Err(run.replica.session.wrong_answer()),
+                _ => Err(run.session.wrong_answer()),
             });
             Some((item, run))
         })
@@ -747,31 +577,40 @@ impl Drop for StreamRun {
 
 /// The `Engine` of one replica on a managed pack.
 pub(crate) struct ManagedPackEngine {
-    replica: Arc<ManagedReplica>,
+    requests: Arc<Requests>,
 }
 
 impl ManagedPackEngine {
     pub(crate) fn new(replica: Arc<ManagedReplica>) -> Self {
-        Self { replica }
+        Self {
+            requests: Arc::new(Requests {
+                replica,
+                plans: Plans::default(),
+            }),
+        }
+    }
+
+    fn replica(&self) -> &ManagedReplica {
+        &self.requests.replica
     }
 }
 
 #[async_trait::async_trait]
 impl Engine for ManagedPackEngine {
     fn planned_memory(&self, model_path: &Path) -> Result<MemoryReport, EngineError> {
-        self.replica.planned_memory(model_path)
+        self.replica().planned_memory(model_path)
     }
 
     async fn load(&mut self, model_path: &Path) -> Result<(), EngineError> {
-        self.replica.load(model_path).await
+        self.replica().load(model_path).await
     }
 
     fn actual_memory(&self) -> MemoryReport {
-        self.replica.actual_memory()
+        self.replica().actual_memory()
     }
 
     fn planned_request_memory(&self, request: &InferenceRequest) -> MemoryReport {
-        self.replica
+        self.requests
             .plan_for_admission(tensor_key(request), tensor_input(request))
     }
 
@@ -780,19 +619,19 @@ impl Engine for ManagedPackEngine {
         request: &InferenceRequest,
         admission: RequestMemoryAdmission,
     ) -> Result<BinaryTensorPacket, EngineError> {
-        self.replica.infer_tensors(request, admission)
+        self.requests.infer_tensors(request, admission)
     }
 
     fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
-        self.replica.infer_tensors(request, unmetered())
+        self.requests.infer_tensors(request, unmetered())
     }
 
     fn supports_openai_wire(&self) -> bool {
-        self.replica.session.descriptor().capabilities.openai_wire
+        self.replica().capabilities().openai_wire
     }
 
     fn planned_openai_wire_request_memory(&self, request: &OpenAiWireRequest) -> MemoryReport {
-        self.replica
+        self.requests
             .plan_for_admission(wire_key(request), Input::OpenaiWire(request.clone()))
     }
 
@@ -801,14 +640,14 @@ impl Engine for ManagedPackEngine {
         request: &OpenAiWireRequest,
         admission: RequestMemoryAdmission,
     ) -> Result<OpenAiWireResponse, EngineError> {
-        self.replica.infer_wire(request, admission).await
+        self.requests.infer_wire(request, admission).await
     }
 
     async fn infer_openai_wire(
         &self,
         request: &OpenAiWireRequest,
     ) -> Result<OpenAiWireResponse, EngineError> {
-        self.replica.infer_wire(request, unmetered()).await
+        self.requests.infer_wire(request, unmetered()).await
     }
 
     async fn infer_openai_wire_stream_with_memory_admission(
@@ -816,11 +655,11 @@ impl Engine for ManagedPackEngine {
         request: &OpenAiWireRequest,
         admission: RequestMemoryAdmission,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
-        let replica = &self.replica;
-        replica.require_wire(request, OpenAiWireFormat::ServerSentEvents)?;
-        let mut run = Arc::clone(replica)
+        let requests = &self.requests;
+        requests.require_wire(request, OpenAiWireFormat::ServerSentEvents)?;
+        let mut run = requests
             .open_stream(
-                replica.admitted_plan(wire_key(request)),
+                requests.admitted_plan(wire_key(request)),
                 Input::OpenaiWire(request.clone()),
                 admission,
                 request.cancellation.clone(),
@@ -832,7 +671,7 @@ impl Engine for ManagedPackEngine {
         let head = match run.next().await {
             Some(Ok(Output::OpenaiHead(head))) => head,
             Some(Err(error)) => return Err(error),
-            Some(Ok(_)) | None => return Err(replica.session.wrong_answer()),
+            Some(Ok(_)) | None => return Err(run.session.wrong_answer()),
         };
         Ok(OpenAiWireStreamResponse {
             head,
@@ -852,8 +691,8 @@ impl Engine for ManagedPackEngine {
         &self,
         requests: &[InferenceRequest],
     ) -> Result<Vec<BinaryTensorPacket>, EngineError> {
-        if requests.len() > 1 && self.replica.session.descriptor().capabilities.batching {
-            self.replica.infer_tensor_batch(requests)
+        if requests.len() > 1 && self.replica().capabilities().batching {
+            self.requests.infer_tensor_batch(requests)
         } else {
             requests.iter().map(|request| self.infer(request)).collect()
         }
@@ -876,7 +715,7 @@ impl Engine for ManagedPackEngine {
     }
 
     fn batching_policy(&self) -> BatchingPolicy {
-        self.replica.state.lock().batching
+        self.replica().state.lock().batching
     }
 
     fn infer_stream_with_memory_admission(
@@ -884,15 +723,15 @@ impl Engine for ManagedPackEngine {
         request: &InferenceRequest,
         admission: RequestMemoryAdmission,
     ) -> EngineStream {
-        let replica = Arc::clone(&self.replica);
-        let planned = replica.admitted_plan(tensor_key(request));
+        let requests = Arc::clone(&self.requests);
+        let planned = requests.admitted_plan(tensor_key(request));
         let input = tensor_input(request);
         let cancellation = request.cancellation.clone();
         let deadline = tensor_deadline(request);
         // The stream is opened when it is first polled: this call must not
         // wait for the adapter.
         let open = async move {
-            match replica
+            match requests
                 .open_stream(planned, input, admission, cancellation, deadline)
                 .await
             {
@@ -908,24 +747,24 @@ impl Engine for ManagedPackEngine {
     }
 
     fn unload(&mut self) {
-        self.replica.stop();
+        self.replica().stop();
     }
 
     fn metrics(&self) -> EngineMetrics {
-        self.replica.metrics()
+        self.replica().metrics()
     }
 
     fn model_info(&self) -> Option<EngineModelInfo> {
-        self.replica.state.lock().model_info.clone()
+        self.replica().state.lock().model_info.clone()
     }
 
     fn health_check(&self) -> Result<(), EngineError> {
-        self.replica.health()
+        self.replica().health()
     }
 }
 
 impl Drop for ManagedPackEngine {
     fn drop(&mut self) {
-        self.replica.stop();
+        self.replica().stop();
     }
 }

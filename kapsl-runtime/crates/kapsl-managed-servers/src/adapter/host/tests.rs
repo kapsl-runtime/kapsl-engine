@@ -17,7 +17,7 @@ use kapsl_managed_abi::{Capabilities, Descriptor, Method};
 use kapsl_monitor::metrics::KapslMetrics;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MODEL: u32 = 7;
@@ -156,6 +156,19 @@ impl Fixture {
     /// defaults with these changes. The description follows the manifest
     /// unless `describe` makes it differ.
     fn with(sign: impl FnOnce(&mut PackManifest), describe: impl FnOnce(&mut Descriptor)) -> Self {
+        Self::build(sign, describe, Supervision::default())
+    }
+
+    /// The default pack on a host that supervises its adapters like this.
+    fn supervised(supervision: Supervision) -> Self {
+        Self::build(|_| {}, |_| {}, supervision)
+    }
+
+    fn build(
+        sign: impl FnOnce(&mut PackManifest),
+        describe: impl FnOnce(&mut Descriptor),
+        supervision: Supervision,
+    ) -> Self {
         let mut manifest = signed_manifest();
         sign(&mut manifest);
         let mut descriptor = descriptor_of(&manifest);
@@ -177,7 +190,9 @@ impl Fixture {
         )
         .unwrap();
 
-        let host = ManagedPackHost::new(Some(&directory.path().join("state"))).unwrap();
+        let host =
+            ManagedPackHost::with_supervision(Some(&directory.path().join("state")), supervision)
+                .unwrap();
         let resources = RuntimeResources::new(
             &DeviceInfo {
                 cpu_cores: 1,
@@ -263,6 +278,45 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+/// Supervision at the speed of a test.
+fn quick() -> Supervision {
+    Supervision {
+        interval: Duration::from_millis(25),
+        health_failures: 2,
+        cancel_grace: Duration::from_millis(500),
+        backoff: Duration::from_millis(10),
+        max_restarts: 2,
+        restart_window: Duration::from_secs(600),
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited in vain until {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Which start of its adapter a loaded replica runs on. The first is 1.
+fn start_of(engine: &dyn Engine) -> u64 {
+    let info = engine.model_info().unwrap();
+    let received: Value = serde_json::from_str(info.model_version.as_deref().unwrap()).unwrap();
+    received["start"].as_u64().unwrap()
+}
+
+/// Why the replica does not serve.
+fn health_error(engine: &dyn Engine) -> String {
+    engine
+        .health_check()
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default()
 }
 
 fn create_error(fixture: &Fixture, settings: Value) -> String {
@@ -683,9 +737,14 @@ async fn a_pack_that_cannot_serve_is_refused_with_its_reason() {
 }
 
 #[tokio::test]
-async fn an_adapter_that_dies_fails_its_requests_and_its_health() {
-    let fixture = Fixture::new();
-    let mut engine = fixture.serving(json!({ "exit_on_infer": true })).await;
+async fn an_adapter_that_dies_is_replaced_and_the_model_serves_again() {
+    let fixture = Fixture::supervised(quick());
+    let mut engine = fixture
+        .serving(json!({ "first_start": { "exit_on_infer": true } }))
+        .await;
+    assert_eq!(start_of(&*engine), 1);
+
+    // The request the adapter died on fails, and gives its memory back.
     let admissions = Admissions::default();
     let error = engine
         .infer_with_memory_admission(&tensor(&[1]), admissions.admission())
@@ -698,13 +757,159 @@ async fn an_adapter_that_dies_fails_its_requests_and_its_health() {
     );
     assert_eq!(admissions.counts(), (1, 1));
     assert!(engine.health_check().is_err());
-    // The last report stands until the process group is proven gone.
+    // The model's memory stays charged: it is loaded again into the same.
     assert_eq!(
         engine.actual_memory().bytes_for_domain(&MemoryDomain::Host),
         4096
     );
+
+    wait_until("the model serves again", || engine.health_check().is_ok());
+    assert_eq!(start_of(&*engine), 2);
+    assert_eq!(engine.infer(&tensor(&[1, 2])).unwrap().data, [2, 1]);
+    assert_eq!(
+        engine.actual_memory().bytes_for_domain(&MemoryDomain::Host),
+        4096
+    );
+    let log = fixture.adapter_log();
+    assert!(log.contains("start 1") && log.contains("start 2"), "{log}");
     engine.unload();
     assert!(engine.actual_memory().allocations.is_empty());
+}
+
+#[tokio::test]
+async fn an_adapter_that_stays_unhealthy_is_replaced() {
+    let fixture = Fixture::supervised(quick());
+    let engine = fixture
+        .serving(json!({ "first_start": { "unhealthy": "stuck" } }))
+        .await;
+    assert!(health_error(&*engine).ends_with("reports that it is not healthy: stuck"));
+    wait_until("the adapter is replaced", || engine.health_check().is_ok());
+    assert_eq!(start_of(&*engine), 2);
+    assert_eq!(engine.infer(&tensor(&[3, 4])).unwrap().data, [4, 3]);
+}
+
+#[tokio::test]
+async fn an_adapter_that_does_not_end_a_cancelled_request_is_replaced() {
+    let fixture = Fixture::supervised(quick());
+    let engine = fixture
+        .serving(json!({
+            "first_start": { "ignore_cancel": true, "infer_delay_ms": 30_000 }
+        }))
+        .await;
+
+    let request = tensor(&[1]).with_metadata(RequestMetadata {
+        timeout_ms: Some(100),
+        ..RequestMetadata::default()
+    });
+    let admissions = Admissions::default();
+    let outcome = engine.infer_with_memory_admission(&request, admissions.admission());
+    assert!(
+        matches!(outcome, Err(EngineError::TimeoutError { .. })),
+        "{outcome:?}"
+    );
+    // The adapter still works on the request, so its memory stays admitted
+    // until the supervisor has stopped the adapter.
+    assert_eq!(admissions.counts(), (1, 0));
+    admissions.wait_released(Duration::from_secs(20));
+
+    wait_until("the model serves again", || engine.health_check().is_ok());
+    assert_eq!(start_of(&*engine), 2);
+    assert_eq!(engine.infer(&tensor(&[5, 6])).unwrap().data, [6, 5]);
+}
+
+#[tokio::test]
+async fn a_replica_that_keeps_failing_is_given_up() {
+    let once = Supervision {
+        max_restarts: 1,
+        ..quick()
+    };
+    let given_up = |engine: &dyn Engine| {
+        wait_until("the replica is given up", || {
+            health_error(engine).contains("failed and is not restarted")
+        });
+        health_error(engine)
+    };
+
+    // An adapter that dies on every request.
+    let fixture = Fixture::supervised(once);
+    let mut engine = fixture.serving(json!({ "exit_on_infer": true })).await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the adapter is replaced", || engine.health_check().is_ok());
+    assert_eq!(start_of(&*engine), 2);
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    let error = given_up(&*engine);
+    assert!(
+        error.ends_with("it was already restarted 1 time(s) within 600s"),
+        "{error}"
+    );
+    // Its process group is gone, and with it the model's memory.
+    assert!(engine.actual_memory().allocations.is_empty());
+    let error = engine.infer(&tensor(&[1])).err().unwrap().to_string();
+    assert!(error.contains("failed and is not restarted"), "{error}");
+    engine.unload();
+    assert_eq!(
+        health_error(&*engine),
+        "Backend error: fake-managed/cpu model 7 replica 2 was stopped"
+    );
+
+    // A new adapter that does not load the model again.
+    let fixture = Fixture::supervised(once);
+    let engine = fixture
+        .serving(json!({
+            "first_start": { "exit_on_infer": true },
+            "later_starts": { "load_error": "the weights are damaged" }
+        }))
+        .await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    let error = given_up(&*engine);
+    assert!(
+        error.contains("its new adapter did not load the model")
+            && error.contains("the weights are damaged"),
+        "{error}"
+    );
+
+    // A new adapter that needs more memory than the runtime admitted.
+    let fixture = Fixture::supervised(once);
+    let engine = fixture
+        .serving(json!({
+            "first_start": { "exit_on_infer": true },
+            "later_starts": { "planned_bytes": 8192 }
+        }))
+        .await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    let error = given_up(&*engine);
+    assert!(
+        error.contains(
+            "the model now needs 8192 bytes of Host memory, and 4096 were admitted for it"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_replica_ends_the_replacement_of_its_adapter() {
+    let fixture = Fixture::supervised(Supervision {
+        backoff: Duration::from_secs(5),
+        ..quick()
+    });
+    let mut engine = fixture
+        .serving(json!({ "first_start": { "exit_on_infer": true } }))
+        .await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the supervisor has seen the failure", || {
+        health_error(&*engine).contains("is being restarted")
+    });
+
+    let started = Instant::now();
+    engine.unload();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(
+        health_error(&*engine),
+        "Backend error: fake-managed/cpu model 7 replica 2 was stopped"
+    );
+    assert!(engine.actual_memory().allocations.is_empty());
+    let log = fixture.adapter_log();
+    assert!(!log.contains("start 2"), "{log}");
 }
 
 #[tokio::test]
