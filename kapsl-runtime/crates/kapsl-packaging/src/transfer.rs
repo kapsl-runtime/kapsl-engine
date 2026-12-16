@@ -6,7 +6,7 @@ use crate::types::{RemoteArtifactInventoryResponse, RuntimeRemoteArtifactInvento
 use kapsl_engine_core::http_client::{
     format_remote_http_error, http_agent_for_transfer, native_tls_http_agent,
 };
-use kapsl_terminal::Ansi;
+use kapsl_terminal::{print_message, Ansi};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -286,10 +286,10 @@ impl ArtifactTransport for HttpArtifactTransport {
             authorization_header,
             size_bytes,
         )? {
-            eprintln!(
+            print_message(&format!(
                 "  {}",
                 Ansi::new().dim(&format!("Uploading {size_bytes} bytes..."))
-            );
+            ));
             staged_upload::execute_upload_plan(
                 &self.transfer_agent,
                 artifact_url,
@@ -343,7 +343,6 @@ impl ArtifactTransport for HttpArtifactTransport {
         if let Some(download_url) =
             self.request_presigned_download_url(artifact_url, authorization_header)?
         {
-            eprintln!("  {}", Ansi::new().dim("Downloading..."));
             return self.download_to_file(&download_url, output_path, None);
         }
         self.download_to_file(artifact_url, output_path, authorization_header)

@@ -1,5 +1,6 @@
 use crate::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
+use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
 use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
@@ -279,7 +280,7 @@ pub(crate) fn build_model_lifecycle_routes(
                     "unknown".to_string(),
                     device_str,
                     optimization_level,
-                    absolute_path.to_string_lossy().to_string(),
+                    display_path(&absolute_path),
                 );
                 model_info.status = ModelStatus::Starting;
                 models.registry().upsert(model_info);
