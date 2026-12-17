@@ -626,8 +626,8 @@ generation package built or run with `--serving-backend sglang` is served by
 it. Kapsl installs and supervises the pack as for vLLM; its adapter starts
 SGLang on a loopback port behind the Kapsl and OpenAI-compatible APIs.
 
-By default SGLang is an **opaque** KV participant that allocates its own pool
-at startup:
+Unless its pool is [elastic](#elastic-sglang-kv-pool), SGLang is an **opaque**
+KV participant that allocates its own pool at startup:
 
 - Kapsl bounds the pool with `--max-total-tokens` and admits the whole static
   footprint at load: weights, a workspace estimate, and the pool (sized from
@@ -668,9 +668,18 @@ device budget is exhausted.
 
 #### Elastic SGLang KV pool
 
-`metadata.serving.kv.live_resize` runs the adapter's shared-pool tier: Kapsl
-owns SGLang's KV memory as a CUDA VMM pool and resizes it, as for vLLM. It is
-off unless the package turns it on.
+In the adapter's shared-pool tier Kapsl owns SGLang's KV memory as a CUDA VMM
+pool and resizes it, as for vLLM. Such a pool never shrinks below one full
+context, so it is the default only where that saves memory:
+
+| `metadata.serving.kv.live_resize` | KV pool |
+|---|---|
+| not set | Elastic when one full context (`context_length`, or the model's own) fits in half of the pool SGLang would allocate itself. The architecture must be `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` or `Qwen3ForCausalLM`, `kv_pool_bytes` must not be set, and the GPU must map memory in pieces. Otherwise opaque. |
+| `true`, or an object as below | Elastic. |
+| `false` | Opaque. |
+
+With the default pool of 16,384 tokens, that mostly means a package that sets
+`context_length` to 8,192 or less.
 
 ```yaml
 metadata:
