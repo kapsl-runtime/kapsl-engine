@@ -178,7 +178,7 @@ package="$work/$model_name.aimod"
   --model-type causal-lm \
   --task generate \
   --serving-backend sglang \
-  --metadata-json '{"serving":{"sglang":{"max_total_tokens":16384,"context_length":4096,"startup_timeout_seconds":1200}}}' \
+  --metadata-json '{"serving":{"kv":{"live_resize":false},"sglang":{"max_total_tokens":16384,"context_length":4096,"startup_timeout_seconds":1200}}}' \
   >"$out/package-build.log" 2>&1 || { tail -n 40 "$out/package-build.log" >&2; die "package build failed"; }
 bundle="$work/$model_name.kapsl-bundle"
 KAPSL_LAZY_BACKENDS=1 \
