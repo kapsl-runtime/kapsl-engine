@@ -17,7 +17,7 @@ use kapsl_hal::gpu_arena::{PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -36,6 +36,7 @@ pub(crate) use admission::*;
 pub use bootstrap::*;
 pub use cuda::*;
 pub(crate) use lease::*;
+pub(crate) use quota::pack_quota_is_set;
 
 // These three hold nothing used outside `memory::device`. Their re-exports
 // let the files of this directory reach each other's items.
@@ -62,6 +63,35 @@ struct DeviceAuthority {
     unpooled_reserve_bytes: Option<usize>,
     auto_driver_reserve_bytes: usize,
     implicit_auto_attempted: AtomicBool,
+    /// Whether the device can hold elastic KV pools, once it was tried.
+    holds_elastic_kv: OnceLock<bool>,
+}
+
+impl DeviceAuthority {
+    /// Whether a model gets an elastic KV pool of its own on this device
+    /// when its package does not say. Not where the operator set the device
+    /// pool up: that pool was sized for the models that draw from it.
+    fn elastic_kv_by_default(&self) -> bool {
+        elastic_kv_by_default(self.pool_mode, || {
+            *self
+                .holds_elastic_kv
+                .get_or_init(|| match super::elastic_kv::try_device(&self.regions) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        log::info!(
+                            "[device-memory] models on this device take their KV from a pool of a fixed size, because it cannot hold elastic ones: {reason}"
+                        );
+                        false
+                    }
+                })
+        })
+    }
+}
+
+/// See [`DeviceAuthority::elastic_kv_by_default`]. `device_can` is asked only
+/// when its answer matters.
+fn elastic_kv_by_default(pool_mode: DevicePoolMode, device_can: impl FnOnce() -> bool) -> bool {
+    matches!(pool_mode, DevicePoolMode::Auto { explicit: false }) && device_can()
 }
 
 impl GpuRegionSource for GpuArenaRegion {
@@ -256,6 +286,7 @@ impl DeviceMemoryManager {
                     unpooled_reserve_bytes,
                     auto_driver_reserve_bytes,
                     implicit_auto_attempted: AtomicBool::new(false),
+                    holds_elastic_kv: OnceLock::new(),
                 },
             );
         }
@@ -389,6 +420,13 @@ impl DeviceMemoryManager {
                     .map(|snapshot| (device_id, snapshot.budget_bytes))
             })
             .collect()
+    }
+
+    /// See [`DeviceAuthority::elastic_kv_by_default`].
+    pub(crate) fn elastic_kv_by_default(&self, device_id: usize) -> bool {
+        self.devices
+            .get(&device_id)
+            .is_some_and(DeviceAuthority::elastic_kv_by_default)
     }
 
     pub(crate) fn device_pool(&self, device_id: usize) -> Option<Arc<GpuDevicePool>> {

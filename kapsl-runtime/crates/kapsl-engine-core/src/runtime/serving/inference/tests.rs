@@ -342,6 +342,7 @@ fn force_cpu_service(allow: bool) -> (Arc<InferenceService>, Arc<Mutex<Option<bo
         allow_client_force_cpu: allow,
         latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
         idle_reloader: None,
+        elastic_kv: None,
     });
     (service, ran_on_cpu_pool)
 }

@@ -54,6 +54,24 @@ pub(super) fn configured_quota(
     })
 }
 
+/// Whether the operator gave the models of a backend a share of the device
+/// pool, so that they are meant to draw from it. A setting that cannot be
+/// read counts too: admission to the pool reports it.
+pub(crate) fn pack_quota_is_set(backend: PoolBackend, device_id: usize) -> bool {
+    let (old_guaranteed, old_max) = settings_of_0_3_2(backend);
+    [
+        (GPU_PACK_GUARANTEED_BYTES_ENV, old_guaranteed),
+        (GPU_PACK_MAX_BYTES_ENV, old_max),
+    ]
+    .into_iter()
+    .any(|(setting, old_setting)| {
+        !matches!(
+            quota_bound(setting, old_setting, backend, device_id),
+            Ok((None, _))
+        )
+    })
+}
+
 /// The pack ids the quota settings name a workload by. A backend pack's
 /// workload is named by its pack id. The workloads of the routes that
 /// predate backend packs are named by their group; llama.cpp's is also

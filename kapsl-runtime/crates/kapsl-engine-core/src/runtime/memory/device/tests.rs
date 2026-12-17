@@ -1,7 +1,7 @@
 use crate::runtime::env::GPU_ONNX_GUARANTEED_BYTES_ENV;
 use crate::runtime::memory::device::{
     arena_region_usage, auto_pool_requires_rematerialization, auto_safe_budget_from_inputs,
-    default_guarantee, default_guarantee_share, guarantees_held_for_others,
+    default_guarantee, default_guarantee_share, elastic_kv_by_default, guarantees_held_for_others,
     init_error_means_no_visible_device, parse_nonnegative_cuda_bytes, pool_admission_refusal,
     pool_floor_refusal, pool_owner_metric_label, pool_snapshot_metrics, reservation_outcome,
     resolve_device_pool_mode_values, unprotected_free_bytes, untracked_observed_bytes,
@@ -186,6 +186,51 @@ fn internal_disable_wins_over_every_public_pool_setting() {
         resolve_device_pool_mode_values(true, Some(8), Some(("MODE", "auto"))).unwrap(),
         DevicePoolMode::Off
     );
+}
+
+#[test]
+fn kv_is_elastic_by_default_only_where_the_operator_left_the_pool_alone() {
+    let implicit = DevicePoolMode::Auto { explicit: false };
+    assert!(elastic_kv_by_default(implicit, || true));
+    assert!(!elastic_kv_by_default(implicit, || false));
+    for set_up in [
+        DevicePoolMode::Auto { explicit: true },
+        DevicePoolMode::Fixed(1 << 30),
+        DevicePoolMode::Off,
+    ] {
+        // The device is not even tried.
+        assert!(!elastic_kv_by_default(set_up, || panic!("tried")));
+    }
+}
+
+#[test]
+fn a_device_is_tried_for_elastic_kv_only_when_a_model_depends_on_it() {
+    let demand = |plan: &dyn Fn(&mut DeviceMemoryBootstrapPlan)| {
+        let mut bootstrap = DeviceMemoryBootstrapPlan::default();
+        plan(&mut bootstrap);
+        bootstrap.demand(0)
+    };
+    let untried = || -> bool { panic!("tried") };
+    assert!(!demand(&|_| {}).wants_implicit_pool(untried));
+    assert!(demand(&|plan| plan.mark_pool_consumer(0)).wants_implicit_pool(untried));
+
+    let depends = |plan: &mut DeviceMemoryBootstrapPlan| {
+        plan.mark_pool_consumer_without_elastic_kv(0);
+    };
+    assert!(demand(&depends).wants_implicit_pool(|| false));
+    assert!(!demand(&depends).wants_implicit_pool(|| true));
+    // Another model on the device still wants the pool.
+    let both = |plan: &mut DeviceMemoryBootstrapPlan| {
+        depends(plan);
+        plan.mark_pool_consumer(0);
+    };
+    assert!(demand(&both).wants_implicit_pool(untried));
+    // An isolated worker keeps its device free of one either way.
+    let worker = |plan: &mut DeviceMemoryBootstrapPlan| {
+        depends(plan);
+        plan.mark_isolated_worker(0);
+    };
+    assert!(!demand(&worker).wants_implicit_pool(untried));
 }
 
 #[test]

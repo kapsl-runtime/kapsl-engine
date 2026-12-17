@@ -215,7 +215,12 @@ fn engine_kv(
         use kapsl_hal::pool_backend::PoolBackend;
 
         let regions = resources.memory().gpu_device_pool(device_id)?;
-        let pools = match replica.kv.live_resize.on() {
+        let live_resize = resources.memory().engine_kv_resize(
+            replica.kv.live_resize,
+            &manifest.backend,
+            device_id,
+        );
+        let pools = match live_resize {
             Some(live_resize) => KvPoolHost::elastic(
                 &regions,
                 Arc::clone(resources.elastic_kv()),

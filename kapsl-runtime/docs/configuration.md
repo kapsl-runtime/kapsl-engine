@@ -245,7 +245,7 @@ growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs an elastic pool, which vLLM has by default on one GPU. | Keeps serving; the pool grows again under load. |
+| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs an elastic pool, which vLLM and llama.cpp have by default on one GPU. | Keeps serving; the pool grows again under load. |
 | `unload` | The whole replica: extra replicas first, then the model. | Stopped, as by idle unloading. |
 
 #### Which models give up memory
@@ -344,8 +344,8 @@ next pooled model. With no startup models, the pool is created when the first
 pooled model targets the device.
 
 A model is pooled when its route allocates from the runtime pool: GGUF on the
-compiled shared-KV backend or the signed `llama-cpp/cuda12` pack (KV, unless
-the model uses [`live_resize`](#elastic-llamacpp-kv)), native
+signed `llama-cpp/cuda12` pack (KV, when its KV pool is
+[not elastic](#elastic-llamacpp-kv)), native
 SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, ONNX on a signed
 `onnx/cuda12` or `onnx/tensorrt10` pack, and a model on any native backend
 pack for an accelerator whose manifest declares
@@ -398,10 +398,16 @@ observed value, closes admission, and applies the normal pressure policy.
 
 #### Elastic llama.cpp KV
 
-A GGUF model on the signed `llama-cpp/cuda12` pack takes its KV blocks from
-the device pool above, which keeps its size while models use it. With
-`live_resize` the model gets a KV pool of its own that holds only what its
-sequences use:
+A GGUF model on the signed `llama-cpp/cuda12` pack gets a KV pool of its own
+that holds only what its sequences use, and gives memory back when they end.
+Without it the model takes its KV blocks from the device pool above, which
+keeps its size while models use it.
+
+| `metadata.serving.kv.live_resize` | KV |
+|---|---|
+| not set | Elastic. From the device pool where you set that pool up (`KAPSL_GPU_DEVICE_POOL_MODE`, `KAPSL_GPU_DEVICE_POOL_BYTES`, or a guarantee or maximum for `llama-cpp`), or where the GPU or its driver cannot map memory in pieces. |
+| `true`, or an object as below | Elastic. The load fails where that is not possible. |
+| `false` | From the device pool. |
 
 ```yaml
 metadata:
@@ -411,13 +417,13 @@ metadata:
         shrink_idle_seconds: 60     # default 60, at most 3600
 ```
 
-`live_resize: true` uses the default. `metadata.serving.kv` holds the
-settings of Kapsl's own KV memory, so the key does not name a backend.
+`metadata.serving.kv` holds the settings of Kapsl's own KV memory, so the key
+does not name a backend.
 `metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
 still read in this release, with a warning; a package that turns it on there
 and also sets this key is refused. The same key works for the
-[vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. In this
-mode:
+[vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. With an
+elastic pool:
 
 - Kapsl reserves address space for the model's largest KV (every slot at its
   full context) and maps GPU memory behind it as sequences grow: what the
@@ -433,24 +439,22 @@ mode:
   Memory below a block in use stays mapped, so one long-lived sequence near
   the top keeps what lies under it.
 - Before a request starts, Kapsl maps room for the KV it will need (prompt
-  plus `max_new_tokens`, at most the context) and holds it until the request
-  ends. When the device has no room for it, the request is refused with HTTP
-  429 before it starts, and Kapsl asks other models for the memory, so a
-  retry can succeed.
-- A sequence that needs more than that room maps more as it goes. If the
-  device is full at that moment, the requests in that decode step fail with
-  HTTP 500 (`decode failed`).
+  plus `max_new_tokens`, at most the context) and holds all of it until the
+  request ends, so a running request does not run out of KV memory.
+- When the device has no room for it, the request waits until other requests
+  end or other models give memory back, which Kapsl asks them for. After 30
+  seconds, or the request's own timeout if that is shorter, it is refused with
+  HTTP 429.
 - The model takes nothing from the device pool: the block table sits in the
-  first blocks of its own pool. In automatic mode a device whose pooled models
-  all use `live_resize` therefore gets no device pool, and the memory its
-  growth room would hold stays free for the models. A pool you set with
+  first blocks of its own pool. In automatic mode a device that serves only
+  such models therefore gets no device pool, and the memory its growth room
+  would hold stays free for the models. A pool you set with
   `KAPSL_GPU_DEVICE_POOL_MODE` or `KAPSL_GPU_DEVICE_POOL_BYTES` is created as
   before.
 
-`live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
-the runtime-owned KV pool, on Linux (see [Backend Packs](backend-packs.md)).
-CPU models and pooled tasks (embed, rerank, classify) ignore it with a
-warning.
+This applies to text generation on the `llama-cpp/cuda12` pack, on Linux (see
+[Backend Packs](backend-packs.md)). CPU models and pooled tasks (embed, rerank,
+classify) have no KV pool of this kind.
 
 ### Serving backend policy
 

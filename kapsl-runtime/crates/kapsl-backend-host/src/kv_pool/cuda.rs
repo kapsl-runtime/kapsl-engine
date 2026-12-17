@@ -434,6 +434,8 @@ impl SharedKvPool {
                         // The table and one logical block of one sequence
                         // always fit, and always stay mapped.
                         floor_blocks: layout.reserved_blocks().saturating_add(num_layers),
+                        reserved_blocks: layout.reserved_blocks(),
+                        max_sequences: sequence_slots,
                     },
                     policy: *policy,
                     before_release: Some(before_release),
