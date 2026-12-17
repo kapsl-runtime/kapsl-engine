@@ -2,18 +2,23 @@
 //! of its domain and keeps the unified accounting.
 
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::memory::device::{DeviceMemoryBootstrapPlan, DeviceMemoryManager};
+use crate::runtime::memory::device::{
+    pack_quota_is_set, DeviceMemoryBootstrapPlan, DeviceMemoryManager,
+};
 use crate::runtime::memory::device_limits::{device_vram_cap_bytes, effective_ceiling_bytes};
 use crate::runtime::memory::host::{self, HostMemoryManager};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{gpu_pool, DevicePoolError};
 use crate::runtime::memory::{
-    AuthorityAccounting, MemoryAccountingBytes, MemoryAllocationClass, MemoryClaim, MemoryDomain,
-    MemoryDomainPolicy, MemoryRowKey, ProviderMemoryLedger, ProviderMemoryLimits,
+    AuthorityAccounting, KvLiveResize, LiveResize, MemoryAccountingBytes, MemoryAllocationClass,
+    MemoryClaim, MemoryDomain, MemoryDomainPolicy, MemoryRowKey, ProviderMemoryLedger,
+    ProviderMemoryLimits,
 };
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::{MemoryOwner, MemoryPlan};
 use kapsl_hal::device::DeviceInfo;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_hal::pool_backend::PoolBackend;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -313,6 +318,42 @@ impl MemoryAuthority {
             .as_ref()
             .and_then(|manager| manager.device_pool(device_id))
             .ok_or_else(|| format!("CUDA device {device_id} has no runtime memory authority"))
+    }
+
+    /// How the KV pool the engine keeps for a model of the backend `pack` on
+    /// `device_id` is resized. `None` when the model takes its KV from the
+    /// device's pool, which has a fixed size.
+    ///
+    /// The package decides. Where it does not say, the model gets an elastic
+    /// pool of its own if the device can hold one, unless the operator set
+    /// the device pool up or gave the pack a share of it.
+    pub fn engine_kv_resize(
+        &self,
+        live_resize: LiveResize,
+        pack: &str,
+        device_id: usize,
+    ) -> Option<KvLiveResize> {
+        match live_resize {
+            LiveResize::On(live_resize) => Some(live_resize),
+            LiveResize::Off => None,
+            LiveResize::Unset => self
+                .elastic_kv_by_default(pack, device_id)
+                .then(KvLiveResize::default),
+        }
+    }
+
+    #[cfg(feature = "gpu-device-pool")]
+    fn elastic_kv_by_default(&self, pack: &str, device_id: usize) -> bool {
+        !pack_quota_is_set(PoolBackend::named(pack), device_id)
+            && self
+                .cuda
+                .as_ref()
+                .is_some_and(|manager| manager.elastic_kv_by_default(device_id))
+    }
+
+    #[cfg(not(feature = "gpu-device-pool"))]
+    fn elastic_kv_by_default(&self, _pack: &str, _device_id: usize) -> bool {
+        false
     }
 
     /// KV policy capacity for one HAL device. The authority owns the physical

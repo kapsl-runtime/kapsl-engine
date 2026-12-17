@@ -130,6 +130,8 @@ impl Fixture {
                         bytes_per_block: BLOCK,
                         max_blocks,
                         floor_blocks,
+                        reserved_blocks: 0,
+                        max_sequences: 4,
                     },
                     policy: ElasticKvPolicy { shrink_idle },
                     before_release,
@@ -169,6 +171,8 @@ impl ElasticKvPools {
                     bytes_per_block: BLOCK,
                     max_blocks,
                     floor_blocks,
+                    reserved_blocks: 0,
+                    max_sequences: 4,
                 },
                 policy: ElasticKvPolicy::default(),
                 before_release: None,
@@ -552,6 +556,8 @@ fn a_failed_start_releases_what_it_took() {
                 bytes_per_block: BLOCK,
                 max_blocks: 16,
                 floor_blocks: 4,
+                reserved_blocks: 0,
+                max_sequences: 4,
             },
             policy: ElasticKvPolicy::default(),
             before_release: None,
@@ -572,6 +578,8 @@ fn geometry_is_checked_and_rounded_to_the_device_granularity() {
         bytes_per_block,
         max_blocks,
         floor_blocks,
+        reserved_blocks: 0,
+        max_sequences: 1,
     };
     assert_eq!(
         pool_extent(&geometry(3 * MIB / 2, 5, 1), GRANULARITY),
@@ -610,8 +618,8 @@ fn room_held_for_a_request_is_mapped_before_it_starts() {
         0
     );
 
-    // The request's blocks come out of its room: nothing more is mapped,
-    // and the 40 blocks it has not taken yet stay held.
+    // The request's blocks lie in its room: nothing more is mapped, and the
+    // 40 blocks it has not taken yet stay held.
     let blocks = pool.allocate(60).unwrap();
     assert_eq!(pool.mapped_bytes(), 100 * MIB);
     assert_eq!(pool.trim_to_blocks(0).unwrap(), 100);
@@ -621,6 +629,105 @@ fn room_held_for_a_request_is_mapped_before_it_starts() {
     drop(room);
     assert_eq!(pool.trim_to_blocks(0).unwrap(), 4);
     assert_eq!(fixture.charged(), 4 * MIB);
+    release(&pool);
+}
+
+#[test]
+fn a_request_that_ends_takes_nothing_from_the_room_of_another() {
+    let fixture = Fixture::new(140 * MIB);
+    let pool = fixture.pool(1024, 4);
+    let first = pool.hold_room(70 * BLOCK).unwrap();
+    let second = pool.hold_room(70 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 140 * MIB);
+
+    // The second request runs to its end before the first has taken a block.
+    let blocks = pool.allocate(70).unwrap();
+    pool.free(&blocks);
+    drop(second);
+
+    // What the first will need stays mapped, and a third request that does
+    // not fit beside it is refused.
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 70);
+    assert!(pool.hold_room(80 * BLOCK).is_err());
+    let blocks = pool.allocate(70).unwrap();
+    assert_eq!(pool.mapped_bytes(), 70 * MIB);
+    pool.free(&blocks);
+    drop(first);
+    release(&pool);
+}
+
+#[test]
+fn only_as_many_rooms_count_as_the_backend_runs_at_once() {
+    let fixture = Fixture::new(512 * MIB);
+    // The fixture's backend runs four sequences.
+    let pool = fixture.pool(1024, 4);
+    let needed = || pool.needed_blocks(&pool.state.lock());
+    let large: Vec<_> = (0..2)
+        .map(|_| pool.hold_room(50 * BLOCK).unwrap())
+        .collect();
+    let small: Vec<_> = (0..20)
+        .map(|_| pool.hold_room(10 * BLOCK).unwrap())
+        .collect();
+    // The two large rooms and two of the small ones, whichever run.
+    assert_eq!(needed(), 120);
+    drop(large);
+    assert_eq!(needed(), 40);
+    drop(small);
+    assert_eq!(needed(), 0);
+    release(&pool);
+}
+
+#[test]
+fn the_host_s_own_blocks_are_not_room_for_requests() {
+    let fixture = Fixture::new(512 * MIB);
+    let backing = fixture.backing.clone();
+    let pool = fixture
+        .pools
+        .create(
+            ElasticKvRequest {
+                device_id: 0,
+                model_id: 7,
+                replica_id: 2,
+                geometry: ElasticKvGeometry {
+                    bytes_per_block: BLOCK,
+                    max_blocks: 1024,
+                    floor_blocks: 12,
+                    reserved_blocks: 10,
+                    max_sequences: 4,
+                },
+                policy: ElasticKvPolicy::default(),
+                before_release: None,
+            },
+            MemoryDomain::Host,
+            GRANULARITY,
+            move |_, _| Ok(Box::new(backing) as Box<dyn ElasticKvBacking>),
+        )
+        .unwrap();
+    pool.allocate(10).unwrap();
+    let room = pool.hold_room(90 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    // The request takes all it was promised without another growth.
+    pool.allocate(90).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    drop(room);
+    release(&pool);
+}
+
+#[tokio::test]
+async fn a_waiting_request_hears_of_room_that_is_given_up() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024, 4);
+    assert!(fixture.pools.serves(7));
+    assert!(!fixture.pools.serves(8));
+
+    let room = pool.hold_room(BLOCK).unwrap();
+    let mut waiting = std::pin::pin!(fixture.pools.room_may_be_free());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(room);
+    assert!(futures::poll!(&mut waiting).is_ready());
+
+    // When nobody tells, it looks again after a while.
+    fixture.pools.room_may_be_free().await;
     release(&pool);
 }
 

@@ -54,6 +54,24 @@ impl VmmBacking {
     }
 }
 
+/// Map and clear one unit of memory on the device of `pool`, the way an
+/// elastic pool does, and give it back. An error says why the device cannot
+/// hold such pools: its driver or platform lacks CUDA virtual memory, or
+/// does not let this process use it.
+pub(super) fn try_device(pool: &Arc<GpuDevicePool>) -> Result<(), String> {
+    let bytes = VmmBacking::granularity(pool)?;
+    // No model has this owner, and the region is gone when this returns.
+    let owner = MemoryOwner::new(u32::MAX, 0);
+    let backing = VmmBacking::reserve(pool, owner, "elastic-kv:trial", bytes)?;
+    let mapped = backing
+        .grow_to(bytes)
+        .map_err(|error| error.message)
+        .and_then(|()| backing.zero(&[(0, bytes)]));
+    // SAFETY: nothing but this function knows the region.
+    let released = unsafe { backing.release() };
+    mapped.and(released)
+}
+
 impl ElasticKvBacking for VmmBacking {
     fn base_address(&self) -> Result<usize, String> {
         self.vmm()?

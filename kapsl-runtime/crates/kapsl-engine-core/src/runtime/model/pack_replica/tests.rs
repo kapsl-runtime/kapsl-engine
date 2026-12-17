@@ -1076,7 +1076,7 @@ fn the_startup_pool_is_made_for_the_kv_a_pack_takes_from_the_engine() {
         }),
     ]);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
-    let demand = |serving: Value| {
+    let demand_on = |serving: Value, elastic_kv: bool| {
         let mut manifest = fake_model(serving);
         manifest["hardware_requirements"] =
             json!({ "preferred_provider": "cuda", "strategy": "pool" });
@@ -1086,8 +1086,10 @@ fn the_startup_pool_is_made_for_the_kv_a_pack_takes_from_the_engine() {
             .unwrap();
         device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
             .unwrap()
-            .implicit_pool_demand(0)
+            .implicit_pool_demand(0, elastic_kv)
     };
+    // On a device that cannot hold elastic pools.
+    let demand = |serving: Value| demand_on(serving, false);
     let model_bytes = b"{\"kapsl_fake_model\": 1}".len();
     let bytes = 1000 + model_bytes + 500;
 
@@ -1099,6 +1101,22 @@ fn the_startup_pool_is_made_for_the_kv_a_pack_takes_from_the_engine() {
     assert_eq!(
         demand(json!({ "backend": "fake-owner", "kv": { "live_resize": true } })),
         None
+    );
+
+    // Where the device can hold elastic pools, a pack's KV needs no device
+    // pool unless the package turns them off. What a pack allocates from the
+    // pool itself still does.
+    assert_eq!(demand_on(json!({ "backend": "fake-owner" }), true), None);
+    assert_eq!(
+        demand_on(
+            json!({ "backend": "fake-owner", "kv": { "live_resize": false } }),
+            true
+        ),
+        Some((0, bytes))
+    );
+    assert_eq!(
+        demand_on(json!({ "backend": "fake-governed" }), true),
+        Some((bytes, 0))
     );
 }
 

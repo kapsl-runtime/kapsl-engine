@@ -108,8 +108,13 @@ pub(super) async fn load_pack_replica(
     // memory from the engine, unless the model's KV is elastic and lives in
     // a pool of its own. Any other pack takes nothing from that pool.
     let prepared = PreparedBackend::from(backend);
-    let draws_from_pool =
-        takes_device_pool(pack) || (takes_engine_kv(pack) && route.kv.live_resize.on().is_none());
+    let elastic_kv = placement.device_ids.first().is_some_and(|device_id| {
+        resources
+            .memory()
+            .engine_kv_resize(route.kv.live_resize, &pack.backend, *device_id)
+            .is_some()
+    });
+    let draws_from_pool = takes_device_pool(pack) || (takes_engine_kv(pack) && !elastic_kv);
     let prepared = if draws_from_pool {
         prepared.with_pack_pool(PoolBackend::named(&route.pack().backend))
     } else {

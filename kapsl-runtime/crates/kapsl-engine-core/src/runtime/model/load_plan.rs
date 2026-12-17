@@ -8,7 +8,7 @@ use crate::runtime::config::{
     resolve_queue_overflow_policy, resolve_scheduler_tuning_for_framework, EffectiveTopologyChoice,
 };
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::memory::DeviceMemoryBootstrapPlan;
+use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveResize};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::select_replica_device_ids;
@@ -23,6 +23,8 @@ use crate::DynError;
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_hal::device::DeviceInfo;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -449,8 +451,12 @@ fn managed_pack_topology(
 /// runtime's device allocator draws them from the device pool. A pack that
 /// allocates its device memory itself and takes its KV memory from the
 /// engine keeps them beside the pool and its KV in it, unless the model's
-/// KV is elastic and lives in a pool of its own. Any other pack takes
-/// nothing from the pool.
+/// KV is elastic and lives in a pool of its own: because its package says
+/// so, or by default where the device can hold such pools
+/// ([`MemoryAuthority::engine_kv_resize`]). Any other pack takes nothing from
+/// the pool.
+///
+/// [`MemoryAuthority::engine_kv_resize`]: crate::runtime::memory::MemoryAuthority::engine_kv_resize
 #[cfg(feature = "gpu-device-pool")]
 fn plan_pack_device_demand(
     bootstrap: &mut DeviceMemoryBootstrapPlan,
@@ -494,8 +500,14 @@ fn plan_pack_device_demand(
             bootstrap.add_pooled_allocation(device_id, allocation, bytes);
             continue;
         }
-        if route.kv.live_resize.on().is_none() {
-            bootstrap.mark_pool_consumer(device_id);
+        match route.kv.live_resize {
+            LiveResize::On(_) => {}
+            LiveResize::Unset
+                if !pack_quota_is_set(PoolBackend::named(&pack.backend), device_id) =>
+            {
+                bootstrap.mark_pool_consumer_without_elastic_kv(device_id);
+            }
+            LiveResize::Unset | LiveResize::Off => bootstrap.mark_pool_consumer(device_id),
         }
         bootstrap.add_external_allocation(device_id, allocation, bytes);
     }

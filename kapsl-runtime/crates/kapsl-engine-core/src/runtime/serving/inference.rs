@@ -1,6 +1,7 @@
 //! In-process inference dispatch and scheduler adaptation.
 
 use crate::runtime::env::ALLOW_CLIENT_FORCE_CPU_ENV;
+use crate::runtime::memory::ElasticKvPools;
 use crate::runtime::model::{IdleReloadError, IdleReloader, ModelActivityGuard, ModelManager};
 use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressureState};
 #[cfg(any(test, feature = "test-util"))]
@@ -20,7 +21,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod kv_room;
 mod scheduler;
+use kv_room::{KvRoomWait, KV_ROOM_WAIT};
 use scheduler::*;
 
 type InferenceStream =
@@ -43,6 +46,9 @@ pub struct InferenceService {
     latency_budget: Arc<LatencyBudget>,
     /// Present when idle-unloaded models reload on the next request.
     idle_reloader: Option<Arc<IdleReloader>>,
+    /// The engine's elastic KV pools: a request of a model in one of them
+    /// waits for memory instead of being refused at once.
+    elastic_kv: Option<Arc<ElasticKvPools>>,
 }
 
 impl InferenceService {
@@ -60,6 +66,7 @@ impl InferenceService {
             allow_client_force_cpu: false,
             latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
             idle_reloader: None,
+            elastic_kv: None,
         })
     }
 
@@ -78,12 +85,14 @@ impl InferenceService {
             allow_client_force_cpu: false,
             latency_budget: LatencyBudget::new(DEFAULT_LATENCY_SLOTS_PER_CALLER),
             idle_reloader: Some(idle_reloader),
+            elastic_kv: None,
         })
     }
 
     /// `latency_slots_per_caller` is how many latency-critical requests one
     /// caller with its own API credential may have in flight across all
     /// models before the next is served as throughput; 0 means no limit.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_metrics(
         models: Arc<ModelManager>,
         pressure: Arc<ResourcePressure>,
@@ -92,6 +101,7 @@ impl InferenceService {
         allow_client_force_cpu: bool,
         latency_slots_per_caller: usize,
         idle_reloader: Option<Arc<IdleReloader>>,
+        elastic_kv: Arc<ElasticKvPools>,
     ) -> Arc<Self> {
         Arc::new(Self {
             models,
@@ -101,6 +111,7 @@ impl InferenceService {
             allow_client_force_cpu,
             latency_budget: LatencyBudget::new(latency_slots_per_caller),
             idle_reloader,
+            elastic_kv: Some(elastic_kv),
         })
     }
 
@@ -191,7 +202,10 @@ impl InferenceService {
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         let timeout_ms = request_timeout_ms(&request);
         let started = Instant::now();
-        let infer = pool.infer(&request, priority, force_cpu);
+        let kv_room = self.kv_room_wait(model_id, timeout_ms, &cancellation);
+        let infer = KvRoomWait::run(kv_room.as_ref(), || {
+            pool.infer(&request, priority, force_cpu)
+        });
         let result = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), infer).await {
                 Ok(result) => result,
@@ -233,6 +247,9 @@ impl InferenceService {
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
         let timeout_ms = request_timeout_ms(&request);
+        let kv_room = self
+            .kv_room_wait(model_id, timeout_ms, &cancellation)
+            .map(|wait| (wait, request.clone()));
         let start = pool.infer_stream(request, priority, force_cpu);
         let stream = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), start).await {
@@ -246,6 +263,16 @@ impl InferenceService {
             }
         } else {
             start.await?
+        };
+        let stream = match kv_room {
+            Some((wait, request)) => {
+                let pool = Arc::clone(&pool);
+                wait.relay(stream, move || {
+                    let (pool, request) = (Arc::clone(&pool), request.clone());
+                    async move { pool.infer_stream(request, priority, force_cpu).await }
+                })
+            }
+            None => stream,
         };
 
         let guard = CancelOnDrop(cancellation);
@@ -383,6 +410,23 @@ impl InferenceService {
     ///
     /// With idle reload on, a model the idle unloader stopped (or is stopping
     /// right now) is loaded again first, and the request waits for that.
+    /// The wait for KV memory of a request of `model_id`, when its KV lives
+    /// in an elastic pool of the engine.
+    fn kv_room_wait(
+        &self,
+        model_id: u32,
+        timeout_ms: Option<u64>,
+        cancellation: &kapsl_engine_api::CancellationToken,
+    ) -> Option<KvRoomWait> {
+        KvRoomWait::new(
+            self.elastic_kv.as_ref(),
+            model_id,
+            KV_ROOM_WAIT,
+            timeout_ms,
+            cancellation,
+        )
+    }
+
     async fn ready_pool(
         &self,
         model_id: u32,

@@ -199,6 +199,7 @@ impl RuntimeBootstrap {
                 .idle_unload
                 .reload_on_request
                 .then(|| IdleReloader::for_runtime(model_runtime.clone())),
+            Arc::clone(resources.elastic_kv()),
         );
         load_startup_models(
             startup_plans,
