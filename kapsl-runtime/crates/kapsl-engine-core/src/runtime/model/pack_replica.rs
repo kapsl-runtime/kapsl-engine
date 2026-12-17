@@ -9,7 +9,8 @@
 use crate::runtime::config::select_mesh_devices;
 use crate::runtime::memory::MemoryDomain;
 use crate::runtime::model::backend::{
-    load_runtime_backend, monitor_runtime_backend, reserve_isolated_worker_memory, PreparedBackend,
+    load_runtime_backend, monitor_runtime_backend, reserve_isolated_worker_memory, PoolUse,
+    PreparedBackend,
 };
 use crate::runtime::model::load_plan::{
     pack_workspace_bytes, start_isolated_worker, ModelLoadPlan,
@@ -103,23 +104,16 @@ pub(super) async fn load_pack_replica(
             metrics: shared_metrics,
         },
     )?;
-    // A pack that takes the runtime's device allocator draws from the device
-    // pool under its own id, and so does the KV of a pack that takes its KV
-    // memory from the engine, unless the model's KV is elastic and lives in
-    // a pool of its own. Any other pack takes nothing from that pool.
-    let prepared = PreparedBackend::from(backend);
     let elastic_kv = placement.device_ids.first().is_some_and(|device_id| {
         resources
             .memory()
             .engine_kv_resize(route.kv.live_resize, &pack.backend, *device_id)
             .is_some()
     });
-    let draws_from_pool = takes_device_pool(pack) || (takes_engine_kv(pack) && !elastic_kv);
-    let prepared = if draws_from_pool {
-        prepared.with_pack_pool(PoolBackend::named(&route.pack().backend))
-    } else {
-        prepared.without_device_pool()
-    };
+    let prepared = PreparedBackend::from(backend).with_pack_pool(
+        PoolBackend::named(&route.pack().backend),
+        pack_pool_use(pack, elastic_kv),
+    );
     let backend = load_runtime_backend(
         prepared,
         &plan.model_file_path,
@@ -331,6 +325,23 @@ pub(super) fn takes_engine_kv(pack: &PackManifest) -> bool {
     pack.execution_mode == ExecutionMode::Native
         && pack.accelerator_profile != AcceleratorProfile::Cpu
         && pack.kv_mode == Some(KvMode::SharedPool)
+}
+
+/// How a model of `pack` uses the device pool.
+///
+/// A pack that takes the runtime's device allocator gets all its device
+/// memory from the pool. The KV of a pack that takes its KV memory from the
+/// engine comes from the pool too, unless the model's KV is elastic and lives
+/// in a pool of its own; such a pack allocates the rest itself, and may need
+/// no KV at all. Any other pack takes nothing from the pool.
+fn pack_pool_use(pack: &PackManifest, elastic_kv: bool) -> PoolUse {
+    if takes_device_pool(pack) {
+        PoolUse::Always
+    } else if takes_engine_kv(pack) && !elastic_kv {
+        PoolUse::AsPlanned
+    } else {
+        PoolUse::Never
+    }
 }
 
 /// Choose the devices of one replica from what its pack is built for.

@@ -1043,12 +1043,23 @@ fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
     assert!(!takes_device_pool(&owner("shared_pool", "cuda")));
     assert!(takes_engine_kv(&owner("shared_pool", "cuda")));
     assert!(!takes_engine_kv(&owner("native", "cpu")));
-    assert!(!takes_engine_kv(&pack(
-        "fake-managed",
-        "managed",
-        "cuda",
-        |_| {}
-    )));
+    let managed = pack("fake-managed", "managed", "cuda", |_| {});
+    assert!(!takes_engine_kv(&managed));
+
+    // The pool refuses every allocation of a model it did not admit. A pack
+    // that takes all its device memory from the pool is always admitted: the
+    // ONNX pack plans host memory only. A pack that takes its KV from the
+    // engine is admitted when its model has KV there.
+    let governed = pack("fake-native", "native", "cuda", |_| {});
+    let shared_kv = owner("shared_pool", "cuda");
+    for elastic_kv in [false, true] {
+        assert_eq!(pack_pool_use(&governed, elastic_kv), PoolUse::Always);
+        for other in [&managed, &owner("native", "cuda"), &owner("native", "cpu")] {
+            assert_eq!(pack_pool_use(other, elastic_kv), PoolUse::Never);
+        }
+    }
+    assert_eq!(pack_pool_use(&shared_kv, false), PoolUse::AsPlanned);
+    assert_eq!(pack_pool_use(&shared_kv, true), PoolUse::Never);
 }
 
 /// At startup the device pool is sized for the packs that draw from it. A

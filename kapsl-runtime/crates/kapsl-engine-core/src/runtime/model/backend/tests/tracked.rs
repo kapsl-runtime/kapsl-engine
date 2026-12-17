@@ -5,7 +5,9 @@ use crate::runtime::memory::{
     ElasticKvPool, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
-use crate::runtime::model::backend::{load_runtime_backend, MemoryTrackedEngine, PreparedBackend};
+use crate::runtime::model::backend::{
+    load_runtime_backend, MemoryTrackedEngine, PoolUse, PreparedBackend,
+};
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
@@ -17,6 +19,7 @@ use kapsl_engine_api::{
     OpenAiWireRequest, OpenAiWireResponse, OpenAiWireResponseHead, OpenAiWireStreamResponse,
     RequestMemoryAdmission, TensorDtype,
 };
+use kapsl_hal::pool_backend::PoolBackend;
 use std::path::Path;
 #[cfg(feature = "gpu-device-pool")]
 use std::sync::atomic::AtomicBool;
@@ -614,16 +617,48 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
 }
 
 /// A backend is admitted to the device pool unless its route is known to
-/// take nothing from it (#443).
+/// take nothing from it (#443). The pool refuses every allocation of a model
+/// it did not admit, so a pack that allocates all its device memory there is
+/// admitted whatever its plan names.
 #[test]
-fn a_backend_uses_the_device_pool_unless_its_route_takes_nothing_from_it() {
+fn a_load_admits_its_model_to_the_device_pool_when_the_backend_draws_from_it() {
     let engine = || {
         PreparedBackend::from(Box::new(MutableMemoryEngine {
             bytes: Arc::new(AtomicUsize::new(MIB)),
         }))
     };
-    assert!(engine().uses_device_pool);
-    assert!(!engine().without_device_pool().uses_device_pool);
+    let row = |domain, source, bytes| MemoryReport {
+        allocations: vec![MemoryAllocation {
+            allocation_id: "row".to_string(),
+            domain,
+            class: EngineMemoryClass::ModelSession,
+            source,
+            bytes,
+        }],
+    };
+    let cuda = EngineMemoryDomain::Cuda { device_id: 0 };
+    // What the ONNX pack plans for any model but a text generator.
+    let host_only = row(
+        EngineMemoryDomain::Host,
+        MemoryAllocationSource::BackendManaged,
+        MIB,
+    );
+    // llama.cpp leaves its KV to the runtime and says so without bytes. Its
+    // weights are its own.
+    let runtime_kv = row(cuda.clone(), MemoryAllocationSource::RuntimeManaged, 0);
+    let own_weights = row(cuda, MemoryAllocationSource::BackendManaged, MIB);
+    let admitted = |backend: PreparedBackend| {
+        [&host_only, &runtime_kv, &own_weights].map(|plan| backend.draws_from_pool(plan))
+    };
+
+    let label = PoolBackend::from_static("fake");
+    let pack = |pool_use| engine().with_pack_pool(label, pool_use);
+    assert_eq!(admitted(pack(PoolUse::Always)), [true, true, true]);
+    assert_eq!(admitted(pack(PoolUse::AsPlanned)), [false, true, false]);
+    assert_eq!(admitted(pack(PoolUse::Never)), [false, false, false]);
+
+    // A route that says nothing keeps its share.
+    assert_eq!(admitted(engine()), [true, true, true]);
 }
 
 #[cfg(feature = "gpu-device-pool")]
