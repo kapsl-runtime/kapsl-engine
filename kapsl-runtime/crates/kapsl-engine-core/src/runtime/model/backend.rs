@@ -20,31 +20,48 @@ use tracked::*;
 /// engine.
 pub(super) struct PreparedBackend {
     inner: Box<dyn kapsl_engine_api::Engine>,
-    /// Whether the backend allocates from the device pool, so its load must
-    /// admit the model there, with a guarantee (a quarter of the pool unless
-    /// set). Routes known to take nothing from the pool clear it; every
-    /// other route keeps it, as every load did before (#443).
-    uses_device_pool: bool,
-    /// The label of a backend pack that draws from the device pool. Its
-    /// model is admitted to the pool under it, and only when its plan
-    /// leaves device memory to the runtime. `None` for the routes that
+    /// Routes known to take nothing from the pool say so; every other route
+    /// keeps [`PoolUse::Always`], as every load did before (#443).
+    pool_use: PoolUse,
+    /// The label of a backend pack that draws from the device pool, which
+    /// its model is admitted to the pool under. `None` for the routes that
     /// predate backend packs, which are labelled by their engine kind.
     pool_backend: Option<PoolBackend>,
 }
 
+/// Whether a load admits its model to the device pool, with a guarantee there
+/// (a quarter of the pool unless set). The pool refuses every allocation of a
+/// model it did not admit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolUse {
+    /// The backend takes nothing from the pool: its load reserves its memory
+    /// on the device but holds no share of the pool.
+    Never,
+    /// Only when the backend's memory plan leaves device memory to the
+    /// runtime: its other device memory does not come from the pool.
+    AsPlanned,
+    /// Whatever the memory plan says. All device memory of the backend comes
+    /// from the pool, and a plan may name host memory only.
+    Always,
+}
+
 impl PreparedBackend {
-    /// Mark a backend whose route takes nothing from the device pool: its
-    /// load reserves its memory on the device but holds no share of the pool.
-    pub(super) fn without_device_pool(mut self) -> Self {
-        self.uses_device_pool = false;
+    /// Mark a backend pack that uses the device pool as `pool_use` says,
+    /// under `label`.
+    pub(super) fn with_pack_pool(mut self, label: PoolBackend, pool_use: PoolUse) -> Self {
+        self.pool_use = pool_use;
+        self.pool_backend = Some(label);
         self
     }
 
-    /// Mark a backend pack that draws from the device pool under `label`.
-    pub(super) fn with_pack_pool(mut self, label: PoolBackend) -> Self {
-        self.uses_device_pool = true;
-        self.pool_backend = Some(label);
-        self
+    /// Whether a load with the memory plan `planned` admits the model to the
+    /// device pool.
+    fn draws_from_pool(&self, planned: &kapsl_engine_api::MemoryReport) -> bool {
+        match self.pool_use {
+            PoolUse::Never => false,
+            PoolUse::AsPlanned => leaves_device_memory_to_runtime(planned),
+            PoolUse::Always => true,
+        }
     }
 }
 
@@ -52,7 +69,7 @@ impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
     fn from(inner: Box<dyn kapsl_engine_api::Engine>) -> Self {
         Self {
             inner,
-            uses_device_pool: true,
+            pool_use: PoolUse::Always,
             pool_backend: None,
         }
     }
@@ -165,10 +182,7 @@ pub(super) async fn load_runtime_backend(
     let planned_report = backend
         .planned_memory(model_file_path)
         .map_err(|error| format!("backend memory plan failed: {error}"))?;
-    // A pack draws from the device pool only for the device memory its
-    // plan leaves to the runtime.
-    let uses_device_pool = backend.uses_device_pool
-        && (backend.pool_backend.is_none() || leaves_device_memory_to_runtime(&planned_report));
+    let uses_device_pool = backend.draws_from_pool(&planned_report);
     let plan = resources.memory().model_load_plan_with_report(
         admission_domains,
         owner,
