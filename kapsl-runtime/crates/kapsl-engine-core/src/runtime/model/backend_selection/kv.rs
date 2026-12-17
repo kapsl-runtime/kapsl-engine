@@ -1,22 +1,22 @@
 //! The settings of the engine's KV memory for one load on a backend pack.
 
 use super::settings::PackSettings;
-use crate::runtime::memory::{KvLiveResize, KvServing};
+use crate::runtime::memory::{KvServing, LiveResize};
 use kapsl_core::loader::Manifest;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{Map, Value};
 
-/// Where a package written for 0.3.2 turns elastic KV on: in the settings of
+/// Where a package written for 0.3.2 sets elastic KV: in the settings of
 /// its backend, as `live_resize` or as `kv_cache.live_resize`.
 const SETTINGS_OF_0_3_2: [&[&str]; 2] = [&["live_resize"], &["kv_cache", "live_resize"]];
 
 /// What the engine does with its KV memory for the model of `manifest` when
 /// `pack` serves it with `settings`.
 ///
-/// `metadata.serving.kv` decides. A package written for 0.3.2 turns elastic
-/// KV on in its backend's settings instead. That is still read, with a
-/// warning, and the two together are refused. A value there that is not a
-/// 0.3.2 switch is the pack's own business.
+/// `metadata.serving.kv` decides. A package written for 0.3.2 sets elastic
+/// KV in its backend's settings instead. That is still read, with a warning,
+/// and a package that also turns it on there is refused. A value there that
+/// is not a 0.3.2 switch is the pack's own business.
 ///
 /// A pack that does not take its KV memory from the engine has no pool to
 /// resize: the switch is ignored for it, with a warning, so that one package
@@ -28,7 +28,7 @@ pub(super) fn kv_serving_for(
 ) -> Result<KvServing, String> {
     let declared = KvServing::declared(manifest)?;
     if !pack.capabilities.kv_participation {
-        if declared.is_some_and(|kv| kv.live_resize.is_some()) {
+        if declared.live_resize.on().is_some() {
             log::warn!(
                 "metadata.serving.kv.live_resize is set for model `{}`, but backend pack `{}/{}` \
                  does not take its KV memory from the engine; ignored",
@@ -39,26 +39,24 @@ pub(super) fn kv_serving_for(
         }
         return Ok(KvServing::default());
     }
-    match (declared, setting_of_0_3_2(settings)) {
-        (Some(_), Some((setting, _))) => Err(format!(
-            "metadata.serving.kv.live_resize and the `{setting}` setting of backend `{}` are both \
-             set; keep metadata.serving.kv.live_resize",
-            pack.backend
-        )),
-        (Some(kv), None) => Ok(kv),
-        (None, Some((setting, live_resize))) => {
+    match (declared.live_resize, setting_of_0_3_2(settings)) {
+        (_, None) => Ok(declared),
+        (LiveResize::Unset, Some((setting, live_resize))) => {
             log::warn!(
-                "model `{}` turns elastic KV on with the `{setting}` setting of backend `{}`, as \
-                 0.3.2 packages do; a later release stops reading it, use \
+                "model `{}` sets elastic KV with the `{setting}` setting of backend `{}`, as 0.3.2 \
+                 packages do; a later release stops reading it, use \
                  metadata.serving.kv.live_resize",
                 manifest.project_name,
                 pack.backend
             );
-            Ok(KvServing {
-                live_resize: Some(live_resize),
-            })
+            Ok(KvServing { live_resize })
         }
-        (None, None) => Ok(KvServing::default()),
+        (_, Some((setting, LiveResize::On(_)))) => Err(format!(
+            "metadata.serving.kv.live_resize and the `{setting}` setting of backend `{}` are both \
+             set; keep metadata.serving.kv.live_resize",
+            pack.backend
+        )),
+        (_, Some(_)) => Ok(declared),
     }
 }
 
@@ -80,7 +78,7 @@ fn remove_switch(settings: &mut Map<String, Value>, path: &[&str]) {
         [key] => {
             if settings
                 .get(*key)
-                .is_some_and(|value| KvLiveResize::parse(value, key).is_ok())
+                .is_some_and(|value| LiveResize::parse(value, key).is_ok())
             {
                 settings.remove(*key);
             }
@@ -96,17 +94,22 @@ fn remove_switch(settings: &mut Map<String, Value>, path: &[&str]) {
     }
 }
 
-/// The 0.3.2 switch in `settings`, when it is there and on, with the name of
-/// the setting that holds it.
-fn setting_of_0_3_2(settings: &PackSettings) -> Option<(String, KvLiveResize)> {
-    SETTINGS_OF_0_3_2.iter().find_map(|path| {
-        let (first, rest) = path.split_first()?;
-        let mut value = settings.get(first)?;
-        for key in rest {
-            value = value.get(key)?;
-        }
-        let setting = path.join(".");
-        let live_resize = KvLiveResize::parse(value, &setting).ok().flatten()?;
-        Some((setting, live_resize))
-    })
+/// The 0.3.2 switch in `settings`, on or off, with the name of the setting
+/// that holds it. Where both places hold one, the one that is on counts.
+fn setting_of_0_3_2(settings: &PackSettings) -> Option<(String, LiveResize)> {
+    let mut switches = SETTINGS_OF_0_3_2
+        .iter()
+        .filter_map(|path| {
+            let (first, rest) = path.split_first()?;
+            let mut value = settings.get(first)?;
+            for key in rest {
+                value = value.get(key)?;
+            }
+            let setting = path.join(".");
+            let live_resize = LiveResize::parse(value, &setting).ok()?;
+            Some((setting, live_resize))
+        })
+        .collect::<Vec<_>>();
+    switches.sort_by_key(|(_, live_resize)| live_resize.on().is_none());
+    switches.into_iter().next()
 }

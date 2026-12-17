@@ -352,7 +352,7 @@ impl PackHost for ManagedPackHost {
                     kv.connection(
                         &participant_base,
                         replica.target_concurrency,
-                        replica.kv.live_resize.as_ref(),
+                        &replica.kv.live_resize,
                     )
                 }),
             },
@@ -366,7 +366,7 @@ impl PackHost for ManagedPackHost {
             resize_policy: replica
                 .kv
                 .live_resize
-                .as_ref()
+                .on()
                 .map(ResizePolicy::from)
                 .unwrap_or_default(),
             gauges,

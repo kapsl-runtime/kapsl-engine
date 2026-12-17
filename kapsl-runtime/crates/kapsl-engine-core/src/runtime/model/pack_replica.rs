@@ -109,7 +109,7 @@ pub(super) async fn load_pack_replica(
     // a pool of its own. Any other pack takes nothing from that pool.
     let prepared = PreparedBackend::from(backend);
     let draws_from_pool =
-        takes_device_pool(pack) || (takes_engine_kv(pack) && route.kv.live_resize.is_none());
+        takes_device_pool(pack) || (takes_engine_kv(pack) && route.kv.live_resize.on().is_none());
     let prepared = if draws_from_pool {
         prepared.with_pack_pool(PoolBackend::named(&route.pack().backend))
     } else {

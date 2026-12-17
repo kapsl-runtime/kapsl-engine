@@ -245,7 +245,7 @@ growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs live resizing. | Keeps serving; the pool grows again under load. |
+| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs an elastic pool, which vLLM has by default on one GPU. | Keeps serving; the pool grows again under load. |
 | `unload` | The whole replica: extra replicas first, then the model. | Stopped, as by idle unloading. |
 
 #### Which models give up memory
@@ -414,9 +414,10 @@ metadata:
 `live_resize: true` uses the default. `metadata.serving.kv` holds the
 settings of Kapsl's own KV memory, so the key does not name a backend.
 `metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
-still read in this release, with a warning; a package that sets both is
-refused. The vLLM and SGLang packs read the keys of their own sections,
-described below. In this mode:
+still read in this release, with a warning; a package that turns it on there
+and also sets this key is refused. The same key works for the
+[vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. In this
+mode:
 
 - Kapsl reserves address space for the model's largest KV (every slot at its
   full context) and maps GPU memory behind it as sequences grow: what the
@@ -502,18 +503,14 @@ metadata:
         headroom_percent: 20
         max_bytes: 2147483648
         strict: true
-        live_resize:
-          maximum_concurrency: 32
-          grow_utilization_percent: 80
-          shrink_utilization_percent: 25
-          shrink_idle_seconds: 60
       startup_timeout_seconds: 600
       enforce_eager: false
 ```
 
 Defaults: a 1,024-token context, exact `auto` sizing, 20% KV headroom, the
-resolved per-replica concurrency target, compiled execution, and a 600-second
-startup timeout (300 seconds with `enforce_eager: true`). The planner derives
+resolved per-replica concurrency target, an
+[elastic KV pool](#live-resizing) on one GPU, compiled execution, and a
+600-second startup timeout (300 seconds with `enforce_eager: true`). The planner derives
 the cache geometry from the pinned vLLM configuration without allocating the
 cache and asks the memory authority for an exact single-use grant before vLLM
 starts. If the target does not fit, Kapsl first drops headroom, then lowers
@@ -534,11 +531,39 @@ load`.
 
 #### Live resizing
 
-`live_resize` needs `mode: auto`; `maximum_concurrency` is required and at
-least the initial target. Set `live_resize.enabled: false` to keep a fixed
-exact pool. Kapsl reserves a virtual range for `maximum_concurrency` and maps
-only the admitted prefix. Defaults: grow at 80% utilization, shrink below 25%
-after 60 seconds.
+An elastic KV pool gives memory back while the model is idle, so other models
+on the GPU can use it. It starts at the size a fixed pool has and never grows
+past it unless you set `maximum_concurrency`. On one GPU with `mode: auto` it
+is the default:
+
+| `metadata.serving.kv.live_resize` | KV pool |
+|---|---|
+| not set | Elastic on one GPU. Fixed on several GPUs, with `min_bytes` or `strict: true`, and in the other modes. |
+| `true`, or an object as below | Elastic. Needs `mode: auto`; a model that cannot have an elastic pool is refused. |
+| `false` | Fixed. |
+
+```yaml
+metadata:
+  serving:
+    kv:
+      live_resize:
+        maximum_concurrency: 32         # default: the concurrency target
+        grow_utilization_percent: 80    # default 80
+        shrink_utilization_percent: 25  # default 25
+        shrink_idle_seconds: 60         # default 60, at most 3600
+```
+
+`live_resize` under `vllm.kv_cache`, as 0.3.2 packages write it, is still read
+in this release, with a warning. `maximum_concurrency` must be at least the
+concurrency target.
+
+Set `live_resize: false` when a model must keep its whole KV pool, or its
+prefix cache, between requests. Once another model has taken the memory an
+idle pool gave back, requests wait in vLLM's queue until the pool can grow.
+
+A model that cannot have the elastic pool it would get by default starts with
+a fixed one, and the adapter's log says why. Kapsl reserves a virtual range
+for the largest pool and maps only the admitted part of it.
 
 - **Growth.** At the grow threshold, or as soon as a request's reservation
   does not fit, Kapsl admits and maps zeroed CUDA VMM segments before vLLM
@@ -553,7 +578,8 @@ after 60 seconds.
   between the thresholds and at least one more `max_model_len` request; an
   empty pool goes to its smallest size. Segments are released whole; the
   startup segment goes in one piece once running requests fit in the smallest
-  size. The connector drains the tail: free tail blocks leave vLLM's free
+  size. Cached prefixes in the released blocks are lost. The connector drains
+  the tail: free tail blocks leave vLLM's free
   queue at once and held ones leave as their requests free them, so a shrink
   can proceed while requests run as long as their blocks fit the smaller pool.
   A drain not finished within 120 seconds, or during which a request is turned
@@ -628,7 +654,6 @@ metadata:
       context_length: 8192          # passed as --context-length
       kv_pool_bytes: 268435456      # admit this instead of the estimate
       startup_timeout_seconds: 300  # 30 to 1800
-      live_resize: false            # true, or an object (below)
 ```
 
 `max_total_tokens` defaults to 4096 per unit of `--batch-size`. Set
@@ -639,8 +664,9 @@ device budget is exhausted.
 
 #### Elastic SGLang KV pool
 
-`live_resize` runs the adapter's shared-pool tier: Kapsl owns SGLang's KV
-memory as a CUDA VMM pool and resizes it, as for vLLM.
+`metadata.serving.kv.live_resize` runs the adapter's shared-pool tier: Kapsl
+owns SGLang's KV memory as a CUDA VMM pool and resizes it, as for vLLM. It is
+off unless the package turns it on.
 
 ```yaml
 metadata:
@@ -649,13 +675,15 @@ metadata:
     sglang:
       context_length: 8191          # longest request; sets the smallest pool
       max_total_tokens: 65535       # the most the pool may grow to
+    kv:
       live_resize:
         grow_utilization_percent: 80    # default 80
         shrink_utilization_percent: 25  # default 25
         shrink_idle_seconds: 60         # default 60, at most 3600
 ```
 
-`live_resize: true` uses the defaults. In this mode:
+`live_resize: true` uses the defaults, and `sglang.live_resize`, as 0.3.2
+packages write it, is still read in this release, with a warning. In this mode:
 
 - Load admits only weights and workspace. Before each start Kapsl reserves a
   grant for the smallest pool (one full context plus SGLang's padding token)
