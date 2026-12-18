@@ -20,13 +20,17 @@ gpu-device-pool = [
 
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
-kapsl-core = "=0.4.0"
-kapsl-hal = "=0.3.4"
-kapsl-engine-api = "0.3.0"
+kapsl-core = "=0.4.1"
+# Contract v1 pack manifests, which the pack catalog reads from the signed index.
+kapsl-pack-manifest = "=0.1.0"
+kapsl-hal = "=0.4.0"
+kapsl-engine-api = "0.3.3"
 # Only `cuda_ordinal`, which needs neither llama.cpp nor ONNX Runtime.
-kapsl-llm = { version = "0.4.1", default-features = false }
-kapsl-loader = "0.3.2"
-kapsl-backend-abi = "=0.2.0"
+kapsl-llm = { version = "0.6.1", default-features = false }
+kapsl-loader = "0.4.0"
+kapsl-backend-abi = "=0.2.1"
+# The `kapsl-kv-native` host extension: engine-owned KV pools for packs.
+kapsl-kv-abi = "0.6.4"
 tokio = { version = "1.0", features = ["full"] }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -40,7 +44,7 @@ tar = "0.4"
 base64 = "0.22"
 sha2 = "0.10"
 blake3 = "=1.8.7"
-cudarc = { version = "0.12", optional = true }
+cudarc = { version = "0.19", optional = true }
 ed25519-dalek = "2.1"
 fs2 = "0.4"
 semver = "1.0"
@@ -51,3 +55,6 @@ libloading = "0.8"
 # The host's tests use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 kapsl-native-test-adapter = { path = "../../tests/native-adapter" }
+# A replica request carries the metrics of its engine.
+kapsl-monitor = "0.4.0"
+prometheus = "0.14"

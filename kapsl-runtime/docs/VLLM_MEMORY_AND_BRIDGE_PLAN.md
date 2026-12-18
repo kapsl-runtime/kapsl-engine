@@ -4,7 +4,7 @@ Status: built. Managed vLLM sizes its KV cache exactly from a pre-start
 memory grant, publishes a replica to routing only once its KV binding is
 active, and relays OpenAI requests to vLLM as bytes. Live resize is built as
 an opt-in profile. The code is in
-the crate `kapsl-managed-servers` (the vLLM lifecycle, planner and bridge)
+the crate `kapsl-managed-host` (the vLLM lifecycle, planner and bridge)
 and `kapsl-engine-core/src/runtime/kv/control/` (grants, registration,
 resize). Package
 settings, variables, defaults and the pinned versions are in
@@ -54,7 +54,11 @@ output throughput and 19.6% higher median time to first token.
    profile, geometry digest, authority generation and an expiry. Reason:
    concurrent model loads and replica starts would otherwise all plan against
    the same headroom, and only the authority arbitrates with llama.cpp, ONNX
-   and every other consumer.
+   and every other consumer. The backend of a managed pack runs outside the
+   engine and asks for the same grant over the KV control socket
+   (`reserve_provisional`, KV ABI 1.7). The socket serves it only to a backend
+   the managed pack host announced, under the pack's names and on the
+   replica's devices (`runtime/kv/control/provisional_launcher.rs`).
 5. **Launch.** `launch.rs` passes the grant as `--kv-cache-memory-bytes` and
    the token in `kv_connector_extra_config`. It also passes
    `--gpu-memory-utilization 0.000000001`
@@ -145,7 +149,7 @@ segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
   `LIVE_RESIZE_DRAINS_TAIL` takes free tail blocks out of use at once and the
   rest as their requests free them. Kapsl then admits a shrink while requests
   run, provided what they hold fits the smaller pool
-  (`request_managed_vllm_resize` in `runtime/kv/control/managed_resize.rs`).
+  (`request_managed_resize` in `runtime/kv/control/managed_resize.rs`).
   A drain is cancelled after 120 seconds, or when a reservation is turned away
   for lack of space. With an older connector a shrink waits for a moment with
   no sequence lease.
@@ -160,15 +164,14 @@ segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
 
 ## Acceptance
 
-The GPU gates run in `.github/workflows/vllm-shared-pool-conformance.yml`,
-called from `gpu-device-pool-integration.yml` for stable releases: native
+The GPU checks are run by hand on a beta before a stable release. They cover native
 attention, exact memory, live resize, wire semantics, cancellation, restart,
 1 to 2 to 1 scaling, llama.cpp co-residency, and the bridge against direct
-vLLM with identical settings. The bridge gates
+vLLM with identical settings. The bridge checks
 (`.github/scripts/managed_vllm_bridge_benchmark.py`) allow at most 2%
 throughput loss (median and the upper end of a 95% bootstrap interval, 15
 trials per point), 5 ms added median TTFT and 10 ms added p95 TTFT. The
-allowlist value is produced only when every gate passes.
+allowlist value is produced only when every check passes.
 
 Per-replica metrics separate requested, granted, minimum, physical, active,
 idle and quarantined KV capacity, reservation state, planning reductions, and
@@ -190,7 +193,7 @@ its participant but is not free on the device.
 - Managed vLLM still runs its own lifecycle loop
   (`start_managed_vllm_supervisor`) rather than the shared
   `ManagedServerDriver` that managed SGLang uses
-  (`kapsl-managed-servers/src/server.rs`).
+  (`kapsl-managed-host/src/server.rs`).
 - The connector refuses vLLM sleep mode for shared-pool launches, because the
   Kapsl-owned allocation must stay exported. Sleep would give an idle model a
   fast way back without a reload (see

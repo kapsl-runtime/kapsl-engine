@@ -1,17 +1,19 @@
 use crate::runtime::env::GPU_ONNX_GUARANTEED_BYTES_ENV;
 use crate::runtime::memory::device::{
     arena_region_usage, auto_pool_requires_rematerialization, auto_safe_budget_from_inputs,
-    default_guarantee, default_guarantee_share, guarantees_held_for_others,
+    default_guarantee, default_guarantee_share, elastic_kv_by_default, guarantees_held_for_others,
     init_error_means_no_visible_device, parse_nonnegative_cuda_bytes, pool_admission_refusal,
     pool_floor_refusal, pool_owner_metric_label, pool_snapshot_metrics, reservation_outcome,
     resolve_device_pool_mode_values, unprotected_free_bytes, untracked_observed_bytes,
-    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome,
+    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, GGUF_POOL_BACKEND,
+    NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
 };
+use crate::runtime::memory::device::{pack_bytes_in, quota_names, settings_of_0_3_2};
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
+use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::gpu_arena::{
-    GpuDevicePoolSnapshot, PoolAllocationClass, PoolBackend, PoolOwner, PoolOwnerSnapshot,
+    GpuDevicePoolSnapshot, PoolAllocationClass, PoolOwner, PoolOwnerSnapshot,
 };
-use kapsl_llm::cuda_ordinal::CudaMatch;
 
 fn admitted(owner: PoolOwner, usage_bytes: usize, guaranteed_bytes: usize) -> PoolOwnerSnapshot {
     PoolOwnerSnapshot {
@@ -38,11 +40,31 @@ fn pool_snapshot(capacity_bytes: usize, owners: Vec<PoolOwnerSnapshot>) -> GpuDe
     }
 }
 
-const STT: PoolOwner = PoolOwner::onnx(1, 0, PoolAllocationClass::PersistentWeights);
-const LLM: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::PersistentWeights);
-const LLM_KV: PoolOwner = PoolOwner::gguf(2, 0, PoolAllocationClass::KvCache);
-const TTS: PoolOwner = PoolOwner::onnx(3, 0, PoolAllocationClass::PersistentWeights);
-const DETECTOR: PoolOwner = PoolOwner::onnx(4, 0, PoolAllocationClass::PersistentWeights);
+const STT: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    1,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const LLM: PoolOwner = PoolOwner::new(
+    GGUF_POOL_BACKEND,
+    2,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const LLM_KV: PoolOwner = PoolOwner::new(GGUF_POOL_BACKEND, 2, 0, PoolAllocationClass::KvCache);
+const TTS: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    3,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
+const DETECTOR: PoolOwner = PoolOwner::new(
+    ONNX_POOL_BACKEND,
+    4,
+    0,
+    PoolAllocationClass::PersistentWeights,
+);
 
 /// The pool of #250 scaled to 2,400 bytes: three residents with the default
 /// guarantee of a quarter (600). The GGUF one has grown past its quarter,
@@ -93,7 +115,7 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
             admitted(LLM, 0, 600),
             admitted(TTS, 0, 600),
             admitted(
-                PoolOwner::native(5, 0, PoolAllocationClass::KvCache),
+                PoolOwner::new(NATIVE_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache),
                 0,
                 600,
             ),
@@ -132,7 +154,7 @@ fn a_refused_pool_admission_says_who_the_free_bytes_are_held_for() {
 #[test]
 fn a_process_that_sees_no_device_gets_an_empty_enumeration_that_hides_every_device() {
     use cudarc::driver::sys::CUresult;
-    use kapsl_llm::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
+    use kapsl_hal::cuda_ordinal::{CudaOrdinalMap, EngineCudaDevice};
 
     // `CUDA_VISIBLE_DEVICES=""`: `cuInit` fails with this code.
     assert!(init_error_means_no_visible_device(
@@ -164,6 +186,51 @@ fn internal_disable_wins_over_every_public_pool_setting() {
         resolve_device_pool_mode_values(true, Some(8), Some(("MODE", "auto"))).unwrap(),
         DevicePoolMode::Off
     );
+}
+
+#[test]
+fn kv_is_elastic_by_default_only_where_the_operator_left_the_pool_alone() {
+    let implicit = DevicePoolMode::Auto { explicit: false };
+    assert!(elastic_kv_by_default(implicit, || true));
+    assert!(!elastic_kv_by_default(implicit, || false));
+    for set_up in [
+        DevicePoolMode::Auto { explicit: true },
+        DevicePoolMode::Fixed(1 << 30),
+        DevicePoolMode::Off,
+    ] {
+        // The device is not even tried.
+        assert!(!elastic_kv_by_default(set_up, || panic!("tried")));
+    }
+}
+
+#[test]
+fn a_device_is_tried_for_elastic_kv_only_when_a_model_depends_on_it() {
+    let demand = |plan: &dyn Fn(&mut DeviceMemoryBootstrapPlan)| {
+        let mut bootstrap = DeviceMemoryBootstrapPlan::default();
+        plan(&mut bootstrap);
+        bootstrap.demand(0)
+    };
+    let untried = || -> bool { panic!("tried") };
+    assert!(!demand(&|_| {}).wants_implicit_pool(untried));
+    assert!(demand(&|plan| plan.mark_pool_consumer(0)).wants_implicit_pool(untried));
+
+    let depends = |plan: &mut DeviceMemoryBootstrapPlan| {
+        plan.mark_pool_consumer_without_elastic_kv(0);
+    };
+    assert!(demand(&depends).wants_implicit_pool(|| false));
+    assert!(!demand(&depends).wants_implicit_pool(|| true));
+    // Another model on the device still wants the pool.
+    let both = |plan: &mut DeviceMemoryBootstrapPlan| {
+        depends(plan);
+        plan.mark_pool_consumer(0);
+    };
+    assert!(demand(&both).wants_implicit_pool(untried));
+    // An isolated worker keeps its device free of one either way.
+    let worker = |plan: &mut DeviceMemoryBootstrapPlan| {
+        depends(plan);
+        plan.mark_isolated_worker(0);
+    };
+    assert!(!demand(&worker).wants_implicit_pool(untried));
 }
 
 #[test]
@@ -380,7 +447,8 @@ fn load_sampling_does_not_double_charge_runtime_allocations() {
 #[test]
 fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
     assert_eq!(
-        pool_owner_metric_label(PoolOwner::onnx(
+        pool_owner_metric_label(PoolOwner::new(
+            ONNX_POOL_BACKEND,
             11,
             2,
             PoolAllocationClass::TransientWorkspace
@@ -388,12 +456,17 @@ fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
         "onnx:11:2:transient-workspace"
     );
     assert_eq!(
-        pool_owner_metric_label(PoolOwner::gguf(42, 3, PoolAllocationClass::KvCache)),
+        pool_owner_metric_label(PoolOwner::new(
+            GGUF_POOL_BACKEND,
+            42,
+            3,
+            PoolAllocationClass::KvCache
+        )),
         "gguf:42:3:kv-cache"
     );
     assert_eq!(
         pool_owner_metric_label(PoolOwner::unattributed(
-            PoolBackend::Native,
+            NATIVE_POOL_BACKEND,
             PoolAllocationClass::ExternallyOwned
         )),
         "native:unattributed:externally-owned"
@@ -403,9 +476,14 @@ fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
 #[test]
 fn arena_region_preserves_mixed_and_unattributed_logical_owners() {
     let owners = [
-        PoolOwner::onnx(1, 2, PoolAllocationClass::TransientWorkspace),
-        PoolOwner::gguf(3, 4, PoolAllocationClass::KvCache),
-        PoolOwner::unattributed(PoolBackend::Native, PoolAllocationClass::BlockTable),
+        PoolOwner::new(
+            ONNX_POOL_BACKEND,
+            1,
+            2,
+            PoolAllocationClass::TransientWorkspace,
+        ),
+        PoolOwner::new(GGUF_POOL_BACKEND, 3, 4, PoolAllocationClass::KvCache),
+        PoolOwner::unattributed(NATIVE_POOL_BACKEND, PoolAllocationClass::BlockTable),
     ];
     let usage = arena_region_usage(kapsl_hal::gpu_arena::GpuDevicePoolSnapshot {
         capacity_bytes: 4096,
@@ -452,7 +530,7 @@ fn pool_snapshot_maps_every_live_and_owner_metric() {
         largest_free_range_bytes: 500,
         fragmentation_ratio: 1.0 / 6.0,
         owners: vec![kapsl_hal::gpu_arena::PoolOwnerSnapshot {
-            owner: PoolOwner::gguf(9, 4, PoolAllocationClass::KvCache),
+            owner: PoolOwner::new(GGUF_POOL_BACKEND, 9, 4, PoolAllocationClass::KvCache),
             usage_bytes: 400,
             guaranteed_bytes: 300,
             max_bytes: 800,
@@ -528,4 +606,73 @@ fn the_pool_floor_refusal_text_is_the_one_the_harness_parses() {
             "automatic CUDA pool on device 1 is 1 bytes but the dynamic load requires at least 2 bytes; \
              the pool still has live allocations and cannot be rematerialized"
         );
+}
+
+#[test]
+fn a_pack_quota_list_gives_each_pack_its_bytes() {
+    const NAME: &str = "KAPSL_GPU_PACK_MAX_BYTES";
+    let list = " onnx=2G, llama-cpp = 512m ,vendor.backend-1=4096,";
+    assert_eq!(pack_bytes_in(list, NAME, &["onnx"]), Ok(Some(2 << 30)));
+    assert_eq!(
+        pack_bytes_in(list, NAME, &["llama-cpp"]),
+        Ok(Some(512 << 20))
+    );
+    assert_eq!(
+        pack_bytes_in(list, NAME, &["vendor.backend-1"]),
+        Ok(Some(4096))
+    );
+    assert_eq!(pack_bytes_in(list, NAME, &["sglang"]), Ok(None));
+    assert_eq!(pack_bytes_in("", NAME, &["onnx"]), Ok(None));
+    // The first of the names a workload goes by wins, wherever the list puts
+    // it, and a name is taken as it is written.
+    assert_eq!(
+        pack_bytes_in("llama-cpp=1G,gguf=2G", NAME, &["gguf", "llama-cpp"]),
+        Ok(Some(2 << 30))
+    );
+    assert_eq!(pack_bytes_in("ONNX=1G", NAME, &["onnx"]), Ok(None));
+
+    // A mistake anywhere in the list is refused, whichever pack is asked for.
+    for list in ["onnx", "=1G", "onnx=", "onnx=lots", "onnx=1G,llama-cpp"] {
+        let error = pack_bytes_in(list, NAME, &["sglang"]).unwrap_err();
+        assert!(error.starts_with("invalid entry `"), "{list}: {error}");
+        assert!(error.contains(NAME), "{error}");
+    }
+}
+
+#[test]
+fn a_pack_has_the_0_3_2_settings_of_its_backend_group() {
+    use kapsl_hal::pool_backend::PoolBackend;
+
+    let onnx = (
+        "KAPSL_GPU_ONNX_GUARANTEED_BYTES",
+        "KAPSL_GPU_ONNX_MAX_BYTES",
+    );
+    let gguf = (
+        "KAPSL_GPU_GGUF_GUARANTEED_BYTES",
+        "KAPSL_GPU_GGUF_MAX_BYTES",
+    );
+    let native = (
+        "KAPSL_GPU_NATIVE_GUARANTEED_BYTES",
+        "KAPSL_GPU_NATIVE_MAX_BYTES",
+    );
+    for (backend, settings) in [
+        (ONNX_POOL_BACKEND, onnx),
+        (PoolBackend::named("onnxruntime"), onnx),
+        (GGUF_POOL_BACKEND, gguf),
+        (PoolBackend::named("llama-cpp"), gguf),
+        (PoolBackend::named("llama_cpp"), gguf),
+        (NATIVE_POOL_BACKEND, native),
+        (PoolBackend::named("vendor.backend-1"), native),
+    ] {
+        assert_eq!(settings_of_0_3_2(backend), settings, "{backend}");
+    }
+
+    // A workload is named by its pack id; the GGUF group of 0.3.2 also by
+    // the llama.cpp pack's.
+    assert_eq!(
+        quota_names(PoolBackend::named("vendor.backend-1")),
+        ["vendor.backend-1"]
+    );
+    assert_eq!(quota_names(ONNX_POOL_BACKEND), ["onnx"]);
+    assert_eq!(quota_names(GGUF_POOL_BACKEND), ["gguf", "llama-cpp"]);
 }

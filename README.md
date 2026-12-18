@@ -21,8 +21,9 @@ Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
 the managed vLLM and SGLang packs. Kapsl compiles in neither ONNX Runtime nor
 llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
 commit and is distinguished from the legacy accelerator bundles by its signed
-standard-ABI marker. The managed-vLLM pack builds its connector from the exact
-`kapsl-integrations` commit in `.github/vllm-integration.lock`. Provider
+standard-ABI marker. The managed vLLM and SGLang packs carry the adapters of
+the exact `kapsl-integrations` commits in `.github/vllm-integration.lock` and
+`.github/sglang-integration.lock`. Provider
 fallback remains package-controlled, and TensorRT is selected only when the
 model contract explicitly permits it.
 
@@ -50,7 +51,7 @@ The runtime binary depends on those crates through normal Cargo dependencies.
 - `kapsl-runtime/`: main Rust workspace for the runtime binary
 - `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
 - `kapsl-runtime/crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving) that the executable is built on
-- `kapsl-runtime/crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
+- `kapsl-runtime/crates/kapsl-managed-host/`: the managed backends: the host of managed backend packs, and vLLM and SGLang run as supervised child servers
 - `kapsl-runtime/crates/kapsl-backend-host/`: the host of signed backend packs: pack management, the native pack host, the llama.cpp and ONNX pack routes, and offline bundles
 - `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, the RAG and extension services behind it, and the embedded dashboard
 - `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
@@ -137,9 +138,10 @@ pair matches before it signs or uploads `backend-index.json`.
 
 Publishing flow:
 
-1. Create a version tag such as `v0.1.1`
-2. Push the tag to GitHub
-3. The installer workflow builds platform installers and uploads them to the matching GitHub Release
+1. Publish a beta from the commit to release and run the GPU tests on it by hand; no workflow uses a GPU
+2. Create a version tag such as `v0.1.1`
+3. Push the tag to GitHub
+4. The installer workflow builds platform installers and uploads them to the matching GitHub Release
 
 Example:
 

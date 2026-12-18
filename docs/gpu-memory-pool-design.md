@@ -79,7 +79,8 @@ How each consumer uses the pool:
 | Consumer | Region | Notes |
 | --- | --- | --- |
 | Native governed allocator | Local arena | Region and allocation leases per workload (`kapsl-backend-host/src/native/allocator.rs`) |
-| llama.cpp shared KV | Local arena, pinned | One arena per `GpuKvPoolView`, because the view derives addresses from one base pointer; block table through an allocation lease |
+| llama.cpp shared KV, fixed | Local arena, pinned | One arena per `GpuKvPoolView`, because the view derives addresses from one base pointer; block table through an allocation lease |
+| llama.cpp shared KV, elastic (the default) | Dedicated VMM region | One per model replica; stays in the process, and holds the block table in its first blocks |
 | ONNX Runtime | Local arena, pinned | Registered allocator callbacks under the existing admission and client-retirement contract |
 | Managed vLLM, fixed | Dedicated IPC region | One per participant, pool and device |
 | Managed vLLM or SGLang, elastic | Dedicated VMM region | Stable virtual range, segments mapped and unmapped behind it; a striped SGLang pool has one region per stripe |
@@ -182,7 +183,8 @@ worker readiness.
 - [Exported IPC and VMM backing](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
 - [KV descriptor adapters over HAL regions](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool/regions.rs)
 - [KV backing and provisioner contracts](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/kv/control/shared_pool.rs)
-- [llama.cpp shared-pool adapter](../kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/shared_pool.rs)
+- [Engine-owned KV for native packs](../kapsl-runtime/crates/kapsl-backend-host/src/kv_pool.rs)
+  and [its host extension](../kapsl-runtime/crates/kapsl-backend-host/src/native/kv_native.rs)
 - [Native allocator bridge](../kapsl-runtime/crates/kapsl-backend-host/src/native/allocator.rs)
 
 In the sibling repositories: the HAL regions are in

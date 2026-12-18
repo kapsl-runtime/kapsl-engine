@@ -7,7 +7,7 @@ use crate::runtime::kv::control::tests::{
     resize_poll, TestElasticBacking,
 };
 use crate::runtime::kv::control::{
-    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedVllmKvResizeSnapshot, PoolBlockUsage,
+    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedKvResizeSnapshot, PoolBlockUsage,
     SharedPoolSet,
 };
 use crate::runtime::memory::MemoryAuthority;
@@ -85,9 +85,9 @@ fn usage(mapped: u64, active: u64, idle: u64, quarantined: u64) -> PoolBlockUsag
     }
 }
 
-fn resize_snapshot(coordinator: &ExternalKvCoordinator) -> ManagedVllmKvResizeSnapshot {
+fn resize_snapshot(coordinator: &ExternalKvCoordinator) -> ManagedKvResizeSnapshot {
     coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .expect("elastic snapshot")
 }
@@ -197,7 +197,7 @@ fn draining_shrink_is_admitted_while_its_leases_fit_the_target() {
     // Four leased blocks cannot fit in two. The refusal is a deferral:
     // nothing is withheld, fenced or released.
     let error = coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
+        .request_managed_resize("vllm", 2, true)
         .expect_err("leases that do not fit the target must defer the shrink");
     assert!(error.contains("resize was not admitted"), "{error}");
     assert!(
@@ -212,14 +212,12 @@ fn draining_shrink_is_admitted_while_its_leases_fit_the_target() {
     // A connector that cannot drain its tail still waits for a moment
     // without leases.
     let error = coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .expect_err("a shrink that cannot drain must wait for the running sequence");
     assert!(error.contains("1 active sequence lease"), "{error}");
 
     // Two leased blocks fit, although they are the tail itself.
-    let generation = coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    let generation = coordinator.request_managed_resize("vllm", 2, true).unwrap();
     let pending = resize_snapshot(&coordinator);
     assert_eq!(pending.pending_generation, Some(generation));
     assert_eq!(pending.pending_target_block_count, Some(2));
@@ -253,13 +251,13 @@ fn the_resize_snapshot_says_how_long_ago_the_pool_grew() {
 
     // A shrink is not a growth.
     coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .unwrap();
     finish_shrink(&coordinator, participant_id, &receipt);
     assert_eq!(resize_snapshot(&coordinator).since_last_growth, None);
 
     coordinator
-        .request_managed_vllm_resize("vllm", 4, false)
+        .request_managed_resize("vllm", 4, false)
         .unwrap();
     let grown = resize_snapshot(&coordinator)
         .since_last_growth
@@ -273,7 +271,7 @@ fn shrink_withholds_its_free_tail_from_new_sequences() {
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
     coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .unwrap();
     assert!(!resize_snapshot(&coordinator).pending_shrink_cancellable);
 
@@ -307,9 +305,7 @@ fn draining_shrink_is_cancelled_at_its_deadline_instead_of_fencing() {
     coordinator
         .register_managed_readiness_fence("vllm", Arc::downgrade(&fence))
         .unwrap();
-    coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    coordinator.request_managed_resize("vllm", 2, true).unwrap();
     let retirement = poll_retirement(&coordinator, participant_id, &receipt);
 
     // The tail sequence outlives the drain deadline. Nothing has been
@@ -349,12 +345,10 @@ fn shrink_that_does_not_drain_is_still_fenced_at_its_deadline() {
     let (_memory, coordinator, backing, registration, _receipt) = elastic_coordinator();
     let participant_id = registration.participant_id.as_str();
     coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .unwrap();
     assert_eq!(
-        coordinator
-            .cancel_managed_vllm_shrink("vllm", "test")
-            .unwrap(),
+        coordinator.cancel_managed_shrink("vllm", "test").unwrap(),
         None
     );
 
@@ -377,9 +371,7 @@ fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
         elastic_coordinator_with_busy_tail();
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
-    let generation = coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    let generation = coordinator.request_managed_resize("vllm", 2, true).unwrap();
     assert!(matches!(
         reserve_sequence(&coordinator, participant_id, "waiting"),
         Err(KvContractError::CapacityExhausted { .. })
@@ -388,7 +380,7 @@ fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
 
     assert_eq!(
         coordinator
-            .cancel_managed_vllm_shrink("vllm", "a reservation needs the capacity")
+            .cancel_managed_shrink("vllm", "a reservation needs the capacity")
             .unwrap(),
         Some(generation)
     );
@@ -398,9 +390,7 @@ fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
     // The tail coming back answers the demand: nothing asks for growth.
     assert_eq!(cancelled.unmet_demand_blocks, 0);
     assert_eq!(
-        coordinator
-            .cancel_managed_vllm_shrink("vllm", "again")
-            .unwrap(),
+        coordinator.cancel_managed_shrink("vllm", "again").unwrap(),
         None
     );
     let waiting = reserve_sequence(&coordinator, participant_id, "waiting").unwrap();
@@ -409,9 +399,7 @@ fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
     // Once the scheduler has acknowledged, its tail is gone and workers
     // may be unmapping it: the shrink can no longer be called off.
     release_sequence(&coordinator, participant_id, &waiting);
-    coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    coordinator.request_managed_resize("vllm", 2, true).unwrap();
     let retirement = poll_retirement(&coordinator, participant_id, &receipt);
     coordinator
         .ack_resize(
@@ -422,7 +410,7 @@ fn draining_shrink_can_be_cancelled_until_its_scheduler_acknowledges() {
     assert!(!resize_snapshot(&coordinator).pending_shrink_cancellable);
     assert_eq!(
         coordinator
-            .cancel_managed_vllm_shrink("vllm", "too late")
+            .cancel_managed_shrink("vllm", "too late")
             .unwrap(),
         None
     );
@@ -438,9 +426,7 @@ fn tail_returned_while_draining_comes_back_if_the_shrink_is_cancelled() {
         elastic_coordinator_with_busy_tail();
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
-    let generation = coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    let generation = coordinator.request_managed_resize("vllm", 2, true).unwrap();
 
     // The tail sequence ends while its blocks drain. They join the
     // retiring tail; the blocks that stood in for them are free again.
@@ -449,9 +435,7 @@ fn tail_returned_while_draining_comes_back_if_the_shrink_is_cancelled() {
     assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 0, 4, 0));
 
     assert_eq!(
-        coordinator
-            .cancel_managed_vllm_shrink("vllm", "test")
-            .unwrap(),
+        coordinator.cancel_managed_shrink("vllm", "test").unwrap(),
         Some(generation)
     );
     assert_eq!(pools.available_blocks(ELASTIC_POOL), 4);
@@ -464,9 +448,7 @@ fn tail_lease_that_expires_while_draining_quarantines_blocks_inside_the_target()
         elastic_coordinator_with_busy_tail();
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
-    coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    coordinator.request_managed_resize("vllm", 2, true).unwrap();
 
     coordinator
         .state
@@ -492,17 +474,13 @@ fn growth_brings_a_displaced_lease_back_inside_the_pool() {
         elastic_coordinator_with_busy_tail();
     let participant_id = registration.participant_id.as_str();
     let pools = shared_pools_of(&coordinator, participant_id);
-    coordinator
-        .request_managed_vllm_resize("vllm", 2, true)
-        .unwrap();
+    coordinator.request_managed_resize("vllm", 2, true).unwrap();
     finish_shrink(&coordinator, participant_id, &receipt);
     assert_eq!(pools.block_usage(ELASTIC_POOL), usage(2, 2, 0, 0));
 
     // Regrowing maps blocks 2 and 3 again while the tail sequence still
     // holds them. Its stand-ins, blocks 0 and 1, become free.
-    coordinator
-        .request_managed_vllm_resize("vllm", 4, true)
-        .unwrap();
+    coordinator.request_managed_resize("vllm", 4, true).unwrap();
     finish_grow(&coordinator, participant_id, &receipt);
     assert_eq!(pools.block_usage(ELASTIC_POOL), usage(4, 2, 2, 0));
     assert_eq!(pools.available_blocks(ELASTIC_POOL), 2);

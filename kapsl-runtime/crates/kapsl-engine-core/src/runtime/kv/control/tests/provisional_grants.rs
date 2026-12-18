@@ -97,6 +97,62 @@ fn provisional_grant_falls_back_to_the_first_whole_block_candidate_that_fits() {
 }
 
 #[test]
+fn a_participant_shows_the_grant_it_registered_with() {
+    use crate::runtime::kv::control::ManagedKvGrantSnapshot;
+    use kapsl_kv_abi::KvCoordinator as _;
+
+    let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
+        test_memory(),
+        Duration::from_secs(30),
+        Some(Arc::new(TestSharedProvisioner {
+            backing: Arc::new(TestSharedBacking::default()),
+        })),
+        allowed_test_profiles(),
+    )
+    .unwrap();
+    let grant = coordinator
+        .reserve_provisional_kv_grant(&provisional_request(vec![
+            ProvisionalKvCandidate {
+                block_count: 1_000_000_000_000,
+                bytes_per_block: 4096,
+                effective_target_concurrency: 16,
+            },
+            ProvisionalKvCandidate {
+                block_count: 4,
+                bytes_per_block: 4096,
+                effective_target_concurrency: 2,
+            },
+            ProvisionalKvCandidate {
+                block_count: 2,
+                bytes_per_block: 4096,
+                effective_target_concurrency: 1,
+            },
+        ]))
+        .unwrap();
+    assert_eq!(grant.selected_candidate_index, 1);
+    // Nothing registered yet.
+    assert_eq!(coordinator.managed_kv_grant_snapshot("vllm").unwrap(), None);
+
+    coordinator
+        .register(&registration_with_grant(grant.proof))
+        .unwrap();
+    assert_eq!(
+        coordinator.managed_kv_grant_snapshot("vllm").unwrap(),
+        Some(ManagedKvGrantSnapshot {
+            requested_bytes: 1_000_000_000_000 * 4096,
+            granted_bytes: 4 * 4096,
+            minimum_bytes: 2 * 4096,
+            effective_target_concurrency: 2,
+        })
+    );
+    // Another namespace has none.
+    assert_eq!(
+        coordinator.managed_kv_grant_snapshot("sglang").unwrap(),
+        None
+    );
+}
+
+#[test]
 fn provisional_candidate_validation_allows_the_full_u64_block_count_shape() {
     let request = provisional_request(vec![ProvisionalKvCandidate {
         block_count: u64::MAX,
@@ -169,7 +225,7 @@ fn a_grant_binds_its_backend_and_stripe_layout() {
     assert_eq!(coordinator.provisional_grant_count(), 1);
     coordinator
         .register(&registration_with_grant(grant.proof))
-        .expect("the vLLM registration the grant was planned for");
+        .expect("the registration the grant was planned for");
 
     // A grant planned for stripes refuses a participant that cannot map
     // them, and stays reserved for the one that can.

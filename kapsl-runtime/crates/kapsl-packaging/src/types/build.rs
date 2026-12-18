@@ -1,4 +1,4 @@
-use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+use kapsl_engine_core::runtime::model::BackendRequest;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -14,7 +14,7 @@ pub struct PackageKapslRequest {
     #[serde(default)]
     pub task: Option<String>,
     #[serde(default)]
-    pub serving_backend: Option<ServingBackendPolicy>,
+    pub serving_backend: Option<BackendRequest>,
     pub version: Option<String>,
     pub metadata: Option<serde_json::Value>,
 }

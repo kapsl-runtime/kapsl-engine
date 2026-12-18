@@ -1,6 +1,6 @@
 [package]
 name = "kapsl"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version.workspace = true
 
@@ -18,21 +18,21 @@ cuda = ["gpu-device-pool"]
 gpu-device-pool = [
     "kapsl-engine-core/gpu-device-pool",
     "kapsl-backend-host/gpu-device-pool",
-    "kapsl-managed-servers/gpu-device-pool",
+    "kapsl-managed-host/gpu-device-pool",
 ]
 
 [dependencies]
 kapsl-grpc = { version = "0.4.0", optional = true }
-kapsl-core = "=0.4.0"
-kapsl-hal = "=0.3.4"
-kapsl-engine-api = "0.3.0"
+kapsl-core = "=0.4.1"
+kapsl-hal = "=0.4.0"
+kapsl-engine-api = "0.3.3"
 kapsl-communication = "0.6.1"
-kapsl-scheduler = "0.5.1"
-kapsl-monitor = "0.3.1"
-kapsl-backend-abi = "=0.2.0"
+kapsl-scheduler = "0.6.0"
+kapsl-monitor = "0.4.0"
+kapsl-backend-abi = "=0.2.1"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-backend-host = { path = "../kapsl-backend-host" }
-kapsl-managed-servers = { path = "../kapsl-managed-servers" }
+kapsl-managed-host = { path = "../kapsl-managed-host" }
 kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-packaging = { path = "../kapsl-packaging" }

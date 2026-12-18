@@ -15,7 +15,7 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 - `Cargo.toml`: runtime workspace manifest
 - `crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
 - `crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving)
-- `crates/kapsl-managed-servers/`: the managed server backends: vLLM and SGLang run as supervised child servers
+- `crates/kapsl-managed-host/`: the managed backends: the host of managed backend packs, and vLLM and SGLang run as supervised child servers
 - `crates/kapsl-backend-host/`: the host of signed backend packs: pack management, native pack host, pack routes, offline bundles
 - `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, RAG and extension services, embedded dashboard
 - `crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
@@ -97,4 +97,6 @@ A `.aimod` package is a `tar.gz` archive containing:
 - **CPU**: Default fallback, works everywhere.
 - **CUDA**: For NVIDIA GPUs.
 - **TensorRT**: Optimized inference on NVIDIA GPUs (requires `tensorrt` provider in metadata).
-- **Metal**: (Experimental) For Apple Silicon.
+
+CUDA and TensorRT need Linux x86_64. macOS, Windows and Linux arm64 run models
+on the CPU.

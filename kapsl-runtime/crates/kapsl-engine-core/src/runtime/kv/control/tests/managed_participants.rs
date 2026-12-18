@@ -1,11 +1,13 @@
 //! Managed participants: retirement after the backend exits, readiness
-//! fences, and the vLLM snapshot.
+//! fences, and the pool snapshot.
 
 use crate::runtime::kv::control::tests::{
-    activate_shared, allowed_test_profiles, reservation, shared_attachment, shared_registration,
-    test_memory, TestSharedBacking, TestSharedProvisioner,
+    activate_shared, allowed_test_profiles, registration, reservation, shared_attachment,
+    shared_registration, test_memory, TestSharedBacking, TestSharedProvisioner,
 };
-use crate::runtime::kv::control::{ExternalKvCoordinator, ManagedKvReadinessFence};
+use crate::runtime::kv::control::{
+    ExternalKvCoordinator, ManagedKvReadinessFence, ManagedParticipantState,
+};
 use kapsl_kv_abi::{KvMemoryDomain, KvReleaseCompletion, KvSharedPoolDetachRequest};
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,6 +159,58 @@ fn validated_detach_fences_managed_readiness_but_invalid_detach_does_not() {
 }
 
 #[test]
+fn a_managed_participant_s_state_follows_its_registration_and_its_pool() {
+    use kapsl_kv_abi::KvCoordinator as _;
+
+    let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
+        test_memory(),
+        Duration::from_secs(30),
+        Some(Arc::new(TestSharedProvisioner {
+            backing: Arc::new(TestSharedBacking::default()),
+        })),
+        allowed_test_profiles(),
+    )
+    .unwrap();
+    let state = |base: &str| coordinator.managed_participant_state(base).unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Absent);
+
+    // A shared pool serves no lease until the backend attached it and the
+    // coordinator activated it.
+    let mut shared = shared_registration();
+    shared.participant_id = "kapsl-model-1:engine-a".to_string();
+    let receipt = coordinator.register(&shared).unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Inactive);
+    let attachment = shared_attachment(&receipt);
+    coordinator
+        .attach(&shared.participant_id, &attachment)
+        .unwrap();
+    coordinator
+        .activate(&shared.participant_id, receipt.participant_epoch)
+        .unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Active);
+    // Another backend's name that starts the same way is another name.
+    assert_eq!(state("kapsl-model-10"), ManagedParticipantState::Absent);
+
+    // A participant that runs its own pool has nothing to activate.
+    let mut opaque = registration();
+    opaque.participant_id = "kapsl-model-2:scheduler".to_string();
+    coordinator.register(&opaque).unwrap();
+    assert_eq!(state("kapsl-model-2"), ManagedParticipantState::Connected);
+
+    // Two live participants under one name are refused, not guessed at.
+    opaque.participant_id = "kapsl-model-2:other".to_string();
+    coordinator.register(&opaque).unwrap();
+    assert!(coordinator
+        .managed_participant_state("kapsl-model-2")
+        .is_err());
+
+    coordinator
+        .retire_participants_after_backend_exit("kapsl-model-1")
+        .unwrap();
+    assert_eq!(state("kapsl-model-1"), ManagedParticipantState::Absent);
+}
+
+#[test]
 fn managed_readiness_registration_is_weak_and_reuses_an_expired_base() {
     let coordinator = ExternalKvCoordinator::new(test_memory(), Duration::from_secs(30))
         .expect("test coordinator");
@@ -217,7 +271,7 @@ fn managed_participant_readiness_requires_one_active_generation() {
 }
 
 #[test]
-fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
+fn the_pool_snapshot_distinguishes_backing_active_and_idle_blocks() {
     use kapsl_kv_abi::KvCoordinator as _;
 
     let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
@@ -240,10 +294,15 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
     coordinator
         .activate(&registration.participant_id, receipt.participant_epoch)
         .unwrap();
+    // A pool registered without a provisional grant shows no grant.
+    assert_eq!(
+        coordinator
+            .managed_kv_grant_snapshot("kapsl-model-7")
+            .unwrap(),
+        None
+    );
 
-    let initial = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let initial = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].backing_bytes, 4 * 4096);
     assert_eq!(initial[0].total_blocks, 4);
@@ -254,9 +313,7 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
     let lease = coordinator
         .reserve(&registration.participant_id, &reservation(None))
         .unwrap();
-    let occupied = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let occupied = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(occupied[0].active_blocks, 2);
     assert_eq!(occupied[0].idle_blocks, 2);
     assert_eq!(occupied[0].logical_leased_bytes, 2 * 4096);
@@ -269,9 +326,7 @@ fn managed_vllm_snapshot_distinguishes_backing_active_and_idle_blocks() {
             Some(&KvReleaseCompletion::BackendSynchronized),
         )
         .unwrap();
-    let released = coordinator
-        .managed_vllm_kv_snapshot("kapsl-model-7")
-        .unwrap();
+    let released = coordinator.managed_kv_snapshot("kapsl-model-7").unwrap();
     assert_eq!(released[0].active_blocks, 0);
     assert_eq!(released[0].idle_blocks, 4);
     assert_eq!(released[0].active_sequences, 0);

@@ -3,7 +3,8 @@
 
 use crate::route_tests::{
     local_request, test_openai_routes, test_openai_routes_with_embedding_model,
-    test_openai_routes_with_model, test_openai_routes_with_session_capture, unique_temp_path,
+    test_openai_routes_with_model, test_openai_routes_with_session_capture,
+    test_openai_routes_with_wire_engine, unique_temp_path,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -134,6 +135,40 @@ async fn test_openai_chat_scopes_same_session_id_to_authorization_credential() {
     assert!(first.starts_with("ks1_"));
     assert!(!first.contains("shared-session"));
     assert!(!first.contains("key-a"));
+}
+
+/// What decides is the engine, not what the model's device is called: a
+/// backend pack that declares `openai_wire` runs on `cpu` or `cuda` like any
+/// other.
+#[tokio::test]
+async fn test_openai_chat_relays_the_request_to_an_engine_that_takes_openai_requests() {
+    let body =
+        r#"{"model":"wire-model","messages":[{"role":"user","content":"hi"}],"temperature":0.5}"#;
+    let chat = |openai_wire: bool| async move {
+        local_request()
+            .method("POST")
+            .path("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(body)
+            .reply(&test_openai_routes_with_wire_engine(openai_wire))
+            .await
+    };
+
+    // The engine was sent the request itself, which it echoes.
+    let relayed = chat(true).await;
+    assert_eq!(relayed.status(), StatusCode::OK);
+    let echoed: serde_json::Value = serde_json::from_slice(relayed.body()).unwrap();
+    assert_eq!(echoed["model"], "wire-model");
+    assert_eq!(echoed["messages"][0]["content"], "hi");
+    assert_eq!(echoed["temperature"], 0.5);
+
+    // An engine that does not take them is sent a prompt, and Kapsl writes
+    // the completion.
+    let rendered = chat(false).await;
+    assert_eq!(rendered.status(), StatusCode::OK);
+    let completion: serde_json::Value = serde_json::from_slice(rendered.body()).unwrap();
+    assert_eq!(completion["object"], "chat.completion");
+    assert_eq!(completion["choices"][0]["message"]["content"], "translated");
 }
 
 #[tokio::test]

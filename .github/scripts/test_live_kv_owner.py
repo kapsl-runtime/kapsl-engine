@@ -13,7 +13,7 @@ SCRIPT = pathlib.Path(__file__).with_name("probe-live-kv-owner.py")
 SPEC = importlib.util.spec_from_file_location("probe_live_kv_owner", SCRIPT)
 PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)
-OWNER = "gguf:1:0:kv-cache"
+OWNER = "llama-cpp:1:0:kv-cache"
 
 
 @contextlib.contextmanager
@@ -29,7 +29,7 @@ def endpoint(*, wrong_owner=False, leak=False, done=False):
             self.assert_authorized()
             self.send_response(200)
             self.end_headers()
-            owner = "gguf:2:0:kv-cache" if wrong_owner else OWNER
+            owner = "llama-cpp:2:0:kv-cache" if wrong_owner else OWNER
             body = ""
             if active.is_set():
                 body = f'kapsl_gpu_device_pool_owner_usage_bytes{{device="0",owner="{owner}"}} 64\n'

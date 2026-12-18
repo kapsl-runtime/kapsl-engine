@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 mod cache;
+mod catalog;
 mod checksums;
 mod command;
 mod extract;
@@ -24,25 +25,24 @@ mod validate;
 
 pub use cache::BackendCacheEntry;
 pub(crate) use cache::*;
+/// A signed index of backend contract v1 packs, for the tests of this crate.
+#[cfg(test)]
+pub(crate) use catalog::tests as contract_index_fixture;
+pub use catalog::SignedPackCatalog;
 pub use command::*;
 pub(crate) use extract::*;
 pub(crate) use files::*;
 // `index` and `validate` hold only helpers for the modules of this directory.
 use index::*;
 pub(crate) use manifest::*;
-pub(crate) use select::*;
 pub use target::*;
 use validate::*;
 
 pub(crate) const BACKEND_INDEX_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_PACK_SCHEMA_VERSION: u32 = 1;
 pub(crate) const BACKEND_RUNTIME_ABI: u32 = 1;
-pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";
-pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";
-pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";
 pub(crate) const STANDARD_NATIVE_ADAPTER_ABI: &str = "kapsl-backend-v1";
-pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";
-pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str = "cuda12";
+pub(crate) const MANAGED_ADAPTER_ABI: &str = "kapsl-managed-v1";
 
 const BACKEND_INDEX_URL_ENV: &str = "KAPSL_BACKEND_INDEX_URL";
 const BACKEND_INDEX_PATH_ENV: &str = "KAPSL_BACKEND_INDEX_PATH";
@@ -165,14 +165,6 @@ impl BackendManager {
             .join(&pack.backend)
             .join(&pack.profile))
     }
-}
-
-pub(crate) fn current_platform() -> String {
-    format!(
-        "{}-{}",
-        std::env::consts::OS,
-        normalize_architecture(std::env::consts::ARCH)
-    )
 }
 
 #[cfg(test)]

@@ -130,6 +130,8 @@ impl Fixture {
                         bytes_per_block: BLOCK,
                         max_blocks,
                         floor_blocks,
+                        reserved_blocks: 0,
+                        max_sequences: 4,
                     },
                     policy: ElasticKvPolicy { shrink_idle },
                     before_release,
@@ -169,6 +171,8 @@ impl ElasticKvPools {
                     bytes_per_block: BLOCK,
                     max_blocks,
                     floor_blocks,
+                    reserved_blocks: 0,
+                    max_sequences: 4,
                 },
                 policy: ElasticKvPolicy::default(),
                 before_release: None,
@@ -192,22 +196,6 @@ fn take(pool: &ElasticKvPool, counts: &[usize]) -> Vec<u32> {
 fn release(pool: &ElasticKvPool) {
     // SAFETY: the fake backing maps nothing.
     unsafe { pool.release_after_fence() }.unwrap();
-}
-
-fn manifest(serving: &str) -> Manifest {
-    Manifest {
-        project_name: "test-model".to_string(),
-        framework: "gguf".to_string(),
-        version: "1.0.0".to_string(),
-        created_at: String::new(),
-        model_file: "model.gguf".to_string(),
-        format: Some("gguf".to_string()),
-        model_type: None,
-        task: None,
-        metadata: Some(serde_yaml::from_str(serving).unwrap()),
-        hardware_requirements: kapsl_core::HardwareRequirements::default(),
-        cron_jobs: Vec::new(),
-    }
 }
 
 #[test]
@@ -568,6 +556,8 @@ fn a_failed_start_releases_what_it_took() {
                 bytes_per_block: BLOCK,
                 max_blocks: 16,
                 floor_blocks: 4,
+                reserved_blocks: 0,
+                max_sequences: 4,
             },
             policy: ElasticKvPolicy::default(),
             before_release: None,
@@ -588,6 +578,8 @@ fn geometry_is_checked_and_rounded_to_the_device_granularity() {
         bytes_per_block,
         max_blocks,
         floor_blocks,
+        reserved_blocks: 0,
+        max_sequences: 1,
     };
     assert_eq!(
         pool_extent(&geometry(3 * MIB / 2, 5, 1), GRANULARITY),
@@ -605,60 +597,6 @@ fn geometry_is_checked_and_rounded_to_the_device_granularity() {
     assert!(pool_extent(&geometry(0, 4, 1), GRANULARITY).is_err());
     assert!(pool_extent(&geometry(MIB, 0, 1), GRANULARITY).is_err());
     assert!(pool_extent(&geometry(MIB, usize::MAX / 2, 1), GRANULARITY).is_err());
-}
-
-#[test]
-fn live_resize_is_read_from_the_backend_serving_settings() {
-    let policy = |serving: &str| ElasticKvPolicy::from_manifest(&manifest(serving), "llama_cpp");
-    assert_eq!(policy("serving:\n  backend: llama_cpp\n"), Ok(None));
-    assert_eq!(policy("other: 1\n"), Ok(None));
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize: true\n"),
-        Ok(Some(ElasticKvPolicy::default()))
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize: false\n"),
-        Ok(None)
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 15\n"),
-        Ok(Some(ElasticKvPolicy {
-            shrink_idle: Duration::from_secs(15)
-        }))
-    );
-    assert_eq!(
-        policy("serving:\n  llama_cpp:\n    live_resize:\n      enabled: false\n"),
-        Ok(None)
-    );
-    for (serving, expected) in [
-        (
-            "serving:\n  llama_cpp:\n    live_resizes: true\n",
-            "metadata.serving.llama_cpp.live_resizes is not supported",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize: 5\n",
-            "must be a boolean or an object",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 0\n",
-            "must be a positive integer",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      shrink_idle_seconds: 3601\n",
-            "must not exceed 3600",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      grow_utilization_percent: 80\n",
-            "expected enabled or shrink_idle_seconds",
-        ),
-        (
-            "serving:\n  llama_cpp:\n    live_resize:\n      enabled: false\n      shrink_idle_seconds: 5\n",
-            "when enabled is false",
-        ),
-    ] {
-        let error = policy(serving).unwrap_err();
-        assert!(error.contains(expected), "{serving}: {error}");
-    }
 }
 
 #[test]
@@ -680,8 +618,8 @@ fn room_held_for_a_request_is_mapped_before_it_starts() {
         0
     );
 
-    // The request's blocks come out of its room: nothing more is mapped,
-    // and the 40 blocks it has not taken yet stay held.
+    // The request's blocks lie in its room: nothing more is mapped, and the
+    // 40 blocks it has not taken yet stay held.
     let blocks = pool.allocate(60).unwrap();
     assert_eq!(pool.mapped_bytes(), 100 * MIB);
     assert_eq!(pool.trim_to_blocks(0).unwrap(), 100);
@@ -691,6 +629,105 @@ fn room_held_for_a_request_is_mapped_before_it_starts() {
     drop(room);
     assert_eq!(pool.trim_to_blocks(0).unwrap(), 4);
     assert_eq!(fixture.charged(), 4 * MIB);
+    release(&pool);
+}
+
+#[test]
+fn a_request_that_ends_takes_nothing_from_the_room_of_another() {
+    let fixture = Fixture::new(140 * MIB);
+    let pool = fixture.pool(1024, 4);
+    let first = pool.hold_room(70 * BLOCK).unwrap();
+    let second = pool.hold_room(70 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 140 * MIB);
+
+    // The second request runs to its end before the first has taken a block.
+    let blocks = pool.allocate(70).unwrap();
+    pool.free(&blocks);
+    drop(second);
+
+    // What the first will need stays mapped, and a third request that does
+    // not fit beside it is refused.
+    assert_eq!(pool.trim_to_blocks(0).unwrap(), 70);
+    assert!(pool.hold_room(80 * BLOCK).is_err());
+    let blocks = pool.allocate(70).unwrap();
+    assert_eq!(pool.mapped_bytes(), 70 * MIB);
+    pool.free(&blocks);
+    drop(first);
+    release(&pool);
+}
+
+#[test]
+fn only_as_many_rooms_count_as_the_backend_runs_at_once() {
+    let fixture = Fixture::new(512 * MIB);
+    // The fixture's backend runs four sequences.
+    let pool = fixture.pool(1024, 4);
+    let needed = || pool.needed_blocks(&pool.state.lock());
+    let large: Vec<_> = (0..2)
+        .map(|_| pool.hold_room(50 * BLOCK).unwrap())
+        .collect();
+    let small: Vec<_> = (0..20)
+        .map(|_| pool.hold_room(10 * BLOCK).unwrap())
+        .collect();
+    // The two large rooms and two of the small ones, whichever run.
+    assert_eq!(needed(), 120);
+    drop(large);
+    assert_eq!(needed(), 40);
+    drop(small);
+    assert_eq!(needed(), 0);
+    release(&pool);
+}
+
+#[test]
+fn the_host_s_own_blocks_are_not_room_for_requests() {
+    let fixture = Fixture::new(512 * MIB);
+    let backing = fixture.backing.clone();
+    let pool = fixture
+        .pools
+        .create(
+            ElasticKvRequest {
+                device_id: 0,
+                model_id: 7,
+                replica_id: 2,
+                geometry: ElasticKvGeometry {
+                    bytes_per_block: BLOCK,
+                    max_blocks: 1024,
+                    floor_blocks: 12,
+                    reserved_blocks: 10,
+                    max_sequences: 4,
+                },
+                policy: ElasticKvPolicy::default(),
+                before_release: None,
+            },
+            MemoryDomain::Host,
+            GRANULARITY,
+            move |_, _| Ok(Box::new(backing) as Box<dyn ElasticKvBacking>),
+        )
+        .unwrap();
+    pool.allocate(10).unwrap();
+    let room = pool.hold_room(90 * BLOCK).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    // The request takes all it was promised without another growth.
+    pool.allocate(90).unwrap();
+    assert_eq!(pool.mapped_bytes(), 100 * MIB);
+    drop(room);
+    release(&pool);
+}
+
+#[tokio::test]
+async fn a_waiting_request_hears_of_room_that_is_given_up() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024, 4);
+    assert!(fixture.pools.serves(7));
+    assert!(!fixture.pools.serves(8));
+
+    let room = pool.hold_room(BLOCK).unwrap();
+    let mut waiting = std::pin::pin!(fixture.pools.room_may_be_free());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(room);
+    assert!(futures::poll!(&mut waiting).is_ready());
+
+    // When nobody tells, it looks again after a while.
+    fixture.pools.room_may_be_free().await;
     release(&pool);
 }
 

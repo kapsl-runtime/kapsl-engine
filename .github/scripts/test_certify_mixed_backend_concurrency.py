@@ -24,9 +24,9 @@ class MixedBackendMemoryTests(unittest.TestCase):
             [
                 'kapsl_managed_vllm_kv_backing_bytes{model="vllm",replica="0",device="0"} 600',
                 f'kapsl_managed_vllm_kv_quarantine_bytes{{model="vllm",replica="0",device="0"}} {quarantine}',
-                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:7:0:persistent-weights"} 1',
-                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:7:0:kv-cache"} 1',
-                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:7:0:kv-cache"} 256',
+                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:7:0:persistent-weights"} 1',
+                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:7:0:kv-cache"} 1',
+                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:7:0:kv-cache"} 256',
                 f'kapsl_device_memory_available_bytes{{device="0"}} {available}',
                 'kapsl_gpu_device_pool_allocated_bytes{device="0"} 512',
                 'kapsl_gpu_device_pool_free_bytes{device="0"} 512',
@@ -38,7 +38,7 @@ class MixedBackendMemoryTests(unittest.TestCase):
 
     def released_fixture(self, residual_kv: int | None = None) -> str:
         rows = [
-            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:7:0:persistent-weights"} 1',
+            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:7:0:persistent-weights"} 1',
             'kapsl_gpu_device_pool_allocated_bytes{device="0"} 0',
             'kapsl_gpu_device_pool_free_bytes{device="0"} 1024',
             'kapsl_gpu_device_pool_free_ranges{device="0"} 1',
@@ -47,7 +47,7 @@ class MixedBackendMemoryTests(unittest.TestCase):
         ]
         if residual_kv is not None:
             rows.append(
-                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:7:0:kv-cache"} '
+                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:7:0:kv-cache"} '
                 f"{residual_kv}"
             )
         return "\n".join(rows)
@@ -57,15 +57,18 @@ class MixedBackendMemoryTests(unittest.TestCase):
             self.fixture(), vllm_model="vllm", llama_model_id=7
         )
         self.assertEqual(
-            result["llama_admission_owner"], "gguf:7:0:persistent-weights"
+            result["llama_admission_owner"], "llama-cpp:7:0:persistent-weights"
         )
-        self.assertEqual(result["llama_kv_owner"], "gguf:7:0:kv-cache")
+        self.assertEqual(result["llama_kv_owner"], "llama-cpp:7:0:kv-cache")
         self.assertEqual(result["authority_available_bytes"], {"0": 1024})
 
-    def test_unrelated_or_legacy_gguf_owner_cannot_satisfy_gate(self):
+    def test_unrelated_or_legacy_owner_cannot_satisfy_gate(self):
+        # Another model's admission, and the KV label of 0.3.2's built-in
+        # llama.cpp route, do not count for the pack under test.
         metrics = self.fixture().replace(
-            'owner="gguf:7:0:persistent-weights"', 'owner="gguf:8:0:persistent-weights"'
-        ).replace('owner="gguf:7:0:kv-cache"', 'owner="gguf_kv:7"')
+            'owner="llama-cpp:7:0:persistent-weights"',
+            'owner="llama-cpp:8:0:persistent-weights"',
+        ).replace('owner="llama-cpp:7:0:kv-cache"', 'owner="gguf:7:0:kv-cache"')
         with self.assertRaisesRegex(ValueError, "has no matching samples"):
             probe.validate_mixed_memory(
                 metrics, vllm_model="vllm", llama_model_id=7
@@ -105,23 +108,24 @@ class MixedBackendMemoryTests(unittest.TestCase):
             )
 
     # Numbers from the v0.3.0 qualification run: `metrics-initial.txt` (idle, model
-    # loaded, no request yet) shows the llama.cpp pack's shared-KV block table as
-    # `owner="gguf:1:0:block-table"` 49152 bytes, persistent weights external (0),
+    # loaded, no request yet) shows the llama.cpp pack's shared-KV block table,
+    # then labelled `gguf:1:0:block-table`, at 49152 bytes, persistent weights
+    # external (0),
     # and no kv-cache owner. The mixed run's post-release sample was
     # allocated=49152 free=1669283840 ranges=1 largest=1669283840 fragmentation=0.
     BLOCK_TABLE_BYTES = 49152
 
     def idle_fixture(self, kv_usage: int | None = None) -> str:
         rows = [
-            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:block-table"} 1',
-            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1',
-            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:block-table"} 49152',
-            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0',
+            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:block-table"} 1',
+            'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1',
+            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:block-table"} 49152',
+            'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0',
             'kapsl_gpu_device_pool_allocated_bytes{device="0"} 49152',
         ]
         if kv_usage is not None:
             rows.append(
-                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} '
+                'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} '
                 f"{kv_usage}"
             )
         return "\n".join(rows)
@@ -129,7 +133,7 @@ class MixedBackendMemoryTests(unittest.TestCase):
     def released_with_block_table(self, allocated: int = 49152) -> str:
         return "\n".join(
             [
-                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1',
+                'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1',
                 f'kapsl_gpu_device_pool_allocated_bytes{{device="0"}} {allocated}',
                 'kapsl_gpu_device_pool_free_bytes{device="0"} 1669283840',
                 'kapsl_gpu_device_pool_free_ranges{device="0"} 1',

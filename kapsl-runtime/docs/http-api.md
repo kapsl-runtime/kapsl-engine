@@ -80,25 +80,41 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "topology": "data-parallel",
   "tp_degree": 1,
   "idle_unload_seconds": 600,
-  "serving_backend": "vllm"
+  "serving_backend": "vllm",
+  "pack_settings": {}
 }
 ```
 
 Only `model_path` is required. Without `model_id` the next free ID is used;
-giving the ID of an inactive model loads it again under that ID. The request
-returns `202` once the load is queued. With `?wait=true` it waits: `200` when
-the model is active, `409` with `"reason": "memory_admission"` (and the
-`requested` bytes per domain) or `"reason": "device_unavailable"` when it is
-refused, `500` when the load fails. `idle_unload_seconds` sets this model's
+giving the ID of an inactive model loads `model_path` under that ID.
+
+To start a stopped model again, send its `model_id` without `model_path`. It
+loads the package it last had, with the same options unless the request names
+others. `pack_settings` then changes only the settings it names, and naming
+another `serving_backend` drops the settings kept for the old one. Do not send the `model_path` listed by `GET /api/models` instead: for a
+loaded package that is the extracted model file, which has no manifest.
+
+The request returns `202` once the load is queued. With `?wait=true` it waits:
+`200` when the model is active, `409` with `"reason": "memory_admission"` (and
+the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
+is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
 idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
-`serving_backend` (`auto`, `llama_cpp`, `vllm` or `sglang`) chooses the engine
-for this load instead of the package's `metadata.serving.backend`. An unknown
-value is `400`; one the model cannot use fails the load
-([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`serving_backend` (`auto`, or a backend by the ID or an alias of its pack,
+such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load instead
+of the package's `metadata.serving.backend`. A value that cannot be a backend
+ID is `400`; a backend no pack declares, or one the model cannot use, fails
+the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`pack_settings` is an object of settings for the backend pack that serves the
+load, on top of the package's; a `null` value removes a setting. A load that
+no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. The scaling policy body and its
+`idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
+backend pack that serves a loaded model (`backend`, `profile`, `version`,
+`execution_mode`); it is `null` for a model that is not loaded. A model
+gets no more replicas than its backend pack's manifest allows
+(`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).
 
 ## Inference
@@ -272,7 +288,7 @@ series:
 | `kapsl_pool_active_replicas`, `kapsl_pool_healthy_replicas` | `model` | Replicas per model |
 | `kapsl_pool_queue_depth_high`, `kapsl_pool_queue_depth_low` | `model` | Latency-critical and throughput queue depth |
 | `kapsl_prompt_tokens_total`, `kapsl_generated_tokens_total` | `model` | Tokens processed and generated |
-| `kapsl_kv_cache_bytes_used`, `kapsl_kv_cache_bytes_capacity` | `model` | Built-in KV cache use |
+| `kapsl_kv_cache_bytes_used`, `kapsl_kv_cache_bytes_capacity`, `kapsl_kv_cache_sequences` | `model` | KV cache use, and the sequences that hold part of it |
 | `kapsl_memory_authority_bytes` | `domain`, `model`, `replica`, `class`, `state` | Planned, reserved, committed, and observed bytes |
 
 The CUDA device pool is sampled at scrape time:
@@ -284,14 +300,22 @@ The CUDA device pool is sampled at scrape time:
 Rows of unloaded owners disappear on the next scrape.
 `kapsl_device_memory_pooled_bytes` is the fixed pool capacity, not its use.
 
-Managed vLLM adds `kapsl_managed_vllm_*` series: requested, granted, minimum,
-backing, leased, and quarantined KV bytes; total, allocated, active, and idle
-blocks; effective concurrency; provisional reservation state and age; planning
-reductions and rejections; restart generation; and bridge stage latency,
-requests, relayed bytes and chunks, active streams, connections,
-cancellations, and upstream errors by wire or translated mode. An idle mapped
+A backend pack that runs as its own process and takes its KV memory from the
+engine adds `kapsl_managed_backend_*` series, labelled by `backend`: backing,
+leased, and quarantined KV bytes and the total, allocated, active, and idle
+block counts, read from the KV control plane at each scrape. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
-usage stays separate.
+usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` (stage
+`ingress`, mode `wire`) times how long Kapsl takes to parse and validate a
+Chat Completions request before relaying it to a pack that declares
+`openai_wire`.
+
+Until 0.3.2 these series existed for managed vLLM only, as
+`kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
+as `kapsl_onnx_session_pool_*`. Both old names are still exported in this
+release with the same values (the first for the backend `vllm`, without the
+`backend` label) and are removed in the next one. The new session-pool series
+are `kapsl_backend_session_pool_*`, by `backend` and `model`.
 
 ## Package management
 

@@ -3,7 +3,7 @@
 # ONNX Runtime and GGUF shared KV.
 #
 # Required when KAPSL_GPU_INTEGRATION=1:
-#   KAPSL_GPU_TEST_BINARY      CUDA + gguf-cuda-shared-kv kapsl binary
+#   KAPSL_GPU_TEST_BINARY      kapsl binary built with CUDA support
 #   Either KAPSL_GPU_TEST_BUNDLE plus KAPSL_BUNDLE_CACHE_DIR, or both:
 #     KAPSL_GPU_TEST_ORT_MODEL   ONNX or AIMOD model path
 #     KAPSL_GPU_TEST_GGUF_MODEL  uniform-KV causal GGUF or AIMOD model path
@@ -58,13 +58,14 @@ The GPU run fails unless all of these are observed in one process:
   * exactly one runtime GPU backing allocation
   * positive model/replica-scoped ONNX bytes and GGUF KV bytes during generation
   * GGUF request KV reclaimed after stream cancellation, with no idle KV owner
-  * GGUF reporting kv_path=shared-kv, both before and after reload
+  * the llama.cpp pack attaching an engine-owned KV pool (kv_path=shared-kv),
+    both before and after reload
   * each owner disappears on unload and live/free state recovers on reload
   * stable pool capacity and external-memory accounting across both reloads
-  * no process-isolation or native-KV fallback marker
+  * no process-isolation marker
   * the exact signed ORT pack profile/version is selected and activated
   * when KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK=1, exactly one lazy pack
-    download plus the signed ABI and core-owned shared-pool markers
+    download plus the signed activation marker
 
 Without KAPSL_GPU_INTEGRATION=1 the script exits successfully with SKIP.
 EOF
@@ -117,6 +118,9 @@ reject_log_marker() {
   fi
 }
 
+# The engine logs this once for every KV pool it creates for a pack.
+shared_kv_marker="pack attached an engine-owned KV pool: kv_path=shared-kv"
+
 assert_runtime_markers() {
   local log_file="$1"
   local minimum_shared_kv="$2"
@@ -144,20 +148,17 @@ assert_runtime_markers() {
     return 1
   fi
   require_log_marker "$log_file" \
-    "Activated signed native backend pack onnx/$profile version $version" 1 || return 1
+    "Backend pack: onnx/$profile version $version" 1 || return 1
   require_log_marker "$log_file" \
-    "Selected signed native backend route onnx/$profile version $version" 1 || return 1
+    "on backend pack onnx/$profile version $version" "$minimum_signed_ort" || return 1
   require_log_marker "$log_file" \
-    "Activating signed backend route onnx/$profile version $version" "$minimum_signed_ort" || return 1
-  require_log_marker "$log_file" \
-    "initializing ORT $version $profile_label" "$minimum_signed_ort" || return 1
+    "initializing ORT $profile_label" "$minimum_signed_ort" || return 1
   if is_true "${KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE:-0}"; then
     reject_log_marker "$log_file" "Downloading Kapsl backend" || return 1
   fi
 
-  require_log_marker "$log_file" "kv_path=shared-kv" "$minimum_shared_kv" || return 1
+  require_log_marker "$log_file" "$shared_kv_marker" "$minimum_shared_kv" || return 1
 
-  reject_log_marker "$log_file" "kv_path=native" || return 1
   reject_log_marker "$log_file" "continuing without a runtime-owned pool" || return 1
   reject_log_marker "$log_file" "no physical GPU pool materialized" || return 1
   reject_log_marker "$log_file" "physical CUDA pooling disabled for this process" || return 1
@@ -172,11 +173,7 @@ assert_runtime_markers() {
       return 1
     fi
     require_log_marker "$log_file" \
-      "Activated signed llama.cpp backend pack llama-cpp/cuda12" 1 || return 1
-    require_log_marker "$log_file" \
-      "llama.cpp pack attached runtime-owned shared KV pool" "$minimum_shared_kv" || return 1
-    require_log_marker "$log_file" \
-      "Kapsl C-ABI runtime-owned KV pool active" "$minimum_shared_kv" || return 1
+      "Activated signed native backend pack llama-cpp/cuda12" 1 || return 1
   fi
 }
 
@@ -481,12 +478,11 @@ run_self_test() {
   local KAPSL_GPU_TEST_ORT_PROFILE=cuda12 KAPSL_GPU_TEST_ORT_PACK_VERSION=0.2.0
   printf '%s\n' \
     'GPU device pool allocated: 4096 MiB' \
-    'Activated signed native backend pack onnx/cuda12 version 0.2.0 from /tmp/pack' \
-    'Selected signed native backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
-    '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
-    '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' \
+    '  Backend pack: onnx/cuda12 version 0.2.0 (the package names backend `onnx`)' \
+    '✓ Loaded model 0 replica 0 on backend pack onnx/cuda12 version 0.2.0' \
+    'initializing ORT CUDA 12 generate adapter with identity input' \
+    'pack attached an engine-owned KV pool: kv_path=shared-kv device=0 model=1 replica=0 cap_blocks=128 addressable_blocks=128 live_resize=false' \
+    'pack attached an engine-owned KV pool: kv_path=shared-kv device=0 model=1 replica=0 cap_blocks=128 addressable_blocks=128 live_resize=false' \
     >"$fixture/good.log"
   assert_runtime_markers "$fixture/good.log" 2
   if KAPSL_GPU_TEST_ORT_PROFILE= assert_runtime_markers "$fixture/good.log" 2 >/dev/null 2>&1; then
@@ -497,11 +493,22 @@ run_self_test() {
     die "self-test accepted the wrong signed ORT profile"
   fi
 
-  cp "$fixture/good.log" "$fixture/fallback.log"
-  printf '%s\n' '[gguf] kv_path=native shared-KV disabled' >>"$fixture/fallback.log"
-  if assert_runtime_markers "$fixture/fallback.log" 2 >/dev/null 2>&1; then
-    die "self-test accepted a native-KV fallback"
+  if assert_runtime_markers "$fixture/good.log" 3 >/dev/null 2>&1; then
+    die "self-test accepted fewer engine-owned KV pools than GGUF loads"
   fi
+  (
+    export KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK=1
+    cp "$fixture/good.log" "$fixture/lazy-llama.log"
+    printf '%s\n' 'Downloading Kapsl backend llama-cpp/cuda12 (123 bytes)...' \
+      >>"$fixture/lazy-llama.log"
+    if assert_runtime_markers "$fixture/lazy-llama.log" 2 >/dev/null 2>&1; then
+      die "self-test accepted a llama.cpp pack that was never activated"
+    fi
+    printf '%s\n' \
+      'Activated signed native backend pack llama-cpp/cuda12 version 0.2.0 from /tmp/pack' \
+      >>"$fixture/lazy-llama.log"
+    assert_runtime_markers "$fixture/lazy-llama.log" 2
+  ) || exit 1
   cp "$fixture/good.log" "$fixture/duplicate-pool.log"
   printf '%s\n' 'GPU device pool allocated: 4096 MiB' >>"$fixture/duplicate-pool.log"
   if assert_runtime_markers "$fixture/duplicate-pool.log" 2 >/dev/null 2>&1; then
@@ -513,8 +520,8 @@ run_self_test() {
   fi
   cp "$fixture/good.log" "$fixture/signed-ort.log"
   printf '%s\n' \
-    'Activating signed backend route onnx/cuda12 version 0.2.0 for model `ort-gpu`' \
-    'initializing ORT 0.2.0 CUDA 12 generation adapter with identity input from /tmp/pack' \
+    '✓ Loaded model 0 replica 0 on backend pack onnx/cuda12 version 0.2.0' \
+    'initializing ORT CUDA 12 generate adapter with identity input' \
     >>"$fixture/signed-ort.log"
   assert_runtime_markers "$fixture/signed-ort.log" 2 2
   cp "$fixture/signed-ort.log" "$fixture/signed-ort-download.log"
@@ -541,22 +548,23 @@ kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="onnx:0:0:pe
 kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="onnx:0:0:persistent-weights"} 4294967296
 kapsl_gpu_device_pool_owner_admitted{device="0",owner="onnx:0:0:persistent-weights"} 1
 kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="onnx:0:0:persistent-weights"} 1073741824
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:persistent-weights"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:persistent-weights"} 2147483648
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:kv-cache"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:kv-cache"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:kv-cache"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 2147483648
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:kv-cache"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
 EOF
   onnx_model_id=0
   gguf_model_id=1
   onnx_owner_prefix="onnx:$onnx_model_id:0:"
   onnx_allocation_owner="${onnx_owner_prefix}persistent-weights"
-  gguf_owner_prefix="gguf:$gguf_model_id:0:"
+  # The llama.cpp pack labels its pool owners with its pack id.
+  gguf_owner_prefix="llama-cpp:$gguf_model_id:0:"
   gguf_admission_owner="${gguf_owner_prefix}persistent-weights"
   gguf_kv_owner="${gguf_owner_prefix}kv-cache"
   logical_device_id=0
@@ -661,7 +669,7 @@ EOF
     || die "self-test rejected a valid unload snapshot"
   sed 's/kapsl_device_memory_external_bytes{device="0"} 0/kapsl_device_memory_external_bytes{device="0"} 2000/' \
     "$fixture/stopped-metrics.txt" >"$fixture/idle-metrics.txt"
-  awk '/owner="gguf:1:0:persistent-weights"/' "$fixture/metrics.txt" >>"$fixture/idle-metrics.txt"
+  awk '/owner="llama-cpp:1:0:persistent-weights"/' "$fixture/metrics.txt" >>"$fixture/idle-metrics.txt"
   reloaded_pool_snapshot_matches \
     "$fixture/idle-metrics.txt" 2000 2147483648 3 2147483648 4294967296 \
     || die "self-test rejected a valid reuse snapshot"
@@ -689,16 +697,6 @@ EOF
     die "self-test accepted excessive fragmentation growth"
   fi
 
-  printf '%s\n' '[gguf] Backend unloaded' >"$fixture/unload-compiled.log"
-  printf '%s\n' '[llama-pack] shut down native llama.cpp backend pack' >"$fixture/unload-pack.log"
-  printf '%s\n' '[gguf] kv_path=shared-kv Kapsl paged external KV pool active on device 0' >"$fixture/unload-none.log"
-  (( "$(count_gguf_unload_markers "$fixture/unload-compiled.log")" == 1 )) \
-    || die "self-test did not count the compiled GGUF unload line"
-  (( "$(count_gguf_unload_markers "$fixture/unload-pack.log")" == 1 )) \
-    || die "self-test did not count the llama.cpp pack shutdown line"
-  (( "$(count_gguf_unload_markers "$fixture/unload-none.log")" == 0 )) \
-    || die "self-test counted an unload line in a log without one"
-
   cat >"$fixture/ort-stopped-metrics.txt" <<'EOF'
 kapsl_device_memory_pooled_bytes{device="0"} 4294967296
 kapsl_device_memory_external_bytes{device="0"} 2000
@@ -708,18 +706,18 @@ kapsl_gpu_device_pool_free_bytes{device="0"} 3221225472
 kapsl_gpu_device_pool_free_ranges{device="0"} 1
 kapsl_gpu_device_pool_largest_free_range_bytes{device="0"} 3221225472
 kapsl_gpu_device_pool_fragmentation_ratio{device="0"} 0
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:persistent-weights"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:persistent-weights"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:persistent-weights"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:persistent-weights"} 3221225472
-kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="gguf:1:0:kv-cache"} 1073741824
-kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="gguf:1:0:kv-cache"} 0
-kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="gguf:1:0:kv-cache"} 4294967296
-kapsl_gpu_device_pool_owner_admitted{device="0",owner="gguf:1:0:kv-cache"} 1
-kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="gguf:1:0:kv-cache"} 3221225472
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:persistent-weights"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:persistent-weights"} 3221225472
+kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 1073741824
+kapsl_gpu_device_pool_owner_quota_guaranteed_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 0
+kapsl_gpu_device_pool_owner_quota_max_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 4294967296
+kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:1:0:kv-cache"} 1
+kapsl_gpu_device_pool_owner_allocatable_bytes{device="0",owner="llama-cpp:1:0:kv-cache"} 3221225472
 EOF
-  sed -e '/owner="gguf:1:0:kv-cache"/d' \
+  sed -e '/owner="llama-cpp:1:0:kv-cache"/d' \
     -e 's/allocated_bytes{device="0"} 1073741824/allocated_bytes{device="0"} 0/' \
     -e 's/live_allocations{device="0"} 4/live_allocations{device="0"} 0/' \
     -e 's/free_bytes{device="0"} 3221225472/free_bytes{device="0"} 4294967296/' \
@@ -832,36 +830,6 @@ wait_for_log_count() {
     local count
     count="$(count_log_marker "$runtime_log" "$marker")"
     if (( count >= minimum )); then
-      return 0
-    fi
-    runtime_is_alive || return 1
-    sleep 1
-  done
-  return 1
-}
-
-# The compiled GGUF route logs "[gguf] Backend unloaded" when it unloads; the
-# signed llama.cpp pack logs "[llama-pack] shut down native llama.cpp backend
-# pack" instead. Either line proves the backend reported its unload.
-gguf_unload_markers=(
-  "[gguf] Backend unloaded"
-  "[llama-pack] shut down native llama.cpp backend pack"
-)
-
-count_gguf_unload_markers() {
-  local log_file="$1"
-  local marker total=0 count
-  for marker in "${gguf_unload_markers[@]}"; do
-    count="$(count_log_marker "$log_file" "$marker")"
-    total=$((total + count))
-  done
-  printf '%s\n' "$total"
-}
-
-wait_for_gguf_unload_log() {
-  local deadline=$((SECONDS + load_timeout_seconds))
-  while (( SECONDS < deadline )); do
-    if (( "$(count_gguf_unload_markers "$runtime_log")" >= 1 )); then
       return 0
     fi
     runtime_is_alive || return 1
@@ -1195,7 +1163,8 @@ main() {
   gguf_model_id=1
   onnx_owner_prefix="onnx:$onnx_model_id:0:"
   onnx_allocation_owner="${onnx_owner_prefix}persistent-weights"
-  gguf_owner_prefix="gguf:$gguf_model_id:0:"
+  # The llama.cpp pack labels its pool owners with its pack id.
+  gguf_owner_prefix="llama-cpp:$gguf_model_id:0:"
   gguf_admission_owner="${gguf_owner_prefix}persistent-weights"
   gguf_kv_owner="${gguf_owner_prefix}kv-cache"
 
@@ -1342,7 +1311,9 @@ main() {
   api_post "/api/models/$gguf_model_id/stop" >"$output_dir/stop-response.json"
   wait_for_model_status "$gguf_model_id" inactive || die "GGUF model did not stop"
   wait_for_model_status "$onnx_model_id" active || die "ORT model stopped during GGUF unload"
-  wait_for_gguf_unload_log || die "GGUF backend did not report unload"
+  # The llama.cpp pack logs this line last, after it freed the model.
+  wait_for_log_count "shut down llama.cpp backend" 1 \
+    || die "the llama.cpp pack did not report its shutdown"
 
   wait_for_stopped_pool_snapshot \
     "$initial_external" "$initial_allocated" "$initial_live" "$initial_free" \
@@ -1366,7 +1337,8 @@ main() {
     --data-binary "$start_payload" >"$output_dir/start-response.json"
   wait_for_model_status "$gguf_model_id" active || die "GGUF model did not become active after reload"
   wait_for_model_status "$onnx_model_id" active || die "ORT model stopped during GGUF reload"
-  wait_for_log_count "kv_path=shared-kv" 2 || die "reloaded GGUF did not return to shared-KV"
+  wait_for_log_count "$shared_kv_marker" 2 \
+    || die "the reloaded GGUF model did not attach an engine-owned KV pool"
   run_gguf_inference "$output_dir/gguf-inference-reloaded.json"
   run_gguf_live_ownership_probe "$output_dir/gguf-live-reloaded"
   sleep "$settle_seconds"

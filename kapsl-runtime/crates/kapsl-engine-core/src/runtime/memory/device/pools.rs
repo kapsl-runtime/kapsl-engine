@@ -48,7 +48,10 @@ impl DeviceMemoryManager {
                 DevicePoolMode::Fixed(capacity) => {
                     self.validate_fixed_pool(device_id, capacity, &demand)?;
                 }
-                DevicePoolMode::Auto { explicit } if explicit || demand.wants_implicit_pool() => {
+                DevicePoolMode::Auto { explicit }
+                    if explicit
+                        || demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) =>
+                {
                     let (_, decision) = self.auto_pool_sizing_decision(device_id, &demand)?;
                     if explicit && decision.capacity_bytes.is_none() {
                         return Err(format!(
@@ -70,7 +73,10 @@ impl DeviceMemoryManager {
                 DevicePoolMode::Fixed(capacity) => {
                     self.materialize_pool(device_id, capacity, false)?;
                 }
-                DevicePoolMode::Auto { explicit } if explicit || demand.wants_implicit_pool() => {
+                DevicePoolMode::Auto { explicit }
+                    if explicit
+                        || demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) =>
+                {
                     self.materialize_auto_pool(device_id, &demand, explicit)?;
                 }
                 DevicePoolMode::Auto { .. } => {}
@@ -114,12 +120,12 @@ impl DeviceMemoryManager {
         bootstrap: &DeviceMemoryBootstrapPlan,
     ) -> Result<(), DevicePoolError> {
         for (&device_id, demand) in &bootstrap.devices {
-            if !demand.wants_implicit_pool() {
-                continue;
-            }
             let Some(authority) = self.devices.get(&device_id) else {
                 continue;
             };
+            if !demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) {
+                continue;
+            }
             match authority.pool_mode {
                 DevicePoolMode::Fixed(capacity) => {
                     self.validate_fixed_pool(device_id, capacity, demand)?;

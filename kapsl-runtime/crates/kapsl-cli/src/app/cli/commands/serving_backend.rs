@@ -1,52 +1,38 @@
-//! `--serving-backend`, shared by the commands that choose the engine that
-//! serves a model: `kapsl build` stores it in the package, while `kapsl run`,
-//! `kapsl add-model` and `kapsl backend ensure`/`plan` ask for it at load time
-//! in place of the package's own.
+//! `--serving-backend` and `--pack-setting`, shared by the commands that
+//! choose the backend that serves a model: `kapsl build` stores the backend
+//! in the package, while `kapsl run`, `kapsl add-model` and
+//! `kapsl backend ensure`/`plan` ask for it at load time in place of the
+//! package's own.
 
-use clap::ValueEnum;
+use kapsl_engine_core::runtime::model::BackendRequest;
 
-use kapsl_engine_core::runtime::model::ServingBackendPolicy;
-
-/// The values `--serving-backend` accepts. The backend's own
-/// `ServingBackendPolicy` carries no command-line types; this is its
-/// command-line form, with the same names and aliases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ServingBackendArg {
-    Auto,
-    #[value(name = "llama_cpp", alias = "llama-cpp", alias = "llama.cpp")]
-    LlamaCpp,
-    Vllm,
-    Sglang,
-}
-
-impl From<ServingBackendArg> for ServingBackendPolicy {
-    fn from(value: ServingBackendArg) -> Self {
-        match value {
-            ServingBackendArg::Auto => Self::Auto,
-            ServingBackendArg::LlamaCpp => Self::LlamaCpp,
-            ServingBackendArg::Vllm => Self::Vllm,
-            ServingBackendArg::Sglang => Self::Sglang,
-        }
-    }
-}
+/// The value `--serving-backend` takes: `auto`, or a backend by the id or an
+/// alias of its pack. It is read with [`BackendRequest::parse`]; which ids
+/// and aliases exist is the signed backend index's to say, at load time.
+pub(crate) type ServingBackendArg = BackendRequest;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The names the command line accepts are the names the runtime's start
-    /// API and the package metadata use, so `add-model` and an isolated
-    /// worker can pass a policy on as its `as_str()`.
     #[test]
-    fn each_value_is_named_as_the_runtime_names_it() {
-        for arg in ServingBackendArg::value_variants() {
-            let policy = ServingBackendPolicy::from(*arg);
-            let name = arg.to_possible_value().expect("a visible value");
-            assert_eq!(name.get_name(), policy.as_str());
+    fn a_backend_is_named_by_the_id_or_alias_typed() {
+        assert_eq!(ServingBackendArg::parse("auto"), Ok(BackendRequest::Auto));
+        for (value, pack) in [
+            ("Fake-Native", "fake-native"),
+            ("vllm", "vllm"),
+            ("SGLang", "sglang"),
+            ("llama-cpp", "llama-cpp"),
+            ("LLAMA_CPP", "llama_cpp"),
+            ("llama.cpp", "llama.cpp"),
+        ] {
             assert_eq!(
-                ServingBackendArg::from_str(policy.as_str(), false),
-                Ok(*arg)
+                ServingBackendArg::parse(value),
+                Ok(BackendRequest::Pack(pack.to_string()))
             );
+        }
+        for value in ["", "not a backend!", "-leading"] {
+            assert!(ServingBackendArg::parse(value).is_err(), "{value:?}");
         }
     }
 }

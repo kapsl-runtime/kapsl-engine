@@ -26,19 +26,10 @@ pub struct KvControlConfig {
 }
 
 impl KvControlConfig {
-    /// Adopt the control socket a managed backend settled on, and allow the
-    /// shared-pool profiles its certified adapter attaches with.
-    pub fn apply_managed_defaults(&mut self, control_socket: &Path, profiles: &[String]) {
+    /// Adopt the control socket the managed pack host settled on. The shared
+    /// pools of the packs it starts need no entry in `shared_pool_profiles`.
+    pub fn adopt_control_socket(&mut self, control_socket: &Path) {
         self.socket_path = Some(control_socket.to_path_buf());
-        for profile in profiles {
-            if !self
-                .shared_pool_profiles
-                .iter()
-                .any(|candidate| candidate == profile)
-            {
-                self.shared_pool_profiles.push(profile.clone());
-            }
-        }
     }
 
     pub fn validate(&self, transport: &RuntimeTransportConfig) -> Result<(), DynError> {
@@ -86,8 +77,8 @@ impl KvControlConfig {
             Duration::from_millis(self.lease_ttl_ms),
         )?;
 
-        for deployment in resources.managed_servers() {
-            deployment.install_coordinator(coordinator.clone())?;
+        for host in resources.pack_hosts() {
+            host.install_kv(coordinator.clone())?;
         }
         let control_server = KvControlServer::bind(socket_path, coordinator).await?;
         log::info!(

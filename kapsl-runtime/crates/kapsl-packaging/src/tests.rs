@@ -6,7 +6,7 @@ use crate::{
 };
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, manifest_serving_backend, ServingBackendPolicy,
+    inspect_serving_manifest, package_backend_request, BackendRequest,
 };
 use std::fs;
 use std::io::Cursor;
@@ -60,6 +60,45 @@ fn test_file_build_rejects_pytorch_weights_before_creating_package() {
         );
         assert!(!output_path.exists(), "invalid package must not be created");
     }
+}
+
+#[test]
+fn test_file_build_packages_a_model_for_a_backend_pack() {
+    let temp_dir = TempDirGuard::new("kapsl-build-pack-format").expect("temp dir");
+    let model_path = temp_dir.path().join("model.json");
+    let output_path = temp_dir.path().join("model.aimod");
+    fs::write(&model_path, b"{\"kapsl_fake_model\": 1}").expect("model file");
+    let request = PackageKapslRequest {
+        format: Some("kapsl-fake".to_string()),
+        model_type: Some("fake-echo".to_string()),
+        task: Some("generate".to_string()),
+        metadata: Some(serde_json::json!({
+            "serving": { "backend": "fake-native", "fake-native": { "stream_chunks": 2 } }
+        })),
+        ..file_build_request(&model_path, &output_path)
+    };
+
+    // The engine names no backend for this format: the package only has to
+    // state its contract, and a backend pack is chosen where it is loaded.
+    let response = create_kapsl_package(&request, false).expect("package for a backend pack");
+    assert_eq!(response.framework, "kapsl-fake");
+    let manifest = inspect_serving_manifest(&output_path).expect("packaged manifest");
+    assert_eq!(manifest.format.as_deref(), Some("kapsl-fake"));
+    assert_eq!(manifest.model_type.as_deref(), Some("fake-echo"));
+    assert_eq!(manifest.task.as_deref(), Some("generate"));
+    let metadata = manifest.metadata.expect("package metadata");
+    assert_eq!(metadata["serving"]["backend"].as_str(), Some("fake-native"));
+
+    // An axis that no pack manifest could list is refused before a package
+    // is written.
+    let refused = temp_dir.path().join("refused.aimod");
+    let request = PackageKapslRequest {
+        format: Some("Not A Format".to_string()),
+        ..file_build_request(&model_path, &refused)
+    };
+    let error = create_kapsl_package(&request, false).expect_err("invalid format");
+    assert!(error.contains("is not a contract value"), "{error}");
+    assert!(!refused.exists(), "invalid package must not be created");
 }
 
 #[test]
@@ -154,8 +193,9 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let metadata_path = context_dir.join("metadata.json");
     fs::write(&metadata_path, existing_metadata).expect("metadata file");
 
+    let llama_cpp = BackendRequest::Pack("llama_cpp".to_string());
     let response = create_kapsl_package_from_context(ContextPackageRequest {
-        serving_backend_override: Some(ServingBackendPolicy::LlamaCpp),
+        serving_backend_override: Some(&llama_cpp),
         axes: AxisOverrides {
             format: Some("gguf"),
             model_type: Some("causal-lm"),
@@ -173,8 +213,8 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let inspected = inspect_serving_manifest(Path::new(&response.kapsl_path))
         .expect("manifest-only backend inspection");
     assert_eq!(
-        manifest_serving_backend(&inspected).expect("inspected policy"),
-        Some(ServingBackendPolicy::LlamaCpp)
+        package_backend_request(&inspected).expect("inspected backend"),
+        Some(llama_cpp)
     );
     let metadata = inspected.metadata.expect("package metadata");
     assert_eq!(metadata["owner"].as_str(), Some("test"));
@@ -210,8 +250,10 @@ fn test_context_build_preserves_axes_required_by_vllm_policy() {
     assert_eq!(manifest.model_type.as_deref(), Some("causal-lm"));
     assert_eq!(manifest.task.as_deref(), Some("generate"));
     assert_eq!(
-        manifest_serving_backend(&manifest).expect("backend policy"),
-        Some(ServingBackendPolicy::Vllm)
+        kapsl_engine_core::runtime::model::package_backend_request(&manifest),
+        Ok(Some(
+            kapsl_engine_core::runtime::model::BackendRequest::Pack("vllm".to_string())
+        ))
     );
 }
 
@@ -375,5 +417,20 @@ fn test_resolve_axis_triple_fills_defaults_and_legacy_framework() {
     assert_eq!(
         resolve_axis_triple("gguf", AxisOverrides::default()).0,
         "gguf"
+    );
+
+    // A format only a backend pack serves is its own legacy framework, so a
+    // reader from before the split does not take it for an ONNX model.
+    assert_eq!(
+        resolve_axis_triple(
+            "onnx",
+            ax(Some("kapsl-fake"), Some("fake-echo"), Some("generate"))
+        ),
+        (
+            "kapsl-fake".into(),
+            "fake-echo".into(),
+            "generate".into(),
+            "kapsl-fake".into()
+        )
     );
 }

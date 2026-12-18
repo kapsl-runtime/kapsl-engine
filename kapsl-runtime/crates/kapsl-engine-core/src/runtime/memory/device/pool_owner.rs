@@ -1,30 +1,25 @@
 //! Mapping memory owners and classes to pool owners, pool classes and
 //! metric labels.
 
+use crate::runtime::memory::device::{GGUF_POOL_BACKEND, NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND};
 use crate::runtime::memory::{MemoryAllocationClass, MemoryOwner};
 use kapsl_core::EngineKind;
-use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
+use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
 pub(super) fn pool_owner_for(kind: EngineKind, owner: MemoryOwner) -> PoolOwner {
-    if kind.is_gguf() {
-        PoolOwner::gguf(
-            owner.model_id,
-            owner.replica_id,
-            PoolAllocationClass::PersistentWeights,
-        )
+    let backend = if kind.is_gguf() {
+        GGUF_POOL_BACKEND
     } else if kind == EngineKind::Native {
-        PoolOwner::native(
-            owner.model_id,
-            owner.replica_id,
-            PoolAllocationClass::PersistentWeights,
-        )
+        NATIVE_POOL_BACKEND
     } else {
-        PoolOwner::onnx(
-            owner.model_id,
-            owner.replica_id,
-            PoolAllocationClass::PersistentWeights,
-        )
-    }
+        ONNX_POOL_BACKEND
+    };
+    PoolOwner::new(
+        backend,
+        owner.model_id,
+        owner.replica_id,
+        PoolAllocationClass::PersistentWeights,
+    )
 }
 
 pub(super) fn pool_class(class: MemoryAllocationClass) -> PoolAllocationClass {
@@ -56,11 +51,7 @@ pub(super) fn memory_class(class: PoolAllocationClass) -> MemoryAllocationClass 
 }
 
 pub(super) fn pool_owner_metric_label(owner: PoolOwner) -> String {
-    let backend = match owner.backend() {
-        PoolBackend::Onnx => "onnx",
-        PoolBackend::Gguf => "gguf",
-        PoolBackend::Native => "native",
-    };
+    let backend = owner.backend().name();
     let class = match owner.class() {
         PoolAllocationClass::PersistentWeights => "persistent-weights",
         PoolAllocationClass::KvCache => "kv-cache",

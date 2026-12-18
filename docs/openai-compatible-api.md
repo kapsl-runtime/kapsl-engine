@@ -128,16 +128,18 @@ and ends with `data: [DONE]`. Disconnecting cancels the generation. A failure
 after the stream has started is sent in band as `data: {"error": {...}}`
 followed by `[DONE]`, never as an empty `finish_reason: "stop"` answer.
 
-### Managed vLLM and SGLang
+`finish_reason` is `length` when the token limit cut the reply, and `stop` when
+the model ended it or a `stop` string matched.
 
-For a model served by managed vLLM or SGLang, Kapsl relays the Chat
-Completions body to that server with `model` set to the served name (`n`
-above 1 is still rejected). The server applies the model's own chat template,
-counts tokens and decides which other parameters it honors, so the parameter
-notes above and the limitations below apply to the other backends.
-`KAPSL_VLLM_BRIDGE_MODE=async-translated` (or `legacy`) switches back to the
-translated path, which still sends the messages rather than a flattened
-prompt. See [Managed vLLM](../kapsl-runtime/docs/configuration.md#managed-vllm).
+### vLLM, SGLang and other packs that take OpenAI requests
+
+For a model served by a backend pack whose manifest declares `openai_wire`,
+such as the vLLM and SGLang packs, Kapsl relays the Chat Completions body to
+the pack's adapter with `model` set to the served name (`n` above 1 is still
+rejected). The server behind the adapter applies the model's own chat
+template, counts tokens and decides which other parameters it honors, so the
+parameter notes above and the limitations below apply to the other backends.
+See [vLLM](../kapsl-runtime/docs/configuration.md#vllm).
 
 ## Responses
 
@@ -160,6 +162,10 @@ input.
 Streaming uses the Responses lifecycle events, including `response.created`,
 `response.output_text.delta` and `response.completed`. The stream ends after
 its terminal event, without `data: [DONE]`.
+
+A reply that `max_output_tokens` cut has status `incomplete` with
+`incomplete_details.reason: "max_output_tokens"`, and its stream ends with
+`response.incomplete`.
 
 ## Embeddings
 
@@ -225,9 +231,12 @@ template (such as Qwen3-Reranker) use it; others use llama-server's
 
 ## Known limitations
 
-- **`usage` token counts are estimates.** Streaming responses count emitted
-  tokens exactly for `completion_tokens`; everything else is estimated at
-  about 4 characters per token. Do not bill on these numbers.
+- **`usage` and `finish_reason` need a backend that reports them.** The
+  llama.cpp and ONNX packs count the tokens of the prompt, with the chat
+  template, and of the reply, without its end token. For a backend that
+  reports nothing, and for a model that runs in its own worker process
+  (`isolate_process`), the counts are estimated at about 4 characters per token
+  and a cut reply still says `stop`. Do not bill on estimated numbers.
 - **Multi-turn chat templates are chosen by model name.** A single user
   message reaches the backend untouched, so GGUF models apply the chat
   template embedded in the file. A conversation is flattened into one prompt
@@ -242,7 +251,6 @@ template (such as Qwen3-Reranker) use it; others use llama-server's
   fixed batch sizes other than one are not supported, and string input needs
   a packaged Hugging Face `tokenizer.json`.
 - **GGUF embedding, rerank and classification run on the CPU llama.cpp
-  pack.** GPU packs must use the governed device allocator, which llama.cpp's
-  CUDA buffers do not support.
+  pack.** The CUDA llama.cpp pack serves text generation only.
 - **No function or tool calling, structured output or `logprobs`, and no
   `/v1/completions`.**

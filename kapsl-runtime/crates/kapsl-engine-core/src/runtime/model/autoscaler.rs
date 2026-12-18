@@ -1,10 +1,10 @@
 //! Autoscaler task wiring around the model runtime facade.
 
-use crate::runtime::model::serving_backend::serving_backend_strategy_for_device;
+use crate::runtime::model::pack_replica::pack_replica_limit;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::{CpuThreadBudget, CPU_THREADS_PER_REPLICA_ENV, GGUF_THREADS_ENV};
 use kapsl_core::{AutoScaler, ModelInfo, ModelStatus};
-use kapsl_engine_api::EngineMetrics;
+use kapsl_engine_api::{BatchingMode, EngineMetrics};
 use kapsl_scheduler::ReplicaScheduler;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -27,9 +27,11 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         let mut last_check = std::time::Instant::now();
         // Models already told once that they stay at a single replica.
-        let mut single_replica_notified = std::collections::HashSet::new();
         // CPU models already told once that the thread budget holds them back.
         let mut cpu_capped_notified = std::collections::HashSet::new();
+        // Models already told once that their backend pack runs no more
+        // replicas.
+        let mut pack_capped_notified = std::collections::HashSet::new();
 
         loop {
             interval.tick().await;
@@ -51,40 +53,47 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                     as u32;
 
                 // Calculate pool state and update metrics.
-                let (total_queue_depth, healthy_replicas, pool_metrics) =
-                    if let Some(pool) = models_for_scaler.pool(base_model_id) {
-                        let (high, low) = pool.get_queue_depth();
-                        let healthy = pool.get_healthy_replica_count();
-                        let metrics = pool.get_metrics();
+                let (total_queue_depth, healthy_replicas, pool_metrics) = if let Some(pool) =
+                    models_for_scaler.pool(base_model_id)
+                {
+                    let (high, low) = pool.get_queue_depth();
+                    let healthy = pool.get_healthy_replica_count();
+                    let metrics = pool.get_metrics();
 
-                        // Update pool metrics
-                        let model_id_str = base_model_id.to_string();
-                        shared_metrics_for_scaler
-                            .pool_active_replicas
-                            .with_label_values(&[&model_id_str])
-                            .set(current_replicas as i64);
-                        shared_metrics_for_scaler
-                            .pool_queue_depth_high
-                            .with_label_values(&[&model_id_str])
-                            .set(high as i64);
-                        shared_metrics_for_scaler
-                            .pool_queue_depth_low
-                            .with_label_values(&[&model_id_str])
-                            .set(low as i64);
-                        shared_metrics_for_scaler
-                            .pool_healthy_replicas
-                            .with_label_values(&[&model_id_str])
-                            .set(healthy as i64);
+                    // Update pool metrics
+                    let model_id_str = base_model_id.to_string();
+                    shared_metrics_for_scaler
+                        .pool_active_replicas
+                        .with_label_values(&[&model_id_str])
+                        .set(current_replicas as i64);
+                    shared_metrics_for_scaler
+                        .pool_queue_depth_high
+                        .with_label_values(&[&model_id_str])
+                        .set(high as i64);
+                    shared_metrics_for_scaler
+                        .pool_queue_depth_low
+                        .with_label_values(&[&model_id_str])
+                        .set(low as i64);
+                    shared_metrics_for_scaler
+                        .pool_healthy_replicas
+                        .with_label_values(&[&model_id_str])
+                        .set(healthy as i64);
 
-                        // kapsl-monitor owns the EngineMetrics -> Prometheus mapping.
-                        // Keeping that translation in one place makes newly added
-                        // engine fields visible to every runtime caller together.
-                        shared_metrics_for_scaler.set_kv_cache_metrics(&model_id_str, &metrics);
+                    // kapsl-monitor owns the EngineMetrics -> Prometheus mapping.
+                    // Keeping that translation in one place makes newly added
+                    // engine fields visible to every runtime caller together.
+                    // Some series carry the backend: the pack that serves the
+                    // model, or the package's framework where no pack
+                    // manifest describes the route.
+                    let backend = models_for_scaler
+                        .serving_pack(base_model_id)
+                        .map_or_else(|| model_info.framework.clone(), |pack| pack.backend.clone());
+                    shared_metrics_for_scaler.set_engine_metrics(&backend, &model_id_str, &metrics);
 
-                        (high + low, healthy as u32, Some(metrics))
-                    } else {
-                        (0, 0, None)
-                    };
+                    (high + low, healthy as u32, Some(metrics))
+                } else {
+                    (0, 0, None)
+                };
                 let metrics_available = pool_metrics.is_some();
 
                 // Check for scale-up
@@ -106,21 +115,19 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                 };
 
                 if let Some(target_replicas) = should_scale_up {
-                    if !autoscaler_may_add_replica(&model_info) {
-                        if single_replica_notified.insert(base_model_id) {
-                            log::warn!(
-                                "Auto-scaler: managed SGLang model {} stays at one replica (policy wanted {}); a second SGLang replica is not supported in this release",
-                                base_model_id,
-                                target_replicas,
-                            );
-                        }
-                        continue;
-                    }
                     let live_resize_headroom =
-                        model_runtime.has_in_place_kv_headroom(&model_info, base_model_id);
+                        model_runtime.has_in_place_kv_headroom(base_model_id);
+                    // A replica whose engine batches requests itself is not
+                    // full just because requests queue in front of it.
+                    let delegates_batching = models_for_scaler
+                        .swap_handles(base_model_id)
+                        .and_then(|engines| engines.first().cloned())
+                        .is_some_and(|engine| {
+                            engine.batching_policy().mode == BatchingMode::Delegated
+                        });
                     if healthy_replicas == current_replicas
                         && should_defer_process_replication(
-                            &model_info,
+                            delegates_batching,
                             pool_metrics.as_ref(),
                             live_resize_headroom,
                             scale_up_enforces_minimum,
@@ -130,8 +137,7 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                             (metrics.kv_cache_sequences, metrics.batch_size)
                         });
                         log::info!(
-                            "Auto-scaler: deferring managed {} model {} process replication; internal continuous batching has {}/{} active sequences (live_resize_headroom={})",
-                            model_info.device,
+                            "Auto-scaler: deferring another replica of model {}; its engine batches requests itself and has {}/{} active sequences (live_resize_headroom={})",
                             base_model_id,
                             active,
                             target,
@@ -194,7 +200,25 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
                             GGUF_THREADS_ENV,
                         );
                     }
-                    let capped_target = cpu_target;
+                    // A backend pack may run only so many replicas of a model.
+                    let pack_limit = models_for_scaler
+                        .serving_pack(base_model_id)
+                        .and_then(|pack| pack_replica_limit(&pack));
+                    let capped_target = match pack_limit {
+                        Some(limit) if limit < cpu_target => {
+                            if pack_capped_notified.insert(base_model_id) {
+                                log::warn!(
+                                    "Auto-scaler: model {} stays at {} replica(s) (policy wanted {}): its backend pack runs at most {} of a model",
+                                    base_model_id,
+                                    limit.max(current_replicas),
+                                    cpu_target,
+                                    limit,
+                                );
+                            }
+                            limit
+                        }
+                        _ => cpu_target,
+                    };
 
                     if capped_target <= current_replicas {
                         continue;
@@ -294,13 +318,6 @@ pub fn spawn_auto_scaler_task(config: AutoScalerTaskConfig) -> tokio::task::Join
     })
 }
 
-/// Managed SGLang runs one replica per model: only one CUDA device and one
-/// scheduler rank have been exercised, and a second SGLang process on the same
-/// GPU never has. Lift this once an autoscaled SGLang replica is GPU-verified.
-fn autoscaler_may_add_replica(model: &ModelInfo) -> bool {
-    model.device != "sglang"
-}
-
 /// Threads one CPU replica of `model` runs: a llama.cpp context its own
 /// count, any other backend the per-replica share.
 fn cpu_replica_threads(model: &ModelInfo, budget: CpuThreadBudget) -> usize {
@@ -341,11 +358,12 @@ fn cap_cpu_replica_target(
 }
 
 /// Whether a replica that batches requests itself still has room under its
-/// batch target. Always `false` for a backend that leaves batching to Kapsl.
-fn has_internal_batching_headroom(model: &ModelInfo, metrics: Option<&EngineMetrics>) -> bool {
-    let batches_internally = serving_backend_strategy_for_device(&model.device)
-        .is_some_and(|backend| backend.batches_internally());
-    if !batches_internally {
+/// batch target. Always `false` for an engine that leaves batching to Kapsl.
+fn has_internal_batching_headroom(
+    delegates_batching: bool,
+    metrics: Option<&EngineMetrics>,
+) -> bool {
+    if !delegates_batching {
         return false;
     }
     let Some(metrics) = metrics else {
@@ -355,17 +373,17 @@ fn has_internal_batching_headroom(model: &ModelInfo, metrics: Option<&EngineMetr
 }
 
 fn should_defer_process_replication(
-    model: &ModelInfo,
+    delegates_batching: bool,
     metrics: Option<&EngineMetrics>,
     live_resize_headroom: bool,
     scale_up_enforces_minimum: bool,
 ) -> bool {
     !scale_up_enforces_minimum
-        && (live_resize_headroom || has_internal_batching_headroom(model, metrics))
+        && (live_resize_headroom || has_internal_batching_headroom(delegates_batching, metrics))
 }
 
 #[cfg(test)]
-mod managed_server_autoscaling_tests {
+mod replica_autoscaling_tests {
     use super::*;
     use crate::runtime::resources::CpuThreadSettings;
 
@@ -382,53 +400,23 @@ mod managed_server_autoscaling_tests {
     }
 
     #[test]
-    fn managed_server_replication_waits_for_internal_target_saturation() {
-        let managed = model("vllm");
-        assert!(has_internal_batching_headroom(
-            &managed,
-            Some(&EngineMetrics {
-                batch_size: 16,
-                kv_cache_sequences: 15,
-                ..Default::default()
-            })
-        ));
-        assert!(!has_internal_batching_headroom(
-            &managed,
-            Some(&EngineMetrics {
-                batch_size: 16,
-                kv_cache_sequences: 16,
-                ..Default::default()
-            })
-        ));
-        assert!(has_internal_batching_headroom(&managed, None));
-        assert!(!has_internal_batching_headroom(
-            &model("CUDAExecutionProvider"),
-            Some(&EngineMetrics::default())
-        ));
-        let sglang = model("sglang");
-        assert!(has_internal_batching_headroom(
-            &sglang,
-            Some(&EngineMetrics {
-                batch_size: 4,
-                kv_cache_sequences: 3,
-                ..Default::default()
-            })
-        ));
-        assert!(!has_internal_batching_headroom(
-            &sglang,
-            Some(&EngineMetrics {
-                batch_size: 4,
-                kv_cache_sequences: 4,
-                ..Default::default()
-            })
-        ));
-    }
-
-    #[test]
-    fn autoscaler_never_adds_a_managed_sglang_replica() {
-        assert!(!autoscaler_may_add_replica(&model("sglang")));
-        assert!(autoscaler_may_add_replica(&model("vllm")));
-        assert!(autoscaler_may_add_replica(&model("CUDAExecutionProvider")));
+    fn a_delegating_replica_waits_for_its_own_batch_target() {
+        let below = EngineMetrics {
+            batch_size: 16,
+            kv_cache_sequences: 15,
+            ..Default::default()
+        };
+        let full = EngineMetrics {
+            batch_size: 16,
+            kv_cache_sequences: 16,
+            ..Default::default()
+        };
+        assert!(has_internal_batching_headroom(true, Some(&below)));
+        assert!(!has_internal_batching_headroom(true, Some(&full)));
+        assert!(has_internal_batching_headroom(true, None));
+        // An engine that leaves batching to Kapsl never has such room.
+        assert!(!has_internal_batching_headroom(false, Some(&below)));
+        assert!(!has_internal_batching_headroom(false, None));
     }
 
     fn sixteen_threads() -> CpuThreadSettings {
@@ -483,20 +471,19 @@ mod managed_server_autoscaling_tests {
 
     #[test]
     fn configured_minimum_replica_floor_is_never_deferred() {
-        let managed = model("vllm");
         let idle = EngineMetrics {
             batch_size: 16,
             kv_cache_sequences: 0,
             ..Default::default()
         };
         assert!(should_defer_process_replication(
-            &managed,
+            true,
             Some(&idle),
             true,
             false,
         ));
         assert!(!should_defer_process_replication(
-            &managed,
+            true,
             Some(&idle),
             true,
             true,

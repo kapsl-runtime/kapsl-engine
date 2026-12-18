@@ -151,8 +151,8 @@ if [pack.get("profile") for pack in packs] != [profile]:
 pack = packs[0]
 if pack.get("compatible_kapsl") != f"={version}":
     raise SystemExit(f"SGLang pack targets {pack.get('compatible_kapsl')!r}, not ={version}")
-if pack.get("execution_mode") != "external":
-    raise SystemExit("SGLang pack is not an external managed-server pack")
+if pack.get("execution_mode") != "managed" or pack.get("adapter_abi") != "kapsl-managed-v1":
+    raise SystemExit("SGLang pack is not a backend contract v1 managed pack")
 archive = pathlib.Path(artifacts, pack["artifact"].rsplit("/", 1)[-1])
 digest = hashlib.sha256()
 with archive.open("rb") as handle:
@@ -178,7 +178,7 @@ package="$work/$model_name.aimod"
   --model-type causal-lm \
   --task generate \
   --serving-backend sglang \
-  --metadata-json '{"serving":{"sglang":{"max_total_tokens":16384,"context_length":4096,"startup_timeout_seconds":1200}}}' \
+  --metadata-json '{"serving":{"kv":{"live_resize":false},"sglang":{"max_total_tokens":16384,"context_length":4096,"startup_timeout_seconds":1200}}}' \
   >"$out/package-build.log" 2>&1 || { tail -n 40 "$out/package-build.log" >&2; die "package build failed"; }
 bundle="$work/$model_name.kapsl-bundle"
 KAPSL_LAZY_BACKENDS=1 \

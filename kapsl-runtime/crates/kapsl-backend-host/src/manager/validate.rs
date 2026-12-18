@@ -2,22 +2,14 @@
 //! values, paths, digests and cache names.
 
 use crate::manager::{
-    accelerator_matches, decode_signature, normalize_architecture, numeric_version_components,
-    version_at_least, BackendExecutionMode, BackendInstaller, BackendManager, BackendManagerError,
+    decode_signature, BackendExecutionMode, BackendInstaller, BackendManager, BackendManagerError,
     BackendPackManifest, BackendTarget, ManagerResult, BACKEND_PACK_SCHEMA_VERSION,
-    BACKEND_RUNTIME_ABI, STANDARD_NATIVE_ADAPTER_ABI,
+    BACKEND_RUNTIME_ABI, MANAGED_ADAPTER_ABI, STANDARD_NATIVE_ADAPTER_ABI,
 };
+use kapsl_engine_core::runtime::model::{numeric_version_components, PackHostNeeds};
 use semver::{Version, VersionReq};
 use std::collections::HashSet;
 use std::path::{Component, Path};
-
-pub(super) fn signed_contract_contains(values: &[String], required: &str) -> bool {
-    let required = required.trim();
-    !required.is_empty()
-        && values
-            .iter()
-            .any(|value| value.trim().eq_ignore_ascii_case(required))
-}
 
 fn validate_signed_contract_values(
     label: &str,
@@ -103,7 +95,16 @@ impl BackendManager {
                 pack.runtime_abi, BACKEND_RUNTIME_ABI
             )));
         }
-        if let Some(adapter_abi) = pack.adapter_abi.as_deref() {
+        if pack.execution_mode == BackendExecutionMode::Managed {
+            // A managed pack is a backend contract v1 pack. The pack catalog
+            // checks the rest of the contract when it reads the entry.
+            if pack.adapter_abi.as_deref() != Some(MANAGED_ADAPTER_ABI) {
+                return Err(BackendManagerError::new(format!(
+                    "managed backend pack {}/{} must declare adapter_abi `{MANAGED_ADAPTER_ABI}`",
+                    pack.backend, pack.profile
+                )));
+            }
+        } else if let Some(adapter_abi) = pack.adapter_abi.as_deref() {
             if pack.execution_mode != BackendExecutionMode::Native {
                 return Err(BackendManagerError::new(
                     "only native backend packs may declare adapter_abi",
@@ -131,9 +132,14 @@ impl BackendManager {
                     pack.backend, pack.profile
                 )));
             }
-            if pack.accelerator_profile != "cpu" && !pack.capabilities.governed_device_allocator {
+            let owns_device_memory = pack.memory_behavior.device_allocation.as_deref()
+                == Some(kapsl_pack_manifest::BACKEND_DEVICE_ALLOCATION);
+            if pack.accelerator_profile != "cpu"
+                && !pack.capabilities.governed_device_allocator
+                && !owns_device_memory
+            {
                 return Err(BackendManagerError::new(format!(
-                    "standard native accelerator pack {}/{} must use the governed device allocator",
+                    "standard native accelerator pack {}/{} must use the governed device allocator, or declare memory_behavior.device_allocation \"backend\"",
                     pack.backend, pack.profile
                 )));
             }
@@ -209,17 +215,8 @@ impl BackendManager {
             )));
         }
         match (pack.backend.as_str(), pack.kv_mode.as_deref()) {
-            ("llama-cpp", Some("native" | "shared_pool")) => {}
-            ("llama-cpp", None) => {
-                return Err(BackendManagerError::new(
-                    "llama.cpp backend packs must sign an explicit kv_mode",
-                ));
-            }
-            ("llama-cpp", Some(kv_mode)) => {
-                return Err(BackendManagerError::new(format!(
-                    "unsupported backend KV mode `{kv_mode}` for llama-cpp"
-                )));
-            }
+            // A backend contract v1 pack may say how its KV memory is provided.
+            (_, Some("native" | "shared_pool")) if pack.adapter_abi.is_some() => {}
             (backend, Some(kv_mode)) => {
                 return Err(BackendManagerError::new(format!(
                     "backend {backend} cannot declare KV mode `{kv_mode}`"
@@ -302,47 +299,15 @@ impl BackendManager {
             }
         }
         if let Some(target) = target {
-            if pack.platform != target.platform {
-                return Err(BackendManagerError::new(format!(
-                    "platform {} does not match {}",
-                    pack.platform, target.platform
-                )));
-            }
-            if normalize_architecture(&pack.architecture)
-                != normalize_architecture(&target.architecture)
-            {
-                return Err(BackendManagerError::new(format!(
-                    "architecture {} does not match {}",
-                    pack.architecture, target.architecture
-                )));
-            }
-            if !accelerator_matches(&pack.accelerator_profile, target.accelerator) {
-                return Err(BackendManagerError::new(format!(
-                    "accelerator profile {} does not match {}",
-                    pack.accelerator_profile,
-                    target.accelerator.as_str()
-                )));
-            }
-            if let Some(minimum) = pack.minimum_cuda.as_deref() {
-                let actual = target.cuda_version.as_deref().ok_or_else(|| {
-                    BackendManagerError::new(format!("CUDA {minimum} or newer is required"))
-                })?;
-                if !version_at_least(actual, minimum) {
-                    return Err(BackendManagerError::new(format!(
-                        "CUDA {minimum} or newer is required; detected {actual}"
-                    )));
-                }
-            }
-            if let Some(minimum) = pack.minimum_driver.as_deref() {
-                let actual = target.driver_version.as_deref().ok_or_else(|| {
-                    BackendManagerError::new(format!("driver {minimum} or newer is required"))
-                })?;
-                if !version_at_least(actual, minimum) {
-                    return Err(BackendManagerError::new(format!(
-                        "driver {minimum} or newer is required; detected {actual}"
-                    )));
-                }
-            }
+            target
+                .check_pack(&PackHostNeeds {
+                    platform: &pack.platform,
+                    architecture: &pack.architecture,
+                    accelerator_profile: &pack.accelerator_profile,
+                    minimum_cuda: pack.minimum_cuda.as_deref(),
+                    minimum_driver: pack.minimum_driver.as_deref(),
+                })
+                .map_err(BackendManagerError::new)?;
         }
         Ok(())
     }

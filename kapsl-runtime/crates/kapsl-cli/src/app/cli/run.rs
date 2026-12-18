@@ -35,8 +35,9 @@ pub(crate) struct Args {
     #[cfg_attr(windows, arg(short, long, default_value = r"\\.\pipe\kapsl"))]
     pub(crate) socket: String,
 
-    /// Unix socket for versioned external KV participants. Managed vLLM
-    /// configures a private socket automatically.
+    /// Unix socket for versioned external KV participants. Without it, a
+    /// private socket is made when a model that starts with the runtime runs
+    /// on a backend pack that takes its KV memory from Kapsl.
     #[arg(long, value_name = "PATH")]
     pub(crate) kv_control_socket: Option<PathBuf>,
 
@@ -50,7 +51,6 @@ pub(crate) struct Args {
     pub(crate) kv_control_lease_ttl_ms: u64,
 
     /// Exact conformance-tested shared-pool adapter profiles to allow.
-    /// Managed vLLM adds its certified profile automatically.
     /// Format: adapter_id,adapter_version,backend_version,profile_id.
     #[arg(long, value_name = "PROFILE", action = clap::ArgAction::Append)]
     pub(crate) kv_shared_pool_profile: Vec<String>,
@@ -138,13 +138,21 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     pub(crate) tp_degree: usize,
 
-    /// Engine to serve the models given here with, in place of the
-    /// package's metadata.serving.backend: auto, llama_cpp, vllm, or sglang.
-    /// It must suit the model (vllm and sglang need a safetensors causal-lm
-    /// package and a CUDA build). Models added later with `kapsl add-model`
-    /// or POST /api/models/start take their own.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    /// Backend to serve the models given here with, in place of the
+    /// package's metadata.serving.backend: auto, llama_cpp, vllm, sglang, or
+    /// another backend by pack id. It must suit the model (vllm and sglang
+    /// need a safetensors causal-lm package and a CUDA build). Models added
+    /// later with `kapsl add-model` or POST /api/models/start take their own.
+    #[arg(long, value_name = "BACKEND", value_parser = super::ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<super::ServingBackendArg>,
+
+    /// Set one setting of the backend pack that serves the models given
+    /// here, on top of the package's metadata.serving.<backend id>. A JSON
+    /// value keeps its type, anything else is text, and null removes the
+    /// setting. Repeat for more settings. Only a model served by a backend
+    /// pack chosen from the pack manifests takes them.
+    #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
+    pub(crate) pack_setting: Vec<kapsl_engine_core::runtime::model::SettingOverride>,
 
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the
@@ -177,7 +185,7 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) fail_fast: bool,
 
-    /// When a model cannot load, or a managed vLLM KV pool cannot grow, for
+    /// When a model cannot load, or a backend's KV pool cannot grow, for
     /// lack of memory, Kapsl first trims idle KV pools, then unloads idle
     /// models with a lower priority weight. A model with the same weight is
     /// unloaded only once it has been idle this many seconds; a higher
@@ -202,37 +210,50 @@ pub(crate) struct Args {
     #[arg(long, hide = true)]
     pub(crate) worker_model_id: Option<u32>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Enable ONNX Runtime memory-pattern optimisation for all ONNX models.
     /// Pre-allocates fixed-shape output buffers to reduce per-call overhead.
     /// Disable if your models have dynamic output shapes.
     #[arg(long, value_name = "BOOL")]
     pub(crate) onnx_memory_pattern: Option<bool>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Disable the ONNX Runtime CPU memory arena for all ONNX models.
     /// The arena pre-allocates a large block and sub-allocates from it; disabling
     /// can reduce peak RSS at the cost of more frequent allocator calls.
     #[arg(long, value_name = "BOOL")]
     pub(crate) onnx_disable_cpu_mem_arena: Option<bool>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Number of shape buckets for session reuse across requests with varying input sizes.
     /// Higher values reduce recompilation but increase memory usage.
     #[arg(long, value_name = "N")]
     pub(crate) onnx_session_buckets: Option<usize>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Rounding granularity (in elements) applied to non-batch dimensions when bucketing.
     /// Larger values create fewer buckets with more padding.
     #[arg(long, value_name = "N")]
     pub(crate) onnx_bucket_dim_granularity: Option<usize>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Number of leading input dimensions included in the bucket key (beyond batch).
     #[arg(long, value_name = "N")]
     pub(crate) onnx_bucket_max_dims: Option<usize>,
 
-    /// Expected peak concurrent requests for this model, exported in metadata.
-    /// Used by clients to size their own thread pools.
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
+    /// Sessions the ONNX pack keeps for concurrent requests.
     #[arg(long, value_name = "N")]
     pub(crate) onnx_peak_concurrency_hint: Option<u32>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Intra-op threads of each ONNX Runtime session (env: KAPSL_ORT_INTRA_OP_THREADS).
     /// Default: ONNX Runtime's own, one thread per physical core.
     #[arg(long, value_name = "N")]
@@ -243,6 +264,8 @@ pub(crate) struct Args {
     #[arg(long, value_name = "MIB")]
     pub(crate) shm_size_mb: Option<usize>,
 
+    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
+    /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Per-model ONNX tuning overrides. Repeat the flag for each model.
     /// Format: `<model_id|*>:key=value[,key=value...]`
     /// Use `*` to apply to all ONNX models.

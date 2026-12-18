@@ -11,7 +11,7 @@ use crate::runtime::memory::{
 };
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{ExternalDeviceMemory, ExternalDeviceMemoryReport};
-use kapsl_hal::gpu_arena::{ArenaError, PoolOwner};
+use kapsl_hal::gpu_arena::{ArenaError, PoolAllocationClass, PoolBackend, PoolOwner};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -108,12 +108,21 @@ impl DeviceMemoryManager {
         kind: EngineKind,
         planned_report: &ExternalDeviceMemoryReport,
         uses_device_pool: bool,
+        pool_backend: Option<PoolBackend>,
     ) -> Result<Option<DeviceMemoryAdmission>, String> {
         let Some(authority) = self.devices.get(&device_id) else {
             return Ok(None);
         };
         let load_guard = Arc::clone(&authority.load_lock).lock_owned().await;
-        let pool_owner = uses_device_pool.then(|| pool_owner_for(kind, memory_owner));
+        let pool_owner = uses_device_pool.then(|| match pool_backend {
+            Some(backend) => PoolOwner::new(
+                backend,
+                memory_owner.model_id,
+                memory_owner.replica_id,
+                PoolAllocationClass::PersistentWeights,
+            ),
+            None => pool_owner_for(kind, memory_owner),
+        });
         let mut planned_allocations: Vec<_> = planned_report
             .allocations
             .iter()
@@ -353,7 +362,7 @@ impl DeviceMemoryManager {
                         owner,
                         device_id,
                         guaranteed,
-                        quota.guarantee_setting,
+                        &quota.guarantee_setting,
                         &pool.snapshot(),
                     )
                 }

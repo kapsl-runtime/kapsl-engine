@@ -1,7 +1,5 @@
 //! Unpacking a pack archive safely and checking the extracted tree.
 
-#[cfg(unix)]
-use crate::manager::BackendExecutionMode;
 use crate::manager::{
     BackendManagerError, BackendPackManifest, BackendPayloadManifest, ManagerResult,
     MAX_ARCHIVE_ENTRIES, PAYLOAD_MANIFEST_NAME,
@@ -178,6 +176,11 @@ pub(super) fn find_payload_root(root: &Path) -> ManagerResult<PathBuf> {
     }
 }
 
+/// The manifest a pack carries has to agree with its signed index entry.
+///
+/// `kv_mode` is the one field a pack may leave out: the signed entry says how
+/// the pack's KV memory is provided, and a pack that repeats it must repeat
+/// the same value.
 pub(super) fn validate_payload_manifest(
     signed: &BackendPackManifest,
     payload: &BackendPayloadManifest,
@@ -190,7 +193,7 @@ pub(super) fn validate_payload_manifest(
         && payload.adapter_abi == signed.adapter_abi
         && payload.platform == signed.platform
         && payload.execution_mode == signed.execution_mode
-        && payload.kv_mode == signed.kv_mode
+        && (payload.kv_mode.is_none() || payload.kv_mode == signed.kv_mode)
         && payload.entrypoint == signed.entrypoint;
     if matches {
         Ok(())
@@ -207,7 +210,7 @@ pub(super) fn entrypoint_is_usable(root: &Path, pack: &BackendPackManifest) -> M
         return Ok(false);
     }
     #[cfg(unix)]
-    if pack.execution_mode == BackendExecutionMode::External {
+    if pack.execution_mode.starts_a_process() {
         use std::os::unix::fs::PermissionsExt;
         if fs::metadata(path)?.permissions().mode() & 0o111 == 0 {
             return Ok(false);

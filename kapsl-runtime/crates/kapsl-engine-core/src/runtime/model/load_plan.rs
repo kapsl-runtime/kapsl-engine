@@ -1,22 +1,20 @@
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::config::select_mesh_devices;
 use crate::runtime::config::validate_hardware_requirements;
 use crate::runtime::config::{
     check_requested_device_usable, export_gguf_auto_sizing_hint, log_queue_policy_caveat,
     manifest_llm_pipeline_stages, pin_default_cuda_device, resolve_effective_topology_choice,
     resolve_isolate_process, resolve_isolate_process_strict, resolve_model_priority_weight,
-    resolve_queue_overflow_policy, resolve_scheduler_tuning_for_framework, select_mesh_devices,
-    EffectiveTopologyChoice,
+    resolve_queue_overflow_policy, resolve_scheduler_tuning_for_framework, EffectiveTopologyChoice,
 };
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::memory::{DeviceMemoryBootstrapPlan, ElasticKvPolicy};
+use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveResize};
 use crate::runtime::model::backend::IsolatedWorkerMemory;
-use crate::runtime::model::serving_backend::serving_backend_strategy;
 #[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::BackendPacks;
-use crate::runtime::model::OnnxRuntimeTuning;
+use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
-    inspect_serving_manifest, resolve_package_loader, resolve_serving_backend,
-    validate_model_contract, validate_runtime_serving_backend, ResolvedServingBackend,
-    ServingBackendDecision, ServingBackendPolicy,
+    inspect_serving_manifest, resolve_package_loader, BackendRequest, PackRoute, PackRouteRefusal,
+    PackRouting, SettingOverride,
 };
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
@@ -25,6 +23,9 @@ use crate::DynError;
 use kapsl_core::loader::Manifest;
 use kapsl_core::{EngineKind, PackageLoader};
 use kapsl_hal::device::DeviceInfo;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_hal::pool_backend::PoolBackend;
+use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,9 +55,13 @@ pub struct ModelLoadDefaults {
 pub struct ModelLoadOptions {
     pub(crate) topology: String,
     pub(crate) tp_degree: usize,
-    /// The serving backend this load asks for, replacing the package's
-    /// `metadata.serving.backend`. `None` lets the package decide.
-    pub(crate) serving_backend: Option<ServingBackendPolicy>,
+    /// The backend this load asks for, replacing the package's
+    /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
+    /// `None` lets the package decide.
+    pub(crate) serving_backend: Option<BackendRequest>,
+    /// The operator's settings for the backend pack that serves this load,
+    /// on top of the ones the package holds for it.
+    pub(crate) pack_settings: Vec<SettingOverride>,
 }
 
 impl ModelLoadOptions {
@@ -65,61 +70,69 @@ impl ModelLoadOptions {
             topology: topology.into(),
             tp_degree,
             serving_backend: None,
+            pack_settings: Vec::new(),
         }
     }
 
     /// Ask for `backend` instead of the package's own serving backend.
-    pub fn with_serving_backend(mut self, backend: Option<ServingBackendPolicy>) -> Self {
+    pub fn with_serving_backend(mut self, backend: Option<BackendRequest>) -> Self {
         self.serving_backend = backend;
         self
     }
-}
 
-/// Backend-specific tuning resolved after a package's engine kind is known.
-///
-/// Keeping this on [`ModelLoadPlan`] prevents ONNX settings from appearing in
-/// backend-neutral load APIs. Additional backend families can add variants
-/// without changing every caller.
-#[derive(Clone, Debug, Default)]
-pub enum BackendLoadTuning {
-    #[default]
-    None,
-    Onnx(OnnxRuntimeTuning),
-}
+    /// Override settings of the backend pack that serves the load.
+    pub fn with_pack_settings(mut self, settings: Vec<SettingOverride>) -> Self {
+        self.pack_settings = settings;
+        self
+    }
 
-impl BackendLoadTuning {
-    pub(crate) fn onnx(&self) -> Option<&OnnxRuntimeTuning> {
-        match self {
-            Self::Onnx(tuning) => Some(tuning),
-            Self::None => None,
+    /// Replace the options a request names and keep the others. Pack settings
+    /// are kept one by one, but only for the same backend: what one backend's
+    /// pack takes means nothing to another's.
+    pub fn overridden_by(
+        self,
+        topology: Option<String>,
+        tp_degree: Option<usize>,
+        serving_backend: Option<BackendRequest>,
+        pack_settings: Vec<SettingOverride>,
+    ) -> Self {
+        let same_backend = serving_backend.is_none() || serving_backend == self.serving_backend;
+        let mut settings = self.pack_settings;
+        settings
+            .retain(|kept| same_backend && pack_settings.iter().all(|named| named.key != kept.key));
+        settings.extend(pack_settings);
+        Self {
+            topology: topology.unwrap_or(self.topology),
+            tp_degree: tp_degree.unwrap_or(self.tp_degree),
+            serving_backend: serving_backend.or(self.serving_backend),
+            pack_settings: settings,
         }
     }
 }
 
-/// Injected source of backend-specific model tuning.
-pub trait BackendTuningProvider: Send + Sync {
-    fn resolve(&self, model_id: u32, engine_kind: EngineKind) -> BackendLoadTuning;
-}
-
-/// Plans model loads from immutable defaults and an injected tuning provider.
+/// Plans model loads from immutable defaults.
 #[derive(Clone)]
 pub struct ModelLoadPlanner {
     device_info: Arc<DeviceInfo>,
     defaults: ModelLoadDefaults,
-    tuning_provider: Arc<dyn BackendTuningProvider>,
+    /// The backend packs loads are routed to. Without them no load has a
+    /// backend.
+    packs: Option<PackRouting>,
 }
 
 impl ModelLoadPlanner {
-    pub fn new(
-        device_info: Arc<DeviceInfo>,
-        defaults: ModelLoadDefaults,
-        tuning_provider: Arc<dyn BackendTuningProvider>,
-    ) -> Self {
+    pub fn new(device_info: Arc<DeviceInfo>, defaults: ModelLoadDefaults) -> Self {
         Self {
             device_info,
             defaults,
-            tuning_provider,
+            packs: None,
         }
+    }
+
+    /// Route loads to the backend packs of `packs`.
+    pub fn with_pack_routing(mut self, packs: PackRouting) -> Self {
+        self.packs = Some(packs);
+        self
     }
 
     /// Returns the immutable hardware snapshot shared by every load plan.
@@ -149,7 +162,7 @@ impl ModelLoadPlanner {
             self.device_info(),
             &self.defaults,
             options.unwrap_or(&self.defaults.options),
-            self.tuning_provider.as_ref(),
+            self.packs.as_ref(),
         )
     }
 }
@@ -164,20 +177,17 @@ pub struct ModelLoadPlan {
     pub(super) absolute_path: PathBuf,
     pub(super) loader: PackageLoader,
     pub(super) model_file_path: PathBuf,
-    pub(super) serving_backend: ServingBackendDecision,
+    /// The backend pack that serves the load.
+    pub(super) pack: PackRoute,
     pub(super) batch_size: usize,
     pub(super) scheduler_queue_size: usize,
     pub(super) scheduler_max_micro_batch: usize,
     pub(super) scheduler_queue_delay_ms: u64,
     pub(super) queue_overflow_policy: kapsl_scheduler::QueueOverflowPolicy,
     pub(super) priority_weight: u32,
-    pub(super) mesh_topology: kapsl_hal::device_mesh::MeshTopology,
     pub(super) worker_topology: &'static str,
     pub(super) worker_tp_degree: usize,
     pub(super) use_pipeline_backend: bool,
-    pub(super) backend_tuning: BackendLoadTuning,
-    #[cfg(feature = "gpu-device-pool")]
-    pub(super) onnx_peak_concurrency: usize,
     pub(super) isolate_process: bool,
     pub(super) isolate_strict: bool,
 }
@@ -187,25 +197,30 @@ impl ModelLoadPlan {
         self.base_model_id
     }
 
-    pub fn uses_managed_vllm(&self) -> bool {
-        self.serving_backend.selected == ResolvedServingBackend::Vllm
-    }
-
-    pub fn uses_managed_sglang(&self) -> bool {
-        self.serving_backend.selected == ResolvedServingBackend::Sglang
-    }
-
     pub fn manifest(&self) -> &Manifest {
         &self.loader.manifest
     }
 
-    /// Whether placement runs this model on the CPU provider. A managed
-    /// server never does: it sizes its own threads.
-    pub(crate) fn selects_cpu_provider(&self, device_info: &DeviceInfo) -> bool {
-        !self.uses_managed_vllm()
-            && !self.uses_managed_sglang()
-            && select_mesh_devices(&self.loader.manifest.hardware_requirements, device_info)
-                .is_ok_and(|selection| selection.logical_provider == "cpu")
+    /// The backend pack that serves this load.
+    pub fn pack_route(&self) -> &PackRoute {
+        &self.pack
+    }
+
+    /// Whether the load is on a managed backend pack that takes its KV
+    /// memory from the engine, so the runtime has to run a KV control plane
+    /// for it.
+    pub fn uses_managed_pack_kv(&self) -> bool {
+        let pack = self.pack.pack();
+        pack.execution_mode == ExecutionMode::Managed && pack.capabilities.kv_participation
+    }
+
+    /// Whether placement runs this model on the CPU provider: a native pack
+    /// built for the CPU. A managed pack never does: it sizes its own
+    /// threads.
+    pub(crate) fn selects_cpu_provider(&self) -> bool {
+        let pack = self.pack.pack();
+        pack.execution_mode == ExecutionMode::Native
+            && pack.accelerator_profile == AcceleratorProfile::Cpu
     }
 }
 
@@ -218,7 +233,7 @@ pub(super) fn build_model_load_plan(
     device_info: &DeviceInfo,
     defaults: &ModelLoadDefaults,
     options: &ModelLoadOptions,
-    tuning_provider: &dyn BackendTuningProvider,
+    packs: Option<&PackRouting>,
 ) -> Result<ModelLoadPlan, Box<dyn std::error::Error + Send + Sync>> {
     let absolute_path = model_path.canonicalize().map_err(|error| {
         format!(
@@ -234,31 +249,9 @@ pub(super) fn build_model_load_plan(
             base_model_id, replica_id, error
         )
     })?;
-    validate_model_contract(&policy_manifest).map_err(|error| {
-        format!(
-            "Model contract rejected model {} replica {}: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    let preflight_serving_backend = resolve_serving_backend(
-        &policy_manifest,
-        options.serving_backend,
-        device_info.has_cuda,
-    )
-    .map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {}: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    validate_runtime_serving_backend(&policy_manifest, preflight_serving_backend).map_err(
-        |error| {
-            format!(
-                "Serving backend policy rejected model {} replica {}: {}",
-                base_model_id, replica_id, error
-            )
-        },
-    )?;
+    let replica = format!("model {base_model_id} replica {replica_id}");
+    let preflight_pack =
+        resolve_load_backend(&policy_manifest, base_model_id, options, packs, &replica)?;
     let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
@@ -267,40 +260,27 @@ pub(super) fn build_model_load_plan(
     check_requested_device_usable(
         &loader.manifest.hardware_requirements,
         device_info,
-        kapsl_llm::cuda_ordinal::installed().as_deref(),
+        kapsl_hal::cuda_ordinal::installed().as_deref(),
     )?;
-    // Default placement: one visible GPU by available room, not a replica on each.
-    pin_default_cuda_device(
-        &mut loader.manifest.hardware_requirements,
-        device_info,
-        kapsl_llm::cuda_ordinal::installed().as_deref(),
-        base_model_id,
-    );
+    // Default placement: one visible GPU by available room, not a replica on
+    // each. A pack built for the CPU takes no GPU.
+    if preflight_pack.pack().accelerator_profile != AcceleratorProfile::Cpu {
+        pin_default_cuda_device(
+            &mut loader.manifest.hardware_requirements,
+            device_info,
+            kapsl_hal::cuda_ordinal::installed().as_deref(),
+            base_model_id,
+        );
+    }
     let model_file_path = loader.get_model_path();
-    validate_model_contract(&loader.manifest).map_err(|error| {
-        format!(
-            "Model contract rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    let serving_backend = resolve_serving_backend(
+    let pack = resolve_load_backend(
         &loader.manifest,
-        options.serving_backend,
-        device_info.has_cuda,
-    )
-    .map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    validate_runtime_serving_backend(&loader.manifest, serving_backend).map_err(|error| {
-        format!(
-            "Serving backend policy rejected model {} replica {} after package load: {}",
-            base_model_id, replica_id, error
-        )
-    })?;
-    if serving_backend != preflight_serving_backend {
+        base_model_id,
+        options,
+        packs,
+        &format!("{replica} after package load"),
+    )?;
+    if !pack.same_pack_and_settings(&preflight_pack) {
         return Err(format!(
             "Serving backend policy for model {} replica {} changed while the package was loading; refusing a time-of-check/time-of-use mismatch",
             base_model_id, replica_id
@@ -318,18 +298,22 @@ pub(super) fn build_model_load_plan(
     let priority_weight = resolve_model_priority_weight(&loader.manifest, base_model_id);
     let pipeline_stages = manifest_llm_pipeline_stages(&loader.manifest);
     let requested_topology = options.topology.trim().to_ascii_lowercase();
-    let topology_choice = serving_backend_strategy(serving_backend.selected)
-        .topology_override(&requested_topology, options.tp_degree)
-        .unwrap_or_else(|| {
-            resolve_effective_topology_choice(
-                &loader.manifest,
-                &options.topology,
-                options.tp_degree,
-                pipeline_stages.as_deref(),
-            )
-        });
+    let managed_pack_topology = match pack.pack().execution_mode {
+        ExecutionMode::Managed => {
+            managed_pack_topology(&pack, &requested_topology, options.tp_degree)?
+        }
+        ExecutionMode::Native => None,
+    };
+    let topology_choice = managed_pack_topology.unwrap_or_else(|| {
+        resolve_effective_topology_choice(
+            &loader.manifest,
+            &options.topology,
+            options.tp_degree,
+            pipeline_stages.as_deref(),
+        )
+    });
     let EffectiveTopologyChoice {
-        mesh_topology,
+        mesh_topology: _,
         worker_topology,
         worker_tp_degree,
         use_pipeline_backend,
@@ -347,8 +331,6 @@ pub(super) fn build_model_load_plan(
         defaults.batch_size,
         Some(model_file_path.as_path()),
     );
-    let engine_kind = EngineKind::resolve(&loader.manifest);
-    let backend_tuning = tuning_provider.resolve(base_model_id, engine_kind);
 
     Ok(ModelLoadPlan {
         base_model_id,
@@ -356,50 +338,62 @@ pub(super) fn build_model_load_plan(
         replica_id,
         absolute_path,
         model_file_path,
-        serving_backend,
+        pack,
         batch_size: defaults.batch_size,
         scheduler_queue_size: defaults.scheduler_queue_size,
         scheduler_max_micro_batch,
         scheduler_queue_delay_ms,
         queue_overflow_policy,
         priority_weight,
-        mesh_topology,
         worker_topology,
         worker_tp_degree,
         use_pipeline_backend,
-        backend_tuning: backend_tuning.clone(),
-        #[cfg(feature = "gpu-device-pool")]
-        onnx_peak_concurrency: onnx_peak_sessions(engine_kind, &backend_tuning),
         isolate_process: resolve_isolate_process(&loader.manifest),
         isolate_strict: resolve_isolate_process_strict(&loader.manifest),
         loader,
     })
 }
 
-/// Sessions an ONNX model has busy at peak: the load tuning's concurrency hint,
-/// one for a generative model or no tuning. Sizes the arena peak plan, both for
-/// an in-process load and for the parent's lease on an isolated worker (the
-/// worker gets the same tuning, so it opens the same number of sessions).
-pub(crate) fn onnx_peak_sessions(engine_kind: EngineKind, tuning: &BackendLoadTuning) -> usize {
-    match tuning {
-        BackendLoadTuning::Onnx(_) if engine_kind.is_onnx_generate() => 1,
-        BackendLoadTuning::Onnx(tuning) => {
-            tuning.peak_concurrency_hint.unwrap_or(1).max(1) as usize
-        }
-        BackendLoadTuning::None => 1,
-    }
+/// Choose the backend pack that serves the model of `manifest`. `model_id`
+/// is the model it is for; `replica` names the load in the refusal.
+fn resolve_load_backend(
+    manifest: &Manifest,
+    model_id: u32,
+    options: &ModelLoadOptions,
+    packs: Option<&PackRouting>,
+    replica: &str,
+) -> Result<PackRoute, String> {
+    let packs = packs.ok_or_else(|| {
+        format!(
+            "Backend selection rejected {replica}: this engine has no backend packs to serve \
+             model `{}`",
+            manifest.project_name
+        )
+    })?;
+    packs
+        .route_load(
+            manifest,
+            Some(model_id),
+            options.serving_backend.as_ref(),
+            &options.pack_settings,
+        )
+        .map_err(|refusal| match refusal {
+            PackRouteRefusal::Contract(error) => {
+                format!("Model contract rejected {replica}: {error}")
+            }
+            PackRouteRefusal::Selection(error) => {
+                format!("Backend selection rejected {replica}: {error}")
+            }
+        })
 }
 
 /// Startup models that placement runs on the CPU provider. Each starts as one
 /// replica, so this is the number of CPU replicas the thread budget is split
 /// between.
-pub fn count_cpu_startup_replicas<'a>(
-    plans: impl IntoIterator<Item = &'a ModelLoadPlan>,
-    device_info: &DeviceInfo,
-) -> usize {
+pub fn count_cpu_startup_replicas<'a>(plans: impl IntoIterator<Item = &'a ModelLoadPlan>) -> usize {
     plans
         .into_iter()
-        .filter(|plan| plan.selects_cpu_provider(device_info))
+        .filter(|plan| plan.selects_cpu_provider())
         .count()
 }
 
@@ -407,179 +401,190 @@ pub fn count_cpu_startup_replicas<'a>(
 pub fn device_memory_bootstrap_plan<'a>(
     plans: impl IntoIterator<Item = &'a ModelLoadPlan>,
     device_info: &DeviceInfo,
-    backend_packs: &dyn BackendPacks,
 ) -> Result<DeviceMemoryBootstrapPlan, String> {
     let mut bootstrap = DeviceMemoryBootstrapPlan::default();
     for plan in plans {
-        let selection =
-            select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
-        let cuda_device_ids: Vec<_> = selection
-            .devices
-            .iter()
-            .filter(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"))
-            .map(|device| device.id)
-            .collect();
-        if cuda_device_ids.is_empty() {
-            continue;
-        }
-        if plan.isolate_process {
-            // Do not let a new implicit parent allocation starve the child
-            // before it loads. Non-strict fallback remains safe: it loads
-            // in-process without a runtime-owned pool if worker startup fails.
-            for &device_id in &cuda_device_ids {
-                bootstrap.mark_isolated_worker(device_id);
-            }
-            continue;
-        }
-
-        let kind = EngineKind::resolve(&plan.loader.manifest);
-        let onnx_pool_opt_in = onnx_cuda_pool_opt_in();
-        let signed_accelerator_pack = kind.uses_onnx_session()
-            && backend_packs.onnx_uses_accelerator_pack(&plan.loader.manifest, device_info);
-        let own_kv_pool = llama_cpp_kv_is_elastic(kind, &plan.loader.manifest);
-        let wants_pool = plan_pool_route(
-            &mut bootstrap,
-            &cuda_device_ids,
-            !own_kv_pool && route_uses_shared_pool(kind, onnx_pool_opt_in, signed_accelerator_pack),
-        );
-
-        if kind.uses_onnx_session() {
-            let model_bytes = std::fs::metadata(&plan.model_file_path)
-                .map_err(|error| {
-                    format!(
-                        "stat ONNX model {}: {error}",
-                        plan.model_file_path.display()
-                    )
-                })?
-                .len() as usize;
-            let per_device_model_bytes = if plan.use_pipeline_backend {
-                model_bytes.saturating_add(cuda_device_ids.len().saturating_sub(1))
-                    / cuda_device_ids.len().max(1)
-            } else {
-                model_bytes
-            };
-            plan_onnx_device_demand(
-                &mut bootstrap,
-                &cuda_device_ids,
-                wants_pool,
-                per_device_model_bytes,
-                plan.onnx_peak_concurrency,
-                (plan.base_model_id, plan.replica_id),
-            );
-            continue;
-        }
-
-        // Native CUDA allocates weights and execution scratch from the runtime
-        // pool. A swap uploads the replacement before dropping the active
-        // weights, so automatic sizing must include the two-copy peak rather
-        // than falling back to the generic 512 MiB demand floor.
-        if kind == EngineKind::Native && wants_pool {
-            let weight_bytes = planned_external_weight_bytes(kind, &plan.model_file_path)?;
-            let pooled_bytes = planned_native_pool_bytes(weight_bytes);
-            for &device_id in &cuda_device_ids {
-                bootstrap.add_pooled_allocation(
-                    device_id,
-                    format!(
-                        "bootstrap-native:{}:{}:{}",
-                        plan.base_model_id, plan.replica_id, device_id
-                    ),
-                    pooled_bytes,
-                );
-            }
-            continue;
-        }
-
-        let bytes = planned_external_weight_bytes(kind, &plan.model_file_path)?;
-        if bytes == 0 {
-            continue;
-        }
-        for &device_id in &cuda_device_ids {
-            // Every GGUF model runs on llama.cpp, so it shares weights by path.
-            let allocation_id = if kind.is_gguf() {
-                // llama.cpp shares immutable weights by canonical model path.
-                format!("bootstrap-gguf:{}", plan.model_file_path.display())
-            } else {
-                // Native backends currently allocate one weight copy per engine.
-                format!(
-                    "bootstrap-{}:{}:{}:{}",
-                    kind.label(),
-                    plan.base_model_id,
-                    plan.replica_id,
-                    device_id
-                )
-            };
-            bootstrap.add_external_allocation(device_id, allocation_id, bytes);
-            // GGUF/native execution scratch is not served by the KV pool.
-            // Reserve a backend-specific load/context workspace estimate so
-            // automatic pool sizing cannot consume that headroom first.
-            let scratch_bytes = (bytes / 8).max(256 * 1024 * 1024);
-            bootstrap.add_external_allocation(
-                device_id,
-                format!(
-                    "bootstrap-scratch:{}:{}:{}",
-                    plan.base_model_id, plan.replica_id, device_id
-                ),
-                scratch_bytes,
-            );
-        }
+        plan_pack_device_demand(&mut bootstrap, plan, device_info)?;
     }
     Ok(bootstrap)
 }
 
-/// Mark the model's devices as pool consumers when its route allocates from
-/// the runtime pool: automatic mode then provisions one there (and only there).
-#[cfg(feature = "gpu-device-pool")]
-fn plan_pool_route(
-    bootstrap: &mut DeviceMemoryBootstrapPlan,
-    cuda_device_ids: &[usize],
-    uses_pool: bool,
-) -> bool {
-    if uses_pool {
-        for &device_id in cuda_device_ids {
-            bootstrap.mark_pool_consumer(device_id);
-        }
+/// The topology a managed pack's server takes from the placement request as
+/// given: a tensor-parallel request runs its ranks on that many devices, up
+/// to the pack's `limits.tensor_parallel`. `None` leaves the choice to the
+/// generic resolution.
+fn managed_pack_topology(
+    route: &PackRoute,
+    requested_topology: &str,
+    tp_degree: usize,
+) -> Result<Option<EffectiveTopologyChoice>, String> {
+    if !matches!(requested_topology, "tensor-parallel" | "tensor_parallel") {
+        return Ok(None);
     }
-    uses_pool
+    let degree = tp_degree.max(1);
+    let most = route
+        .pack()
+        .limits
+        .and_then(|limits| limits.tensor_parallel)
+        .map(|most| u64::from(most.get()));
+    if let Some(most) = most.filter(|most| degree as u64 > *most) {
+        return Err(format!(
+            "backend pack {} runs at most {most} tensor-parallel rank(s), and {degree} were \
+             requested",
+            route.pack_name()
+        ));
+    }
+    Ok(Some(EffectiveTopologyChoice {
+        mesh_topology: kapsl_hal::device_mesh::MeshTopology::TensorParallel {
+            degree,
+            mesh_shape: (1, degree),
+        },
+        worker_topology: "tensor-parallel",
+        worker_tp_degree: degree,
+        use_pipeline_backend: false,
+    }))
 }
 
-/// Plan one ONNX model's device memory for automatic pool sizing.
+/// The device memory of a load on a backend pack, on the device its replica
+/// is placed on: its fixed accelerator bytes, the model's weights and their
+/// workspace, as the pack's manifest estimates them, and for the ONNX pack at
+/// least what Kapsl 0.3.2 planned ([`planned_device_bytes`]). A pack that takes the
+/// runtime's device allocator draws them from the device pool. A pack that
+/// allocates its device memory itself and takes its KV memory from the
+/// engine keeps them beside the pool and its KV in it, unless the model's
+/// KV is elastic and lives in a pool of its own: because its package says
+/// so, or by default where the device can hold such pools
+/// ([`MemoryAuthority::engine_kv_resize`]). Any other pack takes nothing from
+/// the pool.
 ///
-/// On ORT's own arena it is external demand sized to its peak under load.
-/// When its allocations come from the runtime pool (the pool opt-in, or a
-/// signed native accelerator pack's governed allocator), weights plus
-/// per-session arenas/workspaces are pooled demand, sized explicitly:
-/// serialized model bytes alone are not a peak device-memory plan.
+/// [`MemoryAuthority::engine_kv_resize`]: crate::runtime::memory::MemoryAuthority::engine_kv_resize
 #[cfg(feature = "gpu-device-pool")]
-fn plan_onnx_device_demand(
+fn plan_pack_device_demand(
     bootstrap: &mut DeviceMemoryBootstrapPlan,
-    cuda_device_ids: &[usize],
-    pooled: bool,
-    per_device_model_bytes: usize,
-    sessions: usize,
-    (model_id, replica_id): (u32, u32),
-) {
-    if !pooled {
-        let peak = onnx_arena_peak_bytes(per_device_model_bytes, sessions);
-        for &device_id in cuda_device_ids {
-            bootstrap.add_external_allocation(
-                device_id,
-                format!("bootstrap-onnx-arena:{model_id}:{replica_id}:{device_id}"),
-                peak,
-            );
+    plan: &ModelLoadPlan,
+    device_info: &DeviceInfo,
+) -> Result<(), String> {
+    let route = &plan.pack;
+    let pack = route.pack();
+    let governed = super::pack_replica::takes_device_pool(pack);
+    if !governed && !super::pack_replica::takes_engine_kv(pack) {
+        return Ok(());
+    }
+    let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
+    // An isolated worker plans its model as replica 0 of its own process.
+    let isolated = plan.isolate_process && pack.execution_mode == ExecutionMode::Native;
+    let replica_id = if isolated { 0 } else { plan.replica_id };
+    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, replica_id) else {
+        // No CUDA device to place on: the load itself says why.
+        return Ok(());
+    };
+    if isolated {
+        // The worker allocates in its own process: keep its device free of
+        // a pool this process would provision for it.
+        for device_id in device_ids {
+            bootstrap.mark_isolated_worker(device_id);
         }
-        return;
+        return Ok(());
     }
-    let workspace_per_session = (per_device_model_bytes / 2).max(256 * 1024 * 1024);
-    let pooled_bytes = per_device_model_bytes
-        .saturating_add(workspace_per_session)
-        .saturating_mul(sessions);
-    for &device_id in cuda_device_ids {
-        bootstrap.add_pooled_allocation(
-            device_id,
-            format!("bootstrap-onnx:{model_id}:{replica_id}:{device_id}"),
-            pooled_bytes,
+    let model_bytes = std::fs::metadata(&plan.model_file_path)
+        .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
+        .len();
+    let bytes = usize::try_from(planned_device_bytes(route, model_bytes)).unwrap_or(usize::MAX);
+    for device_id in device_ids {
+        let allocation = format!(
+            "bootstrap-pack:{}:{}:{}:{device_id}",
+            pack.backend, plan.base_model_id, plan.replica_id
         );
+        if governed {
+            bootstrap.mark_pool_consumer(device_id);
+            bootstrap.add_pooled_allocation(device_id, allocation, bytes);
+            continue;
+        }
+        match route.kv.live_resize {
+            LiveResize::On(_) => {}
+            LiveResize::Unset
+                if !pack_quota_is_set(PoolBackend::named(&pack.backend), device_id) =>
+            {
+                bootstrap.mark_pool_consumer_without_elastic_kv(device_id);
+            }
+            LiveResize::Unset | LiveResize::Off => bootstrap.mark_pool_consumer(device_id),
+        }
+        bootstrap.add_external_allocation(device_id, allocation, bytes);
     }
+    Ok(())
+}
+
+/// The device bytes startup plans for a model of `model_bytes` on `route`:
+/// the pack's estimate ([`pack_device_demand_bytes`]), and for the ONNX
+/// pack at least what Kapsl 0.3.2 planned ([`onnx_pool_demand_bytes`]).
+#[cfg(feature = "gpu-device-pool")]
+fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
+    let pack = route.pack();
+    let estimate = pack_device_demand_bytes(&pack.memory, model_bytes);
+    if PoolBackend::named(&pack.backend) != crate::runtime::memory::ONNX_POOL_BACKEND {
+        return estimate;
+    }
+    let sessions = route
+        .settings
+        .get(ONNX_TUNING_SETTING)
+        .and_then(|tuning| tuning.get("peak_concurrency_hint"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    estimate.max(onnx_pool_demand_bytes(model_bytes, sessions))
+}
+
+/// The ONNX pack's setting that holds its ONNX Runtime session settings.
+#[cfg(feature = "gpu-device-pool")]
+const ONNX_TUNING_SETTING: &str = "onnx_tuning";
+
+/// The least workspace Kapsl 0.3.2 planned for each ONNX session in the
+/// device pool.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+const ONNX_POOL_WORKSPACE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What Kapsl 0.3.2 planned in the device pool for an ONNX model on a GPU:
+/// the weights and a workspace of half the weights, at least 256 MiB, for
+/// each session the model may run at once (`onnx_tuning`'s
+/// `peak_concurrency_hint`, which `kapsl run` sets to 4 by default).
+///
+/// The ONNX pack estimates one workspace of a quarter of the weights. For
+/// four ONNX models that sized a 3.8 GB pool, in which one model's weights
+/// and another model's cuDNN workspace were refused (0.3.3 beta GPU run,
+/// stage s09). Kapsl 0.3.2 planned a 9.4 GB pool for the same models and
+/// served them.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn onnx_pool_demand_bytes(model_bytes: u64, sessions: u64) -> u64 {
+    model_bytes
+        .saturating_add((model_bytes / 2).max(ONNX_POOL_WORKSPACE_FLOOR_BYTES))
+        .saturating_mul(sessions.max(1))
+}
+
+/// The device bytes a pack's manifest estimates for a model of
+/// `model_bytes`: its fixed accelerator bytes, the weights, and the
+/// workspace for them, at least the pack's minimum.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn pack_device_demand_bytes(
+    memory: &kapsl_pack_manifest::MemoryEstimate,
+    model_bytes: u64,
+) -> u64 {
+    memory
+        .accelerator_bytes
+        .unwrap_or(0)
+        .saturating_add(model_bytes)
+        .saturating_add(pack_workspace_bytes(memory, model_bytes))
+}
+
+/// The workspace a pack's manifest estimates for a model of `model_bytes`:
+/// its share of the weights, at least the pack's minimum.
+pub(crate) fn pack_workspace_bytes(
+    memory: &kapsl_pack_manifest::MemoryEstimate,
+    model_bytes: u64,
+) -> u64 {
+    u64::try_from(
+        u128::from(model_bytes) * u128::from(memory.workspace_weight_ppm.unwrap_or(0)) / 1_000_000,
+    )
+    .unwrap_or(u64::MAX)
+    .max(memory.minimum_workspace_bytes.unwrap_or(0))
 }
 
 /// Opt-in that puts ONNX CUDA sessions back on the shared Kapsl GPU pool.
@@ -596,49 +601,6 @@ pub(crate) fn onnx_cuda_pool_opt_in() -> bool {
     std::env::var(ONNX_CUDA_POOL_ENV)
         .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
         .unwrap_or(false)
-}
-
-/// Whether `kind` draws its device memory from the shared pool. A GGUF
-/// generation model on the signed llama.cpp pack keeps its KV there.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn kind_uses_shared_pool(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
-    if kind.uses_onnx_session() {
-        return onnx_pool_opt_in;
-    }
-    // Pooled GGUF tasks run on plain llama.cpp buffers with no shared-pool
-    // participation.
-    kind.is_gguf_generate()
-}
-
-/// Whether a GGUF model on the signed llama.cpp pack keeps its KV, and the
-/// table that maps it, in its own elastic pool
-/// (`metadata.serving.llama_cpp.live_resize`). Such a model takes nothing from
-/// the device pool, so automatic mode must not provision one for it: the pool
-/// is one fixed allocation, and its growth room would sit unused. A setting
-/// that does not parse counts as off here; the load itself refuses it.
-#[cfg(feature = "gpu-device-pool")]
-pub(crate) fn llama_cpp_kv_is_elastic(kind: EngineKind, manifest: &Manifest) -> bool {
-    kind.is_gguf_generate()
-        && matches!(
-            ElasticKvPolicy::from_manifest(manifest, ResolvedServingBackend::LlamaCpp.as_str()),
-            Ok(Some(_))
-        )
-}
-
-/// Whether the route a model loads on draws its device memory from the runtime
-/// pool, so automatic mode must provision one on its devices.
-/// `signed_accelerator_pack` says an ONNX model resolves to a signed native
-/// accelerator pack: such a pack must use the governed device allocator
-/// (`BackendManager` rejects one that does not), which allocates from the
-/// runtime-owned pool and refuses to start without it.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn route_uses_shared_pool(
-    kind: EngineKind,
-    onnx_pool_opt_in: bool,
-    signed_accelerator_pack: bool,
-) -> bool {
-    kind_uses_shared_pool(kind, onnx_pool_opt_in)
-        || (kind.uses_onnx_session() && signed_accelerator_pack)
 }
 
 /// Whether an engine's CUDA claim is ORT's own arena, which the memory
@@ -679,94 +641,18 @@ pub fn onnx_arena_peak_bytes(model_bytes: usize, sessions: usize) -> usize {
         .saturating_mul(sessions.max(1))
 }
 
-/// Raise an ONNX backend's CUDA workspace claim to the arena peak.
-///
-/// The backend plans weights for every session but one workspace of
-/// `max(model / 4, 64 MiB)`. Applies only to the backend-managed CUDA claims of
-/// a session pool (weights at least one model copy), where sessions are the
-/// weights divided by the model size; anything else is left as planned.
-pub(crate) fn raise_onnx_arena_claims_to_peak(
-    report: &mut kapsl_engine_api::MemoryReport,
-    model_bytes: usize,
-) {
-    use kapsl_engine_api::{MemoryAllocationClass, MemoryAllocationSource, MemoryDomain};
-    if model_bytes == 0 {
-        return;
-    }
-    let weights = report.allocations.iter().find(|allocation| {
-        matches!(allocation.domain, MemoryDomain::Cuda { .. })
-            && allocation.class == MemoryAllocationClass::PersistentWeights
-            && allocation.source == MemoryAllocationSource::BackendManaged
-    });
-    let Some(weights) = weights else { return };
-    if weights.bytes < model_bytes {
-        return;
-    }
-    let sessions = weights.bytes / model_bytes;
-    let domain = weights.domain.clone();
-    let peak_workspace =
-        onnx_arena_workspace_per_session_bytes(model_bytes).saturating_mul(sessions.max(1));
-    for allocation in report.allocations.iter_mut() {
-        if allocation.domain == domain
-            && allocation.class == MemoryAllocationClass::TransientWorkspace
-            && allocation.source == MemoryAllocationSource::BackendManaged
-        {
-            allocation.bytes = allocation.bytes.max(peak_workspace);
-        }
-    }
-}
-
-#[cfg(feature = "gpu-device-pool")]
-fn planned_native_pool_bytes(weight_bytes: usize) -> usize {
-    let scratch_bytes = (weight_bytes / 8).max(256 * 1024 * 1024);
-    weight_bytes.saturating_mul(2).saturating_add(scratch_bytes)
-}
-
-#[cfg(feature = "gpu-device-pool")]
-fn planned_external_weight_bytes(kind: EngineKind, model_path: &Path) -> Result<usize, String> {
-    if kind == EngineKind::Native {
-        // Mirror NativeBackend::planned_weight_bytes: a manifest may point at
-        // one shard, but the backend loads every sibling safetensors shard.
-        let model_dir = if model_path.is_dir() {
-            model_path
-        } else {
-            model_path.parent().unwrap_or(model_path)
-        };
-        let mut bytes = 0usize;
-        for entry in std::fs::read_dir(model_dir)
-            .map_err(|error| format!("read model directory {}: {error}", model_dir.display()))?
-        {
-            let entry = entry.map_err(|error| {
-                format!("read model entry under {}: {error}", model_dir.display())
-            })?;
-            if entry.path().extension().and_then(|value| value.to_str()) == Some("safetensors") {
-                bytes = bytes.saturating_add(
-                    entry
-                        .metadata()
-                        .map_err(|error| {
-                            format!("stat model shard {}: {error}", entry.path().display())
-                        })?
-                        .len() as usize,
-                );
-            }
-        }
-        return Ok(bytes);
-    }
-
-    let bytes = std::fs::metadata(model_path)
-        .map_err(|error| format!("stat model {}: {error}", model_path.display()))?
-        .len() as usize;
-    Ok(bytes)
-}
-
 /// Spawn the isolated worker, if the plan asks for one. `memory` is the
 /// parent's reservation for it (see [`reserve_isolated_worker_memory`]): it is
 /// tied to the worker's life, and dropped here when no worker is kept.
 /// `offline` is the parent's backend-pack setting, which the worker inherits.
+/// The worker plans the model with `serving_backend`, the backend the load
+/// request named, and `pack_settings`, the settings of its backend pack.
 pub(super) async fn start_isolated_worker(
     plan: &ModelLoadPlan,
     memory: Option<IsolatedWorkerMemory>,
     offline: bool,
+    serving_backend: Option<BackendRequest>,
+    pack_settings: Vec<String>,
 ) -> Result<Option<Arc<WorkerProcess>>, Box<dyn std::error::Error + Send + Sync>> {
     if !plan.isolate_process {
         return Ok(None);
@@ -787,8 +673,8 @@ pub(super) async fn start_isolated_worker(
         plan.scheduler_queue_delay_ms,
         plan.worker_topology,
         plan.worker_tp_degree,
-        plan.serving_backend.load_request(),
-        plan.backend_tuning.onnx(),
+        serving_backend,
+        pack_settings,
         offline,
     ) {
         Ok(worker) => {
@@ -839,206 +725,6 @@ pub(super) async fn start_isolated_worker(
 mod device_memory_plan_tests {
     use super::*;
 
-    fn scratch_dir(name: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("kapsl-{name}-{}-{nonce}", std::process::id()))
-    }
-
-    #[test]
-    fn bootstrap_weight_estimate_uses_the_gguf_file_size() {
-        let root = scratch_dir("gguf-bootstrap-plan");
-        std::fs::create_dir_all(&root).unwrap();
-        let model = root.join("model.gguf");
-        std::fs::write(&model, vec![0u8; 4096]).unwrap();
-
-        let bytes = planned_external_weight_bytes(EngineKind::GgufGenerate, &model).unwrap();
-        assert_eq!(bytes, 4096);
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn native_directory_estimate_sums_only_safetensor_shards() {
-        let root = scratch_dir("native-bootstrap-plan");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("model-1.safetensors"), vec![0u8; 100]).unwrap();
-        std::fs::write(root.join("model-2.safetensors"), vec![0u8; 250]).unwrap();
-        std::fs::write(root.join("tokenizer.json"), vec![0u8; 999]).unwrap();
-
-        assert_eq!(
-            planned_external_weight_bytes(EngineKind::Native, &root).unwrap(),
-            350
-        );
-        assert_eq!(
-            planned_external_weight_bytes(EngineKind::Native, &root.join("model-1.safetensors"))
-                .unwrap(),
-            350,
-            "a manifest pointing at one shard must account every sibling shard"
-        );
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    const ONNX_KINDS: [EngineKind; 5] = [
-        EngineKind::OnnxForward,
-        EngineKind::OnnxDetect,
-        EngineKind::OnnxClassify,
-        EngineKind::OnnxEmbed,
-        EngineKind::OnnxGenerate,
-    ];
-
-    #[test]
-    fn signed_onnx_accelerator_packs_use_the_pool_by_default() {
-        for kind in ONNX_KINDS {
-            assert!(
-                route_uses_shared_pool(kind, false, true),
-                "{kind:?} signed GPU pack"
-            );
-            assert!(
-                !route_uses_shared_pool(kind, false, false),
-                "{kind:?} CPU pack keeps its own arena"
-            );
-            assert!(
-                route_uses_shared_pool(kind, true, false),
-                "{kind:?} opted in"
-            );
-        }
-        // The signed ONNX route says nothing about GGUF or native models.
-        for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            assert_eq!(
-                route_uses_shared_pool(kind, false, true),
-                kind_uses_shared_pool(kind, false),
-                "{kind:?}"
-            );
-        }
-    }
-
-    /// The v0.3.0 qualification's default ONNX-only starts (signed onnx/cuda12
-    /// and onnx/tensorrt10, no explicit pool mode) got no pool, and the pack
-    /// refused to start without one.
-    #[cfg(feature = "gpu-device-pool")]
-    #[test]
-    fn a_default_onnx_only_start_on_signed_gpu_packs_plans_a_pool_that_holds_it() {
-        const MIB: usize = 1024 * 1024;
-        let resnet = 102_576_593;
-        let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-        let pooled = plan_pool_route(
-            &mut bootstrap,
-            &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, true),
-        );
-        plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
-        let (minimum_pooled, external) = bootstrap
-            .implicit_pool_demand(0)
-            .expect("automatic mode provisions a pool for the governed allocator");
-        assert_eq!(minimum_pooled, resnet + 256 * MIB);
-        assert_eq!(external, 0, "the pool holds it; no ORT arena outside it");
-
-        // A route on ORT's own arena: external, no pool.
-        let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-        let pooled = plan_pool_route(
-            &mut bootstrap,
-            &[0],
-            route_uses_shared_pool(EngineKind::OnnxClassify, false, false),
-        );
-        plan_onnx_device_demand(&mut bootstrap, &[0], pooled, resnet, 1, (0, 0));
-        assert_eq!(bootstrap.implicit_pool_demand(0), None);
-    }
-
-    /// GGUF on the signed llama.cpp pack already asks for the pool by default:
-    /// its weights and scratch stay external, its KV lives in the pool.
-    #[cfg(feature = "gpu-device-pool")]
-    #[test]
-    fn a_default_gguf_start_on_the_signed_pack_plans_a_pool() {
-        let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-        let uses_pool = kind_uses_shared_pool(EngineKind::GgufGenerate, false);
-        plan_pool_route(&mut bootstrap, &[0], uses_pool);
-        bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
-        bootstrap.add_external_allocation(0, "bootstrap-scratch:1:0:0", 268_435_456);
-        assert_eq!(bootstrap.implicit_pool_demand(0), Some((0, 759_835_488)));
-    }
-
-    /// With `live_resize` the model's KV and block table live in its own
-    /// elastic pool, so a start with only such models provisions no device
-    /// pool, whose growth room nothing would use.
-    #[test]
-    fn a_gguf_model_with_its_own_elastic_kv_pool_plans_no_device_pool() {
-        let manifest = |live_resize: &str| Manifest {
-            project_name: "qwen".to_string(),
-            framework: "gguf".to_string(),
-            version: "1.0.0".to_string(),
-            created_at: String::new(),
-            model_file: "model.gguf".to_string(),
-            format: Some("gguf".to_string()),
-            model_type: None,
-            task: None,
-            metadata: Some(
-                serde_yaml::from_str(&format!(
-                    "serving:\n  llama_cpp:\n    live_resize: {live_resize}\n"
-                ))
-                .unwrap(),
-            ),
-            hardware_requirements: kapsl_core::HardwareRequirements::default(),
-            cron_jobs: Vec::new(),
-        };
-        let elastic = manifest("true");
-        let generate = EngineKind::GgufGenerate;
-        assert!(llama_cpp_kv_is_elastic(generate, &elastic));
-        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("false")));
-        // Pooled tasks ignore it; they have no KV pool of either kind.
-        assert!(!llama_cpp_kv_is_elastic(EngineKind::GgufEmbed, &elastic));
-        // A value the load will refuse does not change the plan.
-        assert!(!llama_cpp_kv_is_elastic(generate, &manifest("5")));
-
-        for (manifest, pool) in [
-            (&elastic, None),
-            (&manifest("false"), Some((0, 491_400_032))),
-        ] {
-            let mut bootstrap = DeviceMemoryBootstrapPlan::default();
-            let own_kv_pool = llama_cpp_kv_is_elastic(generate, manifest);
-            plan_pool_route(
-                &mut bootstrap,
-                &[0],
-                !own_kv_pool && route_uses_shared_pool(generate, false, false),
-            );
-            bootstrap.add_external_allocation(0, "bootstrap-gguf:qwen", 491_400_032);
-            assert_eq!(bootstrap.implicit_pool_demand(0), pool);
-        }
-    }
-
-    /// Pooled GGUF tasks stay on plain llama.cpp buffers.
-    #[test]
-    fn pooled_gguf_tasks_take_nothing_from_the_device_pool() {
-        assert!(!kind_uses_shared_pool(EngineKind::GgufEmbed, false));
-    }
-
-    #[test]
-    fn onnx_is_off_the_shared_pool_by_default_and_other_kinds_are_unaffected() {
-        for kind in [
-            EngineKind::OnnxForward,
-            EngineKind::OnnxDetect,
-            EngineKind::OnnxClassify,
-            EngineKind::OnnxEmbed,
-            EngineKind::OnnxGenerate,
-        ] {
-            assert!(!kind_uses_shared_pool(kind, false), "{kind:?} default");
-            assert!(kind_uses_shared_pool(kind, true), "{kind:?} opted in");
-        }
-        // The opt-in is about ONNX only: GGUF and native decide as before.
-        for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            assert_eq!(
-                kind_uses_shared_pool(kind, false),
-                kind_uses_shared_pool(kind, true),
-                "{kind:?} must not depend on the ONNX opt-in"
-            );
-        }
-        assert!(kind_uses_shared_pool(EngineKind::GgufGenerate, false));
-        assert!(!kind_uses_shared_pool(EngineKind::Native, false));
-    }
-
     #[test]
     fn only_onnx_on_its_own_arena_has_its_claim_held() {
         for kind in [
@@ -1086,65 +772,44 @@ mod device_memory_plan_tests {
         assert_eq!(onnx_arena_workspace_per_session_bytes(big), big / 10 * 9);
         assert_eq!(onnx_arena_peak_bytes(big, 0), big + big / 10 * 9);
     }
+}
 
-    #[test]
-    fn admission_claim_for_onnx_on_its_own_arena_is_raised_to_the_peak() {
-        use kapsl_engine_api::{
-            MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
-            MemoryReport,
-        };
-        let model = 102_576_593usize;
-        let cuda = MemoryDomain::Cuda { device_id: 0 };
-        // What the SDK's ONNX backend plans on ORT's own arena: weights for
-        // every session, one workspace of max(model / 4, 64 MiB).
-        let planned = |source| MemoryReport {
-            allocations: vec![
-                MemoryAllocation {
-                    allocation_id: "m".into(),
-                    domain: cuda.clone(),
-                    class: MemoryAllocationClass::PersistentWeights,
-                    source,
-                    bytes: model * 4,
-                },
-                MemoryAllocation {
-                    allocation_id: "m:workspace".into(),
-                    domain: cuda.clone(),
-                    class: MemoryAllocationClass::TransientWorkspace,
-                    source,
-                    bytes: (model / 4).max(64 * 1024 * 1024),
-                },
-            ],
-        };
+#[cfg(test)]
+mod load_options_tests {
+    use super::*;
 
-        let mut report = planned(MemoryAllocationSource::BackendManaged);
-        raise_onnx_arena_claims_to_peak(&mut report, model);
-        let total: usize = report.allocations.iter().map(|a| a.bytes).sum();
-        assert_eq!(total, onnx_arena_peak_bytes(model, 4));
-        assert!(total >= 1_761_607_680, "covers ResNet-50's measured peak");
+    fn settings(pairs: &[&str]) -> Vec<SettingOverride> {
+        pairs.iter().map(|pair| pair.parse().unwrap()).collect()
+    }
 
-        // Pool-managed claims (the opt-in path) are left as the backend planned them.
-        let mut pooled = planned(MemoryAllocationSource::RuntimeManaged);
-        raise_onnx_arena_claims_to_peak(&mut pooled, model);
-        assert_eq!(pooled, planned(MemoryAllocationSource::RuntimeManaged));
-
-        // A split of one model across devices has less than one model copy per device.
-        let mut split = planned(MemoryAllocationSource::BackendManaged);
-        split.allocations[0].bytes = model / 2;
-        let before = split.clone();
-        raise_onnx_arena_claims_to_peak(&mut split, model);
-        assert_eq!(split, before);
+    fn kept() -> ModelLoadOptions {
+        ModelLoadOptions::new("tensor-parallel", 2)
+            .with_serving_backend(Some(BackendRequest::Pack("vllm".to_string())))
+            .with_pack_settings(settings(&["threads=4", "batch=8"]))
     }
 
     #[test]
-    fn native_pool_estimate_includes_hot_swap_two_copy_peak() {
-        const GIB: usize = 1024 * 1024 * 1024;
-        let weights = 2 * GIB + 200 * 1024 * 1024;
-        let scratch = (weights / 8).max(256 * 1024 * 1024);
+    fn a_request_replaces_only_the_options_it_names() {
+        let same = kept().overridden_by(None, None, None, Vec::new());
+        assert_eq!(same.topology, "tensor-parallel");
+        assert_eq!(same.tp_degree, 2);
+        assert_eq!(same.serving_backend, kept().serving_backend);
+        assert_eq!(same.pack_settings, kept().pack_settings);
 
-        assert_eq!(
-            planned_native_pool_bytes(weights),
-            weights.saturating_mul(2).saturating_add(scratch)
-        );
-        assert!(planned_native_pool_bytes(weights) > 4 * GIB);
+        let named = kept().overridden_by(None, Some(4), None, settings(&["threads=6"]));
+        assert_eq!(named.tp_degree, 4);
+        assert_eq!(named.pack_settings, settings(&["batch=8", "threads=6"]));
+    }
+
+    #[test]
+    fn pack_settings_are_kept_only_for_the_same_backend() {
+        let vllm = kept().serving_backend;
+        let same = kept().overridden_by(None, None, vllm, Vec::new());
+        assert_eq!(same.pack_settings, kept().pack_settings);
+
+        let sglang = Some(BackendRequest::Pack("sglang".to_string()));
+        let other = kept().overridden_by(None, None, sglang.clone(), settings(&["batch=2"]));
+        assert_eq!(other.serving_backend, sglang);
+        assert_eq!(other.pack_settings, settings(&["batch=2"]));
     }
 }

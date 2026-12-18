@@ -11,7 +11,7 @@ use crate::transport::mcp::start_runtime_mcp_server;
 use crate::transport::native::RuntimeTransport;
 use crate::DynError;
 use futures::{stream, StreamExt};
-use kapsl_backend_host::{BackendManager, BackendTarget, SignedBackendPacks};
+use kapsl_backend_host::{NativePackHost, SignedBackendPacks};
 use kapsl_core::{AutoScaler, ModelInfo, ModelRegistry, ModelStatus, ScalingPolicy};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
@@ -39,11 +39,7 @@ use kapsl_hal::device::DeviceInfo;
 use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
 };
-use kapsl_managed_servers::{
-    certified_managed_sglang_source, certified_managed_vllm_source, prepare_managed_sglang,
-    validate_managed_sglang_launch_policy, CertifiedManagedSglangSource,
-    CertifiedManagedVllmSource, ManagedVllmDeployment, ManagedVllmPreflight,
-};
+use kapsl_managed_host::ManagedPackHost;
 use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;
 use prometheus::Registry;
@@ -137,16 +133,14 @@ impl RuntimeBootstrap {
 
         #[cfg(feature = "gpu-device-pool")]
         let resources = {
-            let backend_packs = SignedBackendPacks::shared();
             let bootstrap = device_memory_bootstrap_plan(
                 startup_plans.iter().map(|(_, plan)| plan),
                 &self.device_info,
-                backend_packs.as_ref(),
             )?;
             RuntimeResources::new_with_device_memory_plan(
                 &self.device_info,
                 &bootstrap,
-                backend_packs,
+                SignedBackendPacks::shared(),
             )?
         };
         #[cfg(not(feature = "gpu-device-pool"))]
@@ -156,10 +150,7 @@ impl RuntimeBootstrap {
 
         // Fixed before the first load: llama.cpp reads its thread count from
         // the environment when a context is created.
-        let cpu_replicas = count_cpu_startup_replicas(
-            startup_plans.iter().map(|(_, plan)| plan),
-            &self.device_info,
-        );
+        let cpu_replicas = count_cpu_startup_replicas(startup_plans.iter().map(|(_, plan)| plan));
         // The exported count reaches every llama.cpp context in the process,
         // so a host whose models all run on a GPU keeps llama.cpp's default.
         let exports_share = cpu_replicas > 0
@@ -186,14 +177,8 @@ impl RuntimeBootstrap {
             shared_metrics,
         ));
         let fail_fast = self.config.startup_fail_fast;
-        prepare_managed_backends(
-            &mut self.config,
-            &self.device_info,
-            &startup_plans,
-            &model_runtime,
-            &resources,
-        )
-        .await?;
+        self.config.kv_control.validate(&self.config.transport)?;
+        install_pack_hosts(&mut self.config, &startup_plans, &resources)?;
         let kv_control_task = self.config.kv_control.start(&resources).await?;
 
         let auto_scaler = Arc::new(RwLock::new(AutoScaler::new()));
@@ -214,6 +199,7 @@ impl RuntimeBootstrap {
                 .idle_unload
                 .reload_on_request
                 .then(|| IdleReloader::for_runtime(model_runtime.clone())),
+            Arc::clone(resources.elastic_kv()),
         );
         load_startup_models(
             startup_plans,
@@ -350,13 +336,13 @@ impl PreparedServerRuntime {
         let idle_unload_task = spawn_idle_unload_task(IdleUnloadTaskConfig {
             model_runtime: model_runtime.clone(),
         });
-        // Managed deployments with elastic KV pools, and the elastic pools of
+        // Pack hosts with elastic KV pools, and the elastic pools of
         // in-process backends, report refused growth. The sender kept here
         // lives as long as the supervisor runs, so the task keeps listening
-        // also when no deployment takes a clone.
+        // also when no host takes a clone.
         let (kv_growth_sender, kv_growth) = tokio::sync::mpsc::channel(16);
-        for deployment in resources.managed_servers() {
-            deployment.install_kv_growth_demand(kv_growth_sender.clone());
+        for host in resources.pack_hosts() {
+            host.install_kv_growth_demand(kv_growth_sender.clone());
         }
         resources
             .elastic_kv()
@@ -448,103 +434,38 @@ fn plan_startup_models(
     Ok(plans)
 }
 
-async fn prepare_managed_backends(
+/// Install the hosts of backend packs: one for the packs that load into this
+/// process, one for the packs that run as adapter processes.
+///
+/// The host of managed packs is connected to the KV control plane when one
+/// runs: the operator's, or the host's own when a model
+/// that starts with the runtime is on a pack that takes its KV memory from
+/// the engine. Without one the host refuses such a pack.
+fn install_pack_hosts(
     config: &mut ResolvedRuntimeConfig,
-    device_info: &DeviceInfo,
     startup_plans: &[(PathBuf, ModelLoadPlan)],
-    model_runtime: &ModelRuntime,
-    resources: &Arc<RuntimeResources>,
+    resources: &RuntimeResources,
 ) -> Result<(), DynError> {
-    let uses_managed_vllm = startup_plans
-        .iter()
-        .any(|(_, plan)| plan.uses_managed_vllm());
-    let preliminary_admission = model_runtime
-        .preflight_managed_vllm_admission(
-            startup_plans,
-            config.startup_fail_fast,
-            &ManagedVllmPreflight,
-        )
-        .await?;
-
-    let lazy_enabled = lazy_backends_enabled();
-    if let Some(source) = uses_managed_vllm.then(certified_managed_vllm_source) {
-        let validate_lazy_cache = source == CertifiedManagedVllmSource::LazyCache;
-        let install_missing = source == CertifiedManagedVllmSource::Missing && lazy_enabled;
-        if validate_lazy_cache || install_missing {
-            let manager = BackendManager::from_env(config.offline || !lazy_enabled)?;
-            manager.ensure_vllm(&BackendTarget::current(device_info))?;
-        }
-    }
-
-    let managed_vllm = if uses_managed_vllm {
-        let prepared = ManagedVllmDeployment::prepare(
-            config.state_dir.as_deref(),
-            config.kv_control.socket_path.as_deref(),
-            config.kv_control.lease_ttl_ms,
-        )?;
-        config
-            .kv_control
-            .apply_managed_defaults(&prepared.control_socket, &prepared.shared_pool_profiles);
-        Some(prepared.deployment)
-    } else {
-        None
-    };
-    drop(preliminary_admission);
-    // Every managed backend registers with the same KV coordinator, so a
-    // later backend adopts the control socket an earlier one settled.
-    let managed_sglang = if startup_plans
-        .iter()
-        .any(|(_, plan)| plan.uses_managed_sglang())
-    {
-        for (_, plan) in startup_plans
+    resources.install_pack_host(NativePackHost::shared())?;
+    let a_startup_pack_takes_kv = cfg!(unix)
+        && startup_plans
             .iter()
-            .filter(|(_, plan)| plan.uses_managed_sglang())
-        {
-            validate_managed_sglang_launch_policy(plan.manifest())?;
-        }
-        // As for vLLM: the manager re-validates a cached pack on every start
-        // and installs a missing one when lazy backends are enabled.
-        let source = certified_managed_sglang_source();
-        let validate_lazy_cache = source == CertifiedManagedSglangSource::LazyCache;
-        let install_missing = source == CertifiedManagedSglangSource::Missing && lazy_enabled;
-        if validate_lazy_cache || install_missing {
-            let manager = BackendManager::from_env(config.offline || !lazy_enabled)?;
-            manager.ensure_sglang(&BackendTarget::current(device_info))?;
-        }
-        let prepared = prepare_managed_sglang(
+            .any(|(_, plan)| plan.uses_managed_pack_kv());
+    let managed = if config.kv_control.socket_path.is_some() || a_startup_pack_takes_kv {
+        let prepared = ManagedPackHost::prepare(
             config.state_dir.as_deref(),
             config.kv_control.socket_path.as_deref(),
             config.kv_control.lease_ttl_ms,
         )?;
         config
             .kv_control
-            .apply_managed_defaults(&prepared.control_socket, &prepared.shared_pool_profiles);
-        Some(prepared.deployment)
+            .adopt_control_socket(&prepared.control_socket);
+        prepared.host
     } else {
-        None
+        ManagedPackHost::new(config.state_dir.as_deref())?
     };
-    config.kv_control.validate(&config.transport)?;
-    // vLLM first: the deployments are used in this order.
-    if let Some(deployment) = managed_vllm {
-        resources.install_managed_server(deployment)?;
-    }
-    if let Some(deployment) = managed_sglang {
-        resources.install_managed_server(deployment)?;
-    }
+    resources.install_pack_host(managed)?;
     Ok(())
-}
-
-/// `KAPSL_LAZY_BACKENDS` (default on) lets the runtime install a missing
-/// signed backend pack on first use.
-fn lazy_backends_enabled() -> bool {
-    std::env::var("KAPSL_LAZY_BACKENDS")
-        .ok()
-        .is_none_or(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        })
 }
 
 /// A startup model that did not load.

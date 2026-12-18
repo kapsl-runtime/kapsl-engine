@@ -10,11 +10,8 @@ require_literal() {
   fi
 }
 
-manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
 manager_manifest="kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.rs"
-manager_select="kapsl-runtime/crates/kapsl-backend-host/src/manager/select.rs"
 manager_command="kapsl-runtime/crates/kapsl-backend-host/src/manager/command.rs"
-activator="kapsl-runtime/crates/kapsl-backend-host/src/onnx.rs"
 cpu_packager=".github/scripts/package-ort-cpu-backend.sh"
 accelerator_packager=".github/scripts/package-linux-ort-accelerator-backends.sh"
 integration_verifier=".github/scripts/verify-ort-integration-checkout.sh"
@@ -26,9 +23,6 @@ parity_lock=".github/ort-cpu-parity.lock.json"
 parity_certifier=".github/scripts/certify-ort-cpu-parity.sh"
 parity_workflow=".github/workflows/ort-cpu-conformance.yml"
 gpu_pool_certifier=".github/scripts/test-gpu-device-pool-integration.sh"
-gpu_pack_workflow=".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml"
-gpu_entry_workflow=".github/workflows/gpu-device-pool-integration.yml"
-stable_gpu_workflow=".github/workflows/vllm-shared-pool-conformance.yml"
 installer_workflow=".github/workflows/installer-smoke.yml"
 release_workflow=".github/workflows/release-runtime-installers.yml"
 build_workflow=".github/workflows/build-linux-accelerators.yml"
@@ -41,22 +35,6 @@ bundle="kapsl-runtime/crates/kapsl-backend-host/src/bundle.rs"
 bundle_create="kapsl-runtime/crates/kapsl-backend-host/src/bundle/create.rs"
 cli_manifest="kapsl-runtime/crates/kapsl-cli/Cargo.toml"
 
-require_literal "$manager" 'pub(crate) const ONNX_CPU_PACK_PROFILE: &str = "cpu";'
-require_literal "$manager" 'pub(crate) const ONNX_CUDA12_PACK_PROFILE: &str = "cuda12";'
-require_literal "$manager" 'pub(crate) const ONNX_TENSORRT10_PACK_PROFILE: &str = "tensorrt10";'
-require_literal "$activator" 'TensorRT may only be selected when the .aimod explicitly declares it'
-require_literal "$activator" 'return Err(crate::packs_unpublished(manifest, &platform));'
-require_literal "$activator" 'onnx_backend_pack_requirements('
-require_literal "$activator" 'manager.load_index()'
-require_literal "$activator" '.select_compatible_pack(&index, &requirements, &target)'
-require_literal "$activator" 'selection.manifest.adapter_abi.as_deref()'
-require_literal "$activator" 'STANDARD_NATIVE_ADAPTER_ABI'
-require_literal "$activator" '.ensure_pack(&selection.manifest)'
-require_literal "$activator" 'activate_native_backend_pack(&selection.manifest, &installed)?;'
-require_literal "$runtime_backend" 'let OnnxBackendRoute { identity, reason } = onnx_route.ok_or_else('
-require_literal "$runtime_backend" '.create_onnx_engine('
-require_literal "$activator" 'pub(crate) fn create_onnx_pack_engine('
-require_literal "$activator" 'create_native_backend_pack_engine('
 require_literal "$native_host" 'KAPSL_BACKEND_ENTRYPOINT_SYMBOL'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR'
 require_literal "$native_host" 'KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR'
@@ -65,9 +43,12 @@ require_literal "$native_host" 'mod allocator;'
 require_literal "$native_allocator" 'GpuDevicePool'
 require_literal "$native_allocator" 'KapslBackendHostScopedAllocatorV1'
 require_literal "$native_allocator" 'allocate_device_scoped'
-require_literal "$native_instance" '"pack_root": pack.root'
-require_literal "$activator" 'pub(crate) fn onnx_adapter_options('
-require_literal "$activator" 'onnx_adapter_options(&identity.profile, tuning)'
+# A backend contract v1 pack gets its own settings and nothing else.
+require_literal "$native_instance" 'let options_json = serde_json::to_vec(settings)'
+if grep -Fq '"pack_root"' "$native_instance"; then
+  echo "$native_instance must not add engine options to a backend contract v1 pack's settings" >&2
+  exit 1
+fi
 for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engine,ffi,instance,stream,tests}.rs; do
   if [ ! -f "$native_source" ]; then
     echo "$native_source is missing from the native host sources" >&2
@@ -80,7 +61,7 @@ for native_source in "$native_host" "$native_host_dir"/{bridge,calls,cancel,engi
 done
 require_literal "$native_host" 'pointer.cast::<KapslBackendApiPrefixV1>().read()'
 require_literal "$native_instance" 'pack.api.shutdown'
-require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
+require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.1"'
 require_literal "$cpu_packager" ': "${KAPSL_ORT_INTEGRATIONS_REF:?'
 require_literal "$cpu_packager" 'verify-ort-integration-checkout.sh'
 require_literal "$cpu_packager" 'integrations/ort/packaging/build_cpu_pack.sh'
@@ -118,9 +99,6 @@ require_literal "$release_importer" 'signature does not match a trusted release 
 require_literal "$index_generator" 'adapter_abi != "kapsl-backend-v1"'
 require_literal "$index_generator" 'validate_standard_native_contract(template, source)'
 require_literal "$index_generator" 'standard native packs must explicitly disable implicit CPU fallback'
-require_literal "$manager_select" 'pub(crate) fn select_compatible_pack('
-require_literal "$manager_select" 'backend selection is ambiguous between equally ranked signed packs'
-require_literal "$manager_manifest" 'execution_provider: Option<String>'
 require_literal "$manager_manifest" 'synchronize_before_free: bool'
 require_literal "$bundle" 'backend_artifacts_dir'
 require_literal "$bundle_create" 'manager.verify_pack_archive(pack, &candidate)?;'
@@ -137,32 +115,19 @@ require_literal "$parity_certifier" '"requests_per_payload": 1000'
 require_literal "$parity_certifier" 'certification_status=0'
 require_literal "$parity_certifier" 'rm -f "$evidence_dir/kapsl.sock"'
 require_literal "$parity_certifier" 'exit "$certification_status"'
-require_literal "$parity_certifier" 'Activated signed native backend pack onnx/cpu'
-require_literal "$parity_certifier" 'Selected signed native backend route onnx/cpu'
-require_literal "$parity_certifier" 'Activating signed backend route onnx/cpu'
+require_literal "$parity_certifier" 'Backend pack: onnx/cpu version'
+require_literal "$parity_certifier" 'on backend pack onnx/cpu version'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PROFILE must be cuda12 or tensorrt10'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_PACK_VERSION'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE'
 require_literal "$gpu_pool_certifier" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE'
 require_literal "$gpu_pool_certifier" 'onnx:$onnx_model_id:0:'
-require_literal "$gpu_pool_certifier" 'gguf:$gguf_model_id:0:'
-require_literal "$gpu_pack_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE: ${{ inputs.ort_profile }}'
-require_literal "$gpu_entry_workflow" 'candidate_artifact:'
-require_literal "$gpu_entry_workflow" 'candidate_artifact: ${{ needs.authorize-stable-release.outputs.candidate_artifact }}'
-require_literal "$gpu_entry_workflow" 'KAPSL_GPU_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}'
-require_literal "$gpu_entry_workflow" '[[ "$KAPSL_GPU_CANDIDATE_ARTIFACT" != "runtime-cuda-linux-x86_64" ]]'
-require_literal "$gpu_entry_workflow" 'KAPSL_BACKEND_PUBLIC_KEYS: ${{ secrets.KAPSL_BACKEND_PUBLIC_KEYS }}'
-require_literal "$stable_gpu_workflow" 'name: Download the exact CUDA release candidate'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}'
-require_literal "$stable_gpu_workflow" '[[ "$KAPSL_GPU_CANDIDATE_ARTIFACT" != "runtime-cuda-linux-x86_64" ]]'
-require_literal "$stable_gpu_workflow" 'engine/.github/ort-release.lock.json'
-require_literal "$stable_gpu_workflow" '90f61e71d6fa8e571d0ab0f95a637a5d7d8ed52f'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_REQUIRE_OFFLINE_BUNDLE=1'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE=cuda12'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_PROFILE=tensorrt10'
-require_literal "$stable_gpu_workflow" 'KAPSL_GPU_TEST_ORT_BASELINE_RESPONSE='
-require_literal "$stable_gpu_workflow" 'engine/.github/scripts/test-gpu-device-pool-integration.sh'
+require_literal "$gpu_pool_certifier" 'llama-cpp:$gguf_model_id:0:'
+if grep -Fq 'gguf:$gguf_model_id:0:' "$gpu_pool_certifier"; then
+  echo "$gpu_pool_certifier must look for the llama.cpp pack's llama-cpp: pool owners" >&2
+  exit 1
+fi
 if ! grep -Eq '^[0-9a-f]{40}$' "$integration_lock" \
   || [ "$(wc -l < "$integration_lock" | tr -d ' ')" != "1" ]; then
   echo "$integration_lock must contain exactly one lowercase 40-hex commit." >&2
