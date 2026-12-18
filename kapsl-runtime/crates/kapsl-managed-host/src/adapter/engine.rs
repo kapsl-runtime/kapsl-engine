@@ -20,6 +20,7 @@ use kapsl_engine_api::{
     KvTopology, MemoryReport, OpenAiWireFormat, OpenAiWireRequest, OpenAiWireResponse,
     OpenAiWireStreamResponse, RequestMemoryAdmission,
 };
+use kapsl_engine_core::runtime::serving::one_string_text_shape;
 use kapsl_managed_abi::{Command, Input, Output, Request, Response};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -58,11 +59,22 @@ fn wire_key(request: &OpenAiWireRequest) -> PlanKey {
 }
 
 /// The request as the adapter gets it. Client credentials never reach a
-/// backend.
+/// backend, and a prompt sent as one string is passed by its byte length.
 fn tensor_input(request: &InferenceRequest) -> Input {
     let mut request = request.clone();
     if let Some(metadata) = &mut request.metadata {
         metadata.auth_token = None;
+    }
+    let tensors = std::iter::once(&mut request.input).chain(
+        request
+            .additional_inputs
+            .iter_mut()
+            .map(|input| &mut input.tensor),
+    );
+    for packet in tensors {
+        if let Some(shape) = one_string_text_shape(packet) {
+            packet.shape = shape;
+        }
     }
     Input::Tensors(request)
 }
@@ -810,5 +822,49 @@ impl Engine for ManagedPackEngine {
 impl Drop for ManagedPackEngine {
     fn drop(&mut self) {
         self.replica().stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tensor_input;
+    use kapsl_engine_api::{
+        BinaryTensorPacket, InferenceRequest, NamedTensor, RequestMetadata, TensorDtype,
+    };
+    use kapsl_managed_abi::Input;
+
+    fn text(shape: Vec<i64>, text: &[u8]) -> BinaryTensorPacket {
+        BinaryTensorPacket {
+            shape,
+            dtype: TensorDtype::Utf8,
+            data: text.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_adapter_gets_a_one_string_prompt_by_its_byte_length_and_no_credential() {
+        let mut request = InferenceRequest::new(text(vec![1, 1], b"What is Kapsl?"));
+        request.additional_inputs.push(NamedTensor {
+            name: "document.0".to_string(),
+            tensor: text(vec![1], b"a document"),
+        });
+        request.additional_inputs.push(NamedTensor {
+            name: "document.1".to_string(),
+            tensor: text(vec![5], b"other"),
+        });
+        request.metadata = Some(RequestMetadata {
+            auth_token: Some("secret".to_string()),
+            ..RequestMetadata::default()
+        });
+        let Input::Tensors(passed) = tensor_input(&request) else {
+            panic!("a tensor request is passed as tensors");
+        };
+        assert_eq!(passed.input.shape, vec![1, 14]);
+        assert_eq!(passed.additional_inputs[0].tensor.shape, vec![1, 10]);
+        assert_eq!(passed.additional_inputs[1].tensor.shape, vec![5]);
+        assert!(passed.input.validate().is_ok());
+        assert_eq!(passed.metadata.unwrap().auth_token, None);
+        // The caller's request is unchanged.
+        assert_eq!(request.input.shape, vec![1, 1]);
     }
 }

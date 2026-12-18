@@ -523,6 +523,87 @@ fn request_bridge_borrows_contiguous_tensor_views_without_json_payloads() {
     );
 }
 
+/// The shape and byte length the bridge passes for one text input.
+fn passed_text_tensor(shape: Vec<i64>, text: &[u8]) -> Result<(Vec<i64>, u64), EngineError> {
+    let request = InferenceRequest::new(BinaryTensorPacket {
+        shape,
+        dtype: TensorDtype::Utf8,
+        data: text.to_vec(),
+    });
+    let mut bridge = RequestBridge::new(&request)?;
+    let wire = bridge.wire(1);
+    // SAFETY: the bridge and request remain live in this scope.
+    let tensor = unsafe { &(*wire.inputs).tensor };
+    let shape = unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank as usize) };
+    Ok((shape.to_vec(), tensor.byte_len))
+}
+
+#[test]
+fn request_bridge_passes_a_one_string_prompt_by_its_byte_length() {
+    // Clients send a prompt as one string ([1], or [1, 1] in the Python SDK
+    // README), which Kapsl 0.3.2's llama.cpp host took.
+    let prompt = b"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n";
+    let len = prompt.len() as i64;
+    for shape in [vec![], vec![1], vec![1, 1]] {
+        assert_eq!(
+            passed_text_tensor(shape.clone(), prompt).unwrap(),
+            (vec![1, len], prompt.len() as u64),
+            "shape {shape:?}"
+        );
+    }
+    // Byte-length shapes pass as they are.
+    for shape in [vec![len], vec![1, len]] {
+        assert_eq!(passed_text_tensor(shape.clone(), prompt).unwrap().0, shape);
+    }
+    assert_eq!(passed_text_tensor(vec![1], b"x").unwrap().0, vec![1]);
+    // Any other mismatch is still refused.
+    for shape in [vec![2], vec![1, 2], vec![len + 1]] {
+        let error = passed_text_tensor(shape.clone(), prompt).unwrap_err();
+        assert!(
+            error.to_string().contains("Data length mismatch"),
+            "{shape:?}: {error}"
+        );
+    }
+    assert!(passed_text_tensor(vec![1], b"").is_err());
+    let numbers = InferenceRequest::new(BinaryTensorPacket {
+        shape: vec![1],
+        dtype: TensorDtype::Float32,
+        data: vec![0; 8],
+    });
+    assert!(RequestBridge::new(&numbers).is_err());
+}
+
+#[test]
+fn request_bridge_passes_one_string_additional_inputs_by_their_byte_length() {
+    let mut request = InferenceRequest::new(
+        BinaryTensorPacket::new(vec![5], TensorDtype::Utf8, b"query".to_vec()).unwrap(),
+    );
+    request
+        .additional_inputs
+        .push(kapsl_engine_api::NamedTensor {
+            name: "document.0".to_string(),
+            tensor: BinaryTensorPacket {
+                shape: vec![1],
+                dtype: TensorDtype::Utf8,
+                data: b"a document".to_vec(),
+            },
+        });
+    let mut bridge = RequestBridge::new(&request).unwrap();
+    let wire = bridge.wire(1);
+    assert_eq!(wire.input_count, 2);
+    // SAFETY: the bridge and request remain live in this scope.
+    let inputs = unsafe { std::slice::from_raw_parts(wire.inputs, 2) };
+    let shape = |index: usize| unsafe {
+        std::slice::from_raw_parts(
+            inputs[index].tensor.shape,
+            inputs[index].tensor.rank as usize,
+        )
+        .to_vec()
+    };
+    assert_eq!(shape(0), vec![5]);
+    assert_eq!(shape(1), vec![1, 10]);
+}
+
 #[test]
 fn output_bridge_rejects_device_or_noncontiguous_results() {
     let shape = [1_i64];
