@@ -1166,6 +1166,78 @@ fn a_packs_device_demand_follows_its_memory_estimate() {
     assert_eq!(pack_device_demand_bytes(&huge, MIB), u64::MAX);
 }
 
+/// Startup plans an ONNX model on a GPU as Kapsl 0.3.2 did: the weights and
+/// a workspace of half the weights, at least 256 MiB, for each session. The
+/// ONNX pack's own, smaller estimate left four models short of memory.
+#[cfg(feature = "gpu-device-pool")]
+#[test]
+fn the_startup_pool_plans_an_onnx_model_as_kapsl_0_3_2_did() {
+    use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let estimate = json!({ "accelerator_bytes": 1000, "minimum_workspace_bytes": 500 });
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": { "onnx_tuning": { "type": "object" } }
+    });
+    let catalog = ScriptedCatalog::new(vec![
+        pack("onnx", "native", "cuda", |manifest| {
+            manifest["memory"] = estimate.clone();
+            manifest["settings_schema"] = schema.clone();
+        }),
+        pack("fake-governed", "native", "cuda", |manifest| {
+            manifest["memory"] = estimate.clone();
+            manifest["settings_schema"] = schema.clone();
+        }),
+    ]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let demand = |serving: Value| {
+        let mut manifest = fake_model(serving);
+        manifest["hardware_requirements"] =
+            json!({ "preferred_provider": "cuda", "strategy": "pool" });
+        let model = package(dir.path(), manifest);
+        let plan = planner
+            .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+            .unwrap();
+        device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
+            .unwrap()
+            .implicit_pool_demand(0, false)
+    };
+    let model_bytes = b"{\"kapsl_fake_model\": 1}".len();
+    let per_session = model_bytes + 256 * MIB;
+    let four_sessions = json!({ "onnx_tuning": { "peak_concurrency_hint": 4 } });
+
+    // One session when the settings name none, four when they say four.
+    assert_eq!(demand(json!({ "backend": "onnx" })), Some((per_session, 0)));
+    assert_eq!(
+        demand(json!({ "backend": "onnx", "onnx": four_sessions.clone() })),
+        Some((4 * per_session, 0))
+    );
+    // Another pack keeps its own estimate, whatever its settings say.
+    assert_eq!(
+        demand(json!({ "backend": "fake-governed", "fake-governed": four_sessions })),
+        Some((1000 + model_bytes + 500, 0))
+    );
+}
+
+#[test]
+fn an_onnx_model_takes_half_its_weights_per_session_as_in_kapsl_0_3_2() {
+    use crate::runtime::model::load_plan::onnx_pool_demand_bytes;
+
+    const MIB: u64 = 1 << 20;
+    // Small models: the 256 MiB workspace floor, per session.
+    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 1), 356 * MIB);
+    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 4), 4 * 356 * MIB);
+    // Large models: half the weights as workspace.
+    assert_eq!(onnx_pool_demand_bytes(1024 * MIB, 2), 2 * 1536 * MIB);
+    // No sessions counts as one, and a huge plan saturates.
+    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 0), 356 * MIB);
+    assert_eq!(onnx_pool_demand_bytes(u64::MAX, 4), u64::MAX);
+}
+
 #[test]
 fn an_isolated_worker_reserves_what_its_pack_estimates() {
     use kapsl_engine_api::{

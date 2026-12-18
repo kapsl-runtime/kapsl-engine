@@ -447,7 +447,8 @@ fn managed_pack_topology(
 
 /// The device memory of a load on a backend pack, on the device its replica
 /// is placed on: its fixed accelerator bytes, the model's weights and their
-/// workspace, as the pack's manifest estimates them. A pack that takes the
+/// workspace, as the pack's manifest estimates them, and for the ONNX pack at
+/// least what Kapsl 0.3.2 planned ([`planned_device_bytes`]). A pack that takes the
 /// runtime's device allocator draws them from the device pool. A pack that
 /// allocates its device memory itself and takes its KV memory from the
 /// engine keeps them beside the pool and its KV in it, unless the model's
@@ -488,8 +489,7 @@ fn plan_pack_device_demand(
     let model_bytes = std::fs::metadata(&plan.model_file_path)
         .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
         .len();
-    let bytes =
-        usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes)).unwrap_or(usize::MAX);
+    let bytes = usize::try_from(planned_device_bytes(route, model_bytes)).unwrap_or(usize::MAX);
     for device_id in device_ids {
         let allocation = format!(
             "bootstrap-pack:{}:{}:{}:{device_id}",
@@ -512,6 +512,51 @@ fn plan_pack_device_demand(
         bootstrap.add_external_allocation(device_id, allocation, bytes);
     }
     Ok(())
+}
+
+/// The device bytes startup plans for a model of `model_bytes` on `route`:
+/// the pack's estimate ([`pack_device_demand_bytes`]), and for the ONNX
+/// pack at least what Kapsl 0.3.2 planned ([`onnx_pool_demand_bytes`]).
+#[cfg(feature = "gpu-device-pool")]
+fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
+    let pack = route.pack();
+    let estimate = pack_device_demand_bytes(&pack.memory, model_bytes);
+    if PoolBackend::named(&pack.backend) != crate::runtime::memory::ONNX_POOL_BACKEND {
+        return estimate;
+    }
+    let sessions = route
+        .settings
+        .get(ONNX_TUNING_SETTING)
+        .and_then(|tuning| tuning.get("peak_concurrency_hint"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    estimate.max(onnx_pool_demand_bytes(model_bytes, sessions))
+}
+
+/// The ONNX pack's setting that holds its ONNX Runtime session settings.
+#[cfg(feature = "gpu-device-pool")]
+const ONNX_TUNING_SETTING: &str = "onnx_tuning";
+
+/// The least workspace Kapsl 0.3.2 planned for each ONNX session in the
+/// device pool.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+const ONNX_POOL_WORKSPACE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What Kapsl 0.3.2 planned in the device pool for an ONNX model on a GPU:
+/// the weights and a workspace of half the weights, at least 256 MiB, for
+/// each session the model may run at once (`onnx_tuning`'s
+/// `peak_concurrency_hint`, which `kapsl run` sets to 4 by default).
+///
+/// The ONNX pack estimates one workspace of a quarter of the weights. For
+/// four ONNX models that sized a 3.8 GB pool, in which one model's weights
+/// and another model's cuDNN workspace were refused (0.3.3 beta GPU run,
+/// stage s09). Kapsl 0.3.2 planned a 9.4 GB pool for the same models and
+/// served them.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn onnx_pool_demand_bytes(model_bytes: u64, sessions: u64) -> u64 {
+    model_bytes
+        .saturating_add((model_bytes / 2).max(ONNX_POOL_WORKSPACE_FLOOR_BYTES))
+        .saturating_mul(sessions.max(1))
 }
 
 /// The device bytes a pack's manifest estimates for a model of
