@@ -78,7 +78,10 @@ pub(crate) fn legacy_framework_for(format: &str, _model_type: &str, task: &str) 
         "gguf" => "gguf",
         "safetensors" => "safetensors",
         "onnx" if task == "generate" => "llm",
-        _ => "onnx",
+        "onnx" => "onnx",
+        // A format only a backend pack serves. A reader from before the
+        // split must not take it for an ONNX model.
+        other => other,
     }
     .to_string()
 }

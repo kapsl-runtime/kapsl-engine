@@ -215,15 +215,15 @@ pub(super) fn verify_cuda_identity(
 
 /// The PCI bus id the CUDA driver reports for an opened device.
 #[cfg(feature = "gpu-device-pool")]
-pub(super) fn cuda_pci_bus_id(cuda: &cudarc::driver::CudaDevice) -> Option<String> {
+pub(super) fn cuda_pci_bus_id(cuda: &cudarc::driver::CudaStream) -> Option<String> {
     let mut buffer = [0 as std::os::raw::c_char; 32];
     // SAFETY: the buffer outlives the call, its length is passed, and the device
     // handle comes from a live `CudaDevice`.
     let status = unsafe {
-        cudarc::driver::sys::lib().cuDeviceGetPCIBusId(
+        cudarc::driver::sys::cuDeviceGetPCIBusId(
             buffer.as_mut_ptr(),
             buffer.len() as std::os::raw::c_int,
-            *cuda.cu_device(),
+            cuda.context().cu_device(),
         )
     };
     if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
@@ -241,17 +241,17 @@ pub(super) fn cuda_pci_bus_id(cuda: &cudarc::driver::CudaDevice) -> Option<Strin
 /// when NVML is unavailable, does not list this process (for example inside a
 /// PID namespace that hides it), or does not report per-process memory.
 #[cfg(feature = "gpu-device-pool")]
-pub(super) fn sample_process_gpu_bytes(cuda: &cudarc::driver::CudaDevice) -> Option<usize> {
+pub(super) fn sample_process_gpu_bytes(cuda: &cudarc::driver::CudaStream) -> Option<usize> {
     use nvml_wrapper::enums::device::UsedGpuMemory;
 
     let mut buffer = [0 as std::os::raw::c_char; 32];
     // SAFETY: the buffer outlives the call, its length is passed, and the
     // device handle comes from a live `CudaDevice`.
     let status = unsafe {
-        cudarc::driver::sys::lib().cuDeviceGetPCIBusId(
+        cudarc::driver::sys::cuDeviceGetPCIBusId(
             buffer.as_mut_ptr(),
             buffer.len() as std::os::raw::c_int,
-            *cuda.cu_device(),
+            cuda.context().cu_device(),
         )
     };
     if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {

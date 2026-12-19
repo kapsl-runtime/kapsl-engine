@@ -14,8 +14,8 @@
 //!   unused for the policy's idle time, or at once when the reclaim planner
 //!   asks, and its charge returns to the authority;
 //! - a request that says how much KV it will need has that room mapped and
-//!   held before it starts, so a device without room refuses the request
-//!   instead of failing it part-way.
+//!   held until it ends, so a device without room refuses the request before
+//!   it starts instead of failing it part-way.
 //!
 //! The pool knows nothing about the backend that uses it. The backend's host
 //! gives it the block geometry and, optionally, a hook that runs before
@@ -30,26 +30,41 @@ use crate::runtime::memory::{
     KvGrowthDemand, KvTrimCandidate, MemoryAllocationClass, MemoryAuthority, MemoryClaim,
     MemoryClaimSource, MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
 };
-use kapsl_core::loader::Manifest;
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[cfg(test)]
 mod tests;
 #[cfg(all(feature = "gpu-device-pool", target_os = "linux"))]
 mod vmm;
 
+/// Whether the device of `pool` can hold elastic pools, or why not.
+#[cfg(feature = "gpu-device-pool")]
+pub(crate) fn try_device(
+    pool: &Arc<crate::runtime::memory::gpu_pool::GpuDevicePool>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return vmm::try_device(pool);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pool;
+        Err("elastic KV pools need the Linux CUDA build of this runtime".to_string())
+    }
+}
+
 /// Default time a mapped tail stays unused before the pool returns it; the
-/// same default as the managed servers' `shrink_idle_seconds`.
+/// same default as the KV coordinator's `shrink_idle_seconds`.
 pub const DEFAULT_ELASTIC_KV_SHRINK_IDLE: Duration = Duration::from_secs(60);
-const MAX_SHRINK_IDLE_SECONDS: u64 = 3600;
 /// A pool grows by at least this much, so a long generation does not map a
 /// new segment every few tokens.
 const MIN_GROWTH_STEP_BYTES: usize = 64 << 20;
+/// How soon a request without room looks again when nothing here gave any
+/// up: the memory may come from a part of the engine that does not tell.
+const ROOM_RECHECK: Duration = Duration::from_millis(250);
 
 /// When an elastic pool gives memory back on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,84 +80,6 @@ impl Default for ElasticKvPolicy {
     }
 }
 
-impl ElasticKvPolicy {
-    /// Read `metadata.serving.<backend>.live_resize` for a backend that has
-    /// no other serving setting: `true`, `false`, or an object with `enabled`
-    /// and `shrink_idle_seconds`. `None` when it is absent or off.
-    pub fn from_manifest(manifest: &Manifest, backend: &str) -> Result<Option<Self>, String> {
-        let Some(settings) = manifest
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("serving"))
-            .and_then(|serving| serving.get(backend))
-        else {
-            return Ok(None);
-        };
-        let path = format!("metadata.serving.{backend}");
-        let settings = settings
-            .as_mapping()
-            .ok_or_else(|| format!("{path} must be an object"))?;
-        let mut policy = None;
-        for (key, value) in settings {
-            let key = key
-                .as_str()
-                .ok_or_else(|| format!("{path} keys must be strings"))?;
-            if key != "live_resize" {
-                return Err(format!(
-                    "{path}.{key} is not supported; expected live_resize"
-                ));
-            }
-            policy = Self::parse(value, &format!("{path}.live_resize"))?;
-        }
-        Ok(policy)
-    }
-
-    fn parse(raw: &serde_yaml::Value, path: &str) -> Result<Option<Self>, String> {
-        let mut policy = Self::default();
-        if let Some(enabled) = raw.as_bool() {
-            return Ok(enabled.then_some(policy));
-        }
-        let object = raw
-            .as_mapping()
-            .ok_or_else(|| format!("{path} must be a boolean or an object"))?;
-        let mut enabled = true;
-        for (key, value) in object {
-            let key = key
-                .as_str()
-                .ok_or_else(|| format!("{path} keys must be strings"))?;
-            let field = format!("{path}.{key}");
-            match key {
-                "enabled" => {
-                    enabled = value
-                        .as_bool()
-                        .ok_or_else(|| format!("{field} must be a boolean"))?;
-                }
-                "shrink_idle_seconds" => {
-                    let seconds = value
-                        .as_u64()
-                        .filter(|seconds| *seconds > 0)
-                        .ok_or_else(|| format!("{field} must be a positive integer"))?;
-                    if seconds > MAX_SHRINK_IDLE_SECONDS {
-                        return Err(format!("{field} must not exceed {MAX_SHRINK_IDLE_SECONDS}"));
-                    }
-                    policy.shrink_idle = Duration::from_secs(seconds);
-                }
-                _ => {
-                    return Err(format!(
-                        "{field} is not supported; expected enabled or shrink_idle_seconds"
-                    ));
-                }
-            }
-        }
-        if !enabled && object.len() != 1 {
-            return Err(format!(
-                "{path} cannot configure shrink_idle_seconds when enabled is false"
-            ));
-        }
-        Ok(enabled.then_some(policy))
-    }
-}
-
 /// The blocks a pool serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElasticKvGeometry {
@@ -152,6 +89,11 @@ pub struct ElasticKvGeometry {
     pub max_blocks: usize,
     /// Blocks that stay mapped for the life of the pool.
     pub floor_blocks: usize,
+    /// Blocks the backend's host takes first and keeps for the life of the
+    /// pool. No request's KV lies in them.
+    pub reserved_blocks: usize,
+    /// The most sequences the backend runs at once.
+    pub max_sequences: usize,
 }
 
 /// Runs before the pool unmaps a tail. The backend's host uses it to make
@@ -221,9 +163,8 @@ struct PoolState {
     window_started: Instant,
     /// Highest `frontier` since `window_started`.
     window_peak: u32,
-    /// Room held for admitted requests, oldest first: `(hold, blocks the
-    /// request has not taken yet)`.
-    held: VecDeque<(u64, u32)>,
+    /// The room of each admitted request until it ends: `(hold, blocks)`.
+    held: Vec<(u64, u32)>,
     next_hold: u64,
     pending: Option<PendingCleanup>,
     closed: bool,
@@ -236,24 +177,6 @@ impl PoolState {
 
     fn live_blocks(&self) -> usize {
         (self.frontier as usize).saturating_sub(self.free.len())
-    }
-
-    fn held_blocks(&self) -> usize {
-        self.held.iter().map(|(_, blocks)| *blocks as usize).sum()
-    }
-
-    /// Blocks just handed out come out of the room held for requests. The
-    /// pool cannot tell whose blocks they are, so the oldest hold gives
-    /// first; the total stays right, and every hold ends with its request.
-    fn take_held(&mut self, mut blocks: usize) {
-        for (_, held) in self.held.iter_mut() {
-            let taken = blocks.min(*held as usize);
-            *held -= taken as u32;
-            blocks -= taken;
-            if blocks == 0 {
-                break;
-            }
-        }
     }
 }
 
@@ -271,6 +194,7 @@ impl Drop for ElasticKvRoom {
             .lock()
             .held
             .retain(|(hold, _)| *hold != self.hold);
+        self.pool.room_freed.notify_waiters();
     }
 }
 
@@ -281,6 +205,8 @@ pub struct ElasticKvPool {
     domain: MemoryDomain,
     bytes_per_block: usize,
     max_blocks: usize,
+    reserved_blocks: usize,
+    max_sequences: usize,
     virtual_bytes: usize,
     granularity: usize,
     base_address: usize,
@@ -288,6 +214,7 @@ pub struct ElasticKvPool {
     backing: Box<dyn ElasticKvBacking>,
     before_release: Option<ElasticKvBeforeRelease>,
     growth_demand: Arc<Mutex<Option<mpsc::Sender<KvGrowthDemand>>>>,
+    room_freed: Arc<Notify>,
     state: Mutex<PoolState>,
 }
 
@@ -364,13 +291,34 @@ impl ElasticKvPool {
         blocks as usize * self.bytes_per_block
     }
 
+    /// Blocks the admitted requests may hold at once, with the host's.
+    ///
+    /// The pool cannot tell whose blocks it hands out, so the room of a
+    /// request counts in full until the request ends, whatever it has taken
+    /// of it. Counting only what is left of it would take one request's
+    /// blocks out of another's room, and a shrink or a new request would
+    /// then take memory the other still needs.
+    ///
+    /// The backend runs at most `max_sequences` requests at once and the
+    /// others wait for one to end, so the largest rooms cover any of them.
+    fn needed_blocks(&self, state: &PoolState) -> usize {
+        let mut rooms = state
+            .held
+            .iter()
+            .map(|(_, blocks)| *blocks as usize)
+            .collect::<Vec<_>>();
+        rooms.sort_unstable_by(|left, right| right.cmp(left));
+        let held = rooms
+            .into_iter()
+            .take(self.max_sequences)
+            .fold(self.reserved_blocks, usize::saturating_add);
+        state.live_blocks().max(held).min(self.max_blocks)
+    }
+
     /// The lowest segment end a shrink may reach: live blocks, the room
     /// held for requests and the floor stay mapped.
     fn shrink_floor(&self, state: &PoolState) -> usize {
-        let kept_blocks = state
-            .live_blocks()
-            .saturating_add(state.held_blocks())
-            .max(state.frontier as usize);
+        let kept_blocks = self.needed_blocks(state).max(state.frontier as usize);
         let live_end = kept_blocks.saturating_mul(self.bytes_per_block);
         state
             .segment_ends
@@ -408,6 +356,8 @@ impl ElasticKvPool {
                 self.id
             );
         }
+        // Another pool on the device may have room now.
+        self.room_freed.notify_waiters();
     }
 
     /// Map up to at least `least_bytes`, preferring a whole growth step.
@@ -586,37 +536,32 @@ impl ElasticKvPool {
             ));
         }
         state.window_peak = state.window_peak.max(state.frontier);
-        state.take_held(count);
         Ok(blocks)
     }
 
     /// Hold room for a request that will need `bytes` of blocks, mapping now
     /// what is missing. A device without room refuses here, before the
     /// request starts, and reclaim is asked for the memory. The room stays
-    /// the request's until it takes the blocks or the guard drops.
+    /// the request's until the guard drops.
     pub(crate) fn hold_room(self: &Arc<Self>, bytes: usize) -> Result<ElasticKvRoom, String> {
         let blocks = bytes.div_ceil(self.bytes_per_block).min(self.max_blocks);
         let mut state = self.state.lock();
         if state.closed {
             return Err(format!("elastic KV pool {} is released", self.id));
         }
-        // More requests than sequence slots may be admitted at once; the
-        // ones that wait for a slot cannot all have room, and need none
-        // until a sequence ends.
-        let wanted = state
-            .live_blocks()
-            .saturating_add(state.held_blocks())
-            .saturating_add(blocks)
-            .min(self.max_blocks);
-        if wanted > self.blocks_in(state.mapped_bytes()) as usize {
-            let least = align_up(wanted * self.bytes_per_block, self.granularity)
-                .unwrap_or(self.virtual_bytes)
-                .min(self.virtual_bytes);
-            self.grow(&mut state, least)?;
-        }
         let hold = state.next_hold;
         state.next_hold += 1;
-        state.held.push_back((hold, blocks as u32));
+        state.held.push((hold, blocks as u32));
+        let needed = self.needed_blocks(&state);
+        if needed > self.blocks_in(state.mapped_bytes()) as usize {
+            let least = align_up(needed * self.bytes_per_block, self.granularity)
+                .unwrap_or(self.virtual_bytes)
+                .min(self.virtual_bytes);
+            if let Err(error) = self.grow(&mut state, least) {
+                state.held.pop();
+                return Err(error);
+            }
+        }
         Ok(ElasticKvRoom {
             pool: Arc::clone(self),
             hold,
@@ -764,6 +709,8 @@ pub struct ElasticKvPools {
     memory: Arc<MemoryAuthority>,
     pools: Mutex<Vec<Weak<ElasticKvPool>>>,
     growth_demand: Arc<Mutex<Option<mpsc::Sender<KvGrowthDemand>>>>,
+    /// Told whenever a request here ends or a pool gives memory back.
+    room_freed: Arc<Notify>,
     next_pool: AtomicU64,
 }
 
@@ -773,6 +720,7 @@ impl ElasticKvPools {
             memory,
             pools: Mutex::new(Vec::new()),
             growth_demand: Arc::new(Mutex::new(None)),
+            room_freed: Arc::new(Notify::new()),
             next_pool: AtomicU64::new(1),
         }
     }
@@ -795,6 +743,21 @@ impl ElasticKvPools {
 
     pub(crate) fn find(&self, id: &str) -> Option<Arc<ElasticKvPool>> {
         self.live().into_iter().find(|pool| pool.id == id)
+    }
+
+    /// Whether a pool here holds KV of the model.
+    pub(crate) fn serves(&self, model_id: u32) -> bool {
+        self.live()
+            .iter()
+            .any(|pool| pool.owner.model_id == model_id)
+    }
+
+    /// Wait until a request refused for lack of room may find some.
+    pub(crate) async fn room_may_be_free(&self) {
+        tokio::select! {
+            () = self.room_freed.notified() => {}
+            () = tokio::time::sleep(ROOM_RECHECK) => {}
+        }
     }
 
     /// Admit the KV a request plans to use where an elastic pool holds it.
@@ -920,6 +883,8 @@ impl ElasticKvPools {
             domain,
             bytes_per_block: request.geometry.bytes_per_block,
             max_blocks: request.geometry.max_blocks,
+            reserved_blocks: request.geometry.reserved_blocks,
+            max_sequences: request.geometry.max_sequences.max(1),
             virtual_bytes,
             granularity,
             base_address,
@@ -927,6 +892,7 @@ impl ElasticKvPools {
             backing,
             before_release: request.before_release,
             growth_demand: Arc::clone(&self.growth_demand),
+            room_freed: Arc::clone(&self.room_freed),
             state: Mutex::new(PoolState {
                 lease: Some(lease),
                 segment_ends: vec![floor_bytes],
@@ -935,7 +901,7 @@ impl ElasticKvPools {
                 last_grew: None,
                 window_started: Instant::now(),
                 window_peak: 0,
-                held: VecDeque::new(),
+                held: Vec::new(),
                 next_hold: 0,
                 pending: None,
                 closed: false,

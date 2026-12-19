@@ -2,15 +2,15 @@
 //! trusted release keys.
 
 use crate::manager::{
-    atomic_write, download_bytes, lock_file, normalize_architecture, process_path_lock,
-    quarantine_file, read_file_bounded, BackendIndex, BackendManager, BackendManagerError,
-    ManagerResult, BACKEND_INDEX_SCHEMA_VERSION, BACKEND_PUBLIC_KEYS_ENV,
-    DEFAULT_DOWNLOAD_BASE_URL, MAX_INDEX_BYTES,
+    atomic_write, download_bytes, lock_file, process_path_lock, quarantine_file, read_file_bounded,
+    BackendIndex, BackendManager, BackendManagerError, ManagerResult, BACKEND_INDEX_SCHEMA_VERSION,
+    BACKEND_PUBLIC_KEYS_ENV, DEFAULT_DOWNLOAD_BASE_URL, MAX_INDEX_BYTES,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64_URL_SAFE};
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fs2::FileExt;
+use kapsl_engine_core::runtime::model::normalize_architecture;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

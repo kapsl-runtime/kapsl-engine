@@ -26,27 +26,38 @@ Packs are published for Linux x86_64:
 | `onnx/cpu` | ONNX models on the CPU |
 | `onnx/cuda12` | ONNX models on the CUDA execution provider |
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
-| `vllm/cu130-flash-attn` | Managed vLLM |
-| `sglang/cu130` | Managed SGLang, only for a package whose serving backend is `sglang` |
+| `vllm/cu130-flash-attn` | vLLM, as a managed pack |
+| `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 
-Beta releases also publish `onnx/cpu` and `llama-cpp/cpu` for Linux aarch64,
-macOS on Apple silicon, and Windows x86_64, each built natively on that
-platform. The macOS packs run on macOS 13.4 or later, and the macOS llama.cpp
-pack runs on the CPU only (no Metal). The Windows packs need the Visual C++
-runtime, as Kapsl itself does.
+Where a backend has several builds, the package's `preferred_provider` and then
+its `fallback_providers` choose among the ones this host can run, in that order:
+a package that asks for `cpu` first gets the CPU build on a GPU host. Provider
+names Kapsl does not know are skipped. A package without them gets the best
+build the host runs.
 
-Stable releases ship the three ONNX packs named in
-`.github/ort-release.lock.json`; beta releases build them, and the other
-platforms' `onnx/cpu` packs, from `.github/ort-integration.lock`. The
-llama.cpp, vLLM connector, and SGLang packs
-are built from the `kapsl-integrations` commits in
-`.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`, and
-`.github/sglang-integration.lock`.
+Stable (since 0.3.2) and beta releases also publish `onnx/cpu` and
+`llama-cpp/cpu` for Linux aarch64, macOS on Apple silicon, and Windows x86_64,
+each built natively on that platform. The macOS packs run on macOS 13.4 or
+later, and the macOS llama.cpp pack runs on the CPU only (no Metal). The
+Windows packs need the Visual C++ runtime, as Kapsl itself does.
+
+Stable releases ship the three Linux x86_64 ONNX packs named in
+`.github/ort-release.lock.json`; beta releases build them from
+`.github/ort-integration.lock`, and both channels build the other platforms'
+`onnx/cpu` packs from it. The llama.cpp, vLLM, and SGLang packs are built from
+the `kapsl-integrations` commits in `.github/llama-cpp-integration.lock`,
+`.github/vllm-integration.lock`, and `.github/sglang-integration.lock`: the
+adapter, its pack manifest (formats, tasks, capabilities, settings), and for
+vLLM and SGLang the connector or plugin wheel.
 
 How packs run:
 
-- vLLM and SGLang packs carry a Python environment that Kapsl starts as a
-  supervised child process.
+- vLLM and SGLang packs are managed packs: an adapter and a certified Python
+  environment. The pack's `bootstrap.sh` installs the environment from the
+  pack's offline wheelhouse, checks every pinned version, and puts the adapter
+  next to it (`bin/python`). Kapsl starts the adapter as a supervised child
+  process and talks to it over `kapsl-managed-v1`; the adapter starts the
+  server.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for
@@ -80,16 +91,19 @@ cache:
 ```bash
 kapsl backend-plan model.aimod
 kapsl backend ensure model.aimod
-kapsl backend install llama-cpp   # or onnx, vllm, sglang: one backend's pack, no model needed
+kapsl backend install onnx    # one backend's pack, by id or alias; no model needed
 kapsl backend list            # --json for every field
 kapsl backend prune           # --old-versions also removes other runtime versions' caches
 ```
 
 `backend-plan` reports obvious GPU overcapacity without fetching the pack; its
 fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy).
-`backend install` fetches the pack a load on this host would use: llama.cpp or
-ONNX Runtime for the host's accelerator, or the one CUDA pack of vLLM or
-SGLang, which a CPU target or a build without CUDA support refuses. The
+`backend install` takes a backend by the id or an alias of its packs
+(`onnx`, `llama-cpp`, `vllm`, `sglang`, or any other backend of the signed
+index) and fetches the build a load on this host would use: the one for the
+host's accelerator, else its CPU build. A backend without a CPU build, such
+as vLLM or SGLang, is refused on a CPU target, and a build of Kapsl without
+CUDA support installs CPU builds. The
 installer's `--prefetch-backends` runs it for each listed backend with the
 installed accelerator as `--target`. It is an explicit request, so it
 ignores `KAPSL_LAZY_BACKENDS`. On a terminal `kapsl backend list` prints a table with
@@ -109,8 +123,8 @@ KAPSL_BACKEND_CACHE_DIR=/opt/kapsl/backends \
 ```
 
 Targets are `<os>-<architecture>-cpu`, `-cuda`, or `-tensorrt`; for
-`backend install` of llama-cpp, vllm or sglang, `-tensorrt` means the CUDA
-pack. Signature and
+`backend install`, `-tensorrt` takes a backend's TensorRT build, else its
+CUDA build. Signature and
 hash checks are unchanged. The command prints the installed path and the pack's
 `accelerator`, `minimum_cuda`, and `minimum_driver`; these minimums and memory
 admission are not checked on the build host, so compare them with the serving
@@ -187,13 +201,10 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_BUNDLE_CACHE_DIR` | Cache for verified, extracted bundles |
 | `KAPSL_OFFLINE=1` | No network access for the backend index or artifacts |
 | `KAPSL_LAZY_BACKENDS=0` | No automatic installs: a model loads only from packs already installed (by `kapsl backend install` or `ensure`, a bundle, or an earlier run), and a missing pack is an error |
-| `KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV=1` | Allow a CUDA llama.cpp pack whose signed `kv_mode` is `native` (backend-owned KV). Published CUDA packs use `shared_pool` and do not need it |
-| `KAPSL_PROVIDER_PATH` | Extra Kapsl provider-manifest roots. Verified ONNX pack roots are added automatically; this is not a library search path |
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
 | `KAPSL_BACKEND_INDEX_PATH` | Local signed index with its adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Extra trusted raw Ed25519 public keys, for development or key rotation |
-| `KAPSL_VLLM_PYTHON`, `KAPSL_VLLM_BUNDLE` | Development overrides for the vLLM environment; it must still match the certified Python, PyTorch, CUDA, vLLM, and connector versions |
-| `KAPSL_SGLANG_PYTHON`, `KAPSL_SGLANG_BUNDLE` | The same for SGLang; the environment must match the certified SGLang and adapter versions and KV ABI |
+| `KAPSL_VLLM_PYTHON`, `KAPSL_SGLANG_PYTHON` | Read by the vLLM and SGLang packs' adapters: a Python environment to use instead of the pack's. It must still match the versions the pack pins |
 
 ## Installed-file verification diagnostics
 

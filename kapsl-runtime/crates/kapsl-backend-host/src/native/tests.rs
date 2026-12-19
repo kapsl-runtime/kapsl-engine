@@ -1,17 +1,17 @@
 use crate::native::{
     copy_native_backend_api, copy_output_tensor, describe_backend, native_bridge_runtime,
-    native_stream_chunk, pack_capabilities_from_abi, status_engine_error,
-    validate_native_backend_api, validate_native_backend_descriptor, without_verbatim_prefix,
-    KapslBackendApiPrefixV1, NativeCancelTarget, NativeCancellationWatches,
-    NativeStreamCallbackContext, NativeStreamDropGuard, RequestBridge,
+    native_stream_chunk, pack_capabilities_from_abi, report_generation, status_engine_error,
+    validate_native_backend_api, validate_native_backend_descriptor, KapslBackendApiPrefixV1,
+    NativeCancelTarget, NativeCancellationWatches, NativePackManifest, NativeStreamCallbackContext,
+    NativeStreamDropGuard, RequestBridge,
 };
 use crate::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
-    BinaryTensorPacket, CancellationToken, EngineError, InferenceRequest, TensorDtype,
+    BinaryTensorPacket, CancellationToken, EngineError, GenerationFinishReason, GenerationOutcome,
+    InferenceRequest, TensorDtype,
 };
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -171,14 +171,14 @@ fn complete_api(capabilities: u64) -> KapslBackendApiV1 {
     }
 }
 
-pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> BackendPackManifest {
+pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> NativePackManifest {
     let profile = match accelerator_profile {
-        "cpu" => crate::ONNX_CPU_PACK_PROFILE,
-        "cuda" => crate::ONNX_CUDA12_PACK_PROFILE,
-        "tensorrt" => crate::ONNX_TENSORRT10_PACK_PROFILE,
+        "cpu" => "cpu",
+        "cuda" => "cuda12",
+        "tensorrt" => "tensorrt10",
         other => other,
     };
-    BackendPackManifest {
+    NativePackManifest::from(&BackendPackManifest {
         schema_version: 1,
         backend: "onnx".to_string(),
         profile: profile.to_string(),
@@ -227,7 +227,7 @@ pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> Bac
         files: Default::default(),
         licenses: Vec::new(),
         priority: 0,
-    }
+    })
 }
 
 const OVER_LONG: &str = "Backend error: LLM execution error: Invalid input: prompt is 12002 tokens; this model's TensorRT profile allows up to 1024 (set metadata.llm.tensorrt.max_sequence_length or KAPSL_TRT_PROFILE_MAX_SEQ to raise it)";
@@ -313,6 +313,10 @@ fn signed_profile_and_execution_capabilities_must_match_exactly() {
         &unmanaged_cuda
     )
     .is_err());
+    // Unless its signed manifest says it allocates its device memory itself.
+    let mut owner = test_manifest("cuda", unmanaged_cuda.capabilities);
+    owner.owns_device_memory = true;
+    assert!(validate_native_backend_api(&owner, &unmanaged_cuda).is_ok());
 
     let governed_cuda = complete_api(
         KAPSL_BACKEND_CAP_CUDA
@@ -519,6 +523,87 @@ fn request_bridge_borrows_contiguous_tensor_views_without_json_payloads() {
     );
 }
 
+/// The shape and byte length the bridge passes for one text input.
+fn passed_text_tensor(shape: Vec<i64>, text: &[u8]) -> Result<(Vec<i64>, u64), EngineError> {
+    let request = InferenceRequest::new(BinaryTensorPacket {
+        shape,
+        dtype: TensorDtype::Utf8,
+        data: text.to_vec(),
+    });
+    let mut bridge = RequestBridge::new(&request)?;
+    let wire = bridge.wire(1);
+    // SAFETY: the bridge and request remain live in this scope.
+    let tensor = unsafe { &(*wire.inputs).tensor };
+    let shape = unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank as usize) };
+    Ok((shape.to_vec(), tensor.byte_len))
+}
+
+#[test]
+fn request_bridge_passes_a_one_string_prompt_by_its_byte_length() {
+    // Clients send a prompt as one string ([1], or [1, 1] in the Python SDK
+    // README), which Kapsl 0.3.2's llama.cpp host took.
+    let prompt = b"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n";
+    let len = prompt.len() as i64;
+    for shape in [vec![], vec![1], vec![1, 1]] {
+        assert_eq!(
+            passed_text_tensor(shape.clone(), prompt).unwrap(),
+            (vec![1, len], prompt.len() as u64),
+            "shape {shape:?}"
+        );
+    }
+    // Byte-length shapes pass as they are.
+    for shape in [vec![len], vec![1, len]] {
+        assert_eq!(passed_text_tensor(shape.clone(), prompt).unwrap().0, shape);
+    }
+    assert_eq!(passed_text_tensor(vec![1], b"x").unwrap().0, vec![1]);
+    // Any other mismatch is still refused.
+    for shape in [vec![2], vec![1, 2], vec![len + 1]] {
+        let error = passed_text_tensor(shape.clone(), prompt).unwrap_err();
+        assert!(
+            error.to_string().contains("Data length mismatch"),
+            "{shape:?}: {error}"
+        );
+    }
+    assert!(passed_text_tensor(vec![1], b"").is_err());
+    let numbers = InferenceRequest::new(BinaryTensorPacket {
+        shape: vec![1],
+        dtype: TensorDtype::Float32,
+        data: vec![0; 8],
+    });
+    assert!(RequestBridge::new(&numbers).is_err());
+}
+
+#[test]
+fn request_bridge_passes_one_string_additional_inputs_by_their_byte_length() {
+    let mut request = InferenceRequest::new(
+        BinaryTensorPacket::new(vec![5], TensorDtype::Utf8, b"query".to_vec()).unwrap(),
+    );
+    request
+        .additional_inputs
+        .push(kapsl_engine_api::NamedTensor {
+            name: "document.0".to_string(),
+            tensor: BinaryTensorPacket {
+                shape: vec![1],
+                dtype: TensorDtype::Utf8,
+                data: b"a document".to_vec(),
+            },
+        });
+    let mut bridge = RequestBridge::new(&request).unwrap();
+    let wire = bridge.wire(1);
+    assert_eq!(wire.input_count, 2);
+    // SAFETY: the bridge and request remain live in this scope.
+    let inputs = unsafe { std::slice::from_raw_parts(wire.inputs, 2) };
+    let shape = |index: usize| unsafe {
+        std::slice::from_raw_parts(
+            inputs[index].tensor.shape,
+            inputs[index].tensor.rank as usize,
+        )
+        .to_vec()
+    };
+    assert_eq!(shape(0), vec![5]);
+    assert_eq!(shape(1), vec![1, 10]);
+}
+
 #[test]
 fn output_bridge_rejects_device_or_noncontiguous_results() {
     let shape = [1_i64];
@@ -555,6 +640,7 @@ fn stream_callback_copies_borrowed_chunks_into_the_bounded_bridge() {
     let (sender, receiver) = async_channel::bounded(1);
     let mut context = NativeStreamCallbackContext {
         request_id: 9,
+        caller: None,
         sender,
         callback_error: None,
         consumer_closed: false,
@@ -604,6 +690,68 @@ fn stream_callback_copies_borrowed_chunks_into_the_bounded_bridge() {
 }
 
 #[test]
+fn the_last_stream_chunk_reports_how_the_generation_ended() {
+    let (sender, receiver) = async_channel::bounded(1);
+    let caller = CancellationToken::new();
+    let mut context = NativeStreamCallbackContext {
+        request_id: 9,
+        caller: Some(caller.clone()),
+        sender,
+        callback_error: None,
+        consumer_closed: false,
+    };
+    let mut push = |metadata: &[u8]| {
+        let mut result = KapslInferenceResultV1::empty();
+        result.metadata_json = KapslSlice::from_bytes(metadata);
+        // SAFETY: the context and the borrowed result are live for this call.
+        unsafe {
+            native_stream_chunk(
+                (&mut context as *mut NativeStreamCallbackContext).cast(),
+                9,
+                &result,
+            )
+        }
+    };
+
+    let report = br#"{"generation": {"finish_reason": "length", "prompt_tokens": 12,
+        "completion_tokens": 8, "later": 1}, "unknown": true}"#;
+    assert_eq!(push(report), KAPSL_STATUS_OK);
+    assert_eq!(
+        caller.generation(),
+        Some(GenerationOutcome::new(
+            GenerationFinishReason::Length,
+            12,
+            8
+        ))
+    );
+    assert!(receiver.try_recv().is_err(), "a report is not output");
+
+    // A chunk with neither an output nor a report is still an error.
+    assert_eq!(push(b""), KAPSL_STATUS_BACKEND_ERROR);
+    assert!(context.callback_error.is_some());
+}
+
+#[test]
+fn an_unreadable_generation_report_does_not_fail_the_reply() {
+    for metadata in [
+        &b""[..],
+        b"not json",
+        b"{}",
+        br#"{"generation": {"finish_reason": "mystery", "prompt_tokens": 1, "completion_tokens": 1}}"#,
+    ] {
+        let caller = CancellationToken::new();
+        let mut request = InferenceRequest::new(
+            BinaryTensorPacket::new(vec![1, 2], TensorDtype::Utf8, b"hi".to_vec()).unwrap(),
+        );
+        request.cancellation = Some(caller.clone());
+        let mut result = KapslInferenceResultV1::empty();
+        result.metadata_json = KapslSlice::from_bytes(metadata);
+        report_generation(&request, &result);
+        assert_eq!(caller.generation(), None);
+    }
+}
+
+#[test]
 fn stream_callback_applies_backpressure_when_the_bounded_bridge_is_full() {
     let (sender, receiver) = async_channel::bounded(1);
     sender
@@ -612,6 +760,7 @@ fn stream_callback_applies_backpressure_when_the_bounded_bridge_is_full() {
     let producer = std::thread::spawn(move || {
         let mut context = NativeStreamCallbackContext {
             request_id: 10,
+            caller: None,
             sender,
             callback_error: None,
             consumer_closed: false,
@@ -675,6 +824,7 @@ fn stream_callback_cancels_when_the_bounded_bridge_is_closed() {
     drop(receiver);
     let mut context = NativeStreamCallbackContext {
         request_id: 10,
+        caller: None,
         sender,
         callback_error: None,
         consumer_closed: false,
@@ -725,32 +875,6 @@ fn descriptor_is_released_through_the_same_function_table() {
     let api = complete_api(KAPSL_BACKEND_CAP_CPU | KAPSL_BACKEND_CAP_MEMORY_REPORTING);
     let descriptor = describe_backend(&api).unwrap();
     assert_eq!(descriptor["backend"], "test");
-}
-
-#[test]
-fn pack_libraries_load_from_the_plain_form_of_a_canonical_windows_path() {
-    let plain = |path: &str| {
-        without_verbatim_prefix(Path::new(path))
-            .to_string_lossy()
-            .into_owned()
-    };
-    assert_eq!(
-        plain(r"\\?\C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"),
-        r"C:\Users\kapsl\backends\onnx\cpu\kapsl_ort.dll"
-    );
-    assert_eq!(
-        plain(r"\\?\UNC\server\share\onnx\kapsl_ort.dll"),
-        r"\\server\share\onnx\kapsl_ort.dll"
-    );
-    // Other verbatim forms and ordinary paths are left as they are.
-    assert_eq!(
-        plain(r"\\?\Volume{1234}\pack.dll"),
-        r"\\?\Volume{1234}\pack.dll"
-    );
-    assert_eq!(
-        plain("/opt/kapsl/onnx/libkapsl_ort.so"),
-        "/opt/kapsl/onnx/libkapsl_ort.so"
-    );
 }
 
 #[test]

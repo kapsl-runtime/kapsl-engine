@@ -50,7 +50,7 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
     let (memory, coordinator, backing, registration, receipt) = elastic_coordinator();
     assert_eq!(kv_snapshot_bytes(&memory), (4 * 4096, 4 * 4096));
     let initial = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .expect("elastic snapshot");
     assert_eq!(initial.minimum_block_count, 2);
@@ -72,7 +72,7 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
     }
 
     let grow_generation = coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .unwrap();
     let worker = KvResizeActor::Worker {
         shard: KvShard::default(),
@@ -147,7 +147,7 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
     assert_eq!(kv_snapshot_bytes(&memory), (8 * 4096, 8 * 4096));
     assert_eq!(
         coordinator
-            .managed_vllm_resize_snapshot("vllm")
+            .managed_resize_snapshot("vllm")
             .unwrap()
             .unwrap()
             .current_block_count,
@@ -158,10 +158,10 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
     // allocation. The coordinator resolves it to the preceding committed
     // boundary before asking the scheduler to retire blocks.
     let shrink_generation = coordinator
-        .request_managed_vllm_resize("vllm", 6, false)
+        .request_managed_resize("vllm", 6, false)
         .unwrap();
     let pending = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .unwrap();
     assert_eq!(pending.pending_target_block_count, Some(4));
@@ -212,7 +212,7 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
     assert_eq!(backing.released_to_blocks.load(Ordering::Acquire), 4);
 
     let minimum_generation = coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .unwrap();
     let scheduler_minimum = coordinator
         .poll_resize(
@@ -244,7 +244,7 @@ fn live_resize_orders_grow_and_shrink_and_releases_to_certified_minimum() {
         .unwrap();
 
     let final_snapshot = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .unwrap();
     assert_eq!(final_snapshot.current_block_count, 2);
@@ -266,12 +266,12 @@ fn live_resize_shrink_waits_for_a_moment_without_leases() {
     // them from the tail, so the coordinator cannot retire it yet. The
     // refusal is an ordinary deferral: nothing is fenced or released.
     let error = coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .expect_err("a shrink under a running sequence must be deferred");
     assert!(error.contains("resize was not admitted"), "{error}");
     assert!(error.contains("1 active sequence lease"), "{error}");
     let deferred = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .unwrap();
     assert_eq!(deferred.pending_generation, None);
@@ -285,10 +285,10 @@ fn live_resize_shrink_waits_for_a_moment_without_leases() {
         .release(&registration.participant_id, &lease.lease_id, None)
         .unwrap();
     coordinator
-        .request_managed_vllm_resize("vllm", 2, false)
+        .request_managed_resize("vllm", 2, false)
         .unwrap();
     let admitted = coordinator
-        .managed_vllm_resize_snapshot("vllm")
+        .managed_resize_snapshot("vllm")
         .unwrap()
         .unwrap();
     assert_eq!(admitted.pending_target_block_count, Some(2));
@@ -305,6 +305,6 @@ fn live_resize_growth_is_admitted_while_sequences_run() {
 
     // Growth only adds blocks behind the mapped tail.
     coordinator
-        .request_managed_vllm_resize("vllm", 8, false)
+        .request_managed_resize("vllm", 8, false)
         .unwrap();
 }

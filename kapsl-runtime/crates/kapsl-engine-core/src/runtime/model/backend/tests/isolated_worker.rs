@@ -7,7 +7,6 @@ use crate::runtime::model::backend::{
     estimated_model_memory, isolated_reservation_line, isolated_worker_memory_report,
     isolated_worker_report_from_plan, reserve_isolated_worker_memory,
 };
-use crate::runtime::model::load_plan::onnx_arena_peak_bytes;
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use kapsl_core::EngineKind;
@@ -24,9 +23,7 @@ fn isolated_worker_report_charges_weights_and_workspace_per_cuda_device() {
         MemoryDomain::Cuda { device_id: 0 },
         MemoryDomain::Cuda { device_id: 1 },
     ];
-    let report =
-        isolated_worker_memory_report(file.path(), &domains, 9, 0, EngineKind::Native, 1, false)
-            .unwrap();
+    let report = isolated_worker_memory_report(file.path(), &domains, 9, 0).unwrap();
     assert_eq!(report.allocations.len(), 4);
     let estimate = estimated_model_memory(file.path()).unwrap();
     let weights: Vec<_> = report
@@ -48,83 +45,6 @@ fn isolated_worker_report_charges_weights_and_workspace_per_cuda_device() {
         ids.len(),
         4,
         "allocation ids are unique per device and kind"
-    );
-}
-
-#[test]
-fn an_isolated_onnx_worker_on_orts_arena_is_leased_at_the_same_peak_plan_as_in_process() {
-    // ResNet-50, 4 sessions: the in-process claim is raised to this peak, and the
-    // worker's arena reaches it too, so the parent's lease must not be the
-    // 1.25 x file estimate.
-    let model = 102_576_593usize;
-    let file = tempfile::NamedTempFile::new().unwrap();
-    file.as_file().set_len(model as u64).unwrap();
-    let domains = [MemoryDomain::Cuda { device_id: 0 }, MemoryDomain::Host];
-    let total = |report: &MemoryReport, host: bool| {
-        report
-            .allocations
-            .iter()
-            .filter(|a| matches!(a.domain, kapsl_engine_api::MemoryDomain::Host) == host)
-            .map(|a| a.bytes)
-            .sum::<usize>()
-    };
-    let onnx = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        9,
-        0,
-        EngineKind::OnnxClassify,
-        4,
-        false,
-    )
-    .unwrap();
-    assert_eq!(
-        total(&onnx, false),
-        onnx_arena_peak_bytes(model, 4),
-        "CUDA lease equals the in-process peak plan"
-    );
-    // Same split as `raise_onnx_arena_claims_to_peak`: weights for every session.
-    let weights = onnx
-        .allocations
-        .iter()
-        .find(|a| {
-            a.class == EngineMemoryClass::PersistentWeights
-                && !matches!(a.domain, kapsl_engine_api::MemoryDomain::Host)
-        })
-        .unwrap();
-    assert_eq!(weights.bytes, model * 4);
-    // The host row of the same worker keeps the plain estimate.
-    let estimate = estimated_model_memory(file.path()).unwrap();
-    assert_eq!(
-        total(&onnx, true),
-        estimate.session_bytes + estimate.workspace_bytes
-    );
-    // A pipeline mesh shares one model copy out over its CUDA devices.
-    let two = [
-        MemoryDomain::Cuda { device_id: 0 },
-        MemoryDomain::Cuda { device_id: 1 },
-    ];
-    let sharded =
-        isolated_worker_memory_report(file.path(), &two, 9, 0, EngineKind::OnnxClassify, 4, true)
-            .unwrap();
-    assert_eq!(
-        total(&sharded, false),
-        2 * onnx_arena_peak_bytes(model.div_ceil(2), 4)
-    );
-    // Kinds that are not held (GGUF, native) keep the estimate on CUDA.
-    let gguf = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        9,
-        0,
-        EngineKind::GgufGenerate,
-        4,
-        false,
-    )
-    .unwrap();
-    assert_eq!(
-        total(&gguf, false),
-        estimate.session_bytes + estimate.workspace_bytes
     );
 }
 
@@ -210,16 +130,7 @@ fn an_isolated_gguf_worker_is_leased_at_the_in_process_plan() {
     file.as_file().set_len(QWEN_FILE as u64).unwrap();
     let domains = [MemoryDomain::Cuda { device_id: 0 }];
     // What the file-size estimate held in run 9.
-    let estimate = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        1,
-        0,
-        EngineKind::GgufGenerate,
-        1,
-        false,
-    )
-    .unwrap();
+    let estimate = isolated_worker_memory_report(file.path(), &domains, 1, 0).unwrap();
     assert_eq!(cuda_total(&estimate, 0), 882_685_496);
 
     let planned = gguf_plan(&[0], true);
@@ -255,16 +166,7 @@ fn an_isolated_gguf_report_follows_the_devices_the_worker_uses() {
         MemoryDomain::Host,
     ];
     let estimate_for = |domains: &[MemoryDomain]| {
-        isolated_worker_memory_report(
-            file.path(),
-            domains,
-            2,
-            1,
-            EngineKind::GgufGenerate,
-            1,
-            false,
-        )
-        .unwrap()
+        isolated_worker_memory_report(file.path(), domains, 2, 1).unwrap()
     };
     let (report, notes) =
         isolated_worker_report_from_plan(&planned, &estimate_for(&both), &both, 2, 1);
@@ -296,16 +198,7 @@ fn a_worker_domain_the_plan_leaves_empty_takes_the_estimate_rows() {
         MemoryDomain::Cuda { device_id: 0 },
         MemoryDomain::Cuda { device_id: 1 },
     ];
-    let estimate = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        3,
-        0,
-        EngineKind::GgufGenerate,
-        1,
-        false,
-    )
-    .unwrap();
+    let estimate = isolated_worker_memory_report(file.path(), &domains, 3, 0).unwrap();
     let planned = gguf_plan(&[0], false);
     let (report, notes) = isolated_worker_report_from_plan(&planned, &estimate, &domains, 3, 0);
     assert_eq!(
@@ -336,16 +229,7 @@ fn a_plan_that_only_holds_host_rows_leaves_a_cuda_worker_on_the_estimate() {
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(QWEN_FILE as u64).unwrap();
     let domains = [MemoryDomain::Cuda { device_id: 0 }];
-    let estimate = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        4,
-        0,
-        EngineKind::GgufGenerate,
-        1,
-        false,
-    )
-    .unwrap();
+    let estimate = isolated_worker_memory_report(file.path(), &domains, 4, 0).unwrap();
     let host_only = MemoryReport {
         allocations: vec![kapsl_engine_api::MemoryAllocation {
             allocation_id: "h".into(),
@@ -370,16 +254,7 @@ fn the_reservation_line_says_where_the_bytes_came_from() {
     let domains = [MemoryDomain::Cuda { device_id: 0 }];
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(QWEN_FILE as u64).unwrap();
-    let estimate = isolated_worker_memory_report(
-        file.path(),
-        &domains,
-        5,
-        2,
-        EngineKind::GgufGenerate,
-        1,
-        false,
-    )
-    .unwrap();
+    let estimate = isolated_worker_memory_report(file.path(), &domains, 5, 2).unwrap();
     let (report, notes) = isolated_worker_report_from_plan(&planned, &estimate, &domains, 5, 2);
     let line = isolated_reservation_line(5, 2, "planned", &report, &notes);
     assert!(line.starts_with("[memory-authority] isolated worker 5/2 reservation: source=planned total=2030401376 rows=["), "{line}");
@@ -450,8 +325,6 @@ async fn a_planned_isolated_worker_is_leased_at_the_plan_and_released_with_it() 
         0,
         EngineKind::GgufGenerate,
         1,
-        false,
-        1,
         Ok(&planned),
     )
     .await
@@ -490,8 +363,6 @@ async fn an_isolated_worker_holds_a_parent_lease_until_it_exits() {
         0,
         EngineKind::Native,
         1,
-        false,
-        1,
         Err("test: no plan"),
     )
     .await
@@ -519,8 +390,6 @@ async fn an_isolated_worker_that_does_not_fit_is_denied_before_spawning() {
         72,
         0,
         EngineKind::Native,
-        1,
-        false,
         1,
         Err("test: no plan"),
     )

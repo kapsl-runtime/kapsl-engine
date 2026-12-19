@@ -1,9 +1,13 @@
 # Native allocator host regression tests
 
 The generic native host (`kapsl-backend-host`) implements the scoped allocator
-extension of `kapsl-backend-abi` 0.2.0. Its frozen ABI-v1 prefix points to a
-retained `KapslBackendHostScopedAllocatorV1`; the advertised size covers the
-extension, and the scoped allocator version is 1.
+extension and the host-extension query of `kapsl-backend-abi` 0.2.1. Its frozen
+ABI-v1 prefix points to a retained `KapslBackendHostExtensionsV1`; the
+advertised size covers both extensions, and the scoped allocator version is 1.
+The scoped allocator's callbacks are there only for a pack that uses the
+governed allocator. The query offers one extension, `kapsl-kv-native` v1 from
+`kapsl-kv-abi`, and only to a replica whose pack takes its KV memory from the
+engine (`kv_mode: shared_pool`).
 
 What the host enforces:
 
@@ -24,6 +28,11 @@ What the host enforces:
   stays charged until a successful retry or shutdown, and reload and inference
   are blocked meanwhile. A synchronization failure never makes a range
   reusable.
+- Engine-owned KV pools are made only during a model call, for the device,
+  model and replica of the host. A reservation must name a request in flight
+  on that replica that was not cancelled, and a slot of the pool. Pool IDs
+  are never reused, and pools the pack leaves behind are freed after it shuts
+  down.
 
 ## Run locally
 
@@ -31,7 +40,7 @@ From the repository root:
 
 ```sh
 cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl-backend-host native --locked
-cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http -p kapsl-managed-servers --features gpu-device-pool --locked -- --test-threads=1
+cargo test --manifest-path kapsl-runtime/Cargo.toml -p kapsl -p kapsl-engine-core -p kapsl-backend-host -p kapsl-http -p kapsl-managed-host --features gpu-device-pool --locked -- --test-threads=1
 ```
 
 Neither needs a GPU, driver, or CUDA toolkit; the second compiles the

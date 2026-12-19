@@ -22,25 +22,34 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput`, or `latency`. Sets the four scheduler flags below unless you set them yourself; `balanced` and `throughput` also select `hybrid` transport, `latency` selects `socket`. |
 | `--batch-size`, `--scheduler-queue-size`, `--scheduler-max-micro-batch`, `--scheduler-queue-delay-ms` | `4`, `256`, `4`, `2` | Batching and per-priority queue limits (the `standard` profile uses these values). |
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
-| `--serving-backend <B>` | package's | Engine for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
+| `--serving-backend <B>` | package's | Backend for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
+| `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `--reclaim-idle-floor-seconds`, `--reclaim-on-pressure` | `300`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 
-ONNX Runtime tuning flags apply to every ONNX model; each has an environment
-variable: `--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
+ONNX models run on the `onnx` backend pack. It takes its ONNX Runtime
+settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
+`disable_cpu_mem_arena`, `session_buckets`, `bucket_dim_granularity`,
+`bucket_max_dims`, `peak_concurrency_hint` and `intra_op_threads`. A package
+sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
+`--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
+object. Kapsl fills the settings the package leaves out from `--batch-size` and
+the host's cores.
+
+The flags and variables of earlier releases still set them in 0.3.3, on top of
+the package's settings and under `--pack-setting`, and Kapsl logs a warning
+when one is given. They will be removed in the release after 0.3.3:
+`--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
 `--onnx-disable-cpu-mem-arena` (`KAPSL_ORT_DISABLE_CPU_MEM_ARENA`),
 `--onnx-session-buckets` (`KAPSL_ORT_SESSION_BUCKETS`),
 `--onnx-bucket-dim-granularity` (`KAPSL_ORT_BUCKET_DIM_GRANULARITY`),
 `--onnx-bucket-max-dims` (`KAPSL_ORT_BUCKET_MAX_DIMS`),
-`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`), and
-`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`). Per model, repeat
-`--onnx-model-tuning <id|*>:key=value[,key=value]` with the keys
-`memory_pattern`, `disable_cpu_mem_arena`, `session_buckets`,
-`bucket_dim_granularity`, `bucket_max_dims`, `peak_concurrency`, and
-`intra_op_threads`.
+`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`),
+`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`), and
+`--onnx-model-tuning <id|*>:key=value[,key=value]`.
 
 ## Environment variables
 
@@ -84,8 +93,7 @@ variable: `--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
 
 Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
-`KAPSL_LAZY_BACKENDS`, index and key overrides, and the vLLM and SGLang
-environment overrides) are listed in
+`KAPSL_LAZY_BACKENDS`, and index and key overrides) are listed in
 [Lazy Backend Packs](backend-packs.md#operator-overrides).
 
 ### When a startup model does not load
@@ -115,7 +123,7 @@ model.
 | `KAPSL_CPU_THREADS` | Total threads for CPU inference. Default: the physical cores the process may use (CPU affinity and container quotas are respected). |
 | `KAPSL_CPU_THREADS_PER_REPLICA` | Threads of one CPU replica. Default: `KAPSL_CPU_THREADS` divided by the number of models that start on the CPU, but at least 4 (or all threads on a smaller host). |
 | `KAPSL_GGUF_THREADS` | Threads of each llama.cpp context. When a model starts on the CPU, or the host has no GPU, Kapsl sets it to the per-replica share; a value you set is kept. Otherwise llama.cpp uses 4. Keep it at or below the physical core count: more threads than cores can make llama.cpp many times slower. |
-| `KAPSL_ORT_INTRA_OP_THREADS` | Intra-op threads of each ONNX Runtime session (also `--onnx-intra-op-threads` and the per-model `intra_op_threads` key). Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
+| `KAPSL_ORT_INTRA_OP_THREADS` | Deprecated: the `intra_op_threads` of the `onnx` pack's `onnx_tuning` setting. Intra-op threads of each ONNX Runtime session. Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
 
 The autoscaler adds a replica to a CPU model only while that model's replicas
 leave room for one more under `KAPSL_CPU_THREADS`. A llama.cpp replica counts
@@ -126,8 +134,9 @@ replica count is always met.
 
 For more, smaller replicas, lower the threads of one: on 16 cores,
 `KAPSL_GGUF_THREADS=4` allows four llama.cpp replicas, and
-`KAPSL_CPU_THREADS_PER_REPLICA=4` allows four ONNX replicas (add
-`--onnx-intra-op-threads 4` to limit each session too). Extra replicas cost
+`KAPSL_CPU_THREADS_PER_REPLICA=4` allows four ONNX replicas (set
+`intra_op_threads` to 4 in the `onnx` pack's `onnx_tuning` to limit each
+session too). Extra replicas cost
 memory and are added only under sustained load.
 
 The settings are read when a model loads. `KAPSL_GGUF_THREADS` reaches every
@@ -185,8 +194,8 @@ stopped.
 An idle-stopped model keeps its ID and package path. `kapsl list` shows it as
 `idle`; `GET /api/models` reports it inactive with `idle_unloaded: true`.
 Without `--idle-reload` it answers with the same "not loaded" error as a
-manually stopped model. Start it again with `POST /api/models/start` (same
-`model_id` and `model_path` keep its ID) or `kapsl add-model` (new ID).
+manually stopped model. Start it again with `POST /api/models/start` and its
+`model_id` (it keeps its ID and options) or `kapsl add-model` (new ID).
 
 #### Reloading on the next request
 
@@ -229,13 +238,14 @@ Idle stops are logged at `info` with an `[idle-unload]` prefix, reloads with
 ### Releasing memory when it is short
 
 When a model cannot load because its memory is in use, or an elastic KV pool
-(managed vLLM or SGLang, or llama.cpp with `live_resize`) cannot grow, Kapsl
-releases memory held by other models instead of failing at once. This applies to `POST /api/models/start`,
-`kapsl add-model`, reloads on request, and KV growth. Levels, cheapest first:
+(of a vLLM or SGLang pack, or llama.cpp with `live_resize`) cannot grow, Kapsl
+releases memory held by other models instead of failing at once. This applies
+to `POST /api/models/start`, `kapsl add-model`, reloads on request, and KV
+growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs live resizing. | Keeps serving; the pool grows again under load. |
+| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs an elastic pool, which vLLM and llama.cpp have by default on one GPU. | Keeps serving; the pool grows again under load. |
 | `unload` | The whole replica: extra replicas first, then the model. | Stopped, as by idle unloading. |
 
 #### Which models give up memory
@@ -263,7 +273,8 @@ would not be enough, it releases nothing and the load fails. Models with a
 running load, stop, swap, or scale operation are skipped. An unloaded model is
 marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
 `--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
-prefix.
+prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
+at most once a minute.
 
 #### Under memory pressure
 
@@ -278,9 +289,9 @@ Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
 [FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own
 use above 92% starts a release, and Kapsl says so at startup. With the guard, a
 foreign process lowers the budget by the GPU memory it holds. Kapsl's own
-backend processes (managed vLLM and SGLang servers and their workers) do not
-count as foreign. Memory freed on a pooled GPU helps other processes only once
-every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
+backend processes (pack adapters and the servers they start, such as vLLM
+and its workers) do not count as foreign. Memory freed on a pooled GPU helps
+other processes only once every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
 
 #### Seeing what can be released
 
@@ -333,24 +344,38 @@ next pooled model. With no startup models, the pool is created when the first
 pooled model targets the device.
 
 A model is pooled when its route allocates from the runtime pool: GGUF on the
-compiled shared-KV backend or the signed `llama-cpp/cuda12` pack (KV, unless
-the model uses [`live_resize`](#elastic-llamacpp-kv)), native
-SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, and ONNX on a signed
-`onnx/cuda12` or `onnx/tensorrt10` pack. Embedded ONNX Runtime without the
-opt-in keeps its own arena.
+signed `llama-cpp/cuda12` pack (KV, when its KV pool is
+[not elastic](#elastic-llamacpp-kv)), native
+SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, ONNX on a signed
+`onnx/cuda12` or `onnx/tensorrt10` pack, and a model on any native backend
+pack for an accelerator whose manifest declares
+`capabilities.governed_device_allocator`, which takes all its device memory
+from the pool. At startup such a pack's model counts toward the
+pool with the pack's `memory` estimate: its accelerator bytes, the model's
+weights and their workspace. Embedded ONNX Runtime without the opt-in keeps
+its own arena.
 
 Only a pooled model is admitted to the pool, with a guarantee: up to a
-quarter of the pool, unless `KAPSL_GPU_GGUF_GUARANTEED_BYTES`,
-`KAPSL_GPU_ONNX_GUARANTEED_BYTES` or `KAPSL_GPU_NATIVE_GUARANTEED_BYTES` sets
-it. Other models, managed vLLM and SGLang servers and isolated workers
-reserve their memory on the device but hold no share of the pool, so they do
-not shrink what pooled models can use.
+quarter of the pool, unless `KAPSL_GPU_PACK_GUARANTEED_BYTES` sets it for the
+model's backend pack. `KAPSL_GPU_PACK_MAX_BYTES` caps what the pack's models
+may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
+suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
+them for device `N`, and a pack the device's list does not name takes the
+value of the list for every device. The 0.3.2 settings
+`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` still apply to a pack
+the new lists do not name (ONNX to `onnx`, GGUF to `llama-cpp`, NATIVE to
+every other pack), with a warning; the release after 0.3.3 stops reading
+them. Models on managed packs such as vLLM and SGLang, and isolated
+workers, reserve their memory on the device but hold no share of the pool, so
+they do not shrink what pooled models can use.
 
 | Variable | Description |
 |----------|-------------|
 | `KAPSL_GPU_DEVICE_POOL_MODE[_N]` | `auto`, `fixed`, or `off`; a per-device value wins. Omitted: `auto` in the CUDA release build, `fixed` when bytes are given, `off` in other builds. |
 | `KAPSL_GPU_DEVICE_POOL_BYTES[_N]` | Exact fixed pool size, with optional `k`, `m`, or `g` suffix. Never resized. |
 | `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_N]` | Reserve for automatic mode; same suffixes, `0` allowed, never reduced. |
+| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`. |
+| `KAPSL_GPU_PACK_MAX_BYTES[_N]` | Most of the pool per backend pack, written the same way. |
 | `CUDA_DEVICE_MEMORY_LIMIT[_N]` | Strict process/device VRAM cap used by automatic sizing (also set by HAMi). A malformed value fails startup. |
 | `KAPSL_GPU_MEMORY_LIMIT_MB` | Process VRAM cap in MiB when no CUDA-specific cap is set. |
 | `KAPSL_PROVIDER_MEMORY_LIMITS` | Limits for non-CPU, non-CUDA provider domains as `provider[:device]=size`, for example `metal=8g,directml:0=6g`. Device entries win over provider-wide ones. |
@@ -373,20 +398,32 @@ observed value, closes admission, and applies the normal pressure policy.
 
 #### Elastic llama.cpp KV
 
-A GGUF model on the signed `llama-cpp/cuda12` pack takes its KV blocks from
-the device pool above, which keeps its size while models use it. With
-`live_resize` the model gets a KV pool of its own that holds only what its
-sequences use:
+A GGUF model on the signed `llama-cpp/cuda12` pack gets a KV pool of its own
+that holds only what its sequences use, and gives memory back when they end.
+Without it the model takes its KV blocks from the device pool above, which
+keeps its size while models use it.
+
+| `metadata.serving.kv.live_resize` | KV |
+|---|---|
+| not set | Elastic. From the device pool where you set that pool up (`KAPSL_GPU_DEVICE_POOL_MODE`, `KAPSL_GPU_DEVICE_POOL_BYTES`, or a guarantee or maximum for `llama-cpp`), or where the GPU or its driver cannot map memory in pieces. |
+| `true`, or an object as below | Elastic. The load fails where that is not possible. |
+| `false` | From the device pool. |
 
 ```yaml
 metadata:
   serving:
-    llama_cpp:
+    kv:
       live_resize:
         shrink_idle_seconds: 60     # default 60, at most 3600
 ```
 
-`live_resize: true` uses the default. In this mode:
+`metadata.serving.kv` holds the settings of Kapsl's own KV memory, so the key
+does not name a backend.
+`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
+still read in this release, with a warning; a package that turns it on there
+and also sets this key is refused. The same key works for the
+[vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. With an
+elastic pool:
 
 - Kapsl reserves address space for the model's largest KV (every slot at its
   full context) and maps GPU memory behind it as sequences grow: what the
@@ -402,24 +439,22 @@ metadata:
   Memory below a block in use stays mapped, so one long-lived sequence near
   the top keeps what lies under it.
 - Before a request starts, Kapsl maps room for the KV it will need (prompt
-  plus `max_new_tokens`, at most the context) and holds it until the request
-  ends. When the device has no room for it, the request is refused with HTTP
-  429 before it starts, and Kapsl asks other models for the memory, so a
-  retry can succeed.
-- A sequence that needs more than that room maps more as it goes. If the
-  device is full at that moment, the requests in that decode step fail with
-  HTTP 500 (`decode failed`).
+  plus `max_new_tokens`, at most the context) and holds all of it until the
+  request ends, so a running request does not run out of KV memory.
+- When the device has no room for it, the request waits until other requests
+  end or other models give memory back, which Kapsl asks them for. After 30
+  seconds, or the request's own timeout if that is shorter, it is refused with
+  HTTP 429.
 - The model takes nothing from the device pool: the block table sits in the
-  first blocks of its own pool. In automatic mode a device whose pooled models
-  all use `live_resize` therefore gets no device pool, and the memory its
-  growth room would hold stays free for the models. A pool you set with
+  first blocks of its own pool. In automatic mode a device that serves only
+  such models therefore gets no device pool, and the memory its growth room
+  would hold stays free for the models. A pool you set with
   `KAPSL_GPU_DEVICE_POOL_MODE` or `KAPSL_GPU_DEVICE_POOL_BYTES` is created as
   before.
 
-`live_resize` applies to text generation on the `llama-cpp/cuda12` pack with
-the runtime-owned KV pool, on Linux (see [Backend Packs](backend-packs.md)).
-CPU models and pooled tasks (embed, rerank, classify) ignore it with a
-warning.
+This applies to text generation on the `llama-cpp/cuda12` pack, on Linux (see
+[Backend Packs](backend-packs.md)). CPU models and pooled tasks (embed, rerank,
+classify) have no KV pool of this kind.
 
 ### Serving backend policy
 
@@ -427,45 +462,38 @@ The package field `metadata.serving.backend` selects a deployment target (see
 [Model Packaging](model-packaging.md#serving-backend-policy) for the values and
 `kapsl backend-plan`). `--serving-backend` on `kapsl run` (or `serving_backend`
 in `POST /api/models/start`) chooses for that load instead and is checked
-against the same rules. Managed vLLM and SGLang deployments are prepared at
-startup, so a model loaded later can use them only if a startup model did.
-A built-in SafeTensors decision needs a binary built
-with the `native` feature; otherwise the load is rejected before ONNX Runtime
-is constructed.
+against the same rules. A value other than `auto` names a backend by the ID
+or an alias of its signed pack, such as `llama-cpp`, `vllm` or `sglang`;
+`--pack-setting <key>=<value>` (or `pack_settings` in the start API) then sets
+that pack's settings for the load on top of the package's
+`metadata.serving.<backend id>`.
 
-### Managed vLLM
+### vLLM
 
-A vLLM package is served with the normal command:
+vLLM runs from its signed pack, `vllm/cu130-flash-attn`, built from
+`integrations/vllm` in
+[kapsl-integrations](https://github.com/kapsl-runtime/kapsl-integrations). A
+package built or run with `--serving-backend vllm` is served with the normal
+command:
 
 ```bash
 kapsl run ./qwen.aimod
 ```
 
-Kapsl creates a private KV control socket, starts vLLM on an ephemeral
-loopback port, waits for readiness, routes the Kapsl and OpenAI-compatible APIs
-to it, restarts it within bounds, and stops its whole process group when the
-model is unloaded or Kapsl exits. The vLLM endpoint is not exposed.
+Kapsl installs the pack on first use (`kapsl backend install vllm`,
+`kapsl backend ensure` or a bundle prepare it ahead of time; with `--offline`
+or `KAPSL_LAZY_BACKENDS=0` it must already be installed) and starts the pack's
+adapter as a child process. The adapter checks the pack's certified Python
+environment (Python, PyTorch, vLLM and `kapsl-vllm-connector` at the versions
+the pack pins) and starts vLLM on a loopback port in its own process group,
+so stopping the adapter stops vLLM too. Anything else fails closed; Kapsl never falls back to another backend.
+Kapsl restarts the adapter within bounds and stops it when the model is
+unloaded or Kapsl exits. The vLLM endpoint is not exposed. The pack needs a
+Linux CUDA host. `KAPSL_VLLM_PYTHON`, which the adapter reads, points it at
+your own certified environment instead.
 
-This needs a Linux `gpu-device-pool` build. On first use Kapsl runs preliminary
-GPU admission, then installs the signed `vllm/cu130-flash-attn` pack if it is
-not cached (the installer's `--prefetch-backends vllm` installs it up front).
-Before starting vLLM, Kapsl checks the exact tuple: Python `3.12.3`, PyTorch
-`2.13.0+cu130`, torchvision `0.28.0+cu130`, torchaudio `2.11.0+cu130`, CUDA
-runtime `13.0`, vLLM `0.26.1rc1.dev1130+g2ec6f0d71`, and
-`kapsl-vllm-connector` `0.7.3` with KV ABI `1.5`. Fixed pools use the profile
-`vllm-v1-packed-cuda-ipc/flash-attn`, live-resizable pools
-`vllm-v1-packed-cuda-vmm/flash-attn-blnhc`. Anything else fails closed; Kapsl
-never falls back to ONNX Runtime, native SafeTensors, or another attention
-implementation. Development builds can point `KAPSL_VLLM_PYTHON` at the same
-certified environment.
-
-| Variable | Description |
-|----------|-------------|
-| `KAPSL_VLLM_MEMORY_MODE` | Omitted, `exact`, or `auto` keep the package's exact KV policy; `legacy-fraction` (or `legacy`, `legacy_fraction`) is the compatibility rollback. `exact` cannot override a package that authors the legacy policy. |
-| `KAPSL_VLLM_PROCESS_OVERHEAD_BYTES` | GPU memory charged per vLLM process on each device beyond weights, KV, workspace, and CUDA graphs (CUDA context and allocator reserve). Default `768m`; accepts `k`/`m`/`g`; `0` removes it. Raise it if a model is admitted and then fails with `exceeded its safe memory budget after backend load`. |
-| `KAPSL_VLLM_BRIDGE_MODE` | Omitted or `wire` relays vLLM's OpenAI responses byte for byte; `async-translated`, `translated`, or `legacy` translate them (rollback only). |
-
-Package settings live under `metadata.serving.vllm`:
+Package settings live under `metadata.serving.vllm` (or `--pack-setting`); the
+pack's settings schema checks them, and unknown keys are refused:
 
 ```yaml
 metadata:
@@ -479,18 +507,14 @@ metadata:
         headroom_percent: 20
         max_bytes: 2147483648
         strict: true
-        live_resize:
-          maximum_concurrency: 32
-          grow_utilization_percent: 80
-          shrink_utilization_percent: 25
-          shrink_idle_seconds: 60
       startup_timeout_seconds: 600
       enforce_eager: false
 ```
 
 Defaults: a 1,024-token context, exact `auto` sizing, 20% KV headroom, the
-resolved per-replica concurrency target, compiled execution, and a 600-second
-startup timeout (300 seconds with `enforce_eager: true`). The planner derives
+resolved per-replica concurrency target, an
+[elastic KV pool](#live-resizing) on one GPU, compiled execution, and a
+600-second startup timeout (300 seconds with `enforce_eager: true`). The planner derives
 the cache geometry from the pinned vLLM configuration without allocating the
 cache and asks the memory authority for an exact single-use grant before vLLM
 starts. If the target does not fit, Kapsl first drops headroom, then lowers
@@ -503,13 +527,47 @@ tensor-parallel rank. Kapsl passes vLLM a negligible
 whole-device free-memory check, so co-resident replicas can start; the grant
 and `--kv-cache-memory-bytes` decide the cache size.
 
+`process_overhead_bytes` is the GPU memory charged per vLLM process on each
+device beyond weights, KV, workspace, and CUDA graphs (CUDA context and
+allocator reserve); default 768 MiB, `0` removes it. Raise it if a model is
+admitted and then fails with `exceeded its safe memory budget after backend
+load`.
+
 #### Live resizing
 
-`live_resize` needs `mode: auto`; `maximum_concurrency` is required and at
-least the initial target. Set `live_resize.enabled: false` to keep a fixed
-exact pool. Kapsl reserves a virtual range for `maximum_concurrency` and maps
-only the admitted prefix. Defaults: grow at 80% utilization, shrink below 25%
-after 60 seconds.
+An elastic KV pool gives memory back while the model is idle, so other models
+on the GPU can use it. It starts at the size a fixed pool has and never grows
+past it unless you set `maximum_concurrency`. On one GPU with `mode: auto` it
+is the default:
+
+| `metadata.serving.kv.live_resize` | KV pool |
+|---|---|
+| not set | Elastic on one GPU. Fixed on several GPUs, with `min_bytes` or `strict: true`, and in the other modes. |
+| `true`, or an object as below | Elastic. Needs `mode: auto`; a model that cannot have an elastic pool is refused. |
+| `false` | Fixed. |
+
+```yaml
+metadata:
+  serving:
+    kv:
+      live_resize:
+        maximum_concurrency: 32         # default: the concurrency target
+        grow_utilization_percent: 80    # default 80
+        shrink_utilization_percent: 25  # default 25
+        shrink_idle_seconds: 60         # default 60, at most 3600
+```
+
+`live_resize` under `vllm.kv_cache`, as 0.3.2 packages write it, is still read
+in this release, with a warning. `maximum_concurrency` must be at least the
+concurrency target.
+
+Set `live_resize: false` when a model must keep its whole KV pool, or its
+prefix cache, between requests. Once another model has taken the memory an
+idle pool gave back, requests wait in vLLM's queue until the pool can grow.
+
+A model that cannot have the elastic pool it would get by default starts with
+a fixed one, and the adapter's log says why. Kapsl reserves a virtual range
+for the largest pool and maps only the admitted part of it.
 
 - **Growth.** At the grow threshold, or as soon as a request's reservation
   does not fit, Kapsl admits and maps zeroed CUDA VMM segments before vLLM
@@ -524,7 +582,8 @@ after 60 seconds.
   between the thresholds and at least one more `max_model_len` request; an
   empty pool goes to its smallest size. Segments are released whole; the
   startup segment goes in one piece once running requests fit in the smallest
-  size. The connector drains the tail: free tail blocks leave vLLM's free
+  size. Cached prefixes in the released blocks are lost. The connector drains
+  the tail: free tail blocks leave vLLM's free
   queue at once and held ones leave as their requests free them, so a shrink
   can proceed while requests run as long as their blocks fit the smaller pool.
   A drain not finished within 120 seconds, or during which a request is turned
@@ -544,30 +603,31 @@ faster startup and no CUDA graph memory. Admission charges the graph pool on
 every device before vLLM starts: 24 MiB per decoder layer (`num_hidden_layers`
 in `config.json` or its `text_config`), at least 512 MiB, or 2 GiB when the
 layer count is unknown. The charge appears as the `model-session` class of
-`kapsl_memory_authority_bytes`. After startup Kapsl logs vLLM's reported figure
-at `info` (`RUST_LOG=warn,kapsl_managed_servers=info`) and warns
-when vLLM used more.
+`kapsl_memory_authority_bytes`.
 
 The deprecated top-level `gpu_memory_utilization` and
 `kv_cache.mode: legacy_fraction` remain explicit compatibility paths and
-conflict with an exact `kv_cache` object. Tensor-parallel replicas get an exact
-per-rank grant. Use `CUDA_VISIBLE_DEVICES` to choose the GPUs Kapsl sees.
+conflict with an exact `kv_cache` object. A tensor-parallel placement runs one
+rank per device, up to the pack's `limits.tensor_parallel` when it declares
+one, and each rank gets an exact grant. Use `CUDA_VISIBLE_DEVICES` to choose
+the GPUs Kapsl sees.
 
-The OpenAI routes forward to vLLM after authentication, model resolution,
-pressure admission, priority selection, and session scoping. The bridge
-normalizes the model alias, forwards the JSON body, and relays vLLM's status,
-allowlisted headers, JSON, or SSE bytes. Client credentials are never
-forwarded.
+The pack declares `openai_wire`, so the OpenAI routes pass a request to its
+adapter after authentication, model resolution, pressure admission, priority
+selection, and session scoping: Kapsl sets `model` to the served name and
+forwards the JSON body, and the adapter relays vLLM's status, JSON, or SSE
+bytes. Client credentials are never forwarded.
 
-### Managed SGLang
+### SGLang
 
-A SafeTensors causal-LM generation package built with
-`--serving-backend sglang` is served by SGLang; `auto` never selects it. Kapsl
-supervises it like vLLM: a child on a loopback port behind the Kapsl and
-OpenAI-compatible APIs, restarted within bounds, stopped as a process group.
+SGLang runs from its signed pack, `sglang/cu130`, built from
+`integrations/sglang` in kapsl-integrations. A SafeTensors causal-LM
+generation package built or run with `--serving-backend sglang` is served by
+it. Kapsl installs and supervises the pack as for vLLM; its adapter starts
+SGLang on a loopback port behind the Kapsl and OpenAI-compatible APIs.
 
-By default SGLang is an **opaque** KV participant that allocates its own pool
-at startup:
+Unless its pool is [elastic](#elastic-sglang-kv-pool), SGLang is an **opaque**
+KV participant that allocates its own pool at startup:
 
 - Kapsl bounds the pool with `--max-total-tokens` and admits the whole static
   footprint at load: weights, a workspace estimate, and the pool (sized from
@@ -578,20 +638,13 @@ at startup:
 - The replica becomes routable when SGLang answers `/health` and has
   registered a pool no larger than the admitted one.
 
-Kapsl installs the signed `sglang/cu130` pack on first use and re-validates it
-on every start. It carries Python `3.12.3`, PyTorch `2.14.1`, torchvision
-`0.29.2`, torchaudio `2.11.0` (CUDA `13.0` wheels), SGLang `0.5.23`, and
-`kapsl-sglang-adapter` `0.3.0` (KV ABI `1.5` for the opaque tier, `1.6` for the
-shared-pool tier). Any other SGLang or adapter version, KV ABI, shared-pool
-profile, or configuration variable fails at startup. `kapsl backend ensure`
-and `kapsl bundle` prepare the pack ahead of time; with `--offline` or
-`KAPSL_LAZY_BACKENDS=0` it must already be installed. `KAPSL_SGLANG_PYTHON`
-selects your own environment instead, and the pack is then never installed.
-Kapsl starts `python -m kapsl_sglang_adapter.launch`, which refuses to start
-SGLang unless the adapter governs it; the participant identity arrives as JSON
-in `KAPSL_KV_PARTICIPANT_CONFIG`. SGLang needs a Linux `gpu-device-pool` build,
-one CUDA device, and one scheduler rank. Each SGLang model runs one replica;
-the autoscaler warns once if a policy asks for more.
+The adapter checks the pack's certified Python environment (Python, PyTorch,
+SGLang and `kapsl-sglang-adapter` at the versions the pack pins) and refuses
+any other version, KV ABI, shared-pool profile, or configuration variable.
+`KAPSL_SGLANG_PYTHON`, which the adapter reads, selects your own environment
+instead. SGLang needs a Linux CUDA host, one CUDA device, and one scheduler
+rank. The pack's `limits.replicas` bounds how many replicas of a model the
+autoscaler starts.
 
 Package settings live under `metadata.serving.sglang`; unknown keys are
 errors:
@@ -605,19 +658,28 @@ metadata:
       context_length: 8192          # passed as --context-length
       kv_pool_bytes: 268435456      # admit this instead of the estimate
       startup_timeout_seconds: 300  # 30 to 1800
-      live_resize: false            # true, or an object (below)
 ```
 
 `max_total_tokens` defaults to 4096 per unit of `--batch-size`. Set
-`kv_pool_bytes` when the KV geometry cannot be read from `config.json`. Kapsl
-sets `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false`, because SGLang's
-default health probe generates a token and would fail when the device budget
-is exhausted.
+`kv_pool_bytes` when the KV geometry cannot be read from `config.json`. The
+adapter sets `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false`, because
+SGLang's default health probe generates a token and would fail when the
+device budget is exhausted.
 
 #### Elastic SGLang KV pool
 
-`live_resize` runs the adapter's shared-pool tier: Kapsl owns SGLang's KV
-memory as a CUDA VMM pool and resizes it, as for vLLM.
+In the adapter's shared-pool tier Kapsl owns SGLang's KV memory as a CUDA VMM
+pool and resizes it, as for vLLM. Such a pool never shrinks below one full
+context, so it is the default only where that saves memory:
+
+| `metadata.serving.kv.live_resize` | KV pool |
+|---|---|
+| not set | Elastic when one full context (`context_length`, or the model's own) fits in half of the pool SGLang would allocate itself. The architecture must be `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` or `Qwen3ForCausalLM`, `kv_pool_bytes` must not be set, and the GPU must map memory in pieces. Otherwise opaque. |
+| `true`, or an object as below | Elastic. |
+| `false` | Opaque. |
+
+With the default pool of 16,384 tokens, that mostly means a package that sets
+`context_length` to 8,192 or less.
 
 ```yaml
 metadata:
@@ -626,13 +688,15 @@ metadata:
     sglang:
       context_length: 8191          # longest request; sets the smallest pool
       max_total_tokens: 65535       # the most the pool may grow to
+    kv:
       live_resize:
         grow_utilization_percent: 80    # default 80
         shrink_utilization_percent: 25  # default 25
         shrink_idle_seconds: 60         # default 60, at most 3600
 ```
 
-`live_resize: true` uses the defaults. In this mode:
+`live_resize: true` uses the defaults, and `sglang.live_resize`, as 0.3.2
+packages write it, is still read in this release, with a warning. In this mode:
 
 - Load admits only weights and workspace. Before each start Kapsl reserves a
   grant for the smallest pool (one full context plus SGLang's padding token)
@@ -640,8 +704,8 @@ metadata:
   or V buffer (twice the layer count); models with more than 126 layers are
   refused.
 - Both pool limits are rounded up to whole CUDA VMM granules per stripe.
-  SGLang starts with `--max-total-tokens` one below the rounded maximum,
-  `--context-length`, and `--max-running-requests` set to the batch size.
+  SGLang starts with `--max-total-tokens` one below the rounded maximum and
+  with `--context-length`.
 - `context_length` defaults to `max_position_embeddings`. Set it lower when
   that is larger than the pool should ever shrink to; the pool never shrinks
   below one full context.
@@ -658,17 +722,12 @@ metadata:
 The elastic tier needs SGLang's multi-head attention pool with page size 1 and
 16-bit KV, which the adapter checks at startup.
 
-Known limit: the pool grows only when the running requests fill it. Requests
-that wait in SGLang's own queue do not count, and one that waits for more than
-30 seconds fails with HTTP 504. Leave `live_resize` off for a model under heavy
-load.
-
 ### External KV participants
 
 `--kv-control-socket <PATH>` enables the local control plane for
-out-of-process KV participants. Managed vLLM and SGLang configure a private
-listener themselves; you need the flag only for a participant you run
-yourself. The path must be absolute, its parent must exist, and it must differ
+out-of-process KV participants. Without it, Kapsl makes a private listener
+when a model that starts with it runs on a pack that takes its KV memory from
+Kapsl; you need the flag for a participant you run yourself. The path must be absolute, its parent must exist, and it must differ
 from `--socket`. On Unix the socket is created with mode `0600`; Kapsl refuses
 to replace a non-socket path or an active listener.
 
@@ -686,12 +745,14 @@ kapsl run \
 `--kv-shared-pool-profile` (repeatable) is the allowlist for `shared_pool`
 participants: adapter ID, adapter version, backend version, and compatibility
 profile of a conformance-tested adapter. Add only tuples whose attention
-write/read probes passed; for vLLM that is the opt-in **vLLM Shared-Pool
-Conformance** GPU workflow, which emits the allowlist value only when every
-gate passes. A registration with another tuple is rejected before any device
-memory is allocated. With an empty allowlist, opaque `kv_connected`
-participants still work and every external `shared_pool` registration is
-rejected. `--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
+write/read probes passed; for vLLM, run the connector's
+`kapsl-vllm-flash-attn-probe` with `--allowlist-output FILE`, which writes the
+allowlist value only when every check passes. A registration with another tuple
+is rejected before any device memory is allocated. Backend packs that this
+engine starts itself need no entry: the signed pack vouches for its adapter.
+With an empty allowlist, opaque `kv_connected` participants still work and
+every `shared_pool` registration from outside the engine is rejected.
+`--kv-control-lease-ttl-ms` (at least 1000) caps the heartbeat lease;
 a participant may ask for less, never more.
 
 - **Opaque (`kv_connected`)** participants keep backend-owned KV. Each cache
@@ -711,7 +772,7 @@ a participant may ask for less, never more.
   blocks, with Kapsl granting aggregate capacity.
 - **Activation.** Registration only provisions bindings. Every worker then
   reports its epoch-bound binding, shard, profile, imported size, and cache
-  views; Kapsl accepts them only for an allowlisted profile and distinct
+  views; Kapsl accepts them only for the registered profile and distinct
   ranks, and rejects reservations until every binding is attached. A managed
   child must register exactly the participant, model, profile, rank/device
   map, geometry digest, and bytes of its single-use pre-start grant, which
@@ -726,7 +787,7 @@ a participant may ask for less, never more.
   a timeout does not prove the other process stopped using them. If the
   listener exits unexpectedly, the runtime fails rather than run unmanaged.
 
-Pool and managed-vLLM metrics are listed under
+Pool and managed-backend metrics are listed under
 [GET /metrics](http-api.md#get-metrics).
 
 ### Observability

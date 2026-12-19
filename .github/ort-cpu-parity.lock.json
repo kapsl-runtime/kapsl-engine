@@ -3,7 +3,7 @@
   "conformance": {
     "repository": "kapsl-runtime/kapsl-integrations",
     "path": "integrations/ort/conformance/parity.py",
-    "entrypoint_sha256": "ebdae968ab2307dda23cbf11254e523c81068496d2977924f4385af38d4e0576"
+    "entrypoint_sha256": "589c4a4e691319935a306b6a535d272349bb7096ed8115f8ac059067722048f2"
   },
   "model": {
     "repository": "kapsl-runtime/kapsl-sdk",

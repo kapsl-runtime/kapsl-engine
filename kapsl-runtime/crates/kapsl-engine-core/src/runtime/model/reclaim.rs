@@ -5,7 +5,7 @@
 //! for three triggers:
 //!
 //! - a model load refused for memory (the start API, idle reload);
-//! - a KV pool (a managed server's, or an in-process backend's elastic
+//! - a KV pool (a managed pack's, or an in-process backend's elastic
 //!   pool) that could not grow for lack of room;
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
 //!   Kapsl squeezing it (`--reclaim-on-pressure`).
@@ -13,6 +13,7 @@
 //! A model unloaded here is marked like an idle-unloaded one, so with
 //! `--idle-reload` the next request for it loads it again.
 
+use crate::notice::RepeatingNotice;
 use crate::runtime::memory::{
     add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
     MemoryDomain, MemoryDomainSnapshot, MemorySnapshot, ReclaimAction, ReclaimModel, ReclaimPlan,
@@ -26,6 +27,7 @@ use crate::runtime::resources::RuntimeResources;
 use kapsl_core::ModelStatus;
 use kapsl_scheduler::ReplicaScheduler;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +75,43 @@ pub(crate) enum AdmissionReclaim {
     NotReclaimable,
 }
 
+/// Why nothing was released for a KV pool that could not grow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoGrowthRoom {
+    /// No loaded model has this ID: it was unloaded since its pool asked.
+    UnknownModel,
+    /// The memory budget has the room the pool was refused.
+    NothingShort { asked: Vec<(MemoryDomain, usize)> },
+    /// Nothing that may be released covers what is missing.
+    CannotCover {
+        missing: Vec<(MemoryDomain, usize)>,
+        shortfall: Vec<(MemoryDomain, usize)>,
+    },
+    /// The plan covered it, and none of its steps released anything.
+    NothingReleased,
+}
+
+impl fmt::Display for NoGrowthRoom {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModel => write!(formatter, "no loaded model has this ID"),
+            Self::NothingShort { asked } => write!(
+                formatter,
+                "the memory budget has the {asked:?} it asked for, so nothing is taken from \
+                 another model"
+            ),
+            Self::CannotCover { missing, shortfall } => write!(
+                formatter,
+                "{missing:?} is missing, and {shortfall:?} of it is still missing after \
+                 everything it may take from other models"
+            ),
+            Self::NothingReleased => {
+                write!(formatter, "the models asked for memory released nothing")
+            }
+        }
+    }
+}
+
 /// Every loaded model as the planner sees it, from one snapshot.
 pub fn reclaim_models(
     models: &ModelManager,
@@ -104,7 +143,7 @@ pub fn reclaim_models(
     let typical_reload = models
         .typical_load_duration()
         .unwrap_or(DEFAULT_RELOAD_ESTIMATE);
-    let managed_servers = resources.managed_servers();
+    let pack_hosts = resources.pack_hosts();
     let mut result = Vec::new();
     for (model_id, pool) in models.pools() {
         // Weights come from loaded engines; a model without one has nothing
@@ -117,8 +156,8 @@ pub fn reclaim_models(
             .and_then(|activity| activity.idle_for(now));
         let (high, low) = pool.get_queue_depth();
         let mut trims = Vec::new();
-        for deployment in &managed_servers {
-            trims.extend(deployment.kv_trim_candidates(model_id));
+        for host in &pack_hosts {
+            trims.extend(host.kv_trim_candidates(model_id));
         }
         trims.extend(resources.elastic_kv().trim_candidates(model_id, now));
         let replicas = models
@@ -299,17 +338,16 @@ async fn run_step(
                 .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
                 .map(Some);
             }
-            // Otherwise the trim goes to the deployment whose replica
+            // Otherwise the trim goes to the pack host whose replica
             // registered the participant.
-            let deployment = resources
-                .managed_servers()
+            let host = resources
+                .pack_hosts()
                 .into_iter()
-                .find(|deployment| deployment.has_kv_participant(participant_id))
+                .find(|host| host.has_kv_participant(participant_id))
                 .ok_or_else(|| {
                     format!("no live managed replica holds KV participant '{participant_id}'")
                 })?;
-            deployment
-                .trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
+            host.trim_kv(participant_id, *target_block_count, KV_TRIM_TIMEOUT)
                 .await
                 .map(Some)
         }
@@ -502,14 +540,14 @@ pub(crate) async fn reclaim_for_admission(
 /// Free memory for a KV pool that could not grow. The supervisor grows it
 /// on its next attempt. An idle pool of another model gives only the blocks
 /// the growth needs, and not at all, to a model of its own weight, in the
-/// moments after it grew itself.
+/// moments after it grew itself. An error says why nothing was released.
 pub(crate) async fn reclaim_for_kv_growth(
     demand: &KvGrowthDemand,
     models: &ModelManager,
     resources: &RuntimeResources,
-) -> Vec<ReclaimOutcome> {
+) -> Result<Vec<ReclaimOutcome>, NoGrowthRoom> {
     let Some(&priority_weight) = resources.priority().model_weights().get(&demand.model_id) else {
-        return Vec::new();
+        return Err(NoGrowthRoom::UnknownModel);
     };
     let _reclamation = resources.priority().lock_reclamation().await;
     let memory = resources.memory();
@@ -519,7 +557,9 @@ pub(crate) async fn reclaim_for_kv_growth(
     let snapshot = memory.snapshot();
     let need = missing_bytes(&demand.bytes, &snapshot, &grantable);
     if need.is_empty() {
-        return Vec::new();
+        return Err(NoGrowthRoom::NothingShort {
+            asked: demand.bytes.clone(),
+        });
     }
     let trigger = ReclaimTrigger::KvGrowth {
         model_id: demand.model_id,
@@ -528,19 +568,22 @@ pub(crate) async fn reclaim_for_kv_growth(
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
     let plan = plan_reclaim(&inputs, &need, trigger, &models.reclaim_config().policy());
     if !plan.covers_need() {
-        log::debug!(
-            "[memory-reclaim] KV growth of model {} needs {:?}; nothing it may take covers it",
-            demand.model_id,
-            need,
-        );
-        return Vec::new();
+        return Err(NoGrowthRoom::CannotCover {
+            missing: need,
+            shortfall: plan.shortfall,
+        });
     }
     let reason = format!("KV growth of model {}", demand.model_id);
     let bytes = demand.bytes.clone();
-    execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
+    let outcomes = execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
         missing_bytes(&bytes, snapshot, &grantable).is_empty()
     })
-    .await
+    .await;
+    if outcomes.is_empty() {
+        Err(NoGrowthRoom::NothingReleased)
+    } else {
+        Ok(outcomes)
+    }
 }
 
 /// Release memory on devices under pressure. Unlike a demand, a partial
@@ -607,6 +650,8 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
         elastic_kv_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut growth_open = true;
         let mut last_growth_reclaim = HashMap::<u32, Instant>::new();
+        // A pool that cannot grow asks again many times a second.
+        let mut no_growth_room = HashMap::<u32, RepeatingNotice<_>>::new();
         let mut last_pressure_reclaim: Option<Instant> = None;
         while growth_open || on_pressure {
             tokio::select! {
@@ -622,9 +667,21 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
                     {
                         continue;
                     }
-                    let outcomes = model_runtime.reclaim_for_kv_growth(&demand).await;
-                    if !outcomes.is_empty() {
-                        last_growth_reclaim.insert(demand.model_id, Instant::now());
+                    match model_runtime.reclaim_for_kv_growth(&demand).await {
+                        Ok(_) => {
+                            last_growth_reclaim.insert(demand.model_id, Instant::now());
+                            no_growth_room.remove(&demand.model_id);
+                        }
+                        Err(reason) => {
+                            let notice = no_growth_room.entry(demand.model_id).or_default();
+                            if notice.is_due(std::mem::discriminant(&reason)) {
+                                log::info!(
+                                    "[memory-reclaim] the KV pool of model {} stays too small \
+                                     for a waiting request: {reason}",
+                                    demand.model_id,
+                                );
+                            }
+                        }
                     }
                 }
                 _ = pressure_tick.tick(), if on_pressure => {
@@ -852,6 +909,87 @@ mod tests {
         assert!(unknown.unwrap_err().contains("elastic-kv:gone"));
         // SAFETY: the test backing maps nothing.
         unsafe { pool.release_after_fence() }.unwrap();
+    }
+
+    /// The KV pool of a replica a pack host runs is offered to the planner,
+    /// and a trim step for it goes back to that host.
+    #[tokio::test]
+    async fn a_pack_hosts_kv_pool_is_offered_and_trimmed_through_the_host() {
+        use crate::runtime::memory::{KvTrimCandidate, MemoryOwner, ReleaseLevel};
+        use crate::runtime::model::NoBackendPacks;
+        use crate::runtime::resources::ScriptedPackHost;
+        use kapsl_core::{ModelInfo, ModelRegistry};
+        use kapsl_hal::device::DeviceInfo;
+        use kapsl_scheduler::{ReplicaPool, Scheduler};
+
+        let resources = RuntimeResources::new(
+            &DeviceInfo {
+                cpu_cores: 1,
+                // In KiB: 16 GiB.
+                total_memory: 16 * 1024 * 1024,
+                os_type: "test".to_string(),
+                os_release: "test".to_string(),
+                has_cuda: false,
+                has_metal: false,
+                has_rocm: false,
+                has_directml: false,
+                devices: Vec::new(),
+            },
+            NoBackendPacks::shared(),
+        )
+        .unwrap();
+        let candidate = KvTrimCandidate {
+            participant_id: "adapter:7:0".to_string(),
+            current_block_count: 64,
+            target_block_count: 16,
+            alignment_blocks: 4,
+            grew_ago: None,
+            bytes: vec![(MemoryDomain::Cuda { device_id: 0 }, 3 * GIB)],
+        };
+        let host = Arc::new(ScriptedPackHost {
+            trim_candidates: vec![(7, 0, candidate.clone()), (8, 0, candidate.clone())],
+            ..ScriptedPackHost::default()
+        });
+        resources.install_pack_host(host.clone()).unwrap();
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "safetensors".to_string(),
+            "example".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+        let models = ModelManager::new(registry);
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
+        models.install_loaded(7, "/tmp/model.aimod".into(), pool, Vec::new());
+        let _priority = resources.priority().register(MemoryOwner::new(7, 0), 1);
+
+        let seen = reclaim_models(
+            &models,
+            &resources,
+            &resources.memory().snapshot(),
+            Instant::now(),
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].model_id, 7);
+        assert_eq!(seen[0].replicas[0].kv_trim, Some(candidate.clone()));
+
+        let step = ReclaimStep {
+            model_id: 7,
+            priority_weight: 1,
+            level: ReleaseLevel::Kv,
+            action: ReclaimAction::TrimKv {
+                replica_id: 0,
+                participant_id: candidate.participant_id.clone(),
+                target_block_count: 32,
+            },
+            bytes: candidate.bytes.clone(),
+        };
+        assert_eq!(run_step(&step, &models, &resources).await, Ok(Some(32)));
+        assert_eq!(host.calls(), ["trim adapter:7:0 to 32"]);
     }
 
     #[test]

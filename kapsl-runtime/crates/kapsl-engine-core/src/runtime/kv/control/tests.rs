@@ -27,6 +27,7 @@ mod lifecycle;
 mod live_resize;
 mod managed_participants;
 mod provisional_grants;
+mod provisional_launcher;
 mod provisioning;
 mod shared_pool;
 #[cfg(unix)]

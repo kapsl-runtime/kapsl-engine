@@ -8,7 +8,7 @@ use crate::runtime::env::{
 };
 use crate::runtime::memory::device::DevicePoolMode;
 use crate::runtime::memory::device_limits::parse_cuda_memory_limit;
-use cudarc::driver::{result as cuda_result, CudaDevice};
+use cudarc::driver::{result as cuda_result, CudaStream};
 use std::sync::Arc;
 
 pub(super) fn configured_bytes(name: &str, device_id: usize) -> Result<Option<usize>, String> {
@@ -19,6 +19,60 @@ pub(super) fn configured_bytes(name: &str, device_id: usize) -> Result<Option<us
     parse_cuda_memory_limit(&raw).map(Some).ok_or_else(|| {
         format!("invalid byte size `{raw}` for {name}; use a positive byte count or a k/m/g suffix")
     })
+}
+
+/// What the list setting `name` gives the backend pack called one of
+/// `packs` on `device_id`: its `_<device>` form first, then the setting for
+/// every device. `None` when neither names the pack.
+pub(super) fn configured_pack_bytes(
+    name: &str,
+    packs: &[&str],
+    device_id: usize,
+) -> Result<Option<usize>, String> {
+    for name in [format!("{name}_{device_id}"), name.to_string()] {
+        let Some(raw) = optional_env_var(&name) else {
+            continue;
+        };
+        if let Some(bytes) = pack_bytes_in(&raw, &name, packs)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// The bytes `raw`, the value of the list setting `name`, gives the first
+/// of `packs` it names. Every entry is checked, so a mistake in the list is
+/// found whichever pack is asked for.
+pub(super) fn pack_bytes_in(
+    raw: &str,
+    name: &str,
+    packs: &[&str],
+) -> Result<Option<usize>, String> {
+    let mut found: Option<(usize, usize)> = None;
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let invalid = || {
+            format!(
+                "invalid entry `{entry}` in {name}; write <pack id>=<bytes>, comma separated, \
+                 with a positive byte count or a k/m/g suffix"
+            )
+        };
+        let (pack, bytes) = entry.split_once('=').ok_or_else(invalid)?;
+        let (pack, bytes) = (pack.trim(), bytes.trim());
+        if pack.is_empty() {
+            return Err(invalid());
+        }
+        let bytes = parse_cuda_memory_limit(bytes).ok_or_else(invalid)?;
+        if let Some(rank) = packs.iter().position(|candidate| *candidate == pack) {
+            if found.is_none_or(|(best, _)| rank < best) {
+                found = Some((rank, bytes));
+            }
+        }
+    }
+    Ok(found.map(|(_, bytes)| bytes))
 }
 
 fn configured_value(name: &str, device_id: usize) -> Option<(String, String)> {
@@ -151,11 +205,12 @@ fn strict_device_vram_cap_bytes(device_id: usize) -> Result<Option<usize>, Strin
 pub(super) fn auto_safe_budget(
     device_id: usize,
     physical_bytes: usize,
-    cuda: &Arc<CudaDevice>,
+    cuda: &Arc<CudaStream>,
 ) -> Result<(usize, usize), String> {
     let declared_bytes = strict_device_vram_cap_bytes(device_id)?
         .map_or(physical_bytes, |cap| physical_bytes.min(cap));
-    cuda.bind_to_thread()
+    cuda.context()
+        .bind_to_thread()
         .map_err(|error| format!("failed to bind CUDA device {device_id}: {error}"))?;
     let (free_bytes, _total_bytes) = cuda_result::mem_get_info()
         .map_err(|error| format!("failed to query CUDA device {device_id} memory: {error}"))?;

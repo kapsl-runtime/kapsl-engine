@@ -23,7 +23,7 @@ Top-level runtime paths:
 - `kapsl-runtime/Cargo.toml`: workspace manifest.
 - `kapsl-runtime/crates/kapsl-cli`: `kapsl` CLI, startup, and the gRPC, MCP and native transport adapters.
 - `kapsl-runtime/crates/kapsl-engine-core`: the runtime (model lifecycle, memory, serving).
-- `kapsl-runtime/crates/kapsl-managed-servers`: vLLM and SGLang run as supervised child servers.
+- `kapsl-runtime/crates/kapsl-managed-host`: the host of managed backend packs, and vLLM and SGLang run as supervised child servers.
 - `kapsl-runtime/crates/kapsl-backend-host`: signed backend packs, the native pack host and offline bundles.
 - `kapsl-runtime/crates/kapsl-http`: HTTP server (REST and OpenAI-compatible API, dashboard).
 - `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.
@@ -125,7 +125,11 @@ Key run flags:
 - `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
 - `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
-ONNX runtime tuning flags:
+ONNX runtime tuning flags (deprecated, removed after 0.3.3). ONNX models run on
+the `onnx` backend pack, which takes these as its `onnx_tuning` setting; set it
+in the package (`metadata.serving.onnx.onnx_tuning`) or with
+`--pack-setting 'onnx_tuning={...}'`. In 0.3.3 the flags still set it, with a
+warning. See [ONNX Runtime settings](docs/configuration.md).
 
 - `--onnx-memory-pattern <BOOL>`: enable/disable ONNX memory pattern optimization.
 - `--onnx-disable-cpu-mem-arena <BOOL>`: disable CPU memory arena allocator.

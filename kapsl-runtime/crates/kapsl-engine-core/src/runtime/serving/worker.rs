@@ -6,8 +6,7 @@ use crate::runtime::env::{
 #[cfg(unix)]
 use crate::runtime::env::{GPU_DEVICE_POOL_DISABLED_ENV, LLM_ISOLATE_PROCESS_ENV};
 use crate::runtime::memory::parse_cuda_memory_limit;
-use crate::runtime::model::OnnxRuntimeTuning;
-use crate::runtime::model::ServingBackendPolicy;
+use crate::runtime::model::BackendRequest;
 use futures::stream;
 #[cfg(unix)]
 use kapsl_communication::transport::protocol::{
@@ -67,10 +66,12 @@ pub(crate) struct WorkerSpec {
     scheduler_queue_delay_ms: u64,
     topology: String,
     tp_degree: usize,
-    /// The load request's serving backend, if any, so the worker plans the
+    /// The backend the load request named, if any, so the worker plans the
     /// model as its parent did.
-    serving_backend: Option<ServingBackendPolicy>,
-    onnx_tuning: Option<OnnxRuntimeTuning>,
+    serving_backend: Option<BackendRequest>,
+    /// The settings of the load's backend pack, as `--pack-setting` values,
+    /// so the worker hands the pack the settings its parent planned.
+    pack_settings: Vec<String>,
     offline: bool,
 }
 
@@ -264,8 +265,11 @@ pub(crate) fn build_worker_command(
         .arg("--tp-degree")
         .arg(spec.tp_degree.to_string())
         .env(LLM_ISOLATE_PROCESS_ENV, "0");
-    if let Some(backend) = spec.serving_backend {
+    if let Some(backend) = &spec.serving_backend {
         command.arg("--serving-backend").arg(backend.as_str());
+    }
+    for setting in &spec.pack_settings {
+        command.arg("--pack-setting").arg(setting);
     }
     if spec.offline {
         command.arg("--offline");
@@ -275,37 +279,6 @@ pub(crate) fn build_worker_command(
         // accounting, but no process-local arena may reserve the same global
         // pool capacity as its siblings.
         command.env(GPU_DEVICE_POOL_DISABLED_ENV, "1");
-    }
-    if let Some(onnx_tuning) = &spec.onnx_tuning {
-        if let Some(value) = onnx_tuning.memory_pattern {
-            command.arg("--onnx-memory-pattern").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.disable_cpu_mem_arena {
-            command
-                .arg("--onnx-disable-cpu-mem-arena")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.session_buckets {
-            command.arg("--onnx-session-buckets").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.bucket_dim_granularity {
-            command
-                .arg("--onnx-bucket-dim-granularity")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.bucket_max_dims {
-            command.arg("--onnx-bucket-max-dims").arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.peak_concurrency_hint {
-            command
-                .arg("--onnx-peak-concurrency-hint")
-                .arg(value.to_string());
-        }
-        if let Some(value) = onnx_tuning.intra_op_threads {
-            command
-                .arg("--onnx-intra-op-threads")
-                .arg(value.to_string());
-        }
     }
     Ok(command)
 }
@@ -322,8 +295,8 @@ pub(crate) fn spawn_worker_process(
     scheduler_queue_delay_ms: u64,
     topology: &str,
     tp_degree: usize,
-    serving_backend: Option<ServingBackendPolicy>,
-    onnx_tuning: Option<&OnnxRuntimeTuning>,
+    serving_backend: Option<BackendRequest>,
+    pack_settings: Vec<String>,
     offline: bool,
 ) -> Result<WorkerProcess, Box<dyn std::error::Error + Send + Sync>> {
     let spec = WorkerSpec {
@@ -336,7 +309,7 @@ pub(crate) fn spawn_worker_process(
         topology: topology.to_string(),
         tp_degree,
         serving_backend,
-        onnx_tuning: onnx_tuning.cloned(),
+        pack_settings,
         offline,
     };
 
@@ -786,7 +759,7 @@ mod memory_guard_tests {
                 topology: "data-parallel".to_string(),
                 tp_degree: 1,
                 serving_backend: None,
-                onnx_tuning: None,
+                pack_settings: Vec::new(),
                 offline: true,
             },
             shutdown: AtomicBool::new(false),
@@ -850,7 +823,7 @@ mod memory_guard_tests {
 mod command_tests {
     use super::*;
 
-    fn spec(serving_backend: Option<ServingBackendPolicy>) -> WorkerSpec {
+    fn spec(serving_backend: Option<BackendRequest>) -> WorkerSpec {
         WorkerSpec {
             model_id: 7,
             model_path: PathBuf::from("/models/m.aimod"),
@@ -861,7 +834,7 @@ mod command_tests {
             topology: "data-parallel".to_string(),
             tp_degree: 1,
             serving_backend,
-            onnx_tuning: None,
+            pack_settings: Vec::new(),
             offline: false,
         }
     }
@@ -878,14 +851,31 @@ mod command_tests {
     /// request that chose the engine has to travel with it.
     #[test]
     fn a_worker_is_started_with_the_requested_serving_backend() {
-        let with_request = args(&spec(Some(ServingBackendPolicy::LlamaCpp)));
+        let with_request = args(&spec(Some(BackendRequest::Pack("onnx".to_string()))));
         let at = with_request
             .iter()
             .position(|arg| arg == "--serving-backend")
             .expect("the request is passed on");
-        assert_eq!(with_request[at + 1], "llama_cpp");
+        assert_eq!(with_request[at + 1], "onnx");
 
         let without = args(&spec(None));
         assert!(!without.iter().any(|arg| arg == "--serving-backend"));
+    }
+
+    /// The worker hands its pack the settings its parent planned, one
+    /// `--pack-setting` each, in order.
+    #[test]
+    fn a_worker_is_started_with_the_settings_of_its_pack() {
+        let spec = WorkerSpec {
+            pack_settings: vec!["threads=4".to_string(), "onnx_tuning=null".to_string()],
+            ..spec(None)
+        };
+        let args = args(&spec);
+        let settings: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--pack-setting")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(settings, ["threads=4", "onnx_tuning=null"]);
     }
 }

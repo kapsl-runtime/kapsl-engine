@@ -24,7 +24,7 @@ before it frees (`ReleaseLevel`).
 
 - **L1 runs only on an idle pool.** A pool is a trim candidate only while its
   participant holds no sequence (`kv_trim_candidate` in
-  `kapsl-managed-servers/src/deployment.rs`), and a reclaim trim never asks a connector
+  `kapsl-managed-host/src/deployment.rs`), and a reclaim trim never asks a connector
   to drain a busy tail, even one that can. The trim target is rounded to the
   pool's alignment; the pool gives up whole mapped segments, so it can end
   below the target.

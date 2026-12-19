@@ -10,9 +10,6 @@ require_literal() {
   fi
 }
 
-header="kapsl-runtime/include/kapsl_llama_cpp_backend.h"
-manager="kapsl-runtime/crates/kapsl-backend-host/src/manager.rs"
-loader="kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/mod.rs"
 packager=".github/scripts/package-llama-cpp-backend-packs.sh"
 integration_lock=".github/llama-cpp-integration.lock"
 integration_verifier=".github/scripts/verify-llama-cpp-integration-checkout.sh"
@@ -32,13 +29,16 @@ if [ -e kapsl-runtime/crates/kapsl-backend-llama-cpp ] \
   exit 1
 fi
 require_literal "$integration_verifier" '--ignored=matching'
-require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.0"'
-require_literal "$header" '#define KAPSL_LLAMA_CPP_ABI_VERSION 1u'
-require_literal "$header" 'const kapsl_llama_cpp_api_v1 *kapsl_llama_cpp_backend_v1(void);'
-require_literal "$manager" 'pub(crate) const LLAMA_CPP_CPU_PACK_PROFILE: &str = "cpu";'
-require_literal "$manager" 'pub(crate) const LLAMA_CPP_CUDA12_PACK_PROFILE: &str = "cuda12";'
-require_literal "$loader" 'KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV'
-require_literal "$loader" 'preliminary memory admission rejected llama.cpp/'
+require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.1"'
+
+# llama.cpp packs are backend contract v1 packs: the engine loads them like
+# every other pack and keeps no llama.cpp table, route or switch of its own.
+if [ -e kapsl-runtime/include/kapsl_llama_cpp_backend.h ] \
+  || [ -e kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp ] \
+  || grep -rFq 'KAPSL_LLAMA_CPP_ALLOW_NATIVE_KV' kapsl-runtime/crates; then
+  echo "The engine must load llama.cpp packs through backend contract v1 only." >&2
+  exit 1
+fi
 require_literal "$packager" 'package_profile cpu cpu cpu'
 require_literal "$packager" 'package_profile cuda12 cuda cuda12-shared-pool "${KAPSL_LLAMA_CUDA_LIBRARY:-}" shared_pool'
 require_literal "$packager" '--locked'
@@ -56,8 +56,11 @@ require_literal "$packager" 'nvidia_license="${nvidia_license:-/NGC-DL-CONTAINER
 require_literal "$packager" 'NVIDIA driver libraries must not be bundled'
 require_literal "$packager" '"execution_mode": "native"'
 require_literal "$packager" '"adapter_abi": "kapsl-backend-v1"'
-require_literal "$packager" 'kapsl_backend_v1 for pooled GGUF tasks'
-require_literal "$loader" 'validate_llama_cpp_pooled_contract'
+require_literal "$packager" 'entrypoint is missing kapsl_backend_v1'
+require_literal "$packager" 'the table of an adapter older than backend contract v1'
+require_literal "$packager" '"aliases": ["llama_cpp", "llama.cpp"],'
+require_literal "$packager" '"formats": ["gguf"],'
+require_literal "$packager" '"device_allocation": "none" if accelerator == "cpu" else "backend",'
 require_literal "$packager" 'library_name="libkapsl_backend_llama_cpp.so"'
 require_literal "$packager" 'library_name="kapsl_backend_llama_cpp.dll"'
 require_literal "$packager" 'library_name="libkapsl_backend_llama_cpp.dylib"'
@@ -92,14 +95,5 @@ if grep -Eq 'KAPSL_LLAMA_SDK_(DIR|REF)|sdk-llama|patch\.crates-io\.kapsl-(llm|en
   echo "llama.cpp release paths must resolve published SDK crates without path patches." >&2
   exit 1
 fi
-
-require_literal ".github/workflows/lazy-llama-cpp-backend-pack-gpu-certification.yml" \
-  'KAPSL_GPU_TEST_REQUIRE_LAZY_LLAMA_PACK'
-# The stable vLLM gate's mixed check serves llama.cpp from the candidate's own
-# signed pack, installed offline before the runtime starts.
-stable_gate=".github/workflows/vllm-shared-pool-conformance.yml"
-require_literal "$stable_gate" "Install the candidate's signed llama.cpp pack"
-require_literal "$stable_gate" '"$RUNTIME_BINARY" backend ensure "$bundle" --offline'
-require_literal "$stable_gate" 'KAPSL_BACKEND_CACHE_DIR="$LLAMA_PACK_CACHE_DIR"'
 
 echo "llama.cpp backend release contract tests passed."

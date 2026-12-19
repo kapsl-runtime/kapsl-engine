@@ -2,39 +2,10 @@
 //! the target a request or the running host resolves to.
 
 use crate::bundle::BundleTarget;
-use crate::{
-    current_platform, BackendAccelerator, BackendTarget, LlamaCppBackendPackProfile,
-    OnnxBackendPackProfile,
-};
+use crate::{current_platform, BackendAccelerator, BackendTarget};
 use kapsl_engine_core::runtime::resources::{no_cuda_reason, BUILD_USES_CUDA};
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
-
-pub(super) fn target_for_onnx_profile(
-    target: &BackendTarget,
-    profile: OnnxBackendPackProfile,
-) -> BackendTarget {
-    let mut resolved = target.clone();
-    resolved.accelerator = profile.accelerator();
-    if profile == OnnxBackendPackProfile::Cpu {
-        resolved.cuda_version = None;
-        resolved.driver_version = None;
-    }
-    resolved
-}
-
-pub(super) fn target_for_llama_profile(
-    target: &BackendTarget,
-    profile: LlamaCppBackendPackProfile,
-) -> BackendTarget {
-    let mut resolved = target.clone();
-    resolved.accelerator = profile.accelerator();
-    if profile == LlamaCppBackendPackProfile::Cpu {
-        resolved.cuda_version = None;
-        resolved.driver_version = None;
-    }
-    resolved
-}
 
 pub(super) fn target_for_accelerator_profile(
     target: &BackendTarget,

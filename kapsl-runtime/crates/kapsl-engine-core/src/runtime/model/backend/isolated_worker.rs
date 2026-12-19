@@ -4,24 +4,11 @@
 use crate::runtime::memory::{
     MemoryAdmissionFailure, MemoryDomain, MemoryLease, MemoryOwner, ModelPriorityLease,
 };
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::backend::create_runtime_backend_for_device;
 use crate::runtime::model::backend::estimated_model_memory;
-use crate::runtime::model::load_plan::{
-    onnx_arena_claims_held, onnx_arena_workspace_per_session_bytes,
-};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::OnnxBackendRoute;
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::OnnxRuntimeTuning;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::MemoryReport;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_hal::device::DeviceInfo;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,46 +26,17 @@ pub(in crate::runtime::model) struct IsolatedWorkerMemory {
 /// whole card. This reports the load-time estimate (the same one an in-process
 /// load starts from) as one backend-managed allocation per selected domain,
 /// charged against the budget outside the pool, before the child is spawned.
-///
-/// An ONNX model on ORT's own arena (the default) is the exception on CUDA: its
-/// worker grows to the same peak an in-process load is admitted at (weights and
-/// workspace for every busy session), so the lease is that peak plan, split
-/// the way `raise_onnx_arena_claims_to_peak` splits it (for a pipeline mesh the
-/// model is shared out over the CUDA devices, as the bootstrap plan does). The estimate would
-/// charge a ResNet-50 worker 0.38 GB where its arena reaches 1.8 GB, and
-/// the lease is never reconciled upward (the parent gets no report from the
-/// child), so the hold has nothing to raise it later.
 pub(in crate::runtime::model) fn isolated_worker_memory_report(
     model_file_path: &Path,
     domains: &[MemoryDomain],
     model_id: u32,
     replica_id: u32,
-    engine_kind: EngineKind,
-    onnx_sessions: usize,
-    pipeline: bool,
 ) -> Result<MemoryReport, String> {
     use kapsl_engine_api::{
         MemoryAllocation, MemoryAllocationClass as EngineClass,
         MemoryAllocationSource as EngineSource, MemoryDomain as EngineDomain,
     };
     let estimate = estimated_model_memory(model_file_path)?;
-    let cuda_devices = domains
-        .iter()
-        .filter(|domain| matches!(domain, MemoryDomain::Cuda { .. }))
-        .count()
-        .max(1);
-    let arena_peak = onnx_arena_claims_held(engine_kind).then(|| {
-        let model_bytes = if pipeline {
-            estimate.serialized_bytes.saturating_add(cuda_devices - 1) / cuda_devices
-        } else {
-            estimate.serialized_bytes
-        };
-        let sessions = onnx_sessions.max(1);
-        (
-            model_bytes.saturating_mul(sessions),
-            onnx_arena_workspace_per_session_bytes(model_bytes).saturating_mul(sessions),
-        )
-    });
     let mut allocations = Vec::new();
     for domain in domains {
         let (engine_domain, weights_class) = match domain {
@@ -92,16 +50,12 @@ pub(in crate::runtime::model) fn isolated_worker_memory_report(
             // Other providers are planned from the plain estimate below.
             _ => continue,
         };
-        let (weights_bytes, workspace_bytes) = match (&domain, arena_peak) {
-            (MemoryDomain::Cuda { .. }, Some(peak)) => peak,
-            _ => (estimate.session_bytes, estimate.workspace_bytes),
-        };
         for (suffix, class, bytes) in [
-            ("weights", weights_class, weights_bytes),
+            ("weights", weights_class, estimate.session_bytes),
             (
                 "workspace",
                 EngineClass::TransientWorkspace,
-                workspace_bytes,
+                estimate.workspace_bytes,
             ),
         ] {
             allocations.push(MemoryAllocation {
@@ -114,82 +68,6 @@ pub(in crate::runtime::model) fn isolated_worker_memory_report(
         }
     }
     Ok(MemoryReport { allocations })
-}
-
-/// What an in-process load of a GGUF model would plan for the devices an
-/// isolated worker uses: the backend's own `planned_memory` (weights, compute
-/// buffers and, with llama.cpp-owned KV, the KV), from a backend built the way the
-/// in-process load builds it and never loaded. One backend per CUDA device; a
-/// worker with no CUDA domain (a CPU host) is planned once on the host. Run 9
-/// (check m): the file-size estimate held 882,685,496 B for a model whose
-/// in-process plan asked for 2,030,401,376 B.
-/// `Err(reason)` for other kinds, or when a backend cannot be built or planned
-/// (the caller then keeps the estimate and says why: planning must never block
-/// isolation).
-#[cfg(feature = "gpu-device-pool")]
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::model) fn planned_gguf_report_for_worker(
-    manifest: &Manifest,
-    onnx_route: Option<&OnnxBackendRoute>,
-    domains: &[MemoryDomain],
-    device_info: &DeviceInfo,
-    tuning: Option<&OnnxRuntimeTuning>,
-    resources: &RuntimeResources,
-    model_id: u32,
-    replica_id: u32,
-    model_file_path: &Path,
-) -> Result<MemoryReport, String> {
-    if !EngineKind::resolve(manifest).is_gguf() {
-        return Err("not a GGUF model: the worker keeps the file-size estimate".to_string());
-    }
-    let mut targets: Vec<(&'static str, usize)> = domains
-        .iter()
-        .filter_map(|domain| match domain {
-            MemoryDomain::Cuda { device_id } => Some(("cuda", *device_id)),
-            _ => None,
-        })
-        .collect();
-    if targets.is_empty() {
-        targets.push(("cpu", 0));
-    }
-    let mut merged = MemoryReport {
-        allocations: Vec::new(),
-    };
-    for (provider, device_id) in targets {
-        let planned = create_runtime_backend_for_device(
-            manifest,
-            onnx_route,
-            device_id,
-            device_info,
-            tuning,
-            resources,
-            model_id,
-            replica_id,
-        )
-        .and_then(|backend| {
-            backend
-                .planned_memory(model_file_path)
-                .map_err(|error| error.to_string())
-        });
-        match planned {
-            Ok(report) => merged.allocations.extend(report.allocations),
-            Err(error) => {
-                let reason = format!("planning on {provider}:{device_id} failed ({error})");
-                log::warn!(
-                    "[memory-authority] could not plan the isolated worker of model {model_id} replica {replica_id} from its backend: {reason}; using the file-size estimate"
-                );
-                return Err(reason);
-            }
-        }
-    }
-    if merged.allocations.is_empty() {
-        let reason = "the backend planned nothing".to_string();
-        log::warn!(
-            "[memory-authority] the isolated worker of model {model_id} replica {replica_id} got an empty plan from its backend; using the file-size estimate"
-        );
-        return Err(reason);
-    }
-    Ok(merged)
 }
 
 /// The parent's reservation for an isolated worker from a backend's in-process
@@ -356,22 +234,13 @@ pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
     model_id: u32,
     replica_id: u32,
     engine_kind: EngineKind,
-    onnx_sessions: usize,
-    pipeline: bool,
     priority_weight: u32,
     planned: Result<&MemoryReport, &str>,
 ) -> Result<IsolatedWorkerMemory, DynError> {
     let owner = MemoryOwner::new(model_id, replica_id);
     let estimate = estimated_model_memory(model_file_path)?;
-    let estimate_report = isolated_worker_memory_report(
-        model_file_path,
-        domains,
-        model_id,
-        replica_id,
-        engine_kind,
-        onnx_sessions,
-        pipeline,
-    )?;
+    let estimate_report =
+        isolated_worker_memory_report(model_file_path, domains, model_id, replica_id)?;
     let (report, source, notes) = match planned {
         Ok(planned) => {
             let (report, notes) = isolated_worker_report_from_plan(
@@ -418,7 +287,7 @@ pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
     // process's device pool.
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, false)
+        .begin_load(&plan, engine_kind, false, None)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
     admission

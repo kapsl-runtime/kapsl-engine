@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -127,11 +126,11 @@ class PublishedSdkTests(TestCase):
                      "kapsl-llama-cpp-2", "kapsl-llama-cpp-sys-2"):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.1")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.3.4")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.0")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.4.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
         for name, wrong in (("kapsl-hal", "0.3.1"), ("kapsl-communication", "0.4.0"), ("kapsl-engine-api", "0.4.0"),
@@ -196,7 +195,7 @@ class PublishedSdkTests(TestCase):
             result = subprocess.run([sys.executable, sdk.__file__, "--metadata", str(path)],
                                     capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected 0.2.0, resolved 99.0.0", result.stderr)
+            self.assertIn("expected 0.2.1, resolved 99.0.0", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
 
@@ -434,10 +433,9 @@ class NativeCacheTests(TestCase):
     def fixture(self, root, lock, stubs):
         """A packager repo beside an exact, clean kapsl-integrations checkout."""
         repo = root / "repo"
-        for relative in (".github/scripts", ".github/licenses", "kapsl-runtime/include"):
+        for relative in (".github/scripts", ".github/licenses"):
             (repo / relative).mkdir(parents=True, exist_ok=True)
-        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE",
-                         "kapsl-runtime/include/kapsl_llama_cpp_backend.h"):
+        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
             shutil.copyfile(ROOT / relative, repo / relative)
         verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
         shutil.copyfile(ROOT / verifier, repo / verifier)
@@ -522,8 +520,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
         # Stand in for the ELF tools only; tar and sha256sum are the real ones.
         stubs = {
             "file": "echo 'fixture: ELF 64-bit LSB shared object, x86-64'",
-            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T kapsl_backend_v1'",
             "ldd": "", "patchelf": "",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -552,8 +549,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
     def test_arm64_linux_packages_only_the_cpu_pack(self):
         stubs = {
             "file": "echo 'fixture: ELF 64-bit LSB shared object, ARM aarch64'",
-            "nm": "echo '0000000000001000 T kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T kapsl_backend_v1'",
             "ldd": "", "patchelf": "",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -591,8 +587,7 @@ with open(os.environ["CARGO_FIXTURE_LOG"], "a") as stream:
         """Stand-ins for the Mach-O tools, in their output formats; tar is the real one."""
         return {
             "file": "echo 'fixture: Mach-O 64-bit dynamically linked shared library arm64'",
-            "nm": "echo '0000000000001000 T _kapsl_llama_cpp_backend_v1'\n"
-                  "echo '0000000000002000 T _kapsl_backend_v1'",
+            "nm": "echo '0000000000002000 T _kapsl_backend_v1'",
             "otool": f'''case "$1" in
   -D) echo "$2:"; echo '{install_name}' ;;
   -l) printf '      cmd LC_BUILD_VERSION\\n  cmdsize 32\\n platform 1\\n    minos {minos}\\n      sdk 15.2\\n' ;;
@@ -707,48 +702,14 @@ class WorkflowTests(TestCase):
         self.assertNotIn("cargo build", readiness)
         prepare = job(workflow("release-runtime-installers"), "prepare-version")
         self.assertIn(check, prepare)
-        dispatcher = workflow("gpu-device-pool-integration")
-        self.assertIn(check, job(dispatcher, "authorize-stable-release"))
-        self.assertIn("needs: authorize-stable-release", job(dispatcher, "prepare-vllm-gcp-runner"))
-        for source in (readiness, prepare, job(dispatcher, "authorize-stable-release")):
+        for source in (readiness, prepare):
             self.assertIn('python-version: "3.12"', source)
             self.assertNotIn("cargo metadata", source)  # Cheap lockfile parsing, no dependency downloads.
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        build_step = step(gpu, "Build CUDA shared-pool runtime from published SDK crates")
-        self.assertIn('--locked --format-version 1 --no-default-features --features cuda', build_step)
-        self.assertIn('verify_published_sdk.py --metadata "$metadata_path"', build_step)
-        self.assertLess(build_step.index("verify_published_sdk.py"), build_step.index("cargo build"))
-        self.assertIn('metadata_path="$OUTPUT_DIR/cargo-metadata.json"', build_step)
-        self.assertNotIn("EXPECTED_RUST_SDK_VERSION", gpu)
-        self.assertIn("hashFiles('engine/kapsl-runtime/Cargo.lock')", gpu)
-
-    def test_tensorrt_qualification_does_not_serialize_kernel_launches(self):
-        # The job sets CUDA_LAUNCH_BLOCKING=1 for the vLLM gates. TensorRT's first engine build times many
-        # kernels, and with serialized launches it is several times slower and can pass the step's load limit.
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.assertIn('CUDA_LAUNCH_BLOCKING: "1"', gpu)
-        tensorrt = step(gpu, "Qualify the exact signed ORT TensorRT 10 pack")
-        self.assertIn("unset CUDA_LAUNCH_BLOCKING", tensorrt)
-        self.assertLess(tensorrt.index("unset CUDA_LAUNCH_BLOCKING"), tensorrt.index("KAPSL_GPU_INTEGRATION=1"))
-
-    def test_stable_gate_qualifies_the_candidates_own_sglang_pack(self):
-        # Stable ships the SGLang pack (release_build_inputs.py), so the gate must
-        # serve it from the exact candidate before anything is published.
+    def test_sglang_ships_on_stable_and_its_gpu_check_serves_only_the_given_pack(self):
         self.assertIn("sglang", [item["component"] for item in build.components(True)])
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        name = "Qualify the exact signed managed-SGLang pack"
-        sglang = step(gpu, name)
-        self.assertIn("engine/.github/scripts/certify-managed-sglang-pack.sh", sglang)
-        for binding in ('KAPSL_SGLANG_QUAL_BINARY="$CANDIDATE_RUNTIME_BINARY"',
-                        'KAPSL_SGLANG_QUAL_ARTIFACTS_DIR="$CANDIDATE_ARTIFACTS_DIR"',
-                        'KAPSL_SGLANG_QUAL_MODEL_DIR="$MODEL_DIR"',
-                        'KAPSL_SGLANG_QUAL_OUTPUT_DIR="$OUTPUT_DIR/sglang-pack"'):
-            self.assertIn(binding, sglang)
-        self.assertLess(gpu.index("Verify the immutable ORT bridge candidate"), gpu.index(name))
-        self.assertLess(gpu.index(name), gpu.index("Remove signed pack qualification scratch"))
         script = (ROOT / ".github/scripts/certify-managed-sglang-pack.sh").read_text()
         launch = script.index('setsid "$binary" run')
-        # Nothing but the candidate's pack may serve, and launches are not serialized.
+        # Nothing but the given pack may serve, and launches are not serialized.
         for line in ("unset KAPSL_SGLANG_PYTHON KAPSL_SGLANG_BUNDLE", "unset CUDA_LAUNCH_BLOCKING"):
             self.assertLess(script.index(line), launch)
         self.assertIn("--offline", script[launch:launch + 200])
@@ -766,8 +727,7 @@ class WorkflowTests(TestCase):
         for name in ("release-runtime-installers", "beta-runtime-installers", "release-preflight",
                      "build-linux-accelerators"):
             source = workflow(name)
-            for forbidden in ("gpu-device-pool-integration.yml", "vllm-shared-pool-conformance.yml",
-                              "GCP_", "gcloud", "id-token: write", "self-hosted", "gcp-gpu-conformance"):
+            for forbidden in ("GCP_", "gcloud", "id-token: write", "self-hosted"):
                 self.assertNotIn(forbidden, source, name)
 
     def test_live_signing_preflight_is_main_only(self):
@@ -784,7 +744,6 @@ class WorkflowTests(TestCase):
         self.assertIn("matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}", block)
         self.assertIn("fail-fast: false", block)
         self.assertNotIn("cargo clean", source)
-        self.assertNotIn("gpu-device-pool-integration.yml", source)
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
@@ -952,7 +911,6 @@ class CpuSmokeWorkflowTests(TestCase):
         for path in (
             ".github/workflows/ort-cpu-conformance.yml",
             ".github/workflows/release-runtime-installers.yml",
-            ".github/workflows/gpu-device-pool-integration.yml",
             ".github/actions/cache-rust-build/action.yml",
             ".github/scripts/preflight_release_environment.py",
             ".github/scripts/verify_published_sdk.py",
@@ -982,7 +940,6 @@ class CpuSmokeWorkflowTests(TestCase):
                 if path.endswith(".sh"):
                     self.assertIn(f"run: {path}", steps)
         self.assertIn("python3 .github/scripts/test_release_pipeline.py", steps)
-        self.assertIn("python3 .github/scripts/test_gcp_ephemeral_gpu_runner.py", steps)
         self.assertNotIn("run: .github/scripts/certify-ort-cpu-parity.sh", steps)
 
     def test_cache_covers_actual_engine_and_adapter_targets_but_no_packs_or_keys(self):
@@ -1050,7 +1007,6 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.source)
         self.assertNotIn("self-hosted", self.source)
         self.assertNotIn("secrets.", self.source)
-        self.assertNotIn("gpu-device-pool-integration.yml", self.source)
 
 
 def github_path_filter(patterns):
@@ -1115,16 +1071,18 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             for path in (
                 "rust-toolchain.toml", ".cargo/config.toml", "kapsl-runtime/Cargo.lock",
                 "kapsl-runtime/Cargo.toml", "kapsl-runtime/crates/kapsl-cli/Cargo.toml",
-                "kapsl-runtime/crates/kapsl-backend-host/src/llama_cpp/mod.rs",
+                "kapsl-runtime/crates/kapsl-backend-host/src/native/host.rs",
                 "kapsl-runtime/crates/kapsl-engine-core/src/runtime/model/backend.rs",
                 ".github/llama-cpp-integration.lock",
                 ".github/scripts/verify-llama-cpp-integration-checkout.sh",
-                "kapsl-runtime/include/kapsl_llama_cpp_backend.h",
                 ".github/llama-cpp-cpu-parity.lock.json", ".github/licenses/LLAMA-CPP-LICENSE",
                 ".github/scripts/certify-llama-cpp-cpu-parity.sh",
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
                 ".github/scripts/package-llama-cpp-backend-packs.sh",
+                ".github/backend-contract-integration.lock",
+                ".github/scripts/certify-backend-neutrality.sh",
+                ".github/scripts/backend_neutrality.py",
             ):
                 with self.subTest(event=event, path=path):
                     self.assertTrue(matches(path))
@@ -1157,11 +1115,49 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             ".github/scripts/certify-llama-cpp-cpu-parity.sh",
             ".github/scripts/llama_cpp_cpu_parity.py",
             ".github/scripts/test_llama_cpp_cpu_parity.py",
+            ".github/backend-contract-integration.lock",
+            ".github/scripts/certify-backend-neutrality.sh",
+            ".github/scripts/backend_neutrality.py",
             ".github/workflows/llama-cpp-cpu-conformance.yml",
         ):
             with self.subTest(path=path):
                 self.assertIn(f'      - "{path}"', triggers)
         self.assertIn("run: python3 .github/scripts/test_llama_cpp_cpu_parity.py", steps)
+        self.assertIn("bash -n .github/scripts/certify-backend-neutrality.sh", steps)
+        self.assertIn("python3 -m py_compile .github/scripts/backend_neutrality.py", steps)
+
+    def test_the_smoke_serves_the_backend_contract_fakes_with_the_same_engine(self):
+        # The neutrality check runs in this job, on every platform, with the
+        # engine binary the parity step built.
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        self.assertLess(block.index(".github/scripts/certify-llama-cpp-cpu-parity.sh"),
+                        block.index(".github/scripts/certify-backend-neutrality.sh"))
+        self.assertIn('KAPSL_NEUTRALITY_ENGINE_BINARY="$engine"', block)
+        self.assertIn("ref: ${{ steps.contract-integrations.outputs.ref }}", block)
+        lock = (ROOT / ".github/backend-contract-integration.lock").read_text()
+        self.assertRegex(lock, r"\A[0-9a-f]{40}\n\Z")
+        certifier = (ROOT / ".github/scripts/certify-backend-neutrality.sh").read_text()
+        # Nothing but the engine binary handles the packs once they are signed.
+        self.assertIn('"$engine_binary" build ', certifier)
+        self.assertIn('"$engine_binary" backend-plan ', certifier)
+        self.assertIn('"$engine_binary" bundle ', certifier)
+        self.assertIn('"$engine_binary" backend ensure "$bundle_path" --offline', certifier)
+        self.assertIn('"$engine_binary" run "$bundle_path"', certifier)
+        self.assertIn('--target "$platform-cpu"', certifier)
+        self.assertIn(r"socket='\\.\pipe\kapsl-backend-neutrality'", certifier)
+        # The packs are named by ID alone: in the package, and in a load
+        # request that also carries the pack's settings.
+        self.assertIn('--serving-backend "$backend" </dev/null', certifier)
+        self.assertIn("--serving-backend fake-managed", certifier)
+        self.assertIn("--request-backend fake-managed", certifier)
+        # The engine lists each model on the pack that serves it.
+        self.assertIn("--model neutrality-fake-managed=fake-managed", certifier)
+        self.assertNotIn("--metadata-json", certifier)
+        # `kapsl build` asks for missing metadata when stdin is a terminal.
+        self.assertIn("</dev/null", certifier)
+        self.assertNotIn("sha256sum", certifier)
+        # Git Bash would rewrite a test key starting with / as a Windows path.
+        self.assertIn('while [[ "$public_key" == /* ]]; do', certifier)
 
     def test_the_model_is_pinned_and_verified_before_use(self):
         model = self.lock["model"]
@@ -1183,7 +1179,7 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         )
         self.assertIn('run_case bundle "$candidate_port" "$bundle_path"', certify)
         self.assertIn("--offline", certify)
-        self.assertIn("Activated signed llama.cpp backend pack llama-cpp/cpu", certify)
+        self.assertIn("on backend pack llama-cpp/cpu version", certify)
         self.assertIn("Downloading Kapsl backend", certify)
         # The default feature set is the one portable installers ship.
         build = certify.split("cargo build", 1)[1].split("\n\n", 1)[0]
@@ -1422,148 +1418,6 @@ class InstallerAssetTests(TestCase):
         self.assertIn("verify-installer-assets.sh", smoke)
 
 
-class ConformanceToolingTests(TestCase):
-    def test_ort_qualification_request_matches_the_utf8_tensor_contract(self):
-        source = step(workflow("vllm-shared-pool-conformance"),
-                      "Build exact CUDA and TensorRT offline qualification bundles")
-        script = textwrap.dedent(source.split("        run: |\n", 1)[1])
-        command = next(line.strip() for line in script.replace("\\\n", " ").splitlines()
-                       if line.strip().startswith("jq -cn --arg prompt "))
-        arguments = shlex.split(command)
-        arguments = arguments[:arguments.index(">")]
-        self.assertIsNotNone(shutil.which(arguments[0]), "jq is required by release conformance")
-        prompt_index = arguments.index("prompt") + 1
-        for prompt in (arguments[prompt_index], "GPU mémoire 🦙"):
-            with self.subTest(prompt=prompt):
-                invocation = arguments.copy()
-                invocation[prompt_index] = prompt
-                result = subprocess.run(invocation, capture_output=True, text=True, check=True)
-                request = json.loads(result.stdout)
-                tensor = request["input"]
-                payload = base64.b64decode(tensor["data_base64"], validate=True)
-                self.assertEqual(payload, prompt.encode("utf-8"))
-                self.assertEqual(tensor["dtype"], "string")
-                self.assertEqual(tensor["shape"], [1, len(payload)])
-                self.assertEqual(request["metadata"]["max_new_tokens"], 8)
-
-    def setUp(self):
-        self.gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.bash = shutil.which("bash")
-        self.assertIsNotNone(self.bash)
-
-    def test_jq_is_installed_and_probed_before_expensive_setup(self):
-        install = step(self.gpu, "Install declared build dependencies")
-        script = textwrap.dedent(install.split("        run: |\n", 1)[1])
-        command = next(line for line in script.replace("\\\n", " ").splitlines()
-                       if "apt-get install" in line)
-        self.assertIn("jq", shlex.split(command))
-        probe = self.gpu.index("Verify conformance JSON tooling")
-        self.assertLess(self.gpu.index("Install declared build dependencies"), probe)
-        for later in ("uses: ./engine/.github/actions/setup-rust",
-                      "Build CUDA shared-pool runtime from published SDK crates",
-                      "Install pinned adapter and backend artifacts",
-                      "Verify the immutable ORT bridge candidate"):
-            with self.subTest(later=later):
-                self.assertLess(probe, self.gpu.index(later))
-
-    def run_probe(self, jq_status):
-        probe = step(self.gpu, "Verify conformance JSON tooling")
-        script = textwrap.dedent(probe.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            if jq_status is not None:
-                executable = root / "jq"
-                executable.write_text(
-                    '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 99\n'
-                    "printf 'jq-fixture\\n'\n"
-                    f"exit {jq_status}\n"
-                )
-                executable.chmod(0o755)
-            # Never inherit the developer/host runner's jq: this must reproduce
-            # the minimal GPU container even when the test host has jq installed.
-            return subprocess.run([self.bash, "-c", script], cwd=root,
-                                  env=os.environ | {"PATH": str(root)},
-                                  capture_output=True, text=True, check=False)
-
-    def test_json_tool_probe_accepts_a_working_executable(self):
-        result = self.run_probe(0)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "jq-fixture\n")
-
-    def test_json_tool_probe_rejects_a_missing_executable(self):
-        result = self.run_probe(None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Required conformance tool is missing: jq", result.stderr)
-
-    def test_json_tool_probe_rejects_a_broken_executable(self):
-        result = self.run_probe(42)
-        self.assertEqual(result.returncode, 42, result.stderr)
-
-
-class ConformanceEvidenceTests(TestCase):
-    def setUp(self):
-        self.gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.upload = step(self.gpu, "Upload conformance evidence")
-        self.patterns = [line.strip() for line in self.upload.split("          path: |\n", 1)[1]
-                         .split("          if-no-files-found:", 1)[0].splitlines() if line.strip()]
-
-    def test_paths_use_the_initialized_container_directory_and_keep_an_allowlist(self):
-        self.assertEqual(self.patterns, ["${{ env.OUTPUT_DIR }}/" + suffix for suffix in (
-            "*.json", "*.log", "*.txt", "*.sha256", "wheels/*.whl", "ort-bridge/**", "sglang-pack/**",
-        )])
-        self.assertNotIn("runner.temp", self.upload)
-        self.assertIn("if: always() && env.OUTPUT_DIR != ''", self.upload)
-        self.assertIn("if-no-files-found: error", self.upload)
-        initializer = self.gpu.index("Initialize isolated artifact paths")
-        self.assertLess(initializer, self.gpu.index("Verify GPU passthrough"))
-        self.assertLess(initializer, self.gpu.index("Install declared build dependencies"))
-        scratch = step(self.gpu, "Remove signed pack qualification scratch")
-        self.assertIn("if: always()", scratch)
-        self.assertIn('"$sglang_work"', scratch)
-        cleanup = job(workflow("gpu-device-pool-integration"), "cleanup-vllm-gcp-runner")
-        self.assertIn("always()", cleanup)
-
-    def test_real_initializer_and_upload_globs_preserve_early_failure_evidence(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            container_temp = root / "container temp"
-            container_temp.mkdir()
-            env_file = root / "github-env"
-            values = os.environ | {
-                "RUNNER_TEMP": str(container_temp), "GITHUB_ENV": str(env_file),
-                "GITHUB_RUN_ID": "34111507622", "GITHUB_RUN_ATTEMPT": "2",
-                "GITHUB_REF": "refs/tags/v0.2.8", "GITHUB_SHA": "a" * 40,
-            }
-            initializer = step(self.gpu, "Initialize isolated artifact paths")
-            script = textwrap.dedent(initializer.split("        run: |\n", 1)[1])
-            result = subprocess.run(["bash", "-c", script], env=values,
-                                    capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            output = Path(dict(line.split("=", 1) for line in env_file.read_text().splitlines())["OUTPUT_DIR"])
-            self.assertEqual(output.parent, container_temp)
-            context = output / "run-context.txt"
-            self.assertTrue(context.is_file())
-
-            def uploaded_files():
-                found = set()
-                for pattern in self.patterns:
-                    expanded = pattern.replace("${{ env.OUTPUT_DIR }}", str(output))
-                    found.update(Path(path) for path in glob.glob(expanded, recursive=True) if Path(path).is_file())
-                return found
-
-            # No model, GPU, wheel, or build step has run: the original failure
-            # must still retain its context, rather than failing with no files.
-            self.assertEqual(uploaded_files(), {context})
-            evidence = ["cargo-metadata.json", "runtime.log", "inputs.sha256",
-                        "wheels/connector.whl", "ort-bridge/cuda12/report.json",
-                        "sglang-pack/qualification.json"]
-            for relative in evidence + ["signing.pem", ".env", "runtime.so", "private/credentials.json"]:
-                path = output / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("fixture")
-            self.assertEqual(uploaded_files(), {context} | {output / relative for relative in evidence})
-
-
 class VllmIntegrationPinTests(TestCase):
     """Release paths take the vLLM connector only from .github/vllm-integration.lock."""
 
@@ -1606,63 +1460,34 @@ class VllmIntegrationPinTests(TestCase):
         self.assertIn("preflight_release_environment.py --vllm-integration", prepare)
         self.assertLess(prepare.index("release_build_inputs.py"), prepare.index("--vllm-integration"))
 
-    def test_gpu_conformance_builds_the_connector_the_engine_commit_pins(self):
-        gpu = job(workflow("vllm-shared-pool-conformance"), "flash-attn")
-        self.assertLess(gpu.index("          path: engine\n"), gpu.index(self.RESOLVE))
-        self.assertLess(gpu.index(self.RESOLVE), gpu.index("Install pinned adapter and backend artifacts"))
-        checkout = step(gpu, "Checkout certified vLLM connector")
-        self.assertIn("repository: kapsl-runtime/kapsl-integrations", checkout)
-        self.assertIn("ref: ${{ steps.vllm-integrations.outputs.ref }}", checkout)
-        self.assertIn("kapsl-integrations-vllm/integrations/vllm",
-                      step(gpu, "Install pinned adapter and backend artifacts"))
-        dispatcher = workflow("gpu-device-pool-integration")
-        runner = job(dispatcher, "prepare-vllm-gcp-runner")
-        # The pinned commit must resolve before a GPU VM exists.
-        self.assertLess(runner.index("preflight_release_environment.py --vllm-integration"),
-                        runner.index("gcp_ephemeral_gpu_runner.py identity"))
-        for block in (job(dispatcher, "authorize-stable-release"),
-                      job(workflow("vllm-shared-pool-conformance"), "authorize-stable-release")):
-            self.assertIn("--vllm-integration-lock .github/vllm-integration.lock", block)
-
-    def resolve(self, name, job_name, lock, content):
-        """Run a workflow's real resolve step against one lock file."""
-        script = textwrap.dedent(
-            step(job(workflow(name), job_name), self.RESOLVE).split("        run: |\n", 1)[1])
+    def resolve(self, content):
+        """Run the build's real resolve step against one lock file."""
+        block = job(workflow("build-linux-accelerators"), "components")
+        script = textwrap.dedent(step(block, self.RESOLVE).split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / lock).parent.mkdir(parents=True)
-            (root / lock).write_bytes(content.encode())
-            (root / "evidence").mkdir()
-            (root / "evidence/run-context.txt").write_text("engine_sha=fixture\n")
-            values = os.environ | {"GITHUB_ENV": "github-env", "GITHUB_OUTPUT": "github-output",
-                                   "OUTPUT_DIR": "evidence"}
+            (root / ".github").mkdir()
+            (root / ".github/vllm-integration.lock").write_bytes(content.encode())
+            values = os.environ | {"GITHUB_ENV": "github-env", "GITHUB_OUTPUT": "github-output"}
             result = subprocess.run(["bash", "-c", script], cwd=root, env=values,
                                     capture_output=True, text=True, check=False)
-            written = {relative: (root / relative).read_text() if (root / relative).exists() else ""
-                       for relative in ("github-env", "github-output", "evidence/run-context.txt")}
+            written = {name: (root / name).read_text() if (root / name).exists() else ""
+                       for name in ("github-env", "github-output")}
             return result, written
 
-    def test_resolve_steps_export_the_pinned_commit_and_reject_anything_else(self):
+    def test_resolve_step_exports_the_pinned_commit_and_rejects_anything_else(self):
         ref = "c" * 40
-        for name, job_name, lock in (
-            ("build-linux-accelerators", "components", ".github/vllm-integration.lock"),
-            ("vllm-shared-pool-conformance", "flash-attn", "engine/.github/vllm-integration.lock"),
-        ):
-            for content in (ref + "\n", ref + "\r\n"):
-                with self.subTest(workflow=name, content=content):
-                    result, written = self.resolve(name, job_name, lock, content)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(written["github-env"], f"KAPSL_VLLM_INTEGRATIONS_REF={ref}\n")
-                    self.assertEqual(written["github-output"], f"ref={ref}\n")
-                    self.assertEqual(
-                        written["evidence/run-context.txt"],
-                        "engine_sha=fixture\n" + (f"integrations_ref={ref}\n" if job_name == "flash-attn" else ""))
-            for content in ("main\n", ref[:39] + "\n", ref.upper() + "\n", ""):
-                with self.subTest(workflow=name, rejected=content):
-                    result, written = self.resolve(name, job_name, lock, content)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(written["github-env"] + written["github-output"], "")
-                    self.assertEqual(written["evidence/run-context.txt"], "engine_sha=fixture\n")
+        for content in (ref + "\n", ref + "\r\n"):
+            with self.subTest(content=content):
+                result, written = self.resolve(content)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(written["github-env"], f"KAPSL_VLLM_INTEGRATIONS_REF={ref}\n")
+                self.assertEqual(written["github-output"], f"ref={ref}\n")
+        for content in ("main\n", ref[:39] + "\n", ref.upper() + "\n", ""):
+            with self.subTest(rejected=content):
+                result, written = self.resolve(content)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(written["github-env"] + written["github-output"], "")
 
 
 class PublicationGateTests(TestCase):

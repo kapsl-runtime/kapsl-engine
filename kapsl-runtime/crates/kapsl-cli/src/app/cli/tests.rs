@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::{Cli, InstallableBackendArg, KapslCommand, ServingBackendArg};
+use super::{Cli, KapslCommand, ServingBackendArg};
 
 #[test]
 fn run_accepts_positional_and_backward_compatible_model_paths() {
@@ -216,13 +216,15 @@ fn backend_ensure_target_is_optional() {
 
 #[test]
 fn backend_install_accepts_each_backend_and_a_target() {
+    let pack = |id: &str| ServingBackendArg::Pack(id.to_string());
     for (value, expected) in [
-        ("llama-cpp", InstallableBackendArg::LlamaCpp),
-        ("llama_cpp", InstallableBackendArg::LlamaCpp),
-        ("llama.cpp", InstallableBackendArg::LlamaCpp),
-        ("onnx", InstallableBackendArg::Onnx),
-        ("vllm", InstallableBackendArg::Vllm),
-        ("sglang", InstallableBackendArg::Sglang),
+        ("llama-cpp", pack("llama-cpp")),
+        ("llama_cpp", pack("llama_cpp")),
+        ("llama.cpp", pack("llama.cpp")),
+        ("onnx", pack("onnx")),
+        ("vllm", pack("vllm")),
+        ("SGLang", pack("sglang")),
+        ("fake-native", pack("fake-native")),
     ] {
         let cli = Cli::try_parse_from([
             "kapsl",
@@ -248,20 +250,24 @@ fn backend_install_accepts_each_backend_and_a_target() {
 
 #[test]
 fn backend_install_refuses_names_that_are_not_one_backend() {
-    for value in ["auto", "triton", "all"] {
+    // Which backends exist is the signed index's to say, at install time.
+    for value in ["auto", "", "not a backend!", "_leading"] {
         assert!(Cli::try_parse_from(["kapsl", "backend", "install", value]).is_err());
     }
 }
 
 #[test]
-fn test_build_cli_accepts_canonical_and_friendly_llama_cpp_names() {
+fn test_build_cli_keeps_the_llama_cpp_name_as_typed() {
     for value in ["llama_cpp", "llama-cpp", "llama.cpp"] {
         let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--serving-backend", value])
             .expect("build CLI");
         let Some(KapslCommand::Build(args)) = cli.command else {
             panic!("expected build command");
         };
-        assert_eq!(args.serving_backend, Some(ServingBackendArg::LlamaCpp));
+        assert_eq!(
+            args.serving_backend,
+            Some(ServingBackendArg::Pack(value.to_string()))
+        );
     }
 }
 
@@ -272,13 +278,17 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let Some(KapslCommand::Run(args)) = cli.command else {
         panic!("expected run command");
     };
-    assert_eq!(args.serving_backend, Some(ServingBackendArg::Vllm));
+    assert_eq!(
+        args.serving_backend,
+        Some(ServingBackendArg::Pack("vllm".to_string()))
+    );
 
     let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
     let Some(KapslCommand::Run(args)) = cli.command else {
         panic!("expected run command");
     };
     assert_eq!(args.serving_backend, None);
+    assert!(args.pack_setting.is_empty());
 
     let cli = Cli::try_parse_from([
         "kapsl",
@@ -293,7 +303,7 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
         panic!("expected add-model command");
     };
     let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
-    assert_eq!(body["serving_backend"], "llama_cpp");
+    assert_eq!(body["serving_backend"], "llama-cpp");
     assert_eq!(body["model_path"], "/models/llm.aimod");
 
     let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();
@@ -302,12 +312,92 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
     };
     let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
     assert!(body.get("serving_backend").is_none());
+    assert!(body.get("pack_settings").is_none());
+}
+
+/// Any backend can be asked for by the id of its pack, with settings for
+/// that pack. The engine does not know the ids: a pack manifest declares
+/// them.
+#[test]
+fn run_and_add_model_take_a_backend_pack_and_its_settings() {
+    use kapsl_engine_core::runtime::model::SettingOverride;
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "run",
+        "a.aimod",
+        "--serving-backend",
+        "Fake-Native",
+        "--pack-setting",
+        "stream_chunks=2",
+        "--pack-setting",
+        "label=echo",
+    ])
+    .unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(
+        args.serving_backend,
+        Some(ServingBackendArg::Pack("fake-native".to_string()))
+    );
+    assert_eq!(
+        args.pack_setting,
+        vec![
+            SettingOverride {
+                key: "stream_chunks".to_string(),
+                value: serde_json::json!(2),
+            },
+            SettingOverride {
+                key: "label".to_string(),
+                value: serde_json::json!("echo"),
+            },
+        ]
+    );
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "add-model",
+        "--model",
+        "echo.aimod",
+        "--serving-backend",
+        "fake-managed",
+        "--pack-setting",
+        "stream_chunks=2",
+        "--pack-setting",
+        "chunk_delay_ms=null",
+        "--pack-setting",
+        "stream_chunks=3",
+    ])
+    .unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/echo.aimod"));
+    assert_eq!(body["serving_backend"], "fake-managed");
+    assert_eq!(
+        body["pack_settings"],
+        serde_json::json!({"stream_chunks": 3, "chunk_delay_ms": null})
+    );
+
+    for arguments in [
+        [
+            "kapsl",
+            "run",
+            "a.aimod",
+            "--serving-backend",
+            "not a backend!",
+        ],
+        ["kapsl", "run", "a.aimod", "--pack-setting", "no-value"],
+    ] {
+        assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
+    }
 }
 
 #[test]
 fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
     use kapsl_backend_host::{BackendEnsureRequest, BackendPlanRequest};
-    use kapsl_engine_core::runtime::model::ServingBackendPolicy;
+    use kapsl_engine_core::runtime::model::BackendRequest;
 
     let cli = Cli::try_parse_from([
         "kapsl",
@@ -321,7 +411,10 @@ fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
         panic!("expected backend-plan command");
     };
     let request = BackendPlanRequest::from(args);
-    assert_eq!(request.serving_backend, Some(ServingBackendPolicy::Sglang));
+    assert_eq!(
+        request.serving_backend,
+        Some(BackendRequest::Pack("sglang".to_string()))
+    );
 
     let cli = Cli::try_parse_from([
         "kapsl",
@@ -340,7 +433,10 @@ fn backend_plan_and_ensure_take_the_serving_backend_a_load_would_ask_for() {
         panic!("expected backend ensure");
     };
     let request = BackendEnsureRequest::from(args);
-    assert_eq!(request.serving_backend, Some(ServingBackendPolicy::Vllm));
+    assert_eq!(
+        request.serving_backend,
+        Some(BackendRequest::Pack("vllm".to_string()))
+    );
 
     let cli = Cli::try_parse_from(["kapsl", "backend", "ensure", "a.aimod"]).unwrap();
     let Some(KapslCommand::Backend(args)) = cli.command else {

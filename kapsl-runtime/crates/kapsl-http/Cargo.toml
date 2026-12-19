@@ -14,15 +14,15 @@ publish = false
 test-util = []
 
 [dependencies]
-kapsl-core = "=0.4.0"
-kapsl-hal = "=0.3.4"
-kapsl-engine-api = "0.3.0"
-kapsl-scheduler = "0.5.1"
+kapsl-core = "=0.4.1"
+kapsl-hal = "=0.4.0"
+kapsl-engine-api = "0.3.3"
+kapsl-scheduler = "0.6.0"
 # The OpenAI routes apply the request size limit of the wire transports.
 kapsl-communication = "0.6.1"
-kapsl-monitor = "0.3.1"
+kapsl-monitor = "0.4.0"
 # Prompt templates, RAG prompts and model paths only: no inference engines.
-kapsl-llm = { version = "0.4.1", default-features = false }
+kapsl-llm = { version = "0.6.1", default-features = false }
 kapsl-rag = "0.4.0"
 kapsl-rag-sdk = "0.4.0"
 kapsl-engine-core = { path = "../kapsl-engine-core" }
@@ -56,7 +56,7 @@ kapsl-auth = { path = "../kapsl-auth", features = ["test-util"] }
 # They also use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 # Two route tests answer a planner failure of a managed vLLM reload.
-kapsl-managed-servers = { path = "../kapsl-managed-servers", features = ["test-util"] }
+kapsl-managed-host = { path = "../kapsl-managed-host" }
 # One route test classifies a pack's error as the pack host does.
 kapsl-backend-host = { path = "../kapsl-backend-host" }
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"

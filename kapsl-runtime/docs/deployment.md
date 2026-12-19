@@ -5,7 +5,7 @@
 - GPU drivers only for GPU backends. Accelerator packs carry their user-space
   libraries (CUDA 12, cuDNN 9, TensorRT 10); only the NVIDIA driver is a host
   requirement, and it must support CUDA 13.0 for managed vLLM and SGLang.
-  macOS uses the system Metal/CoreML frameworks.
+  macOS and Windows run models on the CPU.
 - `ffmpeg`, only for video inference payloads.
 - To build from source: the Rust toolchain pinned in `rust-toolchain.toml`
   (the workspace minimum is 1.92). Python is needed only for the `kapsl-sdk`

@@ -13,6 +13,9 @@ pub(super) enum DevicePoolMode {
 #[derive(Debug, Clone, Default)]
 pub(super) struct DeviceBootstrapDemand {
     pub(super) wants_pool: bool,
+    /// Some model takes its KV from the pool only where the device cannot
+    /// give it an elastic pool of its own.
+    wants_pool_without_elastic_kv: bool,
     pub(super) has_isolated_worker: bool,
     external_allocations: HashMap<String, usize>,
     pooled_allocations: HashMap<String, usize>,
@@ -36,8 +39,11 @@ impl DeviceBootstrapDemand {
     /// Whether automatic mode the operator did not request explicitly
     /// provisions a pool: some model's route allocates from it, and no
     /// isolated worker on the device would compete with a parent backing.
-    pub(super) fn wants_implicit_pool(&self) -> bool {
-        self.wants_pool && !self.has_isolated_worker
+    /// `elastic_kv_by_default` is asked only when a model's route depends
+    /// on it.
+    pub(super) fn wants_implicit_pool(&self, elastic_kv_by_default: impl FnOnce() -> bool) -> bool {
+        !self.has_isolated_worker
+            && (self.wants_pool || (self.wants_pool_without_elastic_kv && !elastic_kv_by_default()))
     }
 }
 
@@ -102,6 +108,15 @@ impl DeviceMemoryBootstrapPlan {
         self.devices.entry(device_id).or_default().wants_pool = true;
     }
 
+    /// A model on the device takes its KV from the pool unless the device
+    /// gives it an elastic pool of its own.
+    pub(crate) fn mark_pool_consumer_without_elastic_kv(&mut self, device_id: usize) {
+        self.devices
+            .entry(device_id)
+            .or_default()
+            .wants_pool_without_elastic_kv = true;
+    }
+
     pub(crate) fn mark_isolated_worker(&mut self, device_id: usize) {
         self.devices
             .entry(device_id)
@@ -149,11 +164,16 @@ impl DeviceMemoryBootstrapPlan {
 
     /// `(minimum pooled, planned external)` bytes on a device whose demand
     /// makes automatic mode provision a pool; `None` when it would not.
+    /// `elastic_kv` says whether the device can hold elastic KV pools.
     #[cfg(test)]
-    pub(crate) fn implicit_pool_demand(&self, device_id: usize) -> Option<(usize, usize)> {
+    pub(crate) fn implicit_pool_demand(
+        &self,
+        device_id: usize,
+        elastic_kv: bool,
+    ) -> Option<(usize, usize)> {
         let demand = self.demand(device_id);
         demand
-            .wants_implicit_pool()
+            .wants_implicit_pool(|| elastic_kv)
             .then(|| (demand.minimum_pool_bytes(), demand.planned_external_bytes()))
     }
 }

@@ -4,8 +4,9 @@ use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
 use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
-use crate::runtime::model::{BackendPacks, ResolvedServingBackend};
+use crate::runtime::model::BackendPacks;
 use kapsl_hal::device::DeviceInfo;
+use kapsl_pack_manifest::ExecutionMode;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicU8;
@@ -14,14 +15,14 @@ use std::sync::Arc;
 mod cpu_threads;
 mod cuda_versions;
 mod gpu_sampler;
-mod managed_servers;
 mod monitor;
+mod pack_hosts;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
-pub use managed_servers::*;
 pub use monitor::*;
+pub use pack_hosts::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
 pub struct ResourcePressure {
@@ -60,9 +61,9 @@ pub struct RuntimeResources {
     memory: Arc<MemoryAuthority>,
     priority: Arc<PriorityArbiter>,
     pressure: Arc<ResourcePressure>,
-    /// Managed server deployments in the order they were installed, at most
-    /// one per backend.
-    managed_servers: RwLock<Vec<Arc<dyn ManagedDeployment>>>,
+    /// The hosts of backend packs in the order they were installed, at most
+    /// one per execution mode.
+    pack_hosts: RwLock<Vec<Arc<dyn PackHost>>>,
     /// KV pools of in-process backends that map GPU memory on demand.
     elastic_kv: Arc<ElasticKvPools>,
     /// Runs `force_cpu` requests for every replica, so their combined CPU
@@ -102,7 +103,7 @@ impl RuntimeResources {
                 memory,
                 priority: PriorityArbiter::new(),
                 pressure: ResourcePressure::from_env(),
-                managed_servers: RwLock::new(Vec::new()),
+                pack_hosts: RwLock::new(Vec::new()),
                 cpu_pool: shared_cpu_pool()?,
                 cpu_threads: std::sync::OnceLock::new(),
                 backend_packs,
@@ -131,7 +132,7 @@ impl RuntimeResources {
             memory,
             priority: PriorityArbiter::new(),
             pressure: ResourcePressure::from_env(),
-            managed_servers: RwLock::new(Vec::new()),
+            pack_hosts: RwLock::new(Vec::new()),
             cpu_pool: shared_cpu_pool()?,
             cpu_threads: std::sync::OnceLock::new(),
             backend_packs,
@@ -192,46 +193,47 @@ impl RuntimeResources {
         self.plan_cpu_threads(1, false)
     }
 
-    pub fn install_managed_server(
-        &self,
-        deployment: Arc<dyn ManagedDeployment>,
-    ) -> Result<(), String> {
-        let mut current = self.managed_servers.write();
+    /// Install the host of one execution mode's packs.
+    ///
+    /// Install hosts before the KV control plane and the reclaim task start:
+    /// they hand the coordinator and the growth-demand channel to the hosts
+    /// that are installed then.
+    pub fn install_pack_host(&self, host: Arc<dyn PackHost>) -> Result<(), String> {
+        let mode = host.execution_mode();
+        let mut current = self.pack_hosts.write();
         if current
             .iter()
-            .any(|installed| installed.backend() == deployment.backend())
+            .any(|installed| installed.execution_mode() == mode)
         {
             return Err(format!(
-                "managed {} deployment is already configured",
-                deployment.name()
+                "a host of {} backend packs is already installed",
+                mode.as_str()
             ));
         }
-        current.push(deployment);
+        current.push(host);
         Ok(())
     }
 
-    pub(crate) fn managed_server(
-        &self,
-        backend: ResolvedServingBackend,
-    ) -> Option<Arc<dyn ManagedDeployment>> {
-        self.managed_servers
+    /// The host that runs packs of `mode`, if the process installed one.
+    pub fn pack_host(&self, mode: ExecutionMode) -> Option<Arc<dyn PackHost>> {
+        self.pack_hosts
             .read()
             .iter()
-            .find(|deployment| deployment.backend() == backend)
+            .find(|host| host.execution_mode() == mode)
             .cloned()
     }
 
-    /// Every installed deployment, in installation order.
-    pub fn managed_servers(&self) -> Vec<Arc<dyn ManagedDeployment>> {
-        self.managed_servers.read().clone()
+    /// Every installed pack host, in installation order.
+    pub fn pack_hosts(&self) -> Vec<Arc<dyn PackHost>> {
+        self.pack_hosts.read().clone()
     }
 
-    /// The ledger owner each managed replica's KV pool is charged to, as
-    /// `(model ID, replica ID, owner)`, across every managed deployment.
+    /// The ledger owner each out-of-process replica's KV pool is charged to,
+    /// as `(model ID, replica ID, owner)`, across every pack host.
     pub(crate) fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
         let mut owners = Vec::new();
-        for deployment in self.managed_servers() {
-            owners.extend(deployment.external_kv_owners());
+        for host in self.pack_hosts() {
+            owners.extend(host.external_kv_owners());
         }
         owners
     }
@@ -261,9 +263,10 @@ impl RuntimeResources {
         self.memory.refresh_cuda_pool_metrics();
     }
 
-    pub fn refresh_managed_vllm_metrics(&self) {
-        for deployment in self.managed_servers() {
-            deployment.refresh_kv_gauges();
+    /// Publish the KV gauges of every pack host's backends.
+    pub fn refresh_kv_gauges(&self) {
+        for host in self.pack_hosts() {
+            host.refresh_kv_gauges();
         }
     }
 }

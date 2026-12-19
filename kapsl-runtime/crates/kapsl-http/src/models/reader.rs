@@ -9,6 +9,29 @@ use std::sync::Arc;
 use std::time::Instant;
 use warp::Filter;
 
+/// The backend pack that serves a model, as the model listings show it.
+#[derive(Serialize)]
+struct ServingPack {
+    backend: String,
+    profile: String,
+    version: String,
+    execution_mode: &'static str,
+}
+
+impl ServingPack {
+    /// `None` for a model that is not loaded, and for one that no backend
+    /// pack chosen from the pack manifests serves.
+    fn of(models: &ModelManager, base_model_id: u32) -> Option<Self> {
+        let pack = models.serving_pack(base_model_id)?;
+        Some(Self {
+            backend: pack.backend.clone(),
+            profile: pack.profile.clone(),
+            version: pack.pack_version.clone(),
+            execution_mode: pack.execution_mode.as_str(),
+        })
+    }
+}
+
 pub(crate) struct ModelReaderRoutesConfig {
     pub(crate) models: Arc<ModelManager>,
     pub(crate) shared_metrics: kapsl_monitor::metrics::KapslMetrics,
@@ -64,6 +87,9 @@ pub(crate) fn build_model_reader_routes(
             /// Why the model's last load failed, for example a startup model
             /// that did not fit. `null` once it has loaded.
             load_error: Option<String>,
+            /// The backend pack that serves the model; `null` for a model
+            /// that is not loaded.
+            backend_pack: Option<ServingPack>,
         }
 
         let model_infos = models_for_list.registry().list();
@@ -122,10 +148,10 @@ pub(crate) fn build_model_reader_routes(
                     metrics.decode_tokens_evaluated_total,
                     metrics.kv_partial_reuse_hits_total,
                     metrics.kv_partial_reuse_tokens_saved_total,
-                    metrics.onnx_session_pool_total,
-                    metrics.onnx_session_pool_idle,
-                    metrics.onnx_session_pool_waits_total,
-                    metrics.onnx_session_pool_wait_seconds_total,
+                    metrics.session_pool().total,
+                    metrics.session_pool().idle,
+                    metrics.session_pool().waits_total,
+                    metrics.session_pool().wait_seconds_total,
                 )
             } else {
                 ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
@@ -171,6 +197,7 @@ pub(crate) fn build_model_reader_routes(
                 .idle_timeout(model.base_model_id)
                 .map(|timeout| timeout.as_secs());
             let load_error = models_for_list.load_error(model.base_model_id);
+            let backend_pack = ServingPack::of(&models_for_list, model.base_model_id);
             statuses.push(ModelStatus {
                 info: model,
                 active_inferences: active,
@@ -200,6 +227,7 @@ pub(crate) fn build_model_reader_routes(
                 reloads_on_request,
                 idle_unload_seconds,
                 load_error,
+                backend_pack,
             });
         }
 
@@ -252,6 +280,9 @@ pub(crate) fn build_model_reader_routes(
                     /// Why the model's last load failed; `null` once it has
                     /// loaded.
                     load_error: Option<String>,
+                    /// The backend pack that serves the model; `null` for a
+                    /// model that is not loaded.
+                    backend_pack: Option<ServingPack>,
                 }
 
                 #[derive(Serialize)]
@@ -307,10 +338,10 @@ pub(crate) fn build_model_reader_routes(
                                 metrics.decode_tokens_evaluated_total,
                                 metrics.kv_partial_reuse_hits_total,
                                 metrics.kv_partial_reuse_tokens_saved_total,
-                                metrics.onnx_session_pool_total,
-                                metrics.onnx_session_pool_idle,
-                                metrics.onnx_session_pool_waits_total,
-                                metrics.onnx_session_pool_wait_seconds_total,
+                                metrics.session_pool().total,
+                                metrics.session_pool().idle,
+                                metrics.session_pool().waits_total,
+                                metrics.session_pool().wait_seconds_total,
                             )
                         } else {
                             ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
@@ -365,6 +396,7 @@ pub(crate) fn build_model_reader_routes(
                             .idle_timeout(model.base_model_id)
                             .map(|timeout| timeout.as_secs());
                         let load_error = models_for_get.load_error(model.base_model_id);
+                        let backend_pack = ServingPack::of(&models_for_get, model.base_model_id);
                         let status = ModelDetailStatus {
                             info: model,
                             active_inferences: active,
@@ -393,6 +425,7 @@ pub(crate) fn build_model_reader_routes(
                             reloads_on_request,
                             idle_unload_seconds,
                             load_error,
+                            backend_pack,
                         };
 
                         warp::reply::json(&status)
@@ -456,5 +489,7 @@ mod tests {
         assert_eq!(model["model_type"], "opaque");
         assert_eq!(model["task"], "transcribe");
         assert_eq!(model["preprocess"], "audio");
+        // No backend pack serves a model that is not loaded.
+        assert!(model.as_object().unwrap()["backend_pack"].is_null());
     }
 }

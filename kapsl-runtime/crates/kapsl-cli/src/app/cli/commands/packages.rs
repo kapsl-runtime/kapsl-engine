@@ -48,9 +48,10 @@ pub(crate) struct BuildCommandArgs {
     #[arg(long)]
     pub(crate) task: Option<String>,
 
-    /// Deployment backend policy: auto, llama_cpp, vllm, or sglang.
+    /// Backend to serve the package with: auto, llama_cpp, vllm, sglang, or
+    /// another backend by pack id.
     /// Stored as metadata.serving.backend; omitted for legacy behavior.
-    #[arg(long, value_enum, value_name = "BACKEND")]
+    #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
     /// Override the version string embedded in the package

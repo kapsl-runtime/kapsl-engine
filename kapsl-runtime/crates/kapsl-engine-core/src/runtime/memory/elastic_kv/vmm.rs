@@ -7,14 +7,14 @@ use crate::runtime::memory::gpu_pool::{
 };
 use crate::runtime::memory::gpu_regions::GpuRegionIsolation;
 use crate::runtime::memory::MemoryOwner;
-use cudarc::driver::{result, sys, CudaDevice};
+use cudarc::driver::{result, sys, CudaStream};
 use kapsl_hal::gpu_region::GpuRegionError;
 use kapsl_hal::gpu_vmm_region::GpuVmmRegion;
 use std::sync::Arc;
 
 pub(super) struct VmmBacking {
     region: GpuRegionLease,
-    device: Arc<CudaDevice>,
+    device: Arc<CudaStream>,
 }
 
 impl VmmBacking {
@@ -54,6 +54,24 @@ impl VmmBacking {
     }
 }
 
+/// Map and clear one unit of memory on the device of `pool`, the way an
+/// elastic pool does, and give it back. An error says why the device cannot
+/// hold such pools: its driver or platform lacks CUDA virtual memory, or
+/// does not let this process use it.
+pub(super) fn try_device(pool: &Arc<GpuDevicePool>) -> Result<(), String> {
+    let bytes = VmmBacking::granularity(pool)?;
+    // No model has this owner, and the region is gone when this returns.
+    let owner = MemoryOwner::new(u32::MAX, 0);
+    let backing = VmmBacking::reserve(pool, owner, "elastic-kv:trial", bytes)?;
+    let mapped = backing
+        .grow_to(bytes)
+        .map_err(|error| error.message)
+        .and_then(|()| backing.zero(&[(0, bytes)]));
+    // SAFETY: nothing but this function knows the region.
+    let released = unsafe { backing.release() };
+    mapped.and(released)
+}
+
 impl ElasticKvBacking for VmmBacking {
     fn base_address(&self) -> Result<usize, String> {
         self.vmm()?
@@ -79,6 +97,7 @@ impl ElasticKvBacking for VmmBacking {
     fn zero(&self, ranges: &[(usize, usize)]) -> Result<(), String> {
         let base = self.base_address()? as sys::CUdeviceptr;
         self.device
+            .context()
             .bind_to_thread()
             .map_err(|error| format!("bind CUDA device to clear KV blocks: {error}"))?;
         for (offset, bytes) in ranges {
@@ -89,7 +108,7 @@ impl ElasticKvBacking for VmmBacking {
                     base + *offset as sys::CUdeviceptr,
                     0,
                     *bytes,
-                    *self.device.cu_stream(),
+                    self.device.cu_stream(),
                 )
             }
             .map_err(|error| format!("clear KV blocks: {error}"))?;

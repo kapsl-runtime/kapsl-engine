@@ -5,14 +5,12 @@
 //! runtime-owned device allocator through `KapslBackendHostV1`. ORT is the
 //! first consumer, but no ORT-specific type crosses this boundary.
 
-use super::{BackendExecutionMode, BackendPackManifest};
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::Engine;
-use kapsl_engine_core::runtime::model::NativeBackendPackIdentity;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 
 mod allocator;
 mod bridge;
@@ -20,15 +18,21 @@ mod calls;
 mod cancel;
 mod engine;
 mod ffi;
+mod host;
 mod instance;
+// Only a runtime with GPU pool authority gives a pack engine-owned KV.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+mod kv_native;
 mod stream;
 
-// Only `ffi` holds an item used outside this module. The other re-exports
-// let the files of this directory reach each other's items.
+// Only `ffi` and `host` hold items used outside this module. The other
+// re-exports let the files of this directory reach each other's items.
 use bridge::*;
 use cancel::*;
 use engine::*;
 pub use ffi::*;
+pub use host::NativePackHost;
+pub(crate) use host::NativePackManifest;
 use instance::*;
 use stream::*;
 
@@ -47,27 +51,10 @@ struct KapslBackendApiPrefixV1 {
 }
 
 struct ActiveNativePack {
-    manifest: BackendPackManifest,
+    manifest: NativePackManifest,
     api: KapslBackendApiV1,
-    descriptor: serde_json::Value,
-    root: PathBuf,
-    entrypoint: PathBuf,
     #[allow(dead_code)]
     library: libloading::Library,
-}
-
-/// The identity the signed index gives the pack of `manifest`.
-pub(crate) fn native_pack_identity(manifest: &BackendPackManifest) -> NativeBackendPackIdentity {
-    NativeBackendPackIdentity {
-        backend: manifest.backend.clone(),
-        profile: manifest.profile.clone(),
-        pack_version: manifest.pack_version.clone(),
-    }
-}
-
-fn active_native_packs() -> &'static Mutex<Vec<Arc<ActiveNativePack>>> {
-    static ACTIVE: OnceLock<Mutex<Vec<Arc<ActiveNativePack>>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Load the entry library of an installed pack.
@@ -90,7 +77,9 @@ pub(crate) unsafe fn open_pack_library(
         use libloading::os::windows::{
             Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
         };
-        let path = without_verbatim_prefix(path);
+        // The DLL search of `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` takes its
+        // directory from the plain form of the path.
+        let path = kapsl_engine_core::paths::without_verbatim_prefix(path);
         // SAFETY: the caller's contract.
         unsafe {
             Library::load_with_flags(
@@ -104,23 +93,6 @@ pub(crate) unsafe fn open_pack_library(
     {
         // SAFETY: the caller's contract.
         unsafe { libloading::Library::new(path) }
-    }
-}
-
-/// `path` without the `\\?\` prefix `canonicalize` gives on Windows. The DLL
-/// search of `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` takes its directory from the
-/// plain form of the path.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
-    let Some(text) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path.to_path_buf(),
     }
 }
 
@@ -144,42 +116,8 @@ unsafe fn copy_native_backend_api(
     Ok(unsafe { pointer.read() })
 }
 
-pub(crate) fn activate_native_backend_pack(
-    manifest: &BackendPackManifest,
-    root: &Path,
-) -> Result<(), String> {
-    if manifest.execution_mode != BackendExecutionMode::Native {
-        return Err(format!(
-            "backend pack {}/{} is {}, not an in-process native pack",
-            manifest.backend,
-            manifest.profile,
-            manifest.execution_mode.as_str()
-        ));
-    }
-    let identity = (
-        manifest.backend.as_str(),
-        manifest.profile.as_str(),
-        manifest.pack_version.as_str(),
-    );
-    let mut active = active_native_packs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if active.iter().any(|pack| {
-        (
-            pack.manifest.backend.as_str(),
-            pack.manifest.profile.as_str(),
-            pack.manifest.pack_version.as_str(),
-        ) == identity
-    }) {
-        return Ok(());
-    }
-
-    active.push(load_native_backend_pack(manifest, root)?);
-    Ok(())
-}
-
 fn load_native_backend_pack(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     root: &Path,
 ) -> Result<Arc<ActiveNativePack>, String> {
     let root = root
@@ -227,15 +165,12 @@ fn load_native_backend_pack(
     Ok(Arc::new(ActiveNativePack {
         manifest: manifest.clone(),
         api,
-        descriptor,
-        root,
-        entrypoint,
         library,
     }))
 }
 
 fn validate_native_backend_api(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     api: &KapslBackendApiV1,
 ) -> Result<(), String> {
     if !api.is_compatible() {
@@ -274,9 +209,11 @@ fn validate_native_backend_api(
     }
     if manifest.accelerator_profile != "cpu"
         && api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR == 0
+        && !manifest.owns_device_memory
     {
         return Err(format!(
-            "native {}/{} pack does not require the governed device allocator",
+            "native {}/{} pack neither requires the governed device allocator nor declares \
+             that it allocates its device memory itself",
             manifest.backend, manifest.profile
         ));
     }
@@ -297,7 +234,7 @@ fn pack_capabilities_from_abi(capabilities: u64) -> super::BackendPackCapabiliti
 }
 
 fn validate_native_backend_descriptor(
-    manifest: &BackendPackManifest,
+    manifest: &NativePackManifest,
     api: &KapslBackendApiV1,
     descriptor: &serde_json::Value,
 ) -> Result<(), String> {
@@ -416,36 +353,20 @@ fn describe_backend(api: &KapslBackendApiV1) -> Result<serde_json::Value, String
     Ok(descriptor)
 }
 
-fn active_native_pack(identity: &NativeBackendPackIdentity) -> Option<Arc<ActiveNativePack>> {
-    active_native_packs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .rev()
-        .find(|pack| {
-            pack.manifest.backend == identity.backend
-                && pack.manifest.profile == identity.profile
-                && pack.manifest.pack_version == identity.pack_version
-        })
-        .cloned()
-}
-
+/// The engine of one replica on a loaded pack, given the pack's
+/// `settings`, with the engine-owned KV pools of a pack that takes its KV
+/// memory from the engine.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_native_backend_pack_engine(
-    identity: &NativeBackendPackIdentity,
+fn native_pack_engine(
+    pack: Arc<ActiveNativePack>,
     manifest: &Manifest,
     resources: &RuntimeResources,
     device_id: usize,
     model_id: u32,
     replica_id: u32,
-    adapter_options: &serde_json::Map<String, serde_json::Value>,
+    settings: &serde_json::Map<String, serde_json::Value>,
+    kv: Option<kv_native::NativeKvHost>,
 ) -> Result<Box<dyn Engine>, String> {
-    let pack = active_native_pack(identity).ok_or_else(|| {
-        format!(
-            "selected signed native backend pack {}/{} version {} is not active",
-            identity.backend, identity.profile, identity.pack_version
-        )
-    })?;
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
     // weaken the pack's exact initialization contract.
@@ -458,7 +379,8 @@ pub(crate) fn create_native_backend_pack_engine(
         device_id,
         model_id,
         replica_id,
-        adapter_options,
+        settings,
+        kv,
     )?;
     Ok(Box::new(NativePackedEngine { instance }))
 }

@@ -15,18 +15,20 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 # SDK crates have independent release versions. Keep one contract for the cheap
 # host-only lockfile check and the GPU job's resolved-metadata check.
 EXPECTED_VERSIONS = {
-    "kapsl-backend-abi": "0.2.0",
+    "kapsl-backend-abi": "0.2.1",
     "kapsl-communication": "0.6.1",
-    "kapsl-core": "0.4.0",
-    "kapsl-engine-api": "0.3.1",
-    "kapsl-hal": "0.3.4",
-    "kapsl-kv-abi": "0.6.3",
-    "kapsl-llm": "0.4.1",
-    "kapsl-loader": "0.3.2",
-    "kapsl-monitor": "0.3.1",
+    "kapsl-core": "0.4.1",
+    "kapsl-engine-api": "0.3.3",
+    "kapsl-hal": "0.4.0",
+    "kapsl-kv-abi": "0.6.4",
+    "kapsl-llm": "0.6.1",
+    "kapsl-loader": "0.4.0",
+    "kapsl-managed-abi": "0.1.1",
+    "kapsl-monitor": "0.4.0",
+    "kapsl-pack-manifest": "0.1.0",
     "kapsl-rag": "0.4.0",
     "kapsl-rag-sdk": "0.4.0",
-    "kapsl-scheduler": "0.5.1",
+    "kapsl-scheduler": "0.6.0",
 }
 
 

@@ -321,9 +321,8 @@ common_env = {
     "RUST_LOG": "warn,kapsl=debug,kapsl_backends=info",
 }
 pack_markers = [
-    "Activated signed native backend pack onnx/cpu",
-    "Selected signed native backend route onnx/cpu",
-    "Activating signed backend route onnx/cpu",
+    "Backend pack: onnx/cpu version",
+    "on backend pack onnx/cpu version",
 ]
 config = {
     "schema_version": 1,

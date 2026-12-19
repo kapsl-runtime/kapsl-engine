@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Exercise bootstrap-sglang-backend.sh against a fake Python: a good install,
-# a mismatched manifest that must leave the previous install in place, and a
-# corrupted wheelhouse that must be refused.
+# Exercise bootstrap-sglang-backend.sh against a fake Python and a stand-in
+# adapter: a good install, a mismatched manifest that must leave the previous
+# install in place, and a tampered adapter or wheelhouse that must be refused.
 
 test_root="$(mktemp -d)"
 cleanup() {
@@ -34,6 +34,12 @@ exit 1
 EOF
 chmod 755 "$bootstrap_root/python/bin/python3.12"
 printf 'fixture wheel\n' > "$bootstrap_root/wheels/fixture.whl"
+# A stand-in for the backend contract v1 adapter: the bootstrap only installs it.
+mkdir -p "$bootstrap_root/adapter/bin"
+printf '#!/bin/sh\nexit 0\n' > "$bootstrap_root/adapter/bin/kapsl-sglang-managed"
+chmod 755 "$bootstrap_root/adapter/bin/kapsl-sglang-managed"
+printf 'adapter license\n' > "$bootstrap_root/adapter/LICENSE"
+printf 'adapter notice\n' > "$bootstrap_root/adapter/NOTICE"
 printf 'fixture==1.0\n' > "$bootstrap_root/requirements.lock"
 cat > "$bootstrap_root/installed-manifest.json" <<'EOF'
 {
@@ -53,7 +59,7 @@ cat > "$bootstrap_root/installed-manifest.json" <<'EOF'
 EOF
 write_checksums() {
   (cd "$bootstrap_root" && {
-    find python wheels -type f -print0
+    find python wheels adapter -type f -print0
     printf 'requirements.lock\0installed-manifest.json\0'
   } | sort -z | xargs -0 sha256sum > SHA256SUMS)
 }
@@ -87,6 +93,10 @@ printf 'old installation\n' > "$target_root/old-installation"
 test -x "$target_root/bin/python"
 test -x "$target_root/bin/python3"
 test -x "$target_root/bin/python3.12"
+test -x "$target_root/bin/kapsl-sglang-managed"
+test -f "$target_root/LICENSE"
+test -f "$target_root/NOTICE"
+cmp -s .github/scripts/bootstrap-sglang-backend.sh "$target_root/bootstrap.sh"
 test -f "$target_root/kapsl-sglang-backend.json"
 test ! -e "$target_root/old-installation"
 grep -qF '"sglang": "0.5.23"' "$target_root/kapsl-sglang-backend.json"
@@ -113,9 +123,13 @@ set_manifest_field integrations_ref '"feature/sglang-adapter"'
 write_checksums
 expect_failure "A managed-SGLang manifest without an exact integrations commit unexpectedly succeeded."
 
-# A wheelhouse that no longer matches its checksums is refused.
+# An adapter or a wheelhouse that no longer matches its checksums is refused.
 set_manifest_field integrations_ref '"1111111111111111111111111111111111111111"'
 write_checksums
+cp -p "$bootstrap_root/adapter/bin/kapsl-sglang-managed" "$test_root/adapter.good"
+printf 'tampered\n' >> "$bootstrap_root/adapter/bin/kapsl-sglang-managed"
+expect_failure "A tampered managed-SGLang adapter unexpectedly installed."
+cp -p "$test_root/adapter.good" "$bootstrap_root/adapter/bin/kapsl-sglang-managed"
 printf 'corrupt\n' >> "$bootstrap_root/wheels/fixture.whl"
 expect_failure "A corrupted managed-SGLang bootstrap unexpectedly succeeded."
 test -x "$target_root/bin/python"

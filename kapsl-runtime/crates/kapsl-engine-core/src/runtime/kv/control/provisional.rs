@@ -3,7 +3,7 @@
 
 use crate::runtime::kv::control::{
     managed_bases_overlap, participant_matches_managed_base, runtime_memory_domain, unix_ms_after,
-    ExternalKvCoordinator,
+    CoordinatorState, ExternalKvCoordinator,
 };
 use crate::runtime::memory::{
     MemoryAllocationClass, MemoryClaim, MemoryLease, MemoryOwner, MemoryPlan, MemorySnapshot,
@@ -52,12 +52,76 @@ pub struct ProvisionalKvGrantRequest {
     pub ttl: Duration,
 }
 
+/// What the engine granted the KV pool of a managed backend, in bytes per
+/// memory domain. Each figure is a whole number of blocks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedKvGrantSnapshot {
+    /// The preferred candidate: what the backend asked for.
+    pub requested_bytes: u64,
+    /// The candidate the engine granted.
+    pub granted_bytes: u64,
+    /// The hard minimum candidate.
+    pub minimum_bytes: u64,
+    /// Whole maximum-length sequences the granted candidate admits.
+    pub effective_target_concurrency: u64,
+}
+
+impl ManagedKvGrantSnapshot {
+    fn of(request: &ProvisionalKvGrantRequest, granted: &ProvisionalKvCandidate) -> Self {
+        let bytes =
+            |candidate: &ProvisionalKvCandidate| candidate.block_count * candidate.bytes_per_block;
+        // Validated: the candidates are not empty and their sizes overflow
+        // nothing.
+        Self {
+            requested_bytes: request.candidates.first().map_or(0, bytes),
+            granted_bytes: bytes(granted),
+            minimum_bytes: request.candidates.last().map_or(0, bytes),
+            effective_target_concurrency: granted.effective_target_concurrency,
+        }
+    }
+}
+
 /// Result of one atomic exact-KV selection and MemoryAuthority reservation.
 pub struct ProvisionalKvGrant {
     pub proof: KvProvisioningGrant,
     pub selected_candidate: ProvisionalKvCandidate,
     pub selected_candidate_index: usize,
     pub authority_snapshot: MemorySnapshot,
+}
+
+/// Why a provisional grant was refused. The control socket answers each kind
+/// with a contract error of its own.
+pub(super) enum ProvisionalKvRefusal {
+    /// No host announced the backend that asks.
+    Unannounced(String),
+    /// The request is wrong, or its participant base is taken.
+    Invalid(String),
+    /// No candidate fits the memory that is free.
+    Capacity(String),
+    /// The coordinator can issue no further grant.
+    Internal(String),
+}
+
+impl ProvisionalKvRefusal {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unannounced(message)
+            | Self::Invalid(message)
+            | Self::Capacity(message)
+            | Self::Internal(message) => message,
+        }
+    }
+}
+
+impl From<ProvisionalKvRefusal> for KvContractError {
+    fn from(refusal: ProvisionalKvRefusal) -> Self {
+        match refusal {
+            ProvisionalKvRefusal::Unannounced(message) => Self::NotFound { message },
+            ProvisionalKvRefusal::Invalid(message) => Self::invalid_request(message),
+            ProvisionalKvRefusal::Capacity(message) => Self::CapacityExhausted { message },
+            ProvisionalKvRefusal::Internal(message) => Self::Internal { message },
+        }
+    }
 }
 
 pub(super) struct ProvisionalKvGrantRecord {
@@ -71,6 +135,8 @@ pub(super) struct ProvisionalKvGrantRecord {
     memory_domains: BTreeSet<KvMemoryDomain>,
     candidate: ProvisionalKvCandidate,
     pub(super) minimum_block_count: u64,
+    /// What the grant shows the participant that consumes it.
+    pub(super) snapshot: ManagedKvGrantSnapshot,
     maximum_block_count: Option<u64>,
     pub(super) stripe_count: Option<u32>,
     pub(super) owner: MemoryOwner,
@@ -310,17 +376,34 @@ impl ExternalKvCoordinator {
         &self,
         request: &ProvisionalKvGrantRequest,
     ) -> Result<ProvisionalKvGrant, String> {
-        validate_provisional_grant_request(request)?;
+        self.reserve_provisional_grant(request, |_| Ok(()))
+            .map_err(ProvisionalKvRefusal::into_message)
+    }
+
+    /// The reservation behind [`Self::reserve_provisional_kv_grant`].
+    /// `permitted` runs under the coordinator's lock, in the step that
+    /// records the grant, so what it reads cannot change before the grant
+    /// exists.
+    pub(super) fn reserve_provisional_grant(
+        &self,
+        request: &ProvisionalKvGrantRequest,
+        permitted: impl FnOnce(&CoordinatorState) -> Result<(), ProvisionalKvRefusal>,
+    ) -> Result<ProvisionalKvGrant, ProvisionalKvRefusal> {
+        use ProvisionalKvRefusal::{Capacity, Internal, Invalid};
+
+        validate_provisional_grant_request(request).map_err(Invalid)?;
         self.expire_provisional_grants();
 
         let slot = self.next_participant_slot.fetch_add(1, Ordering::Relaxed);
         let owner = MemoryOwner::external_kv(slot)
-            .ok_or_else(|| "external KV participant owner space exhausted".to_string())?;
+            .ok_or_else(|| Internal("external KV participant owner space exhausted".to_string()))?;
         let generation = self
             .next_provisioning_generation
             .fetch_add(1, Ordering::Relaxed);
         if generation == 0 {
-            return Err("KV provisioning generation space exhausted".to_string());
+            return Err(Internal(
+                "KV provisioning generation space exhausted".to_string(),
+            ));
         }
         let proof = KvProvisioningGrant {
             token: new_provisioning_token(),
@@ -328,20 +411,22 @@ impl ExternalKvCoordinator {
             authority_generation: generation,
             expires_at_unix_ms: unix_ms_after(request.ttl),
         };
-        proof
-            .validate()
-            .map_err(|error| format!("invalid generated KV provisioning proof: {error}"))?;
+        proof.validate().map_err(|error| {
+            Internal(format!("invalid generated KV provisioning proof: {error}"))
+        })?;
 
         let candidates = request
             .candidates
             .iter()
             .map(|candidate| provisional_memory_plan(request, candidate, owner, &proof.token))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Invalid)?;
 
         // Coordinator state serializes participant/grant namespaces while
         // MemoryAuthority serializes the snapshot, candidate decision, and
         // physical adapter reservations. No child can register between them.
         let mut state = self.state.lock();
+        permitted(&state)?;
         if state
             .participants
             .keys()
@@ -353,16 +438,20 @@ impl ExternalKvCoordinator {
                 managed_bases_overlap(&grant.participant_base, &request.participant_base)
             })
         {
-            return Err(format!(
+            return Err(Invalid(format!(
                 "managed participant base '{}' already has a live participant or provisional grant",
                 request.participant_base
-            ));
+            )));
         }
         if state.provisional_grants.contains_key(&proof.token) {
-            return Err("cryptographic KV provisioning token collision".to_string());
+            return Err(Internal(
+                "cryptographic KV provisioning token collision".to_string(),
+            ));
         }
-        let (lease, selected_candidate_index, authority_snapshot) =
-            self.memory.admit_first_fitting(&candidates)?;
+        let (lease, selected_candidate_index, authority_snapshot) = self
+            .memory
+            .admit_first_fitting(&candidates)
+            .map_err(Capacity)?;
         let selected_candidate = request.candidates[selected_candidate_index].clone();
         let minimum_block_count = request
             .candidates
@@ -382,6 +471,7 @@ impl ExternalKvCoordinator {
                 memory_domains: request.memory_domains.clone(),
                 candidate: selected_candidate.clone(),
                 minimum_block_count,
+                snapshot: ManagedKvGrantSnapshot::of(request, &selected_candidate),
                 maximum_block_count: request.maximum_block_count,
                 stripe_count: request.stripe_count,
                 owner,

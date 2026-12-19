@@ -4,26 +4,18 @@
 
 use crate::bundle::{
     bundle_cache_root, inspect_bundle_manifest, read_bounded, read_bundle_manifest_file,
-    target_for_accelerator_profile, target_for_bundle_host, target_for_onnx_profile,
-    validate_bundle_manifest_shape, validate_bundle_relative_path, verify_bundle_tree,
-    verify_checksum_inventory, verify_digest, BUNDLE_CHECKSUMS_PATH,
-    BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH,
-    BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
+    target_for_accelerator_profile, target_for_bundle_host, validate_bundle_manifest_shape,
+    validate_bundle_relative_path, verify_bundle_tree, verify_checksum_inventory, verify_digest,
+    BUNDLE_CHECKSUMS_PATH, BUNDLE_EXTRACTION_OVERHEAD_BYTES, BUNDLE_INDEX_PATH,
+    BUNDLE_INDEX_SIGNATURE_PATH, BUNDLE_MANIFEST_NAME, MAX_BUNDLE_MANIFEST_BYTES,
 };
+use crate::pack_route::routed_pack;
 use crate::{
-    llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
-    onnx_pack_profile_for_target, packs_published_for, packs_unpublished, process_path_lock,
-    safe_extract_tar_gz, sha256_file, unique_nonce, BackendAccelerator, BackendIndex,
-    BackendManager,
+    process_path_lock, safe_extract_tar_gz, sha256_file, unique_nonce, BackendIndex, BackendManager,
 };
 use fs2::FileExt;
-use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration, ResolvedServingBackend,
-};
-use kapsl_engine_core::runtime::release::{
-    runtime_release_version, MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE,
-};
+use kapsl_engine_core::runtime::model::inspect_serving_manifest;
+use kapsl_engine_core::runtime::release::runtime_release_version;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashSet;
@@ -158,7 +150,6 @@ fn validate_extracted_bundle(
         .into());
     }
     let target = target_for_bundle_host(&manifest.target, device_info)?;
-    let packs_published = packs_published_for(&target.platform);
 
     let index_path = root.join(BUNDLE_INDEX_PATH);
     let signature_path = root.join(BUNDLE_INDEX_SIGNATURE_PATH);
@@ -223,48 +214,11 @@ fn validate_extracted_bundle(
         // Validate the embedded model contract before exposing its path to the
         // ordinary startup planner.
         let embedded_manifest = inspect_serving_manifest(&path)?;
-        validate_model_contract(&embedded_manifest)?;
-        validate_serving_backend_declaration(&embedded_manifest)?;
         // A bundle records the package's own decision: no load request here.
-        let decision = resolve_serving_backend(
-            &embedded_manifest,
-            None,
-            target.accelerator != BackendAccelerator::Cpu,
-        )?;
-        if decision.selected == ResolvedServingBackend::Vllm {
-            required_backend_ids
-                .insert(("vllm".to_string(), MANAGED_VLLM_PACK_PROFILE.to_string()));
-        }
-        if decision.selected == ResolvedServingBackend::Sglang {
-            required_backend_ids.insert((
-                "sglang".to_string(),
-                MANAGED_SGLANG_PACK_PROFILE.to_string(),
-            ));
-        }
-        let kind = kapsl_core::EngineKind::resolve(&embedded_manifest);
-        if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
-            return Err(packs_unpublished(&embedded_manifest, &target.platform).into());
-        }
-        if kind.uses_onnx_session() {
-            if let Some(profile) =
-                onnx_pack_profile_for_target(&embedded_manifest, target.accelerator)?
-            {
-                let pack_target = target_for_onnx_profile(&target, profile);
-                let requirements = onnx_backend_pack_requirements(&embedded_manifest, profile)?;
-                let selection =
-                    manager.select_compatible_pack(&index, &requirements, &pack_target)?;
-                required_backend_ids
-                    .insert((selection.manifest.backend, selection.manifest.profile));
-            }
-        }
-        if packs_published {
-            if let Some(profile) =
-                llama_cpp_pack_profile_for_target(&embedded_manifest, target.accelerator)
-            {
-                required_backend_ids
-                    .insert(("llama-cpp".to_string(), profile.profile().to_string()));
-            }
-        }
+        // The model needs the backend pack the bundle's index chooses for it
+        // on this host.
+        let routed = routed_pack(manager, &target, &embedded_manifest, None)?;
+        required_backend_ids.insert(routed.identity());
         models.push(path);
     }
     if backend_ids != required_backend_ids {

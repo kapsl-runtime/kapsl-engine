@@ -3,23 +3,15 @@
 
 use crate::bundle::{
     append_bytes, append_file, resolve_bundle_target, sanitize_bundle_name, sha256_bytes,
-    target_for_llama_profile, target_for_onnx_profile, BundleManifest, BundleRequest,
-    BundleSummary, BundledBackend, BundledModel, PreparedPack, BUNDLE_CHECKSUMS_PATH,
-    BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH, BUNDLE_LICENSES_PATH, BUNDLE_MANIFEST_NAME,
-    BUNDLE_SCHEMA_VERSION,
+    BundleManifest, BundleRequest, BundleSummary, BundledBackend, BundledModel, PreparedPack,
+    BUNDLE_CHECKSUMS_PATH, BUNDLE_INDEX_PATH, BUNDLE_INDEX_SIGNATURE_PATH, BUNDLE_LICENSES_PATH,
+    BUNDLE_MANIFEST_NAME, BUNDLE_SCHEMA_VERSION,
 };
-use crate::{
-    llama_cpp_pack_profile_for_target, onnx_backend_pack_requirements,
-    onnx_pack_profile_for_target, packs_published_for, packs_unpublished, sha256_file,
-    BackendAccelerator, BackendManager, BackendPackManifest,
-};
+use crate::pack_route::routed_pack;
+use crate::{sha256_file, BackendManager, BackendPackManifest};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, resolve_serving_backend, validate_model_contract,
-    validate_serving_backend_declaration, ResolvedServingBackend,
-};
-use kapsl_engine_core::runtime::release::{MANAGED_SGLANG_PACK_PROFILE, MANAGED_VLLM_PACK_PROFILE};
+use kapsl_engine_core::runtime::model::inspect_serving_manifest;
 use kapsl_engine_core::runtime::resources::probe_devices;
 use kapsl_engine_core::DynError;
 use kapsl_hal::device::DeviceInfo;
@@ -59,8 +51,7 @@ pub(super) fn create_bundle(
         .transpose()?;
 
     let (target, target_manifest) = resolve_bundle_target(args.target.as_deref(), detected)?;
-    let (index, index_bytes, index_signature) = manager.verified_index_material()?;
-    let packs_published = packs_published_for(&target.platform);
+    let (_, index_bytes, index_signature) = manager.verified_index_material()?;
 
     let scratch = tempfile::tempdir_in(output_parent)?;
     let mut models = Vec::with_capacity(args.model.len());
@@ -85,54 +76,11 @@ pub(super) fn create_bundle(
             .into());
         }
         let manifest = inspect_serving_manifest(&absolute)?;
-        validate_model_contract(&manifest)?;
-        validate_serving_backend_declaration(&manifest)?;
-        let decision = resolve_serving_backend(
-            &manifest,
-            None,
-            target.accelerator != BackendAccelerator::Cpu,
-        )?;
-        if decision.selected == ResolvedServingBackend::Vllm {
-            let pack =
-                manager.select_pack(&index, "vllm", Some(MANAGED_VLLM_PACK_PROFILE), &target)?;
-            required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-        }
-        if decision.selected == ResolvedServingBackend::Sglang {
-            let pack = manager.select_pack(
-                &index,
-                "sglang",
-                Some(MANAGED_SGLANG_PACK_PROFILE),
-                &target,
-            )?;
-            required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-        }
-        let kind = kapsl_core::EngineKind::resolve(&manifest);
-        if (kind.uses_onnx_session() || kind.is_gguf()) && !packs_published {
-            return Err(packs_unpublished(&manifest, &target.platform).into());
-        }
-        if kind.uses_onnx_session() {
-            if let Some(profile) = onnx_pack_profile_for_target(&manifest, target.accelerator)? {
-                let pack_target = target_for_onnx_profile(&target, profile);
-                let requirements = onnx_backend_pack_requirements(&manifest, profile)?;
-                let selection =
-                    manager.select_compatible_pack(&index, &requirements, &pack_target)?;
-                let pack = selection.manifest;
-                required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-            }
-        }
-        if packs_published {
-            if let Some(profile) = llama_cpp_pack_profile_for_target(&manifest, target.accelerator)
-            {
-                let pack_target = target_for_llama_profile(&target, profile);
-                let pack = manager.select_pack(
-                    &index,
-                    "llama-cpp",
-                    Some(profile.profile()),
-                    &pack_target,
-                )?;
-                required_packs.insert((pack.backend.clone(), pack.profile.clone()), pack);
-            }
-        }
+        // A bundle records the package's own decision: no load request here.
+        // The model takes the backend pack the signed index chooses for it on
+        // the target.
+        let routed = routed_pack(manager, &target, &manifest, None)?;
+        required_packs.insert(routed.identity(), routed.entry);
 
         let file_name = absolute
             .file_name()

@@ -1,6 +1,7 @@
 //! The `kapsl-kv-abi` coordinator contract: register, attach, reserve,
 //! commit, release, resize and detach.
 
+use crate::runtime::kv::control::provisional_launcher::launcher_covers;
 use crate::runtime::kv::control::{
     densify_worker_resize_handle_indices, validate_shared_attachment, ExternalKvCoordinator,
     ExternalLeaseRecord, ParticipantRecord, ParticipantSnapshot, PendingRegistration,
@@ -12,9 +13,9 @@ use crate::runtime::memory::{
 use kapsl_kv_abi::{
     KvCacheOwnership, KvCommitRequest, KvContractError, KvFeature, KvGroupLease, KvIntegrationTier,
     KvLease, KvMemoryDomain, KvMetadataMode, KvParticipantRegistration, KvPoolResizeStage,
-    KvRegistrationReceipt, KvReleaseCompletion, KvReserveRequest, KvResizeAckRequest,
-    KvResizeActor, KvResizePollRequest, KvResizePollResult, KvSharedPoolAttachment,
-    KvSharedPoolDetachRequest,
+    KvProvisionalGrant, KvProvisionalGrantRequest, KvRegistrationReceipt, KvReleaseCompletion,
+    KvReserveRequest, KvResizeAckRequest, KvResizeActor, KvResizePollRequest, KvResizePollResult,
+    KvSharedPoolAttachment, KvSharedPoolDetachRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -53,7 +54,10 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 )));
             }
         }
-        if is_shared && self.allowed_shared_pool_profiles.is_empty() {
+        // A backend that this engine started from a signed pack needs no entry
+        // in the operator's allowlist: the pack vouches for its adapter.
+        let started_here = is_shared && launcher_covers(&self.state.lock(), registration);
+        if is_shared && !started_here && self.allowed_shared_pool_profiles.is_empty() {
             return Err(KvContractError::invalid_capabilities(
                 "shared_pool requires at least one deployment-allowlisted conformance profile",
             ));
@@ -73,7 +77,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     "external shared_pool requires an adapter profile before provisioning",
                 )
             })?;
-            if !self.allowed_shared_pool_profiles.contains(profile) {
+            if !started_here && !self.allowed_shared_pool_profiles.contains(profile) {
                 return Err(KvContractError::invalid_capabilities(format!(
                     "shared-pool adapter profile '{}:{}:{}:{}' is not allowlisted by this deployment",
                     profile.adapter_id,
@@ -113,6 +117,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 )));
             }
             let owner = existing.owner;
+            let grant = existing.grant.clone();
             let participant_epoch = self.next_participant_epoch.fetch_add(1, Ordering::Relaxed);
             let receipt = KvRegistrationReceipt::opaque(
                 registration.participant_id.clone(),
@@ -127,6 +132,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     shared_pools: None,
                     shared_activation: None,
                     resize: None,
+                    grant,
                     unmet_demand: None,
                     last_growth: None,
                 },
@@ -134,7 +140,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
             return Ok(receipt);
         }
 
-        let (owner, precharged, minimum_block_count, stripe_count) =
+        let (owner, precharged, minimum_block_count, stripe_count, grant) =
             if let Some(proof) = registration.provisioning_grant.as_ref() {
                 let record = state.provisional_grants.get(&proof.token).ok_or_else(|| {
                     KvContractError::invalid_request(
@@ -157,6 +163,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     Some(lease),
                     Some(record.minimum_block_count),
                     record.stripe_count,
+                    Some(record.snapshot.clone()),
                 )
             } else {
                 let slot = self.next_participant_slot.fetch_add(1, Ordering::Relaxed);
@@ -164,7 +171,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     MemoryOwner::external_kv(slot).ok_or_else(|| KvContractError::Internal {
                         message: "external KV participant owner space exhausted".to_string(),
                     })?;
-                (owner, None, None, None)
+                (owner, None, None, None, None)
             };
         let participant_epoch = self.next_participant_epoch.fetch_add(1, Ordering::Relaxed);
         // Declared before the final state guard so it drops after it.
@@ -234,6 +241,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                     active: false,
                 }),
                 resize: None,
+                grant,
                 unmet_demand: None,
                 last_growth: None,
             },
@@ -266,18 +274,7 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
                 .ok_or_else(|| KvContractError::NotFound {
                     message: format!("KV participant '{participant_id}' is not registered"),
                 })?;
-        if !self
-            .allowed_shared_pool_profiles
-            .contains(&attachment.profile)
-        {
-            return Err(KvContractError::invalid_capabilities(format!(
-                "shared-pool adapter profile '{}:{}:{}:{}' is not allowlisted by this deployment",
-                attachment.profile.adapter_id,
-                attachment.profile.adapter_version,
-                attachment.profile.backend_version,
-                attachment.profile.profile_id,
-            )));
-        }
+        // Also holds the attachment to the profile that registration accepted.
         validate_shared_attachment(record, attachment)?;
         let activation = record.shared_activation.as_ref().ok_or_else(|| {
             KvContractError::invalid_request(
@@ -799,6 +796,28 @@ impl kapsl_kv_abi::KvCoordinator for ExternalKvCoordinator {
         };
         result.validate()?;
         Ok(result)
+    }
+
+    fn reserve_provisional(
+        &self,
+        request: &KvProvisionalGrantRequest,
+    ) -> Result<KvProvisionalGrant, KvContractError> {
+        self.reserve_announced_provisional_grant(request)
+    }
+
+    fn cancel_provisional(&self, participant_base: &str) -> Result<(), KvContractError> {
+        self.cancel_announced_provisional_grants(participant_base)
+    }
+
+    fn live_resize_alignment(
+        &self,
+        memory_domains: &BTreeSet<KvMemoryDomain>,
+        bytes_per_block: u64,
+    ) -> Result<u64, KvContractError> {
+        self.shared_pool_provisioner
+            .as_ref()
+            .ok_or_else(|| KvContractError::unsupported("live_resize_alignment"))?
+            .live_resize_alignment_blocks(memory_domains, bytes_per_block)
     }
 
     fn ack_resize(

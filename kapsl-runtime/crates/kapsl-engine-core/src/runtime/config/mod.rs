@@ -680,7 +680,7 @@ pub(crate) fn choose_device_by_room(
 pub(crate) fn pin_default_cuda_device(
     requirements: &mut kapsl_core::HardwareRequirements,
     device_info: &DeviceInfo,
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
     base_model_id: u32,
 ) -> Option<usize> {
     if requirements.device_id.is_some() {
@@ -783,9 +783,9 @@ fn is_cuda_device(device: &kapsl_hal::device::Device) -> bool {
 /// Why a CUDA inventory device cannot be used by this process, or `None` when
 /// it can (or when no CUDA mapping is installed, which is the legacy identity).
 fn cuda_device_problem(
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
     device: &kapsl_hal::device::Device,
-) -> Option<kapsl_llm::cuda_ordinal::CudaOrdinalError> {
+) -> Option<kapsl_hal::cuda_ordinal::CudaOrdinalError> {
     if !is_cuda_device(device) {
         return None;
     }
@@ -798,7 +798,7 @@ fn cuda_device_problem(
 /// and must never be a placement target.
 fn usable_device_info(
     device_info: &DeviceInfo,
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
 ) -> DeviceInfo {
     let mut usable = device_info.clone();
     usable
@@ -819,7 +819,7 @@ fn usable_device_info(
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
 pub fn without_cuda_when_none_usable(
     device_info: &DeviceInfo,
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
 ) -> Option<DeviceInfo> {
     map?;
     if !device_info.has_cuda || usable_device_info(device_info, map).has_cuda {
@@ -910,7 +910,7 @@ fn candidate_providers(
 pub fn check_requested_device_usable(
     requirements: &kapsl_core::HardwareRequirements,
     device_info: &DeviceInfo,
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
 ) -> Result<(), DeviceUnavailable> {
     let Some(requested) = requirements
         .device_id
@@ -960,7 +960,7 @@ pub fn select_mesh_devices(
     select_mesh_devices_with(
         requirements,
         device_info,
-        kapsl_llm::cuda_ordinal::installed().as_deref(),
+        kapsl_hal::cuda_ordinal::installed().as_deref(),
     )
 }
 
@@ -970,7 +970,7 @@ pub fn select_mesh_devices(
 pub(crate) fn select_mesh_devices_with(
     requirements: &kapsl_core::HardwareRequirements,
     device_info: &DeviceInfo,
-    map: Option<&kapsl_llm::cuda_ordinal::CudaOrdinalMap>,
+    map: Option<&kapsl_hal::cuda_ordinal::CudaOrdinalMap>,
 ) -> Result<MeshDeviceSelection, String> {
     check_requested_device_usable(requirements, device_info, map)
         .map_err(|error| error.to_string())?;

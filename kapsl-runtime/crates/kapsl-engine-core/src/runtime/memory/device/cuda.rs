@@ -31,7 +31,7 @@ fn enumerate_cuda_pci_ids() -> Result<Vec<Option<String>>, String> {
             let mut buffer = [0 as std::os::raw::c_char; 32];
             // SAFETY: the buffer outlives the call and its length is passed.
             let status = unsafe {
-                sys::lib().cuDeviceGetPCIBusId(
+                sys::cuDeviceGetPCIBusId(
                     buffer.as_mut_ptr(),
                     buffer.len() as std::os::raw::c_int,
                     handle,
@@ -57,12 +57,12 @@ fn enumerate_cuda_pci_ids() -> Result<Vec<Option<String>>, String> {
 /// applies and a failure to open a device is reported as before).
 pub fn install_cuda_ordinal_map(
     device_info: &DeviceInfo,
-) -> Option<std::sync::Arc<kapsl_llm::cuda_ordinal::CudaOrdinalMap>> {
+) -> Option<std::sync::Arc<kapsl_hal::cuda_ordinal::CudaOrdinalMap>> {
     let engine: Vec<_> = device_info
         .devices
         .iter()
         .filter(|device| device.backend.to_string().eq_ignore_ascii_case("cuda"))
-        .map(|device| kapsl_llm::cuda_ordinal::EngineCudaDevice {
+        .map(|device| kapsl_hal::cuda_ordinal::EngineCudaDevice {
             id: device.id,
             pci_bus_id: device.pci_bus_id.clone(),
         })
@@ -82,7 +82,7 @@ pub fn install_cuda_ordinal_map(
             return None;
         }
     };
-    let map = kapsl_llm::cuda_ordinal::install(kapsl_llm::cuda_ordinal::CudaOrdinalMap::build(
+    let map = kapsl_hal::cuda_ordinal::install(kapsl_hal::cuda_ordinal::CudaOrdinalMap::build(
         &engine,
         &ordinal_pci,
     ));

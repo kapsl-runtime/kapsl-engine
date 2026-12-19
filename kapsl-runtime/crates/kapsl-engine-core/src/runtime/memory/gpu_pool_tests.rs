@@ -1,4 +1,5 @@
 use super::super::MemoryOwner;
+use crate::runtime::memory::device::{GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
 use crate::runtime::memory::gpu_pool::fixture::{
     pool, pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
 };
@@ -34,7 +35,12 @@ struct FakeAllocation {
 }
 
 fn owner() -> PoolOwner {
-    PoolOwner::onnx(1, 2, PoolAllocationClass::TransientWorkspace)
+    PoolOwner::new(
+        ONNX_POOL_BACKEND,
+        1,
+        2,
+        PoolAllocationClass::TransientWorkspace,
+    )
 }
 
 impl GpuRegionSource for FakeRegion {
@@ -235,7 +241,12 @@ fn foreign_pool_and_owner_cannot_allocate_with_a_region_lease() {
     let (_arena, _) = arena(&a, 128);
     let lease = a.acquire_region(local(64, 1)).unwrap();
     assert!(b.allocate(&lease, owner(), 64, 1).is_err());
-    let foreign = PoolOwner::onnx(2, 2, PoolAllocationClass::TransientWorkspace);
+    let foreign = PoolOwner::new(
+        ONNX_POOL_BACKEND,
+        2,
+        2,
+        PoolAllocationClass::TransientWorkspace,
+    );
     assert!(a.allocate(&lease, foreign, 64, 1).is_err());
     assert!(a.acquire_region(local(1, 0)).is_err());
 }
@@ -368,10 +379,15 @@ const GATE_REFUSAL: &str =
 fn a_local_request_before_load_admission_is_refused_with_the_gate_error() {
     let (pool, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
     admissions.admit(
-        PoolOwner::onnx(0, 0, PoolAllocationClass::PersistentWeights),
+        PoolOwner::new(
+            ONNX_POOL_BACKEND,
+            0,
+            0,
+            PoolAllocationClass::PersistentWeights,
+        ),
         GATE_ORT_GUARANTEED_BYTES,
     );
-    let gguf_kv = PoolOwner::gguf(1, 0, PoolAllocationClass::KvCache);
+    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
     let refused = pool
         .acquire_region(GpuRegionRequest::Local {
             owner: gguf_kv,
@@ -400,9 +416,14 @@ fn a_local_request_before_load_admission_is_refused_with_the_gate_error() {
 #[test]
 fn a_construction_binding_leases_the_arena_only_after_load_admission() {
     let (pool, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
-    let ort = PoolOwner::onnx(0, 0, PoolAllocationClass::PersistentWeights);
+    let ort = PoolOwner::new(
+        ONNX_POOL_BACKEND,
+        0,
+        0,
+        PoolAllocationClass::PersistentWeights,
+    );
     admissions.admit(ort, GATE_ORT_GUARANTEED_BYTES);
-    let gguf_kv = PoolOwner::gguf(1, 0, PoolAllocationClass::KvCache);
+    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
 
     // Backend construction: binds without an admission and without a lease.
     let binding = pool
@@ -411,7 +432,7 @@ fn a_construction_binding_leases_the_arena_only_after_load_admission() {
     assert_eq!(binding.owner(), gguf_kv);
     let early = binding.acquire().err().expect("still no admission");
     assert!(early.contains(GATE_REFUSAL), "{early}");
-    assert!(early.contains("Gguf"), "{early}");
+    assert!(early.contains("\"gguf\""), "{early}");
     assert_eq!(pool.snapshots().len(), 1);
 
     // Load admission, then the pack creates its KV pool from load_model.
@@ -439,7 +460,7 @@ fn a_construction_binding_leases_the_arena_only_after_load_admission() {
 #[test]
 fn a_construction_binding_refuses_a_device_without_an_arena() {
     let pool = pool(0);
-    let gguf_kv = PoolOwner::gguf(1, 0, PoolAllocationClass::KvCache);
+    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
     let error = pool
         .bind_local_arena(gguf_kv)
         .err()

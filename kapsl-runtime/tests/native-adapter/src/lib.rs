@@ -159,8 +159,8 @@ unsafe extern "C" fn initialize(
         return KAPSL_STATUS_INCOMPATIBLE_ABI;
     };
     if config.require_governed_device_memory != 1
-        || host.base.struct_size as usize
-            != std::mem::size_of::<KapslBackendHostScopedAllocatorV1>()
+        || (host.base.struct_size as usize)
+            < std::mem::size_of::<KapslBackendHostScopedAllocatorV1>()
         || host.base.user_data.is_null()
         || host.base.log.is_none()
     {

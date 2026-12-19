@@ -15,6 +15,9 @@ on:
       - ".github/scripts/package-llama-cpp-backend-packs.sh"
       - ".github/llama-cpp-integration.lock"
       - ".github/scripts/verify-llama-cpp-integration-checkout.sh"
+      - ".github/backend-contract-integration.lock"
+      - ".github/scripts/certify-backend-neutrality.sh"
+      - ".github/scripts/backend_neutrality.py"
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "kapsl-runtime/**"
@@ -264,8 +267,15 @@ jobs:
               for pack in index["packs"]
               if pack["backend"] == "llama-cpp" and pack["profile"] == "cpu"
           ]
-          if len(packs) != 1 or packs[0].get("kv_mode") != "native":
-              raise SystemExit("signed index does not contain exactly one native-KV llama-cpp/cpu pack")
+          if (
+              len(packs) != 1
+              or packs[0].get("adapter_abi") != "kapsl-backend-v1"
+              or packs[0].get("kv_mode") != "native"
+          ):
+              raise SystemExit(
+                  "signed index does not contain exactly one backend contract v1 "
+                  "llama-cpp/cpu pack with native KV"
+              )
           PY
 
       - name: Run installed versus bundled llama.cpp CPU pack parity
@@ -277,6 +287,44 @@ jobs:
             export INCLUDE
           fi
           .github/scripts/certify-llama-cpp-cpu-parity.sh
+
+      - name: Resolve certified backend contract commit
+        id: contract-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/backend-contract-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      # The fake packs of the backend contract's conformance kit: two
+      # backends this engine has never heard of.
+      - name: Checkout the backend contract's fake packs
+        uses: actions/checkout@v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.contract-integrations.outputs.ref }}
+          path: kapsl-integrations-contract
+
+      - name: Install the backend contract toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-contract/rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Serve the fake packs with the engine built above
+        env:
+          KAPSL_NEUTRALITY_INTEGRATIONS_DIR: kapsl-integrations-contract
+          # Uploaded with the parity evidence.
+          KAPSL_NEUTRALITY_EVIDENCE_DIR: dist/llama-cpp-cpu-smoke/backend-neutrality
+        run: |
+          set -euo pipefail
+          engine="kapsl-runtime/target/release/kapsl"
+          if [ "$RUNNER_OS" = Windows ]; then
+            engine="$engine.exe"
+          fi
+          KAPSL_NEUTRALITY_ENGINE_BINARY="$engine" .github/scripts/certify-backend-neutrality.sh
 
       - name: Upload llama.cpp CPU parity evidence
         if: always()

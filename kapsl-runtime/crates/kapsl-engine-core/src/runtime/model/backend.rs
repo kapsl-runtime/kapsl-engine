@@ -1,14 +1,9 @@
 use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::load_plan::llama_cpp_kv_is_elastic;
-use crate::runtime::model::load_plan::raise_onnx_arena_claims_to_peak;
-use crate::runtime::model::{OnnxBackendRoute, OnnxRuntimeTuning};
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::{EngineError, EngineHandle};
-use kapsl_hal::device::DeviceInfo;
+use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,19 +20,48 @@ use tracked::*;
 /// engine.
 pub(super) struct PreparedBackend {
     inner: Box<dyn kapsl_engine_api::Engine>,
-    /// Whether the backend allocates from the device pool, so its load must
-    /// admit the model there, with a guarantee (a quarter of the pool unless
-    /// set). Routes known to take nothing from the pool clear it; every
-    /// other route keeps it, as every load did before (#443).
-    uses_device_pool: bool,
+    /// Routes known to take nothing from the pool say so; every other route
+    /// keeps [`PoolUse::Always`], as every load did before (#443).
+    pool_use: PoolUse,
+    /// The label of a backend pack that draws from the device pool, which
+    /// its model is admitted to the pool under. `None` for the routes that
+    /// predate backend packs, which are labelled by their engine kind.
+    pool_backend: Option<PoolBackend>,
+}
+
+/// Whether a load admits its model to the device pool, with a guarantee there
+/// (a quarter of the pool unless set). The pool refuses every allocation of a
+/// model it did not admit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolUse {
+    /// The backend takes nothing from the pool: its load reserves its memory
+    /// on the device but holds no share of the pool.
+    Never,
+    /// Only when the backend's memory plan leaves device memory to the
+    /// runtime: its other device memory does not come from the pool.
+    AsPlanned,
+    /// Whatever the memory plan says. All device memory of the backend comes
+    /// from the pool, and a plan may name host memory only.
+    Always,
 }
 
 impl PreparedBackend {
-    /// Mark a backend whose route takes nothing from the device pool: its
-    /// load reserves its memory on the device but holds no share of the pool.
-    pub(super) fn without_device_pool(mut self) -> Self {
-        self.uses_device_pool = false;
+    /// Mark a backend pack that uses the device pool as `pool_use` says,
+    /// under `label`.
+    pub(super) fn with_pack_pool(mut self, label: PoolBackend, pool_use: PoolUse) -> Self {
+        self.pool_use = pool_use;
+        self.pool_backend = Some(label);
         self
+    }
+
+    /// Whether a load with the memory plan `planned` admits the model to the
+    /// device pool.
+    fn draws_from_pool(&self, planned: &kapsl_engine_api::MemoryReport) -> bool {
+        match self.pool_use {
+            PoolUse::Never => false,
+            PoolUse::AsPlanned => leaves_device_memory_to_runtime(planned),
+            PoolUse::Always => true,
+        }
     }
 }
 
@@ -45,7 +69,8 @@ impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
     fn from(inner: Box<dyn kapsl_engine_api::Engine>) -> Self {
         Self {
             inner,
-            uses_device_pool: true,
+            pool_use: PoolUse::Always,
+            pool_backend: None,
         }
     }
 }
@@ -78,7 +103,6 @@ impl Drop for PreparedBackend {
 
 #[derive(Debug, Clone, Copy)]
 struct EstimatedModelMemory {
-    serialized_bytes: usize,
     session_bytes: usize,
     workspace_bytes: usize,
 }
@@ -89,89 +113,8 @@ fn estimated_model_memory(model_path: &Path) -> Result<EstimatedModelMemory, Str
         .len() as usize;
     // Account for decoded/aligned weights and a bounded execution workspace.
     Ok(EstimatedModelMemory {
-        serialized_bytes: serialized,
         session_bytes: serialized.saturating_mul(5).saturating_div(4),
         workspace_bytes: (serialized / 4).max(256 * 1024 * 1024),
-    })
-}
-
-/// Build the backend for one device from the model's signed pack: llama.cpp
-/// for GGUF, ONNX Runtime for ONNX models along their verified route.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn create_runtime_backend_for_device(
-    manifest: &Manifest,
-    onnx_route: Option<&OnnxBackendRoute>,
-    device_id: usize,
-    device_info: &DeviceInfo,
-    tuning: Option<&OnnxRuntimeTuning>,
-    resources: &RuntimeResources,
-    model_id: u32,
-    replica_id: u32,
-) -> Result<PreparedBackend, String> {
-    let engine_kind = EngineKind::resolve(manifest);
-
-    if engine_kind.is_gguf() {
-        if let Some(backend) = resources.backend_packs().create_llama_cpp_engine(
-            manifest,
-            device_info,
-            resources,
-            device_id,
-            model_id,
-            replica_id,
-        )? {
-            let backend = PreparedBackend::from(backend);
-            // A model with its own elastic KV pool keeps its blocks and their
-            // table there, and takes nothing from the device pool.
-            #[cfg(feature = "gpu-device-pool")]
-            if llama_cpp_kv_is_elastic(engine_kind, manifest) {
-                return Ok(backend.without_device_pool());
-            }
-            return Ok(backend);
-        }
-    }
-
-    if engine_kind.uses_onnx_session() {
-        let OnnxBackendRoute { identity, reason } = onnx_route.ok_or_else(|| {
-            format!(
-                "ONNX model `{}` reached backend construction without an immutable route decision",
-                manifest.project_name
-            )
-        })?;
-        log::info!(
-            "Activating signed backend route {}/{} version {} for model `{}`: {}",
-            identity.backend,
-            identity.profile,
-            identity.pack_version,
-            manifest.project_name,
-            reason
-        );
-        return resources
-            .backend_packs()
-            .create_onnx_engine(
-                identity, manifest, resources, device_id, model_id, replica_id, tuning,
-            )
-            .map(PreparedBackend::from);
-    } else if onnx_route.is_some() {
-        return Err(format!(
-            "non-ONNX model `{}` received an ONNX backend route",
-            manifest.project_name
-        ));
-    }
-
-    // Kapsl has no backend of its own: GGUF and ONNX models run on signed
-    // backend packs, other formats on managed servers.
-    Err(if engine_kind.is_gguf() {
-        format!(
-            "no signed llama.cpp pack serves GGUF model `{}`: the packs are published for \
-             linux-x86_64, linux-aarch64, macos-aarch64 and windows-x86_64",
-            manifest.project_name
-        )
-    } else {
-        format!(
-            "model `{}` ({}) has no backend in Kapsl",
-            manifest.project_name,
-            engine_kind.label()
-        )
     })
 }
 
@@ -204,6 +147,18 @@ impl std::error::Error for BackendLoadFailure {
     }
 }
 
+/// Whether `report` plans device memory that the runtime allocates for the
+/// backend: memory a pack takes from the device pool.
+fn leaves_device_memory_to_runtime(report: &kapsl_engine_api::MemoryReport) -> bool {
+    report.allocations.iter().any(|allocation| {
+        allocation.source == kapsl_engine_api::MemoryAllocationSource::RuntimeManaged
+            && matches!(
+                allocation.domain,
+                kapsl_engine_api::MemoryDomain::Cuda { .. }
+            )
+    })
+}
+
 /// Execute the runtime-owned backend load transaction.
 ///
 /// One backend-neutral plan is admitted before the backend can allocate,
@@ -224,17 +179,10 @@ pub(super) async fn load_runtime_backend(
 ) -> Result<Box<dyn kapsl_engine_api::Engine>, DynError> {
     let owner = MemoryOwner::new(model_id, replica_id);
     let estimate = estimated_model_memory(model_file_path)?;
-    let mut planned_report = backend
+    let planned_report = backend
         .planned_memory(model_file_path)
         .map_err(|error| format!("backend memory plan failed: {error}"))?;
-    if engine_kind.uses_onnx_session() {
-        // ORT's own arena grows with busy sessions (ResNet-50 loads at 950 MB
-        // and reaches 1758 MB), so reserve the peak, not the load-time figure.
-        let model_bytes = std::fs::metadata(model_file_path)
-            .map(|metadata| metadata.len() as usize)
-            .unwrap_or(0);
-        raise_onnx_arena_claims_to_peak(&mut planned_report, model_bytes);
-    }
+    let uses_device_pool = backend.draws_from_pool(&planned_report);
     let plan = resources.memory().model_load_plan_with_report(
         admission_domains,
         owner,
@@ -251,7 +199,7 @@ pub(super) async fn load_runtime_backend(
     let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, backend.uses_device_pool)
+        .begin_load(&plan, engine_kind, uses_device_pool, backend.pool_backend)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
 

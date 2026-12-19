@@ -235,8 +235,8 @@ run_case() {
     --output "$evidence_dir/$label-results.json"
   stop_runtime
 
-  grep -Fq 'Activated signed llama.cpp backend pack llama-cpp/cpu' "$log_file" \
-    || die "the $label run did not activate the signed llama-cpp/cpu pack"
+  grep -Fq 'on backend pack llama-cpp/cpu version' "$log_file" \
+    || die "the $label run did not serve the model from the signed llama-cpp/cpu pack"
   ! grep -Fq 'Downloading Kapsl backend' "$log_file" \
     || die "the offline $label run tried to download a backend"
 }
