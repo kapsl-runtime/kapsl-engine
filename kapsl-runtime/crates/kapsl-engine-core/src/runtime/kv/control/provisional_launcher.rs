@@ -12,6 +12,7 @@ use crate::runtime::kv::control::{
     runtime_memory_domain, CoordinatorState, ExternalKvCoordinator, ProvisionalKvCandidate,
     ProvisionalKvGrantRequest, ProvisionalKvRefusal,
 };
+use crate::runtime::memory::MemoryDomain;
 use kapsl_kv_abi::{
     KvContractError, KvMemoryDomain, KvParticipantRegistration, KvProvisionalGrant,
     KvProvisionalGrantRequest,
@@ -35,6 +36,23 @@ pub struct ProvisionalKvLauncher {
 pub(super) struct AnnouncedLauncher {
     announcement: u64,
     launcher: ProvisionalKvLauncher,
+    /// What the backend's last request for a grant was refused for lack of:
+    /// the bytes of its smallest candidate, per memory domain. `None` once
+    /// a grant was given or the refusal was read.
+    refused_grant: Option<Vec<(MemoryDomain, usize)>>,
+}
+
+/// Keep how the last request for a grant of the backend that registers
+/// under `participant_base` ended: the bytes it was `refused` for lack of,
+/// or `None` for a grant. Nothing is kept for a base no host announced.
+pub(super) fn note_grant_outcome(
+    state: &mut CoordinatorState,
+    participant_base: &str,
+    refused: Option<Vec<(MemoryDomain, usize)>>,
+) {
+    if let Some(announced) = state.provisional_launchers.get_mut(participant_base) {
+        announced.refused_grant = refused;
+    }
 }
 
 /// Keeps a [`ProvisionalKvLauncher`] announced. Dropping it ends the
@@ -44,6 +62,26 @@ pub struct ProvisionalKvLauncherPermit {
     coordinator: Weak<ExternalKvCoordinator>,
     participant_base: String,
     announcement: u64,
+}
+
+impl ProvisionalKvLauncherPermit {
+    /// The memory the backend's last request for a grant was refused for
+    /// lack of: the bytes of its smallest candidate, per memory domain.
+    /// `None` when its last request was granted, or when it made none. The
+    /// refusal is handed out once.
+    ///
+    /// The backend learns of the refusal over the control socket and its
+    /// host only sees the load fail. With this the host can say how much
+    /// memory the load was short of, so that the runtime can make room.
+    pub fn take_refused_grant(&self) -> Option<Vec<(MemoryDomain, usize)>> {
+        let coordinator = self.coordinator.upgrade()?;
+        let mut state = coordinator.state.lock();
+        state
+            .provisional_launchers
+            .get_mut(&self.participant_base)
+            .filter(|announced| announced.announcement == self.announcement)
+            .and_then(|announced| announced.refused_grant.take())
+    }
 }
 
 impl Drop for ProvisionalKvLauncherPermit {
@@ -158,6 +196,7 @@ impl ExternalKvCoordinator {
             AnnouncedLauncher {
                 announcement,
                 launcher,
+                refused_grant: None,
             },
         );
         Ok(ProvisionalKvLauncherPermit {

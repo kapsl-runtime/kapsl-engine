@@ -102,6 +102,11 @@ Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 one fails, for example because it does not fit in GPU memory beside the
 others, Kapsl logs the reason and serves the models that did load.
 
+A model that was refused for memory gets one more load first, after the
+others have loaded. For that load the loaded models give back the KV memory
+they hold and do not use, as their idle KV pools do by themselves a little
+later. No model is stopped for another at startup.
+
 The failed model stays in `GET /api/models` with `"status": "inactive"` and
 the reason in `load_error`. It keeps its model ID, so you can load it later
 with `POST /api/models/start` (same `model_id` and package path). That request
