@@ -225,6 +225,24 @@ impl MemoryPlan {
         }
     }
 
+    /// The bytes of this plan's runtime-managed CUDA claims on `device_id`:
+    /// what the load takes from the device pool there.
+    #[cfg(feature = "gpu-device-pool")]
+    pub(super) fn runtime_bytes_for_cuda(&self, device_id: usize) -> usize {
+        self.claims
+            .iter()
+            .filter(|claim| {
+                matches!(
+                    (&claim.domain, &claim.source),
+                    (
+                        MemoryDomain::Cuda { device_id: candidate },
+                        MemoryClaimSource::Runtime { .. },
+                    ) if *candidate == device_id
+                )
+            })
+            .fold(0usize, |total, claim| total.saturating_add(claim.bytes))
+    }
+
     #[cfg(any(feature = "gpu-device-pool", test))]
     pub(super) fn cuda_device_ids(&self) -> Vec<usize> {
         let mut device_ids: Vec<_> = self

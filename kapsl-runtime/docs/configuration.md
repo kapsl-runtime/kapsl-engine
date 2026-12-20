@@ -355,10 +355,12 @@ pool with the pack's `memory` estimate: its accelerator bytes, the model's
 weights and their workspace. Embedded ONNX Runtime without the opt-in keeps
 its own arena.
 
-Only a pooled model is admitted to the pool, with a guarantee: up to a
-quarter of the pool, unless `KAPSL_GPU_PACK_GUARANTEED_BYTES` sets it for the
-model's backend pack. `KAPSL_GPU_PACK_MAX_BYTES` caps what the pack's models
-may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
+Only a pooled model is admitted to the pool, with a guarantee: the bytes its
+load plans to take from the pool, at most a quarter of the pool and only as
+much as is not already guaranteed to other models.
+`KAPSL_GPU_PACK_GUARANTEED_BYTES` sets the guarantee for the models of a
+backend pack instead; `0` gives them none. `KAPSL_GPU_PACK_MAX_BYTES` caps
+what the pack's models may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
 suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
 them for device `N`, and a pack the device's list does not name takes the
 value of the list for every device. The 0.3.2 settings
@@ -372,7 +374,7 @@ they do not shrink what pooled models can use.
 | `KAPSL_GPU_DEVICE_POOL_MODE[_N]` | `auto`, `fixed`, or `off`; a per-device value wins. Omitted: `auto` in the CUDA release build, `fixed` when bytes are given, `off` in other builds. |
 | `KAPSL_GPU_DEVICE_POOL_BYTES[_N]` | Exact fixed pool size, with optional `k`, `m`, or `g` suffix. Never resized. |
 | `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_N]` | Reserve for automatic mode; same suffixes, `0` allowed, never reduced. |
-| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`. |
+| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`; `0` allowed. Default: what the model's load plans, at most a quarter of the pool. |
 | `KAPSL_GPU_PACK_MAX_BYTES[_N]` | Most of the pool per backend pack, written the same way. |
 | `CUDA_DEVICE_MEMORY_LIMIT[_N]` | Strict process/device VRAM cap used by automatic sizing (also set by HAMi). A malformed value fails startup. |
 | `KAPSL_GPU_MEMORY_LIMIT_MB` | Process VRAM cap in MiB when no CUDA-specific cap is set. |
