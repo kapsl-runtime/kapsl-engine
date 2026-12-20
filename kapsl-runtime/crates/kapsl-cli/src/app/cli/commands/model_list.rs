@@ -12,6 +12,7 @@ use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// A model in `GET /api/models`.
@@ -37,6 +38,10 @@ pub(super) struct ListedModel {
     /// The next request for an idle-unloaded model loads it again.
     #[serde(default)]
     reloads_on_request: bool,
+    /// The model of a higher priority weight this one is stopped for, or is
+    /// being drained for.
+    #[serde(default)]
+    preempted_by: Option<u32>,
     /// Why the last load failed; the runtime clears it once the model loads.
     #[serde(default)]
     load_error: Option<String>,
@@ -57,15 +62,24 @@ pub(super) struct ListedModel {
 }
 
 impl ListedModel {
-    /// Status shown in the table: an idle-unloaded model and one whose load
-    /// failed are told apart from one that was stopped explicitly.
-    fn display_status(&self) -> &str {
-        match (self.idle_unloaded, self.reloads_on_request) {
+    /// Status shown in the table: an idle-unloaded model, one stopped for a
+    /// model of a higher priority weight, and one whose load failed are told
+    /// apart from one that was stopped explicitly.
+    fn display_status(&self) -> Cow<'_, str> {
+        if let Some(by_model) = self.preempted_by {
+            // Still loaded while its running requests finish.
+            return Cow::Owned(if self.status == "inactive" {
+                format!("preempted by {by_model}")
+            } else {
+                format!("draining for {by_model}")
+            });
+        }
+        Cow::Borrowed(match (self.idle_unloaded, self.reloads_on_request) {
             (true, true) => "idle (reloads)",
             (true, false) => "idle",
             (false, _) if self.failed_to_load() => "failed",
-            (false, _) => &self.status,
-        }
+            (false, _) => self.status.as_str(),
+        })
     }
 
     fn failed_to_load(&self) -> bool {
@@ -78,6 +92,8 @@ fn status_look(status: &str) -> (&'static str, Style) {
     match status {
         "active" => ("●", Style::Green),
         "starting" | "loading" | "stopping" => ("◐", Style::Yellow),
+        draining if draining.starts_with("draining for ") => ("◐", Style::Yellow),
+        preempted if preempted.starts_with("preempted by ") => ("○", Style::Yellow),
         "idle" | "idle (reloads)" => ("○", Style::Teal),
         "failed" => ("✗", Style::Red),
         _ => ("○", Style::Dim),
@@ -137,7 +153,7 @@ fn render_model_list(
         .header_style(Style::Dim);
         for model in &models {
             let status = model.display_status();
-            let (marker, status_style) = status_look(status);
+            let (marker, status_style) = status_look(&status);
             let status_text = if look.decorated {
                 format!("{} {}", marker, status)
             } else {
@@ -293,6 +309,7 @@ mod tests {
             healthy: Some(true),
             idle_unloaded: false,
             reloads_on_request: false,
+            preempted_by: None,
             load_error: None,
             base_model_id: Some(id),
             model_type: Some("causal-lm".to_string()),
@@ -413,6 +430,25 @@ mod tests {
         assert_eq!(status(1), "inactive");
         assert_eq!(status(2), "idle");
         assert_eq!(status(3), "idle (reloads)");
+    }
+
+    #[test]
+    fn model_table_names_the_model_a_preempted_one_is_stopped_for() {
+        let models = parse_listed_models(
+            r#"[{"id":1,"name":"stopped","status":"inactive"},
+                {"id":2,"name":"preempted","status":"inactive","preempted_by":5},
+                {"id":3,"name":"draining","status":"active","preempted_by":5},
+                {"id":5,"name":"heavy","status":"starting","preempted_by":null}]"#,
+        )
+        .expect("parse model list");
+
+        let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
+        assert_eq!(status_cell(&output, 1), "inactive");
+        assert_eq!(status_cell(&output, 2), "preempted by 5");
+        assert_eq!(status_cell(&output, 3), "draining for 5");
+        assert_eq!(status_cell(&output, 4), "starting");
+        assert_eq!(status_look("preempted by 5").0, "○");
+        assert_eq!(status_look("draining for 5").0, "◐");
     }
 
     #[test]

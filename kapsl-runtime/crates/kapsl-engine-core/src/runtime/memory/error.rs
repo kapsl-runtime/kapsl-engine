@@ -2,6 +2,33 @@
 
 use crate::runtime::memory::{add_domain_bytes, MemoryDomain, MemoryOwner, MemoryPlan};
 use std::fmt;
+use std::sync::OnceLock;
+
+/// A loaded model that holds memory where a refused load is short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryHolder {
+    pub model_id: u32,
+    pub priority_weight: u32,
+    /// A request runs or waits on it.
+    pub busy: bool,
+    pub domain: MemoryDomain,
+    pub bytes: usize,
+}
+
+impl fmt::Display for MemoryHolder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const GIB: f64 = (1u64 << 30) as f64;
+        write!(
+            formatter,
+            "model {}, weight {}, {}, holds {:.1} GiB on {}",
+            self.model_id,
+            self.priority_weight,
+            if self.busy { "busy" } else { "idle" },
+            self.bytes as f64 / GIB,
+            self.domain,
+        )
+    }
+}
 
 /// Typed boundary for a model load rejected by `MemoryAuthority`.
 ///
@@ -20,6 +47,9 @@ pub struct MemoryAdmissionFailure {
     /// request fit (it exceeds the whole domain budget), so the arbiter must
     /// not evict anything for it.
     reclaimable: bool,
+    /// The models that held the memory, set once reclaim has found that it
+    /// cannot make room for this load.
+    holders: OnceLock<Vec<MemoryHolder>>,
 }
 
 impl MemoryAdmissionFailure {
@@ -54,7 +84,21 @@ impl MemoryAdmissionFailure {
             requested,
             message: message.into(),
             reclaimable: true,
+            holders: OnceLock::new(),
         }
+    }
+
+    /// Record who holds the memory this load is short of. Reclaim calls it
+    /// when nothing it may take makes room, so the refusal can say what is
+    /// in the way.
+    pub(crate) fn note_holders(&self, holders: Vec<MemoryHolder>) {
+        let _ = self.holders.set(holders);
+    }
+
+    /// The models that held the memory this load was short of, when reclaim
+    /// could not make room for it. Empty for every other denial.
+    pub fn holders(&self) -> &[MemoryHolder] {
+        self.holders.get().map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Count `bytes` with what the plan asked for: memory the load needs
@@ -96,7 +140,16 @@ impl fmt::Display for MemoryAdmissionFailure {
             formatter,
             "memory admission failed for {} (priority weight {}): {}",
             self.owner, self.priority_weight, self.message
-        )
+        )?;
+        for (index, holder) in self.holders().iter().enumerate() {
+            formatter.write_str(if index == 0 {
+                "; the memory is held by: "
+            } else {
+                "; "
+            })?;
+            write!(formatter, "{holder}")?;
+        }
+        Ok(())
     }
 }
 

@@ -522,9 +522,23 @@ mod tests {
 
         preempt_after(&models, None);
         let higher = refused_load(9, 5, room * 3 / 4);
+        assert!(higher.holders().is_empty());
         assert_eq!(
             reclaim_for_admission(&higher, &models, &resources).await,
             AdmissionReclaim::CannotCover
+        );
+        // The refusal now says who is in the way.
+        let [holder] = higher.holders() else {
+            panic!("one model holds the memory: {:?}", higher.holders());
+        };
+        assert_eq!((holder.model_id, holder.priority_weight), (1, 1));
+        assert!(holder.busy);
+        assert_eq!(holder.domain, MemoryDomain::Host);
+        assert!(
+            higher
+                .to_string()
+                .contains("; the memory is held by: model 1, weight 1, busy, holds "),
+            "{higher}"
         );
 
         preempt_after(&models, Some(Duration::ZERO));
