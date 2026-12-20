@@ -28,6 +28,8 @@ Packs are published for Linux x86_64:
 | `onnx/tensorrt10` | ONNX models that name `tensorrt` as their preferred provider or an allowed fallback; never an automatic upgrade |
 | `vllm/cu130-flash-attn` | vLLM, as a managed pack |
 | `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
+| `transformers/cpu` | SafeTensors embedding, classification and rerank models with PyTorch, on the CPU (since 0.3.4) |
+| `transformers/cu130` | The same models on one CUDA device, with PyTorch's CUDA 13.0 build (since 0.3.4) |
 
 Where a backend has several builds, the package's `preferred_provider` and then
 its `fallback_providers` choose among the ones this host can run, in that order:
@@ -44,20 +46,22 @@ Windows packs need the Visual C++ runtime, as Kapsl itself does.
 Stable releases ship the three Linux x86_64 ONNX packs named in
 `.github/ort-release.lock.json`; beta releases build them from
 `.github/ort-integration.lock`, and both channels build the other platforms'
-`onnx/cpu` packs from it. The llama.cpp, vLLM, and SGLang packs are built from
-the `kapsl-integrations` commits in `.github/llama-cpp-integration.lock`,
-`.github/vllm-integration.lock`, and `.github/sglang-integration.lock`: the
-adapter, its pack manifest (formats, tasks, capabilities, settings), and for
-vLLM and SGLang the connector or plugin wheel.
+`onnx/cpu` packs from it. The llama.cpp, vLLM, SGLang, and Transformers packs
+are built from the `kapsl-integrations` commits in
+`.github/llama-cpp-integration.lock`, `.github/vllm-integration.lock`,
+`.github/sglang-integration.lock`, and `.github/transformers-integration.lock`:
+the adapter, its pack manifest (formats, tasks, capabilities, settings), and
+for vLLM and SGLang the connector or plugin wheel.
 
 How packs run:
 
-- vLLM and SGLang packs are managed packs: an adapter and a certified Python
-  environment. The pack's `bootstrap.sh` installs the environment from the
-  pack's offline wheelhouse, checks every pinned version, and puts the adapter
-  next to it (`bin/python`). Kapsl starts the adapter as a supervised child
-  process and talks to it over `kapsl-managed-v1`; the adapter starts the
-  server.
+- vLLM, SGLang, and Transformers packs are managed packs: an adapter and a
+  certified Python environment. The pack's `bootstrap.sh` installs the
+  environment from the pack's offline wheelhouse, checks every pinned version,
+  and puts the adapter next to it (`bin/python`). Kapsl starts the adapter as
+  a supervised child process and talks to it over `kapsl-managed-v1`. The vLLM
+  and SGLang adapters start the server; the Transformers adapter runs the
+  model itself, with PyTorch.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for
@@ -99,7 +103,7 @@ kapsl backend prune           # --old-versions also removes other runtime versio
 `backend-plan` reports obvious GPU overcapacity without fetching the pack; its
 fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy).
 `backend install` takes a backend by the id or an alias of its packs
-(`onnx`, `llama-cpp`, `vllm`, `sglang`, or any other backend of the signed
+(`onnx`, `llama-cpp`, `vllm`, `sglang`, `transformers`, or any other backend of the signed
 index) and fetches the build a load on this host would use: the one for the
 host's accelerator, else its CPU build. A backend without a CPU build, such
 as vLLM or SGLang, is refused on a CPU target, and a build of Kapsl without

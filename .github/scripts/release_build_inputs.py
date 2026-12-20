@@ -22,6 +22,9 @@ ORT_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
 # The platforms whose llama.cpp CPU pack the same job builds; linux-x86_64 is
 # the llama-cpu matrix component.
 LLAMA_CPU_PLATFORMS = ("linux-aarch64", "macos-aarch64", "windows-x86_64")
+# The profiles of the Transformers pack, each its own matrix component:
+# PyTorch's CPU-only build and its CUDA 13.0 build. Linux x86_64 only.
+TRANSFORMERS_PROFILES = ("cpu", "cu130")
 
 
 def flag(environ, name):
@@ -53,6 +56,10 @@ def components(stable, cache_only=False):
         # The stable GPU gate qualifies the signed SGLang pack of the exact
         # candidate (certify-managed-sglang-pack.sh), so stable ships it too.
         result.append({"component": "sglang", "target": "", "profile": ""})
+        result.extend(
+            {"component": f"transformers-{profile}", "target": "", "profile": profile}
+            for profile in TRANSFORMERS_PROFILES
+        )
         if not stable:
             result.append({"component": "ort-cpu", "target": "", "profile": ""})
     return result
