@@ -6,7 +6,10 @@ use crate::rag_service::{
     parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
     RagService,
 };
-use crate::reply::{idle_reload_error_response, reply_into_response, status_code_for_engine_error};
+use crate::reply::{
+    idle_reload_error_response, log_refused_request, reply_into_response,
+    status_code_for_engine_error,
+};
 use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_engine_api::InferenceRequest;
 use kapsl_engine_core::runtime::config::validate_inference_request_against_model_info;
@@ -62,7 +65,7 @@ pub(crate) fn build_model_infer_route(
             // again before the request is served.
             if let Err(error) = inference.ensure_loaded(model_id).await {
                 if error != IdleReloadError::NotLoaded {
-                    log::warn!("Infer request could not reload model_id={}: {}", model_id, error);
+                    log_refused_request("Infer", model_id, &error);
                     return Ok::<_, warp::Rejection>(idle_reload_error_response(&error));
                 }
             }

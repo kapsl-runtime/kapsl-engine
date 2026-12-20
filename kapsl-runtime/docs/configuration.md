@@ -26,7 +26,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
-| `--reclaim-idle-floor-seconds`, `--reclaim-on-pressure` | `300`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
+| `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 
@@ -268,6 +268,9 @@ memory:
 - Idle models of a lower weight may be unloaded.
 - Idle models of weight W may be unloaded once idle for
   `--reclaim-idle-floor-seconds` (default 300; `0` allows only lower weights).
+- For a model load, models of a lower weight that are serving may be stopped
+  after all of the above: see
+  [Stopping a model that is serving](#stopping-a-model-that-is-serving).
 - Models of a higher weight are never touched.
 
 A model is idle when no request runs or waits on it. Every lower-weight option
@@ -279,7 +282,33 @@ running load, stop, swap, or scale operation are skipped. An unloaded model is
 marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
 `--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
 prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
-at most once a minute.
+at most once a minute. When a load cannot fit, the log line names the models
+that hold the memory, each with its weight and whether it is serving.
+
+#### Stopping a model that is serving
+
+A model load may also take the memory of a model with a lower weight that is
+serving requests. Kapsl does this last, when the idle KV memory and the idle
+models do not free enough, and only if the load fits afterwards.
+
+- The model takes no new requests. They get HTTP 503 with `Retry-After` and
+  the reason `model_preempted`.
+- Requests that run or wait in its queue get `--preempt-grace-seconds`
+  (default 30; also `KAPSL_PREEMPT_GRACE_SECONDS`) to finish. What still runs
+  then is cancelled: a request fails with HTTP 429 and the same message, and
+  a stream ends with an error.
+- The model is stopped with all its replicas, and the load that waited goes
+  on.
+- No request loads the stopped model again, also with `--idle-reload`: a
+  lower weight cannot take the memory back. Kapsl looks every 15 seconds and
+  loads it again once the memory it held is free, for example after the other
+  model is stopped. Starting or stopping it yourself ends that.
+
+Models of the same or a higher weight are never stopped this way, and KV
+growth and memory pressure never stop a model that is serving. Every model
+has weight 1 unless you set weights, so this happens only between models you
+gave different weights. `--preempt-grace-seconds 0` turns it off: a load then
+fails when the idle models do not free enough.
 
 #### Under memory pressure
 

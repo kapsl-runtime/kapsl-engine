@@ -194,6 +194,15 @@ pub(crate) struct Args {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) reclaim_idle_floor_seconds: Option<u64>,
 
+    /// When a model cannot load for lack of memory and the idle models do
+    /// not free enough, Kapsl also stops models with a lower priority
+    /// weight that are serving: each takes no new requests, its running
+    /// requests get this many seconds to finish and are then cancelled, and
+    /// it is loaded again when there is room. Default 30; 0 never stops a
+    /// model that is serving. Also read from KAPSL_PREEMPT_GRACE_SECONDS.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) preempt_grace_seconds: Option<u64>,
+
     /// Release memory when a GPU is above 92% of its budget, or a process
     /// outside Kapsl (for example a training job) squeezes it: trim idle KV
     /// pools, then unload idle models, lowest priority weight first, until

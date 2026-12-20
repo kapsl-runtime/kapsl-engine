@@ -448,6 +448,21 @@ pub(crate) fn build_model_lifecycle_routes(
                     );
                 }
 
+                // The same for a model that is stopped for one of a higher
+                // priority weight: without this it is loaded again as soon
+                // as there is room.
+                if models.clear_preempted(model_id) {
+                    return warp::reply::with_status(
+                        warp::reply::json(&SuccessResponse {
+                            message: format!(
+                                "Model {} was already stopped for a model with a higher priority weight; it will stay stopped until started",
+                                model_id
+                            ),
+                        }),
+                        StatusCode::OK,
+                    );
+                }
+
                 // Check if model exists
                 if !models.contains_pool(model_id) {
                     return warp::reply::with_status(

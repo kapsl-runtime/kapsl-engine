@@ -8,7 +8,7 @@ use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
 use kapsl_communication::transport::TransportServer;
-use kapsl_core::{ModelInfo, ModelRegistry};
+use kapsl_core::{ModelInfo, ModelRegistry, ModelStatus};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::{ReplicaPool, ReplicaScheduler, Scheduler};
@@ -276,6 +276,62 @@ impl ModelRuntime {
         self.load_model_reclaiming(model_id, model_path, &options, LoadReclaim::KvOnly)
             .await
             .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()))
+    }
+
+    /// Load again the models that were stopped for a model of a higher
+    /// weight and whose memory is free again. Like a model that starts with
+    /// the runtime, each takes idle KV memory only and stops no model.
+    /// Returns the models that loaded.
+    pub(crate) async fn reload_preempted_models(self: &Arc<Self>) -> Vec<u32> {
+        let mut reloaded = Vec::new();
+        for (model_id, preempted) in self.models.preempted_models() {
+            if !has_room_for(&self.resources, &preempted.held) {
+                continue;
+            }
+            // A start, stop, or removal that is running decides for the
+            // model; the next pass looks again.
+            let Some(_lifecycle) = self.models.try_lock_lifecycle(model_id) else {
+                continue;
+            };
+            if self.models.contains_pool(model_id) || self.models.preempted_by(model_id).is_none() {
+                continue;
+            }
+            let Some((path, options)) = self.kept_load(model_id) else {
+                continue;
+            };
+            let registry = self.models.registry();
+            let _ = registry.set_status(model_id, ModelStatus::Starting);
+            log::info!(
+                "[memory-reclaim] loading model {model_id} again: the memory it gave up for \
+                 model {} is free",
+                preempted.by_model,
+            );
+            let started = Instant::now();
+            let loaded = self
+                .load_model_reclaiming(model_id, &path, &options, LoadReclaim::KvOnly)
+                .await
+                .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()));
+            match loaded {
+                Ok((pool, handles)) => {
+                    self.models.install_loaded(model_id, path, pool, handles);
+                    let _ = registry.set_status(model_id, ModelStatus::Active);
+                    log::info!(
+                        "[memory-reclaim] model {model_id} is loaded again after {:.1}s",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    reloaded.push(model_id);
+                }
+                Err(error) => {
+                    // It stays preempted, so a later pass tries again.
+                    let _ = registry.set_status(model_id, ModelStatus::Inactive);
+                    log::warn!(
+                        "[memory-reclaim] model {model_id} stays stopped for model {}: {error}",
+                        preempted.by_model,
+                    );
+                }
+            }
+        }
+        reloaded
     }
 
     /// [`Self::load_model_with_reclaim`] for a load that may take only what
