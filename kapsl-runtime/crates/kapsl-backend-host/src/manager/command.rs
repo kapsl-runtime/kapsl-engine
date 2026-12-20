@@ -76,7 +76,9 @@ pub fn ensure_backends(
     args: BackendEnsureRequest,
     mut report: impl FnMut(EnsuredBackend),
 ) -> Result<(), kapsl_engine_core::DynError> {
-    let device_info = kapsl_engine_core::runtime::resources::probe_devices();
+    // As `kapsl run` sees the host: a process that can use none of the
+    // host's GPUs gets the CPU packs it will serve with.
+    let device_info = kapsl_engine_core::runtime::resources::probe_usable_devices();
     let requested = args
         .target
         .as_deref()
@@ -126,7 +128,7 @@ pub fn install_backend(
     let report_constraints = requested.is_some();
     let (target, cpu_host) = match requested {
         Some(target) => (target, None),
-        None => host_install_target(&kapsl_engine_core::runtime::resources::probe_devices()),
+        None => host_install_target(&kapsl_engine_core::runtime::resources::probe_usable_devices()),
     };
     let manager = BackendManager::from_env(args.offline)?;
     Ok(manager.install_backend(&args.backend, target, report_constraints, cpu_host.as_ref())?)
