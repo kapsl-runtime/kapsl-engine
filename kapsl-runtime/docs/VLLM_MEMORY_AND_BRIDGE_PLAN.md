@@ -125,7 +125,7 @@ supervisor, which probes every 2 seconds, confirms and restarts it.
 ## Live resize
 
 The elastic profile (`vllm-v1-packed-cuda-vmm/flash-attn-blnhc`, KV ABI 1.5)
-is used only when the package sets `kv_cache.live_resize` in `auto` mode.
+is used only with elastic KV (`metadata.serving.kv.live_resize`) in `auto` mode.
 vLLM's packed KV tensor sits at one stable virtual address range sized for
 `maximum_concurrency`; Kapsl maps and unmaps its own physical CUDA VMM
 segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's

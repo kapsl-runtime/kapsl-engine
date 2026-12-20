@@ -101,6 +101,7 @@ impl ResolvedRuntimeConfig {
             .into());
         }
         self.model_loading.warn_deprecated();
+        super::removed_settings::warn_about_removed_variables();
         self.transport.validate_tcp_exposure()?;
         #[cfg(feature = "grpc-server")]
         if let Some(grpc) = &self.grpc {

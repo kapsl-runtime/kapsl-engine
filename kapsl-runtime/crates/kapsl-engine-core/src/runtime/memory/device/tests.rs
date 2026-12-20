@@ -1,4 +1,3 @@
-use crate::runtime::env::GPU_ONNX_GUARANTEED_BYTES_ENV;
 use crate::runtime::memory::device::{
     arena_region_usage, auto_pool_requires_rematerialization, auto_safe_budget_from_inputs,
     default_guarantee, default_guarantee_share, elastic_kv_by_default, guarantees_held_for_others,
@@ -8,7 +7,7 @@ use crate::runtime::memory::device::{
     DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, GGUF_POOL_BACKEND,
     NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
 };
-use crate::runtime::memory::device::{pack_bytes_in, quota_names, settings_of_0_3_2};
+use crate::runtime::memory::device::{pack_bytes_in, quota_names};
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
 use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::gpu_arena::{
@@ -138,15 +137,20 @@ fn a_workload_that_is_not_admitted_holds_no_guarantee() {
 #[test]
 fn a_refused_pool_admission_says_who_the_free_bytes_are_held_for() {
     let snapshot = pool_with_a_resident_above_its_share();
-    let message =
-        pool_admission_refusal(DETECTOR, 0, 600, GPU_ONNX_GUARANTEED_BYTES_ENV, &snapshot);
+    let message = pool_admission_refusal(
+        DETECTOR,
+        0,
+        600,
+        "KAPSL_GPU_PACK_GUARANTEED_BYTES (onnx=<bytes>)",
+        &snapshot,
+    );
     assert_eq!(
         message,
         "device-pool admission for ONNX model 4 replica 0 on CUDA device 0 was refused: \
              its guarantee of 600 bytes does not fit in the 500 bytes of the pool that are free \
              and not held for another workload (pool capacity 2400, free 1500, held for unused \
              guarantees 1000: ONNX model 1 replica 0 holds 500, ONNX model 3 replica 0 holds 500). \
-             Lower KAPSL_GPU_ONNX_GUARANTEED_BYTES or the other workloads' guarantees, or give \
+             Lower KAPSL_GPU_PACK_GUARANTEED_BYTES (onnx=<bytes>) or the other workloads' guarantees, or give \
              the pool more memory (KAPSL_GPU_DEVICE_POOL_BYTES)"
     );
 }
@@ -640,32 +644,8 @@ fn a_pack_quota_list_gives_each_pack_its_bytes() {
 }
 
 #[test]
-fn a_pack_has_the_0_3_2_settings_of_its_backend_group() {
+fn a_workload_is_named_by_its_pack_id() {
     use kapsl_hal::pool_backend::PoolBackend;
-
-    let onnx = (
-        "KAPSL_GPU_ONNX_GUARANTEED_BYTES",
-        "KAPSL_GPU_ONNX_MAX_BYTES",
-    );
-    let gguf = (
-        "KAPSL_GPU_GGUF_GUARANTEED_BYTES",
-        "KAPSL_GPU_GGUF_MAX_BYTES",
-    );
-    let native = (
-        "KAPSL_GPU_NATIVE_GUARANTEED_BYTES",
-        "KAPSL_GPU_NATIVE_MAX_BYTES",
-    );
-    for (backend, settings) in [
-        (ONNX_POOL_BACKEND, onnx),
-        (PoolBackend::named("onnxruntime"), onnx),
-        (GGUF_POOL_BACKEND, gguf),
-        (PoolBackend::named("llama-cpp"), gguf),
-        (PoolBackend::named("llama_cpp"), gguf),
-        (NATIVE_POOL_BACKEND, native),
-        (PoolBackend::named("vendor.backend-1"), native),
-    ] {
-        assert_eq!(settings_of_0_3_2(backend), settings, "{backend}");
-    }
 
     // A workload is named by its pack id; the GGUF group of 0.3.2 also by
     // the llama.cpp pack's.
