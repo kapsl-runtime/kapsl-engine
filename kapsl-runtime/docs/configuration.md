@@ -36,20 +36,13 @@ settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
 `bucket_max_dims`, `peak_concurrency_hint` and `intra_op_threads`. A package
 sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
 `--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
-object. Kapsl fills the settings the package leaves out from `--batch-size` and
-the host's cores.
+object. A setting the package leaves out takes the pack's default; the pack
+keeps one session per logical core, at most four, unless `peak_concurrency_hint`
+says otherwise.
 
-The flags and variables of earlier releases still set them in 0.3.3, on top of
-the package's settings and under `--pack-setting`, and Kapsl logs a warning
-when one is given. They will be removed in the release after 0.3.3:
-`--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
-`--onnx-disable-cpu-mem-arena` (`KAPSL_ORT_DISABLE_CPU_MEM_ARENA`),
-`--onnx-session-buckets` (`KAPSL_ORT_SESSION_BUCKETS`),
-`--onnx-bucket-dim-granularity` (`KAPSL_ORT_BUCKET_DIM_GRANULARITY`),
-`--onnx-bucket-max-dims` (`KAPSL_ORT_BUCKET_MAX_DIMS`),
-`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`),
-`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`), and
-`--onnx-model-tuning <id|*>:key=value[,key=value]`.
+The `--onnx-*` flags, `--onnx-model-tuning`, the `KAPSL_ORT_*` variables and
+`KAPSL_MODEL_PEAK_CONCURRENCY` of earlier releases are gone since 0.3.4. Kapsl warns at startup when one of the
+variables is set; a removed flag is refused as an unknown argument.
 
 ## Environment variables
 
@@ -123,7 +116,6 @@ model.
 | `KAPSL_CPU_THREADS` | Total threads for CPU inference. Default: the physical cores the process may use (CPU affinity and container quotas are respected). |
 | `KAPSL_CPU_THREADS_PER_REPLICA` | Threads of one CPU replica. Default: `KAPSL_CPU_THREADS` divided by the number of models that start on the CPU, but at least 4 (or all threads on a smaller host). |
 | `KAPSL_GGUF_THREADS` | Threads of each llama.cpp context. When a model starts on the CPU, or the host has no GPU, Kapsl sets it to the per-replica share; a value you set is kept. Otherwise llama.cpp uses 4. Keep it at or below the physical core count: more threads than cores can make llama.cpp many times slower. |
-| `KAPSL_ORT_INTRA_OP_THREADS` | Deprecated: the `intra_op_threads` of the `onnx` pack's `onnx_tuning` setting. Intra-op threads of each ONNX Runtime session. Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
 
 The autoscaler adds a replica to a CPU model only while that model's replicas
 leave room for one more under `KAPSL_CPU_THREADS`. A llama.cpp replica counts

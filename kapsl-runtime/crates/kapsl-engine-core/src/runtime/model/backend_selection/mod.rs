@@ -22,8 +22,7 @@ mod target;
 
 pub use accelerators::AcceleratorPreference;
 pub use catalog::*;
-/// The manifest of a backend pack, as [`PackRoute::pack`] returns it and
-/// [`PackSettingDefaults`] reads it.
+/// The manifest of a backend pack, as [`PackRoute::pack`] returns it.
 pub use kapsl_pack_manifest::PackManifest;
 pub use request::{backend_request_for, package_backend_request, BackendRequest, BackendSource};
 pub(in crate::runtime::model) use request::{BACKEND_METADATA_KEY, SERVING_METADATA_KEY};

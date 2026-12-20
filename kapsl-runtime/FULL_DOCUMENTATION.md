@@ -125,19 +125,11 @@ Key run flags:
 - `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
 - `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
-ONNX runtime tuning flags (deprecated, removed after 0.3.3). ONNX models run on
-the `onnx` backend pack, which takes these as its `onnx_tuning` setting; set it
-in the package (`metadata.serving.onnx.onnx_tuning`) or with
-`--pack-setting 'onnx_tuning={...}'`. In 0.3.3 the flags still set it, with a
-warning. See [ONNX Runtime settings](docs/configuration.md).
-
-- `--onnx-memory-pattern <BOOL>`: enable/disable ONNX memory pattern optimization.
-- `--onnx-disable-cpu-mem-arena <BOOL>`: disable CPU memory arena allocator.
-- `--onnx-session-buckets <N>`: number of dynamic-shape session buckets.
-- `--onnx-bucket-dim-granularity <N>`: granularity for bucket dimension rounding.
-- `--onnx-bucket-max-dims <N>`: maximum dynamic dimensions tracked per bucket.
-- `--onnx-peak-concurrency-hint <N>`: hint for peak concurrent ONNX session usage.
-- `--onnx-model-tuning <SPEC>` (repeatable): per-model ONNX tuning overrides. Format: `<model_id|*>:key=value[,key=value...]`.
+ONNX Runtime settings are the `onnx` pack's `onnx_tuning` setting: set it in
+the package (`metadata.serving.onnx.onnx_tuning`) or with
+`--pack-setting 'onnx_tuning={...}'`. The `--onnx-*` flags and `KAPSL_ORT_*`
+variables of earlier releases are gone since 0.3.4. See
+[ONNX Runtime settings](docs/configuration.md).
 
 ### 4.2 Queue Overflow Policy
 
