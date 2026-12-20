@@ -1,6 +1,7 @@
 //! The host against a real adapter process: the example
 //! `managed_test_adapter`, installed as a pack in a temporary directory.
 
+use super::super::launcher::{LaunchedAdapter, RunningAdapter};
 use super::*;
 use futures::StreamExt;
 use kapsl_core::Manifest;
@@ -19,7 +20,9 @@ use kapsl_managed_abi::{Capabilities, Descriptor, Method};
 use kapsl_monitor::metrics::KapslMetrics;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod runtime;
@@ -1098,6 +1101,78 @@ async fn a_replica_that_keeps_failing_is_given_up() {
         ),
         "{error}"
     );
+}
+
+/// Runs adapters as processes, and says that they are not proven gone until
+/// `proven` is set.
+struct UnprovenStops {
+    proven: Arc<AtomicBool>,
+}
+
+struct UnprovenAdapter {
+    adapter: Box<dyn RunningAdapter>,
+    proven: Arc<AtomicBool>,
+}
+
+impl AdapterLauncher for UnprovenStops {
+    fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
+        let launched = ProcessLauncher.launch(spec)?;
+        Ok(LaunchedAdapter {
+            adapter: Box::new(UnprovenAdapter {
+                adapter: launched.adapter,
+                proven: Arc::clone(&self.proven),
+            }),
+            answers: launched.answers,
+            commands: launched.commands,
+        })
+    }
+}
+
+impl RunningAdapter for UnprovenAdapter {
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.adapter.try_wait()
+    }
+
+    fn stop(&self) -> bool {
+        self.adapter.stop() && self.proven.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn the_memory_of_an_adapter_stays_charged_until_it_is_proven_gone() {
+    let proven = Arc::new(AtomicBool::new(false));
+    let mut fixture = Fixture::supervised(quick());
+    Arc::get_mut(&mut fixture.host).unwrap().launcher = Arc::new(UnprovenStops {
+        proven: Arc::clone(&proven),
+    });
+    let host_bytes =
+        |engine: &dyn Engine| engine.actual_memory().bytes_for_domain(&MemoryDomain::Host);
+
+    // No adapter is started next to one that may still hold the memory.
+    let engine = fixture.serving(json!({ "exit_on_infer": true })).await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the replica is given up", || {
+        health_error(&*engine).contains("failed and is not restarted")
+    });
+    let error = health_error(&*engine);
+    assert!(
+        error.ends_with("could not be proven gone, so its memory stays charged"),
+        "{error}"
+    );
+    assert_eq!(host_bytes(&*engine), 4096);
+    let log = fixture.adapter_log();
+    assert!(!log.contains("start 2"), "{log}");
+
+    // Stopping the model does not free it either, and can be tried again.
+    let error = fixture.host.shutdown_model(MODEL).unwrap_err();
+    assert!(
+        error.contains("fake-managed/cpu model 7 replica 2 could not be stopped completely"),
+        "{error}"
+    );
+    assert_eq!(host_bytes(&*engine), 4096);
+    proven.store(true, Ordering::SeqCst);
+    assert_eq!(fixture.host.shutdown_model(MODEL), Ok(1));
+    assert!(engine.actual_memory().allocations.is_empty());
 }
 
 #[tokio::test]

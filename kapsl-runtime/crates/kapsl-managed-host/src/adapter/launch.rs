@@ -4,6 +4,7 @@
 use super::gauges::ReplicaGauges;
 use super::kv::KvLink;
 use super::kv_resize::ResizePolicy;
+use super::launcher::AdapterLauncher;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
@@ -16,6 +17,8 @@ use std::sync::Arc;
 /// Everything a start of a replica's adapter needs. Every start of the
 /// replica uses the same pack, devices, model package and settings.
 pub(crate) struct Launch {
+    /// Starts the adapter where it runs.
+    pub(crate) launcher: Arc<dyn AdapterLauncher>,
     pub(crate) spec: AdapterProcessSpec,
     /// The pack's signed manifest, which the adapter has to describe.
     pub(crate) manifest: PackManifest,
@@ -88,7 +91,7 @@ impl Launch {
             model_id: self.model_id,
             replica_id: self.replica_id,
         };
-        let session = AdapterSession::start(&self.spec, owner, &self.manifest)?;
+        let session = AdapterSession::start(&*self.launcher, &self.spec, owner, &self.manifest)?;
         if let Err(error) = session.initialize(self.initialize.clone()) {
             session.stop();
             return Err(error);
