@@ -3,7 +3,6 @@
 
 use crate::runtime::config::optional_env_var;
 use crate::runtime::env::COTENANCY_GUARD_ENV;
-use crate::runtime::resources::gpu_identity::query_gpu_identities;
 use crate::runtime::resources::gpu_sampler::{run_blocking_with_timeout, run_command_with_timeout};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,10 +27,7 @@ use sysinfo::{Pid, System};
 /// Blocking: each `nvidia-smi` call is bounded by `smi_timeout`, and callers
 /// run it via [`sample_foreign_vram_async`].
 pub(super) fn sample_foreign_vram(smi_timeout: Duration) -> HashMap<usize, usize> {
-    let uuid_to_index: HashMap<String, usize> = query_gpu_identities(smi_timeout)
-        .into_iter()
-        .map(|gpu| (gpu.uuid, gpu.id))
-        .collect();
+    let uuid_to_index = query_gpu_uuid_index(smi_timeout);
     if uuid_to_index.is_empty() {
         return HashMap::new();
     }
@@ -132,6 +128,19 @@ pub(super) fn compute_apps_show_mps(stdout: &str) -> bool {
     })
 }
 
+/// Map each GPU's UUID to its device index. The compute-apps query reports a
+/// UUID rather than the index the rest of the runtime keys on, so this bridges
+/// the two. Empty on any failure.
+fn query_gpu_uuid_index(smi_timeout: Duration) -> HashMap<String, usize> {
+    run_command_with_timeout(
+        "nvidia-smi",
+        &["--query-gpu=uuid,index", "--format=csv,noheader,nounits"],
+        smi_timeout,
+    )
+    .map(|stdout| parse_uuid_index(&stdout))
+    .unwrap_or_default()
+}
+
 /// [`sample_foreign_vram`] on the blocking pool. A timeout yields an empty map,
 /// the same "no co-tenant signal" a failed probe already produced.
 pub(crate) async fn sample_foreign_vram_async(smi_timeout: Duration) -> HashMap<usize, usize> {
@@ -139,6 +148,22 @@ pub(crate) async fn sample_foreign_vram_async(smi_timeout: Duration) -> HashMap<
     run_blocking_with_timeout(smi_timeout * 2, move || sample_foreign_vram(smi_timeout))
         .await
         .unwrap_or_default()
+}
+
+/// Parse `nvidia-smi --query-gpu=uuid,index` CSV into a UUID→index map. Split
+/// from the command invocation so it is unit-testable without a GPU.
+pub(super) fn parse_uuid_index(stdout: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split(',');
+        let (Some(uuid), Some(index)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let Ok(index) = index.trim().parse::<usize>() {
+            map.insert(uuid.trim().to_string(), index);
+        }
+    }
+    map
 }
 
 /// Sum per-process VRAM by device index, excluding Kapsl's own processes

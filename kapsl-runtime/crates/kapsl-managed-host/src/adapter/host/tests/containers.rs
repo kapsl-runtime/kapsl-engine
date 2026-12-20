@@ -28,7 +28,6 @@ fn in_a_container(
     );
     let host = Arc::get_mut(&mut fixture.host).unwrap();
     host.containers.docker = docker.docker();
-    host.containers.gpus = Vec::new;
     let package = fixture.directory.path().join("package");
     std::fs::create_dir(&package).unwrap();
     fixture.model_path = package.join("model.onnx");

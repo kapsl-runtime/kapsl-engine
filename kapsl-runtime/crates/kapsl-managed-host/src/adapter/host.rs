@@ -11,17 +11,14 @@ use super::launch::Launch;
 use super::launcher::AdapterLauncher;
 use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
-#[cfg(target_os = "linux")]
-use super::session::blocking;
 use super::supervisor::Supervision;
 use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
 use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
-#[cfg(target_os = "linux")]
-use kapsl_engine_core::runtime::resources::{gpu_identities, GpuIdentity};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_hal::device::Device;
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, Container, ExecutionMode};
@@ -60,7 +57,9 @@ pub struct ManagedPackHost {
 #[cfg(target_os = "linux")]
 struct ContainerHost {
     docker: Docker,
-    gpus: fn() -> Vec<GpuIdentity>,
+    /// The machine's devices as the engine listed them when it started: the
+    /// UUID and the PCI bus id of each GPU.
+    devices: Vec<Device>,
     /// The engine's state directory, if it has one.
     state_dir: Option<PathBuf>,
 }
@@ -85,10 +84,13 @@ impl ManagedPackHost {
     /// directory, or below the system's temporary directory without one.
     /// The host creates its directory when it starts its first adapter.
     ///
+    /// `devices` is the engine's device inventory. A pack that runs in a
+    /// container gets its GPUs by the names listed there.
+    ///
     /// This host is not connected to a KV control plane, so it refuses a
     /// pack whose backend takes its KV memory from the engine.
-    pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
-        Self::build(state_dir, None, Supervision::default()).map(|prepared| prepared.host)
+    pub fn new(state_dir: Option<&Path>, devices: &[Device]) -> Result<Arc<Self>, String> {
+        Self::build(state_dir, devices, None, Supervision::default()).map(|prepared| prepared.host)
     }
 
     /// A host whose backends can take their KV memory from the engine.
@@ -98,11 +100,13 @@ impl ManagedPackHost {
     /// Leases of KV memory last `lease_ttl_ms` unless they are renewed.
     pub fn prepare(
         state_dir: Option<&Path>,
+        devices: &[Device],
         requested_control_socket: Option<&Path>,
         lease_ttl_ms: u64,
     ) -> Result<PreparedManagedPackHost, String> {
         Self::build(
             state_dir,
+            devices,
             Some((requested_control_socket, lease_ttl_ms)),
             Supervision::default(),
         )
@@ -112,9 +116,13 @@ impl ManagedPackHost {
     /// that is connected to the KV control plane.
     pub(crate) fn build(
         state_dir: Option<&Path>,
+        devices: &[Device],
         kv: Option<(Option<&Path>, u64)>,
         supervision: Supervision,
     ) -> Result<PreparedManagedPackHost, String> {
+        // Only a container is given its GPUs by name.
+        #[cfg(not(target_os = "linux"))]
+        let _ = devices;
         let process = std::process::id();
         // Adapters start in directories of their own and containers have their
         // own root, so a relative path would mean something else to them.
@@ -144,7 +152,7 @@ impl ManagedPackHost {
             #[cfg(target_os = "linux")]
             containers: ContainerHost {
                 docker: Docker::default(),
-                gpus: gpu_identities,
+                devices: devices.to_vec(),
                 state_dir,
             },
             replicas: Arc::default(),
@@ -229,7 +237,7 @@ impl ManagedPackHost {
             AcceleratorProfile::Cpu => None,
             AcceleratorProfile::Cuda | AcceleratorProfile::Tensorrt => Some(ContainerGpus::find(
                 replica.device_ids,
-                &blocking(self.containers.gpus),
+                &self.containers.devices,
             )?),
         };
         let mut labels = vec![

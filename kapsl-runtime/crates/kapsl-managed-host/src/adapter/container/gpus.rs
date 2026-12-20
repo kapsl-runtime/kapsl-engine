@@ -1,6 +1,7 @@
 //! The GPUs of a replica, as its container gets and numbers them.
 
-use kapsl_engine_core::runtime::resources::GpuIdentity;
+use kapsl_hal::cuda_ordinal::normalize_pci;
+use kapsl_hal::device::{Device, DeviceBackend};
 
 /// GPUs for a container, in the order the adapter numbers them from 0.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -13,28 +14,47 @@ pub(crate) struct ContainerGpus {
 }
 
 impl ContainerGpus {
-    /// The GPUs with the engine's `device_ids` among those of the machine.
-    pub(crate) fn find(device_ids: &[usize], machine: &[GpuIdentity]) -> Result<Self, String> {
+    /// The GPUs with the engine's `device_ids` among `machine`, the devices
+    /// of the engine's inventory. The inventory has each GPU's UUID (its
+    /// `partition_id`) and PCI bus id from the driver.
+    pub(crate) fn find(device_ids: &[usize], machine: &[Device]) -> Result<Self, String> {
         let gpus = device_ids
             .iter()
             .map(|id| {
-                machine.iter().find(|gpu| gpu.id == *id).ok_or_else(|| {
-                    format!("nvidia-smi does not list CUDA device {id}, so it has no known UUID")
+                machine
+                    .iter()
+                    .find(|device| device.backend == DeviceBackend::Cuda && device.id == *id)
+                    .ok_or_else(|| format!("the engine lists no CUDA device {id}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let uuids = gpus
+            .iter()
+            .map(|gpu| {
+                gpu.partition_id.clone().ok_or_else(|| {
+                    format!(
+                        "the driver did not report the UUID of CUDA device {}",
+                        gpu.id
+                    )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let bus_positions = if gpus.len() == 1 {
             vec![0]
         } else {
+            // Normalized, so that the ids sort in bus order however the
+            // driver spells them.
             let bus_ids = gpus
                 .iter()
                 .map(|gpu| {
-                    gpu.pci_bus_id.as_deref().ok_or_else(|| {
-                        format!(
-                            "nvidia-smi does not name the PCI bus id of CUDA device {}",
-                            gpu.id
-                        )
-                    })
+                    gpu.pci_bus_id
+                        .as_deref()
+                        .and_then(normalize_pci)
+                        .ok_or_else(|| {
+                            format!(
+                                "the driver did not report the PCI bus id of CUDA device {}",
+                                gpu.id
+                            )
+                        })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             bus_ids
@@ -44,7 +64,7 @@ impl ContainerGpus {
         };
         Ok(Self {
             device_ids: device_ids.to_vec(),
-            uuids: gpus.iter().map(|gpu| gpu.uuid.clone()).collect(),
+            uuids,
             bus_positions,
         })
     }
@@ -76,17 +96,36 @@ impl ContainerGpus {
     }
 }
 
+/// CUDA device `id` on PCI bus `bus`, as the engine's inventory lists it.
+#[cfg(test)]
+pub(super) fn cuda_device(id: usize, bus: &str) -> Device {
+    Device {
+        id,
+        name: "test-gpu".to_string(),
+        backend: DeviceBackend::Cuda,
+        memory_mb: 0,
+        compute_units: 0,
+        // The driver's own spelling: upper case, as NVML and nvidia-smi
+        // write it.
+        pci_bus_id: Some(format!("00000000:{}:00.0", bus.to_uppercase())),
+        partition_id: Some(format!("GPU-{id}")),
+        driver_version: None,
+        cuda_version: None,
+        compute_capability: None,
+        utilization_gpu_pct: None,
+        temperature_c: None,
+        supports_fp16: true,
+        supports_int8: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn machine() -> Vec<GpuIdentity> {
+    fn machine() -> Vec<Device> {
         [(0, "c1"), (1, "02"), (2, "41")]
-            .map(|(id, bus)| GpuIdentity {
-                id,
-                uuid: format!("GPU-{id}"),
-                pci_bus_id: Some(format!("00000000:{bus}:00.0")),
-            })
+            .map(|(id, bus)| cuda_device(id, bus))
             .to_vec()
     }
 
@@ -118,6 +157,18 @@ mod tests {
         assert!(error.contains("CUDA device 7"), "{error}");
 
         let mut machine = machine();
+        // A CPU with a GPU's id is not that GPU.
+        machine.push(Device {
+            backend: DeviceBackend::Cpu,
+            ..cuda_device(7, "05")
+        });
+        let error = ContainerGpus::find(&[7], &machine).unwrap_err();
+        assert!(error.contains("CUDA device 7"), "{error}");
+
+        machine[2].partition_id = None;
+        let error = ContainerGpus::find(&[2], &machine).unwrap_err();
+        assert!(error.contains("UUID of CUDA device 2"), "{error}");
+
         machine[1].pci_bus_id = None;
         // One GPU needs no order.
         assert!(ContainerGpus::find(&[1], &machine).is_ok());

@@ -227,6 +227,7 @@ impl Fixture {
 
         let host = ManagedPackHost::build(
             Some(&directory.path().join("state")),
+            &[],
             kv.then_some((None, 30_000)),
             supervision,
         )

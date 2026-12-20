@@ -321,13 +321,7 @@ fn the_container_is_locked_down_and_sees_only_its_own_files() {
 #[test]
 fn the_adapter_numbers_the_replicas_gpus_from_zero() {
     let pack = Pack::new("exit 0");
-    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| {
-        kapsl_engine_core::runtime::resources::GpuIdentity {
-            id,
-            uuid: format!("GPU-{id}"),
-            pci_bus_id: Some(format!("00000000:{bus}:00.0")),
-        }
-    });
+    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| super::gpus::cuda_device(id, bus));
     let mut launcher = pack.launcher();
     launcher.gpus = Some(ContainerGpus::find(&[1, 3], &machine).unwrap());
     let launched = launcher.launch(&pack.spec()).unwrap();
