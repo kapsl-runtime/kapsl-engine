@@ -43,7 +43,7 @@ impl NativePackInstance {
         &self,
         function: KapslBackendJsonReportFn,
     ) -> Result<T, EngineError> {
-        let _guard = self.exclusive_guard();
+        let _guard = self.report_guard();
         let mut output = KapslOwnedBuffer::empty();
         let mut error = KapslOwnedBuffer::empty();
         // SAFETY: the handle remains live for the synchronous call.
@@ -62,7 +62,7 @@ impl NativePackInstance {
         let mut bridge = RequestBridge::new(request)?;
         let wire = bridge.wire(request_id);
         timing.mark("request_conversion");
-        let _guard = self.exclusive_guard();
+        let _guard = self.report_guard();
         timing.mark("call_lock");
         let mut output = KapslOwnedBuffer::empty();
         let mut error = KapslOwnedBuffer::empty();
