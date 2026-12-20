@@ -405,5 +405,9 @@ pub(super) fn check_descriptor(
             ));
         }
     }
+    // A manifest this engine reads cannot declare elastic memory.
+    if described.elastic_memory {
+        return Err("capability `elastic_memory` is true, the manifest says false".to_string());
+    }
     Ok(())
 }
