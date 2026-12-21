@@ -6,14 +6,17 @@ use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
 use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
-use super::process::{AdapterProcessSpec, STOP_GRACE};
+use super::launcher::AdapterLauncher;
+use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+use kapsl_engine_core::runtime::memory::{
+    KvGrowthDemand, KvTrimCandidate, MemoryDomain, MemoryOwner,
+};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
@@ -33,6 +36,7 @@ use std::time::Duration;
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
+    launcher: Arc<dyn AdapterLauncher>,
     replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
@@ -113,6 +117,7 @@ impl ManagedPackHost {
         };
         let host = Arc::new(Self {
             runtime_root,
+            launcher: Arc::new(ProcessLauncher),
             replicas: Arc::default(),
             starts: Arc::default(),
             supervision,
@@ -339,6 +344,7 @@ impl PackHost for ManagedPackHost {
             replica_id,
         );
         let launch = Launch {
+            launcher: Arc::clone(&self.launcher),
             spec,
             manifest: manifest.clone(),
             initialize: Initialize {
@@ -355,6 +361,8 @@ impl PackHost for ManagedPackHost {
                         &replica.kv.live_resize,
                     )
                 }),
+                // No pack of this engine can declare elastic memory yet.
+                elastic_memory: false,
             },
             model_id,
             replica_id,
@@ -457,6 +465,21 @@ impl PackHost for ManagedPackHost {
         self.kv_replicas()
             .iter()
             .any(|replica| replica.participant_base() == participant_id)
+    }
+
+    /// What the KV control plane last refused the backend of the replica.
+    /// The runtime asks after a load of the replica failed and before it
+    /// stops the replica, which ends the backend's announcement.
+    fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.kv_replicas()
+            .into_iter()
+            .find(|replica| (replica.model_id(), replica.replica_id()) == (model_id, replica_id))?
+            .launch()
+            .take_refused_kv_grant()
     }
 
     /// Shrink the pool of one replica's backend to `target_block_count`

@@ -286,7 +286,8 @@ class BuildPlanTests(TestCase):
         version, matrix = build.plan(self.values, self.manifest, self.lock)
         self.assertEqual(version, "0.2.7")
         self.assertEqual([item["component"] for item in matrix["include"]],
-                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang"])
+                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang",
+                          "transformers-cpu", "transformers-cu130"])
         targets = [item["target"] for item in matrix["include"] if item["target"]]
         self.assertEqual(len(targets), len(set(targets)))
 
@@ -300,6 +301,20 @@ class BuildPlanTests(TestCase):
         self.assertEqual(matrix["include"][-1]["component"], "ort-cpu")
         self.assertIn("sglang", [item["component"] for item in matrix["include"]])
         self.assertFalse(any("onnx" in item["component"] for item in matrix["include"]))
+
+    def test_the_transformers_pack_is_built_once_per_profile_on_every_channel(self):
+        for stable in (True, False):
+            profiles = {item["component"]: item["profile"] for item in build.components(stable)
+                        if item["component"].startswith("transformers-")}
+            self.assertEqual(profiles, {"transformers-cpu": "cpu", "transformers-cu130": "cu130"})
+        self.assertFalse(any(item["component"].startswith("transformers-")
+                             for item in build.components(False, cache_only=True)))
+        source = workflow("build-linux-accelerators")
+        package = source[source.index("Package the Transformers"):]
+        package = package[:package.index("\n\n")]
+        self.assertIn("if: startsWith(matrix.component, 'transformers-')", package)
+        self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
+        self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
 
     def test_cache_warming_is_main_only_and_produces_no_vllm_or_ort_release_parts(self):
         values = self.values | {"CACHE_ONLY": "true", "STABLE_RELEASE": "false",
@@ -357,9 +372,10 @@ class AssemblyTests(TestCase):
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
         # The engine archive and checksum, plus archive, checksum and manifest
-        # for each of the four linux-x86_64 packs (llama CPU and CUDA, vLLM,
-        # SGLang) and the six CPU packs of the other platforms.
-        self.assertEqual(len(list(self.output.iterdir())), 32)
+        # for each of the six linux-x86_64 packs (llama CPU and CUDA, vLLM,
+        # SGLang, Transformers CPU and CUDA) and the six CPU packs of the
+        # other platforms.
+        self.assertEqual(len(list(self.output.iterdir())), 38)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
     def test_a_beta_also_needs_its_linux_ort_packs(self):
@@ -370,8 +386,8 @@ class AssemblyTests(TestCase):
             build.assemble(self.root, self.output, self.version, self.commit, False)
         self.add_parts(["ort-tensorrt10"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 32, plus archive, checksum and manifest for three ORT packs.
-        self.assertEqual(len(list(self.output.iterdir())), 41)
+        # The stable 38, plus archive, checksum and manifest for three ORT packs.
+        self.assertEqual(len(list(self.output.iterdir())), 47)
 
     def test_stable_ships_every_platforms_cpu_packs_and_imports_the_linux_ort_packs(self):
         stable = build.assembled_components(True)

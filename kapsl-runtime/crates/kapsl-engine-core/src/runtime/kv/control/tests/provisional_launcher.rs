@@ -9,7 +9,7 @@ use crate::runtime::kv::control::{
     ExternalKvCoordinator, ProvisionalKvCandidate, ProvisionalKvLauncher, ProvisionedSharedPools,
     SharedPoolProvisioner,
 };
-use crate::runtime::memory::{MemoryAuthority, MemoryLease, MemoryOwner};
+use crate::runtime::memory::{MemoryAuthority, MemoryDomain, MemoryLease, MemoryOwner};
 use kapsl_kv_abi::{
     KvAdapterProfile, KvContractError, KvCoordinator as _, KvMemoryDomain,
     KvParticipantRegistration, KvProvisionalCandidate, KvProvisionalGrantRequest,
@@ -242,6 +242,37 @@ fn the_control_protocol_says_why_a_grant_was_refused() {
         Err(KvContractError::InvalidRequest { .. })
     ));
     assert_eq!(coordinator.provisional_grant_count(), 1);
+}
+
+/// The backend hears of a refusal over the socket. Its host reads from the
+/// permit how much memory the grant lacked, so that room can be made.
+#[test]
+fn the_host_of_a_refused_backend_learns_what_its_grant_lacked() {
+    let (_memory, coordinator) = coordinator();
+    let permit = coordinator.allow_provisional_launcher(launcher()).unwrap();
+    assert_eq!(permit.take_refused_grant(), None);
+
+    assert!(matches!(
+        coordinator.reserve_provisional(&wire_request(&[TOO_MANY_BLOCKS, TOO_MANY_BLOCKS - 1])),
+        Err(KvContractError::CapacityExhausted { .. })
+    ));
+    // The smallest candidate is the least the backend needs.
+    let least = usize::try_from((TOO_MANY_BLOCKS - 1) * 4096).unwrap();
+    assert_eq!(
+        permit.take_refused_grant(),
+        Some(vec![(MemoryDomain::Host, least)])
+    );
+    // A refusal is handed out once.
+    assert_eq!(permit.take_refused_grant(), None);
+
+    // A grant ends a refusal that nobody read.
+    assert!(coordinator
+        .reserve_provisional(&wire_request(&[TOO_MANY_BLOCKS]))
+        .is_err());
+    coordinator
+        .reserve_provisional(&wire_request(&[4]))
+        .unwrap();
+    assert_eq!(permit.take_refused_grant(), None);
 }
 
 #[test]

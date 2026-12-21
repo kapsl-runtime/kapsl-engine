@@ -4,9 +4,11 @@
 use super::gauges::ReplicaGauges;
 use super::kv::KvLink;
 use super::kv_resize::ResizePolicy;
+use super::launcher::AdapterLauncher;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
+use kapsl_engine_core::runtime::memory::MemoryDomain;
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
 use kapsl_pack_manifest::PackManifest;
 use parking_lot::Mutex;
@@ -16,6 +18,8 @@ use std::sync::Arc;
 /// Everything a start of a replica's adapter needs. Every start of the
 /// replica uses the same pack, devices, model package and settings.
 pub(crate) struct Launch {
+    /// Starts the adapter where it runs.
+    pub(crate) launcher: Arc<dyn AdapterLauncher>,
     pub(crate) spec: AdapterProcessSpec,
     /// The pack's signed manifest, which the adapter has to describe.
     pub(crate) manifest: PackManifest,
@@ -58,6 +62,13 @@ impl Launch {
         self.kv_launcher.lock().take();
     }
 
+    /// The memory the engine's KV control plane last refused the replica's
+    /// backend for lack of, per memory domain. Handed out once, and gone
+    /// with the announcement once the replica is stopped or given up.
+    pub(crate) fn take_refused_kv_grant(&self) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.kv_launcher.lock().as_ref()?.take_refused_grant()
+    }
+
     /// Retire the KV participants the replica's backend registered. Only
     /// when the processes of that backend are proven gone.
     pub(crate) fn retire_kv(&self) -> Result<(), String> {
@@ -88,7 +99,7 @@ impl Launch {
             model_id: self.model_id,
             replica_id: self.replica_id,
         };
-        let session = AdapterSession::start(&self.spec, owner, &self.manifest)?;
+        let session = AdapterSession::start(&*self.launcher, &self.spec, owner, &self.manifest)?;
         if let Err(error) = session.initialize(self.initialize.clone()) {
             session.stop();
             return Err(error);

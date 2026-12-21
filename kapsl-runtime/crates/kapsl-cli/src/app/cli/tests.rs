@@ -36,6 +36,7 @@ fn run_accepts_positional_and_backward_compatible_model_paths() {
         "a failed startup model does not stop the others by default"
     );
     assert_eq!(args.reclaim_idle_floor_seconds, None);
+    assert_eq!(args.preempt_grace_seconds, None);
     assert!(!args.reclaim_on_pressure, "pressure reclaim is opt-in");
 }
 
@@ -47,6 +48,8 @@ fn run_accepts_memory_reclaim_settings() {
         "llm.aimod",
         "--reclaim-idle-floor-seconds",
         "0",
+        "--preempt-grace-seconds",
+        "45",
         "--reclaim-on-pressure",
     ])
     .unwrap();
@@ -54,6 +57,7 @@ fn run_accepts_memory_reclaim_settings() {
         panic!("expected run command");
     };
     assert_eq!(args.reclaim_idle_floor_seconds, Some(0));
+    assert_eq!(args.preempt_grace_seconds, Some(45));
     assert!(args.reclaim_on_pressure);
 }
 

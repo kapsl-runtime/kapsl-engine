@@ -99,11 +99,14 @@ mod tests {
         MemoryOwner, MemoryPlan, ModelPriorityLease,
     };
     use crate::runtime::model::manager::MemoryReclaimConfig;
-    use crate::runtime::model::reclaim::{reclaim_for_admission, AdmissionReclaim};
+    use crate::runtime::model::reclaim::{
+        has_room_for, reclaim_for_load, AdmissionReclaim, LoadReclaim,
+    };
     use crate::runtime::model::NoBackendPacks;
     use kapsl_core::ModelRegistry;
     use kapsl_engine_api::{
-        BinaryTensorPacket, Engine, EngineError, EngineHandle, EngineMetrics, InferenceRequest,
+        BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineHandle, EngineMetrics,
+        InferenceRequest,
     };
     use kapsl_hal::device::DeviceInfo;
     use kapsl_scheduler::{ReplicaPool, Scheduler};
@@ -288,6 +291,15 @@ mod tests {
         );
     }
 
+    /// What the start API and an idle reload do for a refused load.
+    async fn reclaim_for_admission(
+        failure: &MemoryAdmissionFailure,
+        models: &ModelManager,
+        resources: &RuntimeResources,
+    ) -> AdmissionReclaim {
+        reclaim_for_load(failure, LoadReclaim::KvThenModels, models, resources).await
+    }
+
     fn host_available(resources: &RuntimeResources) -> usize {
         resources
             .memory()
@@ -348,6 +360,25 @@ mod tests {
         assert!(host_available(&resources) >= room * 3 / 4);
     }
 
+    /// A model that starts with the runtime takes idle KV memory only: the
+    /// model a refused load of the start API unloads stays up for it.
+    #[tokio::test]
+    async fn a_refused_startup_load_stops_no_model() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_load(&failure, LoadReclaim::KvOnly, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Active
+        );
+    }
+
     #[tokio::test]
     async fn nothing_is_released_when_everything_allowed_would_not_be_enough() {
         let (models, resources, room) = host_fixture();
@@ -401,5 +432,125 @@ mod tests {
             AdmissionReclaim::NothingShort
         );
         assert!(models.contains_pool(1));
+    }
+
+    fn preempt_after(models: &ModelManager, grace: Option<Duration>) {
+        models.configure_reclaim(MemoryReclaimConfig {
+            preempt_grace: grace,
+            ..MemoryReclaimConfig::default()
+        });
+    }
+
+    #[tokio::test]
+    async fn a_refused_load_drains_a_busy_model_of_a_lower_weight() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        preempt_after(&models, Some(Duration::from_secs(30)));
+        let (pool, request) = models.pool_for_request(1).expect("loaded");
+        drop(pool);
+        let failure = refused_load(9, 5, room * 3 / 4);
+
+        // The request ends well inside the grace period, and the load that
+        // waits for it goes on as soon as it has.
+        let ends = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(request);
+        });
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        ends.await.expect("the request ended");
+
+        assert!(!models.contains_pool(1));
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Inactive
+        );
+        // Preempted, not idle: a request does not load it again, and it
+        // still answers for its ID with the reason.
+        assert_eq!(models.preempted_by(1), Some(9));
+        assert!(!models.is_idle_unloaded(1));
+        assert!(models.can_serve(1));
+        assert!(host_available(&resources) >= room * 3 / 4);
+
+        // It comes back once what it held is free, which it is here: the
+        // refused load of this test never took the room.
+        let held = models.preempted_models().remove(0).1.held;
+        assert!(!held.is_empty());
+        assert!(has_room_for(&resources, &held));
+        assert!(!has_room_for(
+            &resources,
+            &[(MemoryDomain::Host, host_available(&resources) + 1)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn requests_that_outlast_the_grace_period_are_cancelled() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        preempt_after(&models, Some(Duration::from_millis(50)));
+        let (pool, mut request) = models.pool_for_request(1).expect("loaded");
+        drop(pool);
+        let cancellation = CancellationToken::new();
+        request.cancel_on_drain(&cancellation);
+        let failure = refused_load(9, 5, room * 3 / 4);
+
+        // The request runs until it is cancelled, like a long generation.
+        let ends = tokio::spawn(async move {
+            while !cancellation.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            request.drained()
+        });
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        assert!(ends.await.expect("the request ended"));
+
+        assert!(!models.contains_pool(1));
+        assert_eq!(models.preempted_by(1), Some(9));
+    }
+
+    #[tokio::test]
+    async fn a_busy_model_keeps_serving_with_preemption_off_or_an_equal_weight() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let (pool, request) = models.pool_for_request(1).expect("loaded");
+        drop(pool);
+
+        preempt_after(&models, None);
+        let higher = refused_load(9, 5, room * 3 / 4);
+        assert!(higher.holders().is_empty());
+        assert_eq!(
+            reclaim_for_admission(&higher, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        // The refusal now says who is in the way.
+        let [holder] = higher.holders() else {
+            panic!("one model holds the memory: {:?}", higher.holders());
+        };
+        assert_eq!((holder.model_id, holder.priority_weight), (1, 1));
+        assert!(holder.busy);
+        assert_eq!(holder.domain, MemoryDomain::Host);
+        assert!(
+            higher
+                .to_string()
+                .contains("; the memory is held by: model 1, weight 1, busy, holds "),
+            "{higher}"
+        );
+
+        preempt_after(&models, Some(Duration::ZERO));
+        let equal = refused_load(9, 1, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&equal, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+
+        assert!(models.contains_pool(1));
+        assert_eq!(models.preempted_by(1), None);
+        assert!(models.pool_for_request(1).is_some());
+        drop(request);
     }
 }

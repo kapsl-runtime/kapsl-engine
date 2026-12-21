@@ -590,15 +590,49 @@ async fn load_startup_models(
     })
     .await?;
 
+    let install = |model_id: u32, model_path: PathBuf, pool, handles| {
+        models.install_loaded(model_id, model_path, pool, handles);
+        auto_scaler
+            .write()
+            .register_policy(model_id, ScalingPolicy::default());
+    };
     let mut loaded = 0usize;
-    let mut failures = Vec::new();
+    let mut refused = Vec::new();
     for (model_id, model_path, stopped, result) in results {
         match result {
             Ok((pool, handles)) => {
-                models.install_loaded(model_id, model_path, pool, handles);
-                auto_scaler
-                    .write()
-                    .register_policy(model_id, ScalingPolicy::default());
+                install(model_id, model_path, pool, handles);
+                loaded += 1;
+            }
+            Err(error) => refused.push(StartupLoadFailure {
+                model_id,
+                model_path,
+                stopped,
+                error,
+            }),
+        }
+    }
+
+    // The loads ran side by side. A model can be refused for memory the
+    // others hold and do not use: a KV pool starts large and shrinks once it
+    // is idle, so the same model fits a minute later (#485). Now that the
+    // loaded models are installed they can be asked for that memory, and
+    // each refused model is loaded once more, one after the other.
+    let mut failures = Vec::new();
+    for failure in refused {
+        let StartupLoadFailure {
+            model_id,
+            model_path,
+            stopped,
+            error,
+        } = failure;
+        let _lifecycle = models.lock_lifecycle(model_id).await;
+        match model_runtime
+            .load_refused_startup_model(model_id, &model_path, error)
+            .await
+        {
+            Ok((pool, handles)) => {
+                install(model_id, model_path, pool, handles);
                 loaded += 1;
             }
             Err(error) => failures.push(StartupLoadFailure {

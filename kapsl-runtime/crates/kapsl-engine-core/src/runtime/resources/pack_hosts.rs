@@ -11,7 +11,9 @@
 //! and the catalog makes the chosen pack ready.
 
 use crate::runtime::kv::ExternalKvCoordinator;
-use crate::runtime::memory::{KvGrowthDemand, KvServing, KvTrimCandidate, MemoryOwner};
+use crate::runtime::memory::{
+    KvGrowthDemand, KvServing, KvTrimCandidate, MemoryDomain, MemoryOwner,
+};
 use crate::runtime::model::{InstalledPack, PackSettings};
 use crate::runtime::resources::RuntimeResources;
 use kapsl_core::loader::Manifest;
@@ -97,6 +99,22 @@ pub trait PackHost: Send + Sync {
         false
     }
 
+    /// The memory the engine's KV control plane last refused the backend of
+    /// a replica for lack of, per memory domain: the least its KV pool
+    /// needs. `None` when its last request was granted, or when it asked
+    /// for none. A refusal is handed out once.
+    ///
+    /// Such a backend asks for its KV memory while it loads, and the load
+    /// then fails with the backend's own error. With this the runtime
+    /// knows how much memory the load was short of.
+    fn take_refused_kv_grant(
+        &self,
+        _model_id: u32,
+        _replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        None
+    }
+
     /// Shrink the participant's KV pool to `target_block_count` and return
     /// the block count reached.
     async fn trim_kv(
@@ -127,6 +145,11 @@ pub trait PackHost: Send + Sync {
     }
 }
 
+/// `(model ID, replica ID, bytes per memory domain)`: a KV grant the control
+/// plane refused the backend of a replica.
+#[cfg(test)]
+pub(crate) type RefusedKvGrant = (u32, u32, Vec<(MemoryDomain, usize)>);
+
 /// A host of managed packs for tests: it answers from the values it was
 /// given and records what the runtime asked of it.
 #[cfg(test)]
@@ -135,6 +158,8 @@ pub(crate) struct ScriptedPackHost {
     pub(crate) kv_owners: Vec<(u32, u32, MemoryOwner)>,
     /// `(model ID, replica ID, candidate)`.
     pub(crate) trim_candidates: Vec<(u32, u32, KvTrimCandidate)>,
+    /// The KV grants the control plane refused, each handed out once.
+    pub(crate) refused_kv_grants: std::sync::Mutex<Vec<RefusedKvGrant>>,
     /// When set, stopping a model fails with this message.
     pub(crate) shutdown_error: std::sync::Mutex<Option<String>>,
     pub(crate) calls: std::sync::Mutex<Vec<String>>,
@@ -182,6 +207,18 @@ impl PackHost for ScriptedPackHost {
         self.trim_candidates
             .iter()
             .any(|(_, _, candidate)| candidate.participant_id == participant_id)
+    }
+
+    fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        let mut refused = self.refused_kv_grants.lock().unwrap();
+        let index = refused
+            .iter()
+            .position(|(model, replica, _)| (*model, *replica) == (model_id, replica_id))?;
+        Some(refused.remove(index).2)
     }
 
     async fn trim_kv(
@@ -278,6 +315,23 @@ mod tests {
         assert_eq!(resources.external_kv_owners(), [(7, 0, owner)]);
     }
 
+    #[test]
+    fn the_runtime_asks_its_pack_hosts_what_kv_grant_a_replica_was_refused() {
+        let resources = resources();
+        assert_eq!(resources.take_refused_kv_grant(7, 0), None);
+        let refused = vec![(MemoryDomain::Cuda { device_id: 0 }, 2 << 30)];
+        let host = ScriptedPackHost {
+            refused_kv_grants: std::sync::Mutex::new(vec![(7, 0, refused.clone())]),
+            ..ScriptedPackHost::default()
+        };
+        resources.install_pack_host(Arc::new(host)).unwrap();
+
+        assert_eq!(resources.take_refused_kv_grant(7, 1), None);
+        assert_eq!(resources.take_refused_kv_grant(7, 0), Some(refused));
+        // A refusal is handed out once.
+        assert_eq!(resources.take_refused_kv_grant(7, 0), None);
+    }
+
     #[tokio::test]
     async fn a_host_of_in_process_replicas_keeps_the_defaults() {
         let host = ModeOnly(ExecutionMode::Native);
@@ -285,6 +339,7 @@ mod tests {
         assert!(host.external_kv_owners().is_empty());
         assert!(host.kv_trim_candidates(1).is_empty());
         assert!(!host.has_kv_participant("replica-1"));
+        assert_eq!(host.take_refused_kv_grant(1, 0), None);
         assert_eq!(
             host.trim_kv("replica-1", 8, Duration::from_secs(1))
                 .await
