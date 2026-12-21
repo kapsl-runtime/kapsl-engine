@@ -97,7 +97,7 @@ pub fn create_kapsl_package(
 
     // Orthogonal model axes (format / model_type / task). Populated from CLI
     // overrides and/or the interactive flow; left None otherwise so the loader
-    // infers them from `framework`. See kapsl_core::EngineKind.
+    // infers them from `framework`. See kapsl_core::ModelContract.
     let mut format_axis: Option<String> = None;
     let mut model_type_axis: Option<String> = None;
     let mut task_axis: Option<String> = None;
