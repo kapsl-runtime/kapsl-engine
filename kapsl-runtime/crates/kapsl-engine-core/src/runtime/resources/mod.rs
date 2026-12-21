@@ -3,7 +3,9 @@
 use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
-use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
+use crate::runtime::memory::{
+    ElasticKvPools, MemoryAuthority, MemoryDomain, MemoryOwner, PriorityArbiter,
+};
 use crate::runtime::model::BackendPacks;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_pack_manifest::ExecutionMode;
@@ -236,6 +238,18 @@ impl RuntimeResources {
             owners.extend(host.external_kv_owners());
         }
         owners
+    }
+
+    /// The KV memory the backend of a replica was last refused, from the
+    /// host of its pack. See [`PackHost::take_refused_kv_grant`].
+    pub(crate) fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.pack_hosts()
+            .into_iter()
+            .find_map(|host| host.take_refused_kv_grant(model_id, replica_id))
     }
 
     #[cfg(feature = "gpu-device-pool")]

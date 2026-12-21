@@ -14,7 +14,9 @@ use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
+use kapsl_engine_core::runtime::memory::{
+    KvGrowthDemand, KvTrimCandidate, MemoryDomain, MemoryOwner,
+};
 use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
@@ -463,6 +465,21 @@ impl PackHost for ManagedPackHost {
         self.kv_replicas()
             .iter()
             .any(|replica| replica.participant_base() == participant_id)
+    }
+
+    /// What the KV control plane last refused the backend of the replica.
+    /// The runtime asks after a load of the replica failed and before it
+    /// stops the replica, which ends the backend's announcement.
+    fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.kv_replicas()
+            .into_iter()
+            .find(|replica| (replica.model_id(), replica.replica_id()) == (model_id, replica_id))?
+            .launch()
+            .take_refused_kv_grant()
     }
 
     /// Shrink the pool of one replica's backend to `target_block_count`

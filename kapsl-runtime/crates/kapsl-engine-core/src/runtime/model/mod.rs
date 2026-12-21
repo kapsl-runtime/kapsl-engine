@@ -165,11 +165,12 @@ impl ModelRuntime {
         &self.shared_metrics
     }
 
-    pub(crate) async fn reclaim_for_admission(
+    pub(crate) async fn reclaim_for_load(
         &self,
         failure: &MemoryAdmissionFailure,
+        scope: LoadReclaim,
     ) -> AdmissionReclaim {
-        reclaim_for_admission(failure, &self.models, &self.resources).await
+        reclaim_for_load(failure, scope, &self.models, &self.resources).await
     }
 
     pub(crate) async fn reclaim_for_kv_growth(
@@ -240,6 +241,55 @@ impl ModelRuntime {
         Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
         tokio::task::JoinError,
     > {
+        self.load_model_reclaiming(model_id, model_path, options, LoadReclaim::KvThenModels)
+            .await
+    }
+
+    /// Load again a model that starts with the runtime and was refused for
+    /// memory while the others loaded. The models that did load give back
+    /// the KV memory they hold and do not use, which is what their idle
+    /// pools give back by themselves a little later (#485). No model is
+    /// stopped for it: the operator asked for all of them.
+    ///
+    /// Call it once the models that loaded are installed, so that their KV
+    /// pools are known. Returns `refusal` itself when it is not a memory
+    /// denial, or when the idle KV memory does not cover it.
+    pub async fn load_refused_startup_model(
+        self: &Arc<Self>,
+        model_id: u32,
+        model_path: &Path,
+        refusal: DynError,
+    ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
+        let Some(failure) = refusal.downcast_ref::<MemoryAdmissionFailure>() else {
+            return Err(refusal);
+        };
+        match self.reclaim_for_load(failure, LoadReclaim::KvOnly).await {
+            // With nothing short the denial raced the loads that ran beside
+            // it, and what they held while they loaded is free now.
+            AdmissionReclaim::Released | AdmissionReclaim::NothingShort => {}
+            AdmissionReclaim::CannotCover | AdmissionReclaim::NotReclaimable => {
+                return Err(refusal)
+            }
+        }
+        log::info!("Loading model {model_id} again: it was refused for memory at startup");
+        let options = self.default_load_options();
+        self.load_model_reclaiming(model_id, model_path, &options, LoadReclaim::KvOnly)
+            .await
+            .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()))
+    }
+
+    /// [`Self::load_model_with_reclaim`] for a load that may take only what
+    /// `scope` allows from the loaded models.
+    async fn load_model_reclaiming(
+        self: &Arc<Self>,
+        model_id: u32,
+        model_path: &Path,
+        options: &ModelLoadOptions,
+        scope: LoadReclaim,
+    ) -> Result<
+        Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
+        tokio::task::JoinError,
+    > {
         let mut reclaim_rounds = 0usize;
         let mut retried_without_reclaim = false;
         loop {
@@ -269,7 +319,7 @@ impl ModelRuntime {
                 return attempt;
             }
             reclaim_rounds += 1;
-            match self.reclaim_for_admission(failure).await {
+            match self.reclaim_for_load(failure, scope).await {
                 AdmissionReclaim::Released => {}
                 // The ledger already shows the room, so the denial raced a
                 // release or came from a gate the ledger does not model.

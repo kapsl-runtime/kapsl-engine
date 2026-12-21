@@ -99,7 +99,7 @@ mod tests {
         MemoryOwner, MemoryPlan, ModelPriorityLease,
     };
     use crate::runtime::model::manager::MemoryReclaimConfig;
-    use crate::runtime::model::reclaim::{reclaim_for_admission, AdmissionReclaim};
+    use crate::runtime::model::reclaim::{reclaim_for_load, AdmissionReclaim, LoadReclaim};
     use crate::runtime::model::NoBackendPacks;
     use kapsl_core::ModelRegistry;
     use kapsl_engine_api::{
@@ -288,6 +288,15 @@ mod tests {
         );
     }
 
+    /// What the start API and an idle reload do for a refused load.
+    async fn reclaim_for_admission(
+        failure: &MemoryAdmissionFailure,
+        models: &ModelManager,
+        resources: &RuntimeResources,
+    ) -> AdmissionReclaim {
+        reclaim_for_load(failure, LoadReclaim::KvThenModels, models, resources).await
+    }
+
     fn host_available(resources: &RuntimeResources) -> usize {
         resources
             .memory()
@@ -346,6 +355,25 @@ mod tests {
             .iter()
             .all(|row| row.owner.model_id != 1));
         assert!(host_available(&resources) >= room * 3 / 4);
+    }
+
+    /// A model that starts with the runtime takes idle KV memory only: the
+    /// model a refused load of the start API unloads stays up for it.
+    #[tokio::test]
+    async fn a_refused_startup_load_stops_no_model() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_load(&failure, LoadReclaim::KvOnly, &models, &resources).await,
+            AdmissionReclaim::CannotCover
+        );
+        assert!(models.contains_pool(1));
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Active
+        );
     }
 
     #[tokio::test]

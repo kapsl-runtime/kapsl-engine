@@ -57,6 +57,10 @@ impl fmt::Display for ReleaseLevel {
 pub(crate) enum ReclaimTrigger {
     /// A model's load or replica was refused for memory.
     Demand { model_id: u32, priority_weight: u32 },
+    /// A model that starts with the runtime was refused for memory. It may
+    /// take the KV memory a `Demand` may, and it stops no model: the
+    /// operator asked for every model that starts with the runtime.
+    StartupLoad { model_id: u32, priority_weight: u32 },
     /// A model's KV pool could not grow for lack of room. It may take what a
     /// `Demand` may, except KV from a pool of its own weight that grew a
     /// moment ago (see [`ReclaimPolicy::kv_growth_guard`]).
@@ -277,6 +281,10 @@ fn may_trim(model: &ReclaimModel, trigger: ReclaimTrigger) -> bool {
             model_id,
             priority_weight,
         }
+        | ReclaimTrigger::StartupLoad {
+            model_id,
+            priority_weight,
+        }
         | ReclaimTrigger::KvGrowth {
             model_id,
             priority_weight,
@@ -381,6 +389,7 @@ fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPol
                             .equal_weight_idle_floor
                             .is_some_and(|floor| idle_for >= floor)))
         }
+        ReclaimTrigger::StartupLoad { .. } => false,
         ReclaimTrigger::Pressure => policy.pressure_may_unload,
     }
 }
@@ -721,6 +730,35 @@ mod tests {
         let plan = plan_reclaim(&models, &need(3), demand(9, 5), &ReclaimPolicy::default());
         assert!(plan.covers_need());
         assert_eq!(actions(&plan), [(2, ReleaseLevel::Kv)]);
+    }
+
+    #[test]
+    fn a_startup_load_takes_kv_slack_and_stops_no_model() {
+        let startup = ReclaimTrigger::StartupLoad {
+            model_id: 9,
+            priority_weight: 5,
+        };
+        let models = [
+            model(1, 1, Some(3600), 10),
+            with_trim(model(2, 1, Some(10), 8), 4),
+        ];
+        let plan = plan_reclaim(&models, &need(3), startup, &ReclaimPolicy::default());
+        assert!(plan.covers_need());
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Kv)]);
+
+        // Past the slack a demand unloads the idle lower-weight model. A
+        // startup load leaves it and stays short.
+        let plan = plan_reclaim(&models, &need(6), startup, &ReclaimPolicy::default());
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Kv)]);
+        assert_eq!(plan.shortfall, need(2));
+        let plan = plan_reclaim(&models, &need(6), demand(9, 5), &ReclaimPolicy::default());
+        assert!(plan.covers_need());
+        assert!(actions(&plan).contains(&(1, ReleaseLevel::Unload)));
+
+        // Like a demand, it takes nothing from a higher weight.
+        let heavier = [with_trim(model(1, 7, Some(7200), 8), 4)];
+        let plan = plan_reclaim(&heavier, &need(2), startup, &ReclaimPolicy::default());
+        assert!(plan.steps.is_empty());
     }
 
     #[test]

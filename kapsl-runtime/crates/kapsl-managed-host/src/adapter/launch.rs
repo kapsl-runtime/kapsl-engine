@@ -8,6 +8,7 @@ use super::launcher::AdapterLauncher;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
+use kapsl_engine_core::runtime::memory::MemoryDomain;
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
 use kapsl_pack_manifest::PackManifest;
 use parking_lot::Mutex;
@@ -59,6 +60,13 @@ impl Launch {
     /// further KV memory ahead of a registration.
     pub(crate) fn end_kv_launcher(&self) {
         self.kv_launcher.lock().take();
+    }
+
+    /// The memory the engine's KV control plane last refused the replica's
+    /// backend for lack of, per memory domain. Handed out once, and gone
+    /// with the announcement once the replica is stopped or given up.
+    pub(crate) fn take_refused_kv_grant(&self) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.kv_launcher.lock().as_ref()?.take_refused_grant()
     }
 
     /// Retire the KV participants the replica's backend registered. Only

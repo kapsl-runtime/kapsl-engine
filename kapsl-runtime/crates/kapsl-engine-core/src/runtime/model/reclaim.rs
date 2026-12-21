@@ -4,7 +4,8 @@
 //! module gathers its inputs from the live runtime and carries the plan out
 //! for three triggers:
 //!
-//! - a model load refused for memory (the start API, idle reload);
+//! - a model load refused for memory (the start API, idle reload, and a
+//!   model that starts with the runtime, which takes idle KV memory only);
 //! - a KV pool (a managed pack's, or an in-process backend's elastic
 //!   pool) that could not grow for lack of room;
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
@@ -60,6 +61,16 @@ pub(crate) struct ReclaimOutcome {
     pub(crate) step: ReclaimStep,
     /// Drop in use of the step's domains, measured after it ran.
     pub(crate) released_bytes: usize,
+}
+
+/// What a refused load may take from the models that are loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadReclaim {
+    /// Idle KV memory first, then idle models by priority weight.
+    KvThenModels,
+    /// Idle KV memory only. For a model that starts with the runtime: the
+    /// operator asked for every one of them, so none is stopped for another.
+    KvOnly,
 }
 
 /// What reclaim did for a refused load.
@@ -488,11 +499,12 @@ pub(crate) async fn execute_reclaim_plan(
     outcomes
 }
 
-/// Free memory for a refused load, if what may be released covers it. Only
-/// a plan that covers the whole shortfall runs: stopping models for a load
-/// that would still not fit helps nobody.
-pub(crate) async fn reclaim_for_admission(
+/// Free memory for a refused load, if what `scope` lets it take covers it.
+/// Only a plan that covers the whole shortfall runs: stopping models for a
+/// load that would still not fit helps nobody.
+pub(crate) async fn reclaim_for_load(
     failure: &MemoryAdmissionFailure,
+    scope: LoadReclaim,
     models: &ModelManager,
     resources: &RuntimeResources,
 ) -> AdmissionReclaim {
@@ -510,9 +522,16 @@ pub(crate) async fn reclaim_for_admission(
     if need.is_empty() {
         return AdmissionReclaim::NothingShort;
     }
-    let trigger = ReclaimTrigger::Demand {
-        model_id: failure.owner().model_id,
-        priority_weight: failure.priority_weight(),
+    let (model_id, priority_weight) = (failure.owner().model_id, failure.priority_weight());
+    let trigger = match scope {
+        LoadReclaim::KvThenModels => ReclaimTrigger::Demand {
+            model_id,
+            priority_weight,
+        },
+        LoadReclaim::KvOnly => ReclaimTrigger::StartupLoad {
+            model_id,
+            priority_weight,
+        },
     };
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
     let plan = plan_reclaim(&inputs, &need, trigger, &models.reclaim_config().policy());

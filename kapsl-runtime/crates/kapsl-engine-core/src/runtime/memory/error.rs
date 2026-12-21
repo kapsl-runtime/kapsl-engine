@@ -1,6 +1,6 @@
 //! Why an admission or a device-pool operation was refused.
 
-use crate::runtime::memory::{MemoryDomain, MemoryOwner, MemoryPlan};
+use crate::runtime::memory::{add_domain_bytes, MemoryDomain, MemoryOwner, MemoryPlan};
 use std::fmt;
 
 /// Typed boundary for a model load rejected by `MemoryAuthority`.
@@ -55,6 +55,16 @@ impl MemoryAdmissionFailure {
             message: message.into(),
             reclaimable: true,
         }
+    }
+
+    /// Count `bytes` with what the plan asked for: memory the load needs
+    /// beyond its plan, such as the KV pool its backend asks the engine for
+    /// while it loads.
+    pub(crate) fn needing(mut self, bytes: &[(MemoryDomain, usize)]) -> Self {
+        for (domain, bytes) in bytes {
+            add_domain_bytes(&mut self.requested, domain, *bytes);
+        }
+        self
     }
 
     /// A denial that eviction cannot fix; see [`Self::is_reclaimable`].
@@ -177,5 +187,35 @@ impl fmt::Display for DeviceMemoryUnavailable {
 impl std::error::Error for DeviceMemoryUnavailable {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::memory::{MemoryAllocationClass, MemoryClaim};
+
+    #[test]
+    fn a_denial_counts_what_the_load_needs_beyond_its_plan() {
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        let owner = MemoryOwner::new(2, 0);
+        let mut plan = MemoryPlan::new();
+        plan.push(MemoryClaim::runtime(
+            cuda.clone(),
+            owner,
+            MemoryAllocationClass::PersistentWeights,
+            3_000,
+        ));
+        // The KV pool the backend asked the engine for while it loaded.
+        let refused_kv = [(cuda.clone(), 2_000), (MemoryDomain::Host, 50)];
+
+        let failure = MemoryAdmissionFailure::new(owner, 1, &plan, "no KV memory");
+        assert_eq!(failure.requested_bytes(), [(cuda.clone(), 3_000)]);
+        let failure = failure.needing(&refused_kv);
+        assert_eq!(
+            failure.requested_bytes(),
+            [(cuda, 5_000), (MemoryDomain::Host, 50)]
+        );
+        assert!(failure.is_reclaimable());
     }
 }
