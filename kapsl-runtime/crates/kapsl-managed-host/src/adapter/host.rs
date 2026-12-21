@@ -361,6 +361,8 @@ impl PackHost for ManagedPackHost {
                         &replica.kv.live_resize,
                     )
                 }),
+                // No pack of this engine can declare elastic memory yet.
+                elastic_memory: false,
             },
             model_id,
             replica_id,
