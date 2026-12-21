@@ -408,6 +408,48 @@ async fn cancellation_covers_single_batch_and_concurrent_dispatch_ownership() {
     assert_eq!(pool.bytes((7, 2)), 0);
 }
 
+/// The scheduler asks for metrics and for a request's memory before it hands
+/// each request over. If those waited for the requests that run, a pack
+/// would serve one group of requests after another, not side by side.
+#[tokio::test]
+async fn reports_answer_while_a_request_runs() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine(&pool, (7, 2), "wait-cancel").unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let mut running = request();
+    let token = CancellationToken::new();
+    running.cancellation = Some(token.clone());
+    let instance = Arc::clone(&engine.instance);
+    let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+    wait_started(&engine.instance, 1).await;
+
+    let engine = Arc::new(engine);
+    let reporting = Arc::clone(&engine);
+    let mut reports = tokio::task::spawn_blocking(move || {
+        (
+            reporting.metrics(),
+            reporting.actual_memory(),
+            reporting.batching_policy(),
+            reporting.planned_request_memory(&request()),
+        )
+    });
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reports).await;
+    // End the request before judging, so a failure leaves nothing running.
+    token.cancel();
+    assert!(matches!(
+        inference.await.unwrap().unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    let (metrics, _memory, policy, planned) = answered
+        .expect("a report waited for the running request to end")
+        .unwrap();
+    assert!(metrics.memory_usage > 0);
+    assert_eq!(policy.max_requests, 4);
+    assert_eq!(planned.allocations[0].bytes, 64);
+    engine.instance.unload().unwrap();
+    assert_eq!(pool.bytes((7, 2)), 0);
+}
+
 #[tokio::test]
 async fn dropping_a_live_stream_cancels_before_unload_reclaims_memory() {
     let pool = Arc::new(FakePool::default());

@@ -30,9 +30,9 @@ pub(super) struct NativePackInstance {
 }
 
 // The adapter owns its handle. Concurrent inference tables take shared call
-// guards; every control/lifecycle call and every non-concurrent inference takes
-// the exclusive guard. Shutdown happens only after the engine lifecycle has
-// drained outstanding calls.
+// guards for inference and for reports; every lifecycle call, and every call
+// of a table without concurrent inference, takes the exclusive guard. Shutdown
+// happens only after the engine lifecycle has drained outstanding calls.
 unsafe impl Send for NativePackInstance {}
 unsafe impl Sync for NativePackInstance {}
 
@@ -226,6 +226,19 @@ impl NativePackInstance {
         } else {
             self.exclusive_guard()
         }
+    }
+
+    /// The guard of a report: metrics, memory, the batching policy, and the
+    /// memory one request plans to use.
+    ///
+    /// A pack that runs requests side by side answers reports beside them.
+    /// The scheduler asks for metrics and for a request's memory before it
+    /// hands each request over. Behind the exclusive guard those calls
+    /// waited until every running request had ended, and held back the
+    /// requests that arrived meanwhile, so the pack served one group of
+    /// requests after another instead of side by side.
+    pub(super) fn report_guard(&self) -> NativeCallGuard<'_> {
+        self.inference_guard()
     }
 
     pub(super) fn exclusive_guard(&self) -> NativeCallGuard<'_> {
