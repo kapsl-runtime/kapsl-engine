@@ -123,6 +123,29 @@ impl MemoryLease {
                 "externally fenced shrink accepts only external KV-cache claims".to_string(),
             );
         }
+        self.shrink_released_locked(plan)
+    }
+
+    /// Return bytes of a backend's own allocation after the backend has
+    /// released them: it answered that it holds less, or its process is
+    /// gone. Like a fenced KV shrink, that is evidence that the old observed
+    /// footprint no longer exists, so the observation floor moves down too.
+    pub(crate) fn shrink_after_backend_release(&mut self, plan: &MemoryPlan) -> Result<(), String> {
+        let authority = Arc::clone(&self.authority);
+        let _operation = authority.operations.lock();
+        if plan
+            .claims()
+            .iter()
+            .any(|claim| !matches!(claim.source, MemoryClaimSource::External { .. }))
+        {
+            return Err("a proven release accepts only a backend's own allocations".to_string());
+        }
+        self.shrink_released_locked(plan)
+    }
+
+    /// Take `plan` off the lease and off its observed footprint. The caller
+    /// holds the authority's operation lock and has proof of the release.
+    fn shrink_released_locked(&mut self, plan: &MemoryPlan) -> Result<(), String> {
         self.validate_growth_plan(plan)?;
         let current = aggregate_claim_rows(&self.claims);
         let reductions = aggregate_claim_rows(plan.claims());
@@ -130,7 +153,7 @@ impl MemoryLease {
             let current_bytes = current.get(&key).copied().unwrap_or(0);
             if reduction > current_bytes {
                 return Err(format!(
-                    "externally fenced shrink exceeds the live {} allocation for {}",
+                    "a proven release exceeds the live {} allocation for {}",
                     key.class, key.owner
                 ));
             }
