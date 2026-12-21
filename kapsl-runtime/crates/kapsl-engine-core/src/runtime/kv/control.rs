@@ -45,7 +45,12 @@ use registration::*;
 pub use shared_pool::*;
 
 #[cfg(unix)]
+mod client;
+#[cfg(unix)]
 mod unix;
+
+#[cfg(unix)]
+pub use client::KvControlClient;
 
 #[cfg(unix)]
 pub(crate) use unix::Server as KvControlServer;

@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod backing_failures;
+#[cfg(unix)]
+mod client;
 mod draining_shrink;
 mod lifecycle;
 mod live_resize;
