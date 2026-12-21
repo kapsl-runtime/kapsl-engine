@@ -151,6 +151,14 @@ impl PackSettings {
         overrides
     }
 
+    /// Settings another process of this engine resolved for `pack` and
+    /// handed over whole: the engine that started this one as the pack's
+    /// runner. They are held against the pack's `settings_schema` again.
+    pub fn resolved(pack: &PackManifest, settings: Map<String, Value>) -> Result<Self, String> {
+        check(pack, &settings)?;
+        Ok(Self(settings))
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)
     }

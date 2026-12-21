@@ -24,7 +24,7 @@ use kapsl_engine_api::{
 };
 use kapsl_managed_abi::{
     read_frame, write_frame, Admission, Capabilities, Command, Envelope, ErrorCode, Failure, Input,
-    Method, Output, Request, Response, ResultItem, MANAGED_BACKEND_PROTOCOL_VERSION,
+    Method, Output, Request, Response, ResultItem,
 };
 use kapsl_pack_manifest::{AdapterAbi, ExecutionMode, KvMode, PackManifest};
 use parking_lot::{Mutex, RwLock};
@@ -34,8 +34,10 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// What a [`RunnerBackend`] is written with.
-pub use kapsl_managed_abi::{Descriptor, Initialize, InstanceIdentity};
+/// What a [`RunnerBackend`] and the program around it are written with.
+pub use kapsl_managed_abi::{
+    Descriptor, Initialize, InstanceIdentity, MANAGED_BACKEND_PROTOCOL_VERSION,
+};
 
 /// The first argument of the engine's executable when it is started as the
 /// runner of a library pack.
@@ -75,6 +77,38 @@ pub fn read_pack_manifest(path: &Path) -> Result<PackManifest, String> {
     let bytes = std::fs::read(path).map_err(|error| failed(error.to_string()))?;
     let value = serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))?;
     PackManifest::from_value(value).map_err(|error| failed(error.to_string()))
+}
+
+/// The standard output of this process, kept for the protocol alone. From
+/// here on, what anything else in the process prints to standard output,
+/// the pack's library included, goes to standard error, which the engine
+/// that started the runner keeps as the replica's log.
+///
+/// On a system without file descriptors standard output stays shared, and a
+/// library that prints to it breaks the connection.
+pub fn protocol_output() -> std::io::Result<Box<dyn Write + Send>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: descriptors 1 and 2 are the standard streams of this
+        // process. `dup` returns a descriptor nothing else owns, which the
+        // file takes over; `dup2` only repoints descriptor 1.
+        unsafe {
+            let kept = libc::dup(1);
+            if kept < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let output = std::fs::File::from_raw_fd(kept);
+            if libc::dup2(2, 1) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Box::new(output))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Box::new(std::io::stdout()))
+    }
 }
 
 /// What the runner of a library pack says the pack is: the claims of its
