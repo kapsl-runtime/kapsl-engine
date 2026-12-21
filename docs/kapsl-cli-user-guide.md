@@ -257,8 +257,10 @@ kapsl list --json            # the complete GET /api/models response
 ```
 
 The table shows each model's ID, name, version, format, device, memory,
-status and health. MEMORY is the model's current lease from the memory
-authority (`GET /api/system/stats`), or `-` when the runtime reports none.
+status, health and placement. MEMORY is the model's current lease from the
+memory authority (`GET /api/system/stats`), or `-` when the runtime reports
+none. PLACEMENT is where the model's backend runs: `native` (inside the
+engine), `process` or `container`; `-` for a model that is not loaded.
 Piped or redirected, the output is a plain table. Options: the connection
 options, `--json`, and `--timeout-ms` (default `30000`).
 
