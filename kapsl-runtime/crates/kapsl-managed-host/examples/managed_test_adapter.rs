@@ -504,6 +504,13 @@ impl Adapter {
                     "this pack has no KV report of that kind",
                 )),
             ),
+            Command::MemoryDemand | Command::ResizeMemory { .. } => out.reply(
+                id,
+                Err(failure(
+                    ErrorCode::Unsupported,
+                    "this pack has no elastic memory",
+                )),
+            ),
             Command::Health => out.reply(
                 id,
                 self.settings().map(|settings| Response::Health {
