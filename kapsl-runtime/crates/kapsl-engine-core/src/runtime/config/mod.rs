@@ -9,7 +9,7 @@ use crate::runtime::env::{
 use crate::runtime::resources::GGUF_THREADS_ENV;
 use crate::runtime::serving::provider_policy;
 use kapsl_core::loader::Manifest;
-use kapsl_core::EngineKind;
+use kapsl_core::model_contract::{effective_format, effective_task};
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
@@ -284,12 +284,28 @@ pub(crate) fn resolve_isolate_process_strict(manifest: &Manifest) -> bool {
     manifest_llm_flag(manifest, "isolate_process_strict").unwrap_or(false)
 }
 
+/// Whether `manifest` describes an ONNX text generator: the models whose
+/// scheduler is tuned for generation and that may run as a pipeline.
+fn is_onnx_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "onnx" && effective_task(manifest) == "generate"
+}
+
+/// Whether `manifest` describes GGUF text generation, and not one of the
+/// pooled GGUF tasks (embed, rerank, classify), which have no decode loop.
+fn is_gguf_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "gguf"
+        && !matches!(
+            effective_task(manifest).as_str(),
+            "embed" | "rerank" | "classify"
+        )
+}
+
 pub(crate) fn resolve_scheduler_tuning_for_framework(
     manifest: &Manifest,
     scheduler_max_micro_batch: usize,
     scheduler_queue_delay_ms: u64,
 ) -> (usize, u64) {
-    if !EngineKind::resolve(manifest).is_onnx_generate() {
+    if !is_onnx_text_generator(manifest) {
         return (scheduler_max_micro_batch, scheduler_queue_delay_ms);
     }
 
@@ -389,7 +405,7 @@ pub(crate) fn export_gguf_auto_sizing_hint(
 ) {
     // Prefill and concurrency hints size the generation scheduler; pooled
     // GGUF tasks have no decode loop to size.
-    if !EngineKind::resolve(manifest).is_gguf_generate() {
+    if !is_gguf_text_generator(manifest) {
         return;
     }
     if env_auto_sizing_sealed() {
@@ -559,8 +575,7 @@ pub fn resolve_effective_topology_choice(
     let requested = requested_topology.trim().to_ascii_lowercase();
     let requested_degree = requested_tp_degree.max(1);
     let pipeline_stage_count = pipeline_stages.map(|stages| stages.len()).unwrap_or(0);
-    let pipeline_ready =
-        EngineKind::resolve(manifest).is_onnx_generate() && pipeline_stage_count > 0;
+    let pipeline_ready = is_onnx_text_generator(manifest) && pipeline_stage_count > 0;
 
     match requested.as_str() {
         "pipeline" | "pipeline-parallel" => {
