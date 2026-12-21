@@ -67,6 +67,31 @@ fn memory_is_reserved_before_it_is_used_and_free_once_it_is_released() {
 }
 
 #[test]
+fn a_lease_for_a_row_of_the_backends_plan_is_charged_as_that_row() {
+    let authority = host_authority();
+    let mut lease = ElasticMemoryLease::for_allocation(
+        &authority,
+        OWNER,
+        &kapsl_engine_api::MemoryAllocation {
+            allocation_id: "batch-workspace".to_string(),
+            domain: kapsl_engine_api::MemoryDomain::Host,
+            class: kapsl_engine_api::MemoryAllocationClass::TransientWorkspace,
+            source: Default::default(),
+            bytes: 5 * MIB,
+        },
+    );
+    // The row's own bytes are the model's lease's to pay.
+    assert_eq!(lease.bytes(), 0);
+    assert_eq!(lease.domain(), &MemoryDomain::Host);
+    assert_eq!(authority.host.reserved_bytes(), 0);
+
+    lease.reserve(MIB).unwrap();
+    let reserved = row(&authority).unwrap();
+    assert_eq!(reserved.class, MemoryAllocationClass::TransientWorkspace);
+    assert_eq!(reserved.reserved_bytes, MIB);
+}
+
+#[test]
 fn a_growth_without_room_reserves_nothing() {
     let authority = host_authority();
     let neighbor = authority

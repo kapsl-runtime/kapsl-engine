@@ -12,6 +12,7 @@
 //! `Engine` of a replica and the host the runtime asks for such engines.
 
 mod channel;
+mod elastic_memory;
 mod engine;
 mod gauges;
 mod host;
