@@ -283,7 +283,10 @@ marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
 `--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
 prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
 at most once a minute. When a load cannot fit, the log line names the models
-that hold the memory, each with its weight and whether it is serving.
+that hold the memory, each with its weight and whether it is serving. So do
+the `409` reply of `POST /api/models/start` (in `error`, and as a `held_by`
+list of `model_id`, `priority_weight`, `busy`, `domain` and `bytes`) and the
+result line of `kapsl add-model`.
 
 #### Stopping a model that is serving
 
@@ -303,6 +306,9 @@ models do not free enough, and only if the load fits afterwards.
   lower weight cannot take the memory back. Kapsl looks every 15 seconds and
   loads it again once the memory it held is free, for example after the other
   model is stopped. Starting or stopping it yourself ends that.
+- `kapsl list` shows the model as `draining for N` while its requests finish
+  and as `preempted by N` once it is stopped, where N is the model that took
+  the memory. `GET /api/models` reports `preempted_by: N` in both states.
 
 Models of the same or a higher weight are never stopped this way, and KV
 growth and memory pressure never stop a model that is serving. Every model

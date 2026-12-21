@@ -96,9 +96,11 @@ loaded package that is the extracted model file, which has no manifest.
 
 The request returns `202` once the load is queued. With `?wait=true` it waits:
 `200` when the model is active, `409` with `"reason": "memory_admission"` (and
-the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
-is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
-idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
+the `requested` bytes per domain, plus `held_by`: the models that hold that
+memory, each with its `priority_weight` and whether it is `busy`) or
+`"reason": "device_unavailable"` when it is refused, `500` when the load
+fails. `idle_unload_seconds` sets this model's idle timeout
+([Idle model unloading](configuration.md#idle-model-unloading)).
 `serving_backend` (`auto`, or a backend by the ID or an alias of its pack,
 such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load instead
 of the package's `metadata.serving.backend`. A value that cannot be a backend
@@ -110,8 +112,11 @@ no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
-backend pack that serves a loaded model (`backend`, `profile`, `version`,
+`idle_unloaded: true` and `reloads_on_request`. A model that is stopped for one
+of a higher priority weight, or is still finishing its requests before that
+stop, has `preempted_by` with that model's ID
+([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
+`backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
 `execution_mode`); it is `null` for a model that is not loaded. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its

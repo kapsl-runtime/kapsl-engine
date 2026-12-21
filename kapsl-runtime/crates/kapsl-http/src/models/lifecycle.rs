@@ -2,7 +2,7 @@ use crate::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
-use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
+use kapsl_engine_core::runtime::memory::{MemoryAdmissionFailure, MemoryHolder};
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_engine_core::runtime::model::{BackendRequest, ModelRuntime, SettingOverride};
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,13 @@ use warp::Filter;
 /// Final result of an asynchronous model load, reported to `?wait=true` callers.
 enum ModelLoadOutcome {
     Active,
-    /// Rejected by the memory authority. `requested` is (domain, bytes) per domain.
+    /// Rejected by the memory authority. `requested` is (domain, bytes) per
+    /// domain; `held_by` is the models that hold that memory, when releasing
+    /// what the load may take did not make room.
     Denied {
         message: String,
         requested: Vec<(String, usize)>,
+        held_by: Vec<MemoryHolder>,
     },
     /// The model names a CUDA device this process cannot use.
     DeviceUnavailable {
@@ -45,6 +48,7 @@ impl ModelLoadOutcome {
                     .iter()
                     .map(|(domain, bytes)| (domain.to_string(), *bytes))
                     .collect(),
+                held_by: failure.holders().to_vec(),
             },
             None => Self::Failed {
                 message: error.to_string(),
@@ -64,7 +68,11 @@ impl ModelLoadOutcome {
                     "status": "active",
                 }),
             ),
-            Self::Denied { message, requested } => (
+            Self::Denied {
+                message,
+                requested,
+                held_by,
+            } => (
                 StatusCode::CONFLICT,
                 serde_json::json!({
                     "error": message,
@@ -74,6 +82,16 @@ impl ModelLoadOutcome {
                     "requested": requested
                         .into_iter()
                         .map(|(domain, bytes)| serde_json::json!({"domain": domain, "bytes": bytes}))
+                        .collect::<Vec<_>>(),
+                    "held_by": held_by
+                        .into_iter()
+                        .map(|holder| serde_json::json!({
+                            "model_id": holder.model_id,
+                            "priority_weight": holder.priority_weight,
+                            "busy": holder.busy,
+                            "domain": holder.domain.to_string(),
+                            "bytes": holder.bytes,
+                        }))
                         .collect::<Vec<_>>(),
                 }),
             ),

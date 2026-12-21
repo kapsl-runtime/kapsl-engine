@@ -24,8 +24,8 @@
 use crate::notice::RepeatingNotice;
 use crate::runtime::memory::{
     add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
-    MemoryDomain, MemoryDomainSnapshot, MemorySnapshot, ReclaimAction, ReclaimModel, ReclaimPlan,
-    ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
+    MemoryDomain, MemoryDomainSnapshot, MemoryHolder, MemorySnapshot, ReclaimAction, ReclaimModel,
+    ReclaimPlan, ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
 };
 use crate::runtime::model::activity::ModelActivity;
 use crate::runtime::model::lifecycle::stop_model_and_replicas;
@@ -283,12 +283,11 @@ fn held_bytes(
 /// The models that hold memory where a refused load is still short, each
 /// with its weight and whether it is serving: what stands in the way of a
 /// load that cannot fit.
-fn describe_holders(
+fn memory_holders(
     inputs: &[ReclaimModel],
     shortfall: &[(MemoryDomain, usize)],
     model_id: u32,
-) -> String {
-    const GIB: f64 = (1u64 << 30) as f64;
+) -> Vec<MemoryHolder> {
     let mut holders = Vec::new();
     for model in inputs.iter().filter(|model| model.model_id != model_id) {
         let mut held = Vec::new();
@@ -300,25 +299,26 @@ fn describe_holders(
                 add_domain_bytes(&mut held, domain, *bytes);
             }
         }
-        let activity = if model.idle_for.is_none() || model.queued {
-            "busy"
-        } else {
-            "idle"
-        };
-        for (domain, bytes) in held {
-            holders.push(format!(
-                "model {}, weight {}, {activity}, holds {:.1} GiB on {domain}",
-                model.model_id,
-                model.priority_weight,
-                bytes as f64 / GIB,
-            ));
-        }
+        holders.extend(held.into_iter().map(|(domain, bytes)| MemoryHolder {
+            model_id: model.model_id,
+            priority_weight: model.priority_weight,
+            busy: model.idle_for.is_none() || model.queued,
+            domain,
+            bytes,
+        }));
     }
+    holders
+}
+
+fn describe_holders(holders: &[MemoryHolder]) -> String {
     if holders.is_empty() {
-        "no other model holds memory there".to_string()
-    } else {
-        holders.join("; ")
+        return "no other model holds memory there".to_string();
     }
+    holders
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What a device holds as pressure counts it. The room-based figure includes
@@ -694,13 +694,16 @@ pub(crate) async fn reclaim_for_load(
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
     let plan = plan_reclaim(&inputs, &need, trigger, &models.reclaim_config().policy());
     if !plan.covers_need() {
+        let holders = memory_holders(&inputs, &plan.shortfall, model_id);
         log::info!(
             "[memory-reclaim] cannot make room for model {} (weight {}): {:?} still missing after everything it may take; {}",
             failure.owner().model_id,
             failure.priority_weight(),
             plan.shortfall,
-            describe_holders(&inputs, &plan.shortfall, model_id),
+            describe_holders(&holders),
         );
+        // The refusal the caller reports says who is in the way.
+        failure.note_holders(holders);
         return AdmissionReclaim::CannotCover;
     }
     let reason = format!("loading model {}", failure.owner().model_id);
@@ -944,13 +947,25 @@ mod tests {
             model(9, 5, Some(60), 0, 2),
         ];
         // Model 1 is on another GPU, and model 9 is the one that asks.
+        let holders = memory_holders(&inputs, &[(cuda(0), GIB)], 9);
         assert_eq!(
-            describe_holders(&inputs, &[(cuda(0), GIB)], 9),
+            holders[0],
+            MemoryHolder {
+                model_id: 2,
+                priority_weight: 5,
+                busy: true,
+                domain: cuda(0),
+                bytes: 9 * GIB,
+            }
+        );
+        assert_eq!(
+            describe_holders(&holders),
             "model 2, weight 5, busy, holds 9.0 GiB on cuda:0; \
              model 3, weight 7, idle, holds 6.0 GiB on cuda:0"
         );
+        let on_host = memory_holders(&inputs, &[(MemoryDomain::Host, GIB)], 9);
         assert_eq!(
-            describe_holders(&inputs, &[(MemoryDomain::Host, GIB)], 9),
+            describe_holders(&on_host),
             "no other model holds memory there"
         );
     }
