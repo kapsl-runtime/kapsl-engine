@@ -1,12 +1,14 @@
 //! Provisional KV grants: memory set aside for a backend before it
 //! registers.
 
+use crate::runtime::kv::control::provisional_launcher::note_grant_outcome;
 use crate::runtime::kv::control::{
     managed_bases_overlap, participant_matches_managed_base, runtime_memory_domain, unix_ms_after,
     CoordinatorState, ExternalKvCoordinator,
 };
 use crate::runtime::memory::{
-    MemoryAllocationClass, MemoryClaim, MemoryLease, MemoryOwner, MemoryPlan, MemorySnapshot,
+    add_domain_bytes, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryLease, MemoryOwner,
+    MemoryPlan, MemorySnapshot,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -363,6 +365,19 @@ fn provisional_memory_plan(
     Ok(plan)
 }
 
+/// The bytes of the smallest of `candidates`, per memory domain: the least
+/// a grant needs. The candidates run from the preferred one to the hard
+/// minimum.
+fn least_candidate_bytes(candidates: &[MemoryPlan]) -> Vec<(MemoryDomain, usize)> {
+    let mut bytes = Vec::new();
+    if let Some(least) = candidates.last() {
+        for claim in least.claims() {
+            add_domain_bytes(&mut bytes, &claim.domain, claim.bytes);
+        }
+    }
+    bytes
+}
+
 fn new_provisioning_token() -> String {
     let mut bytes = [0_u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -448,10 +463,17 @@ impl ExternalKvCoordinator {
                 "cryptographic KV provisioning token collision".to_string(),
             ));
         }
-        let (lease, selected_candidate_index, authority_snapshot) = self
-            .memory
-            .admit_first_fitting(&candidates)
-            .map_err(Capacity)?;
+        let admitted = self.memory.admit_first_fitting(&candidates);
+        // The host that announced the backend can ask what a refused grant
+        // lacked, to have room made for it.
+        note_grant_outcome(
+            &mut state,
+            &request.participant_base,
+            admitted
+                .is_err()
+                .then(|| least_candidate_bytes(&candidates)),
+        );
+        let (lease, selected_candidate_index, authority_snapshot) = admitted.map_err(Capacity)?;
         let selected_candidate = request.candidates[selected_candidate_index].clone();
         let minimum_block_count = request
             .candidates

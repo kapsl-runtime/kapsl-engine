@@ -2811,7 +2811,8 @@ class KapslApp {
   }
 
   // What a model's status means. `note` says why a model that is down is down:
-  // its load failed, or it was unloaded while idle.
+  // its load failed, it was unloaded while idle, or it was stopped for a model
+  // with a higher priority weight.
   describeModelState(model) {
     const status = String(model.status || "").toLowerCase();
     const state = (text, dotClass, note = "", isError = false) => ({
@@ -2822,6 +2823,13 @@ class KapslApp {
     });
     switch (status) {
       case "active":
+        if (model.preempted_by != null) {
+          return state(
+            "Draining",
+            "status-stopping",
+            `Takes no new requests: model ${model.preempted_by} has a higher priority weight and needs its memory.`,
+          );
+        }
         return model.healthy
           ? state("Healthy", "status-healthy")
           : state("Unhealthy", "status-error");
@@ -2832,6 +2840,13 @@ class KapslApp {
       case "stopping":
         return state("Stopping", "status-stopping");
       case "inactive":
+        if (model.preempted_by != null) {
+          return state(
+            "Preempted",
+            "status-degraded",
+            `Stopped to make room for model ${model.preempted_by}, which has a higher priority weight. It is loaded again when that memory is free.`,
+          );
+        }
         if (model.load_error) {
           return state("Load failed", "status-error", model.load_error, true);
         }
@@ -2883,6 +2898,14 @@ class KapslApp {
             "stopModel",
             "Keep Stopped",
             "Do not load it again for the next request",
+          )
+        : "") +
+      (model.preempted_by != null
+        ? button(
+            "btn-secondary",
+            "stopModel",
+            "Keep Stopped",
+            "Do not load it again when the memory is free",
           )
         : "") +
       button("btn-danger", "removeModel", "Remove")

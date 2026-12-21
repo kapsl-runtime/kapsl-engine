@@ -29,6 +29,26 @@ use scheduler::*;
 type InferenceStream =
     Pin<Box<dyn futures::Stream<Item = Result<BinaryTensorPacket, EngineError>> + Send>>;
 
+/// `error`, unless a drain ended the request: then the reason its model was
+/// stopped, which tells the caller more than the cancellation does.
+fn error_after_drain(
+    models: &ModelManager,
+    model_id: u32,
+    activity: &ModelActivityGuard,
+    error: EngineError,
+) -> EngineError {
+    if !activity.drained() {
+        return error;
+    }
+    match models.preempted_by(model_id) {
+        Some(by_model) => IdleReloadError::preempted(model_id, by_model).into_engine_error(),
+        None => EngineError::resource_exhausted(format!(
+            "model {model_id} was stopped to make room for a model with a higher priority \
+             weight. Retry later."
+        )),
+    }
+}
+
 /// One runtime inference boundary shared by HTTP, OpenAI, and native
 /// transports. Protocol adapters decode requests and responses; this service
 /// owns live scheduler lookup and execution policy.
@@ -119,7 +139,15 @@ impl InferenceService {
     /// reloading it when the idle unloader stopped it and idle reload is on.
     /// The inference methods below do this themselves; routes call it first
     /// so they can answer a failed reload with their own error shape.
+    ///
+    /// A model that is stopped for a higher priority weight, or is being
+    /// drained for one, is refused with that reason at once: the runtime
+    /// loads it again by itself, and a reload for this request would only be
+    /// refused.
     pub async fn ensure_loaded(&self, model_id: u32) -> Result<(), IdleReloadError> {
+        if let Some(by_model) = self.models.preempted_by(model_id) {
+            return Err(IdleReloadError::preempted(model_id, by_model));
+        }
         if self.models.contains_pool(model_id) {
             return Ok(());
         }
@@ -192,13 +220,14 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<BinaryTensorPacket, EngineError> {
         let priority = admitted.priority();
-        let (pool, _activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
         let cancellation = request
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         let timeout_ms = request_timeout_ms(&request);
         let started = Instant::now();
@@ -219,6 +248,8 @@ impl InferenceService {
         } else {
             infer.await
         };
+        let result =
+            result.map_err(|error| error_after_drain(&self.models, model_id, &activity, error));
 
         if result.is_ok() {
             self.telemetry
@@ -239,21 +270,22 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<InferenceStream, EngineError> {
         let priority = admitted.priority();
-        let (pool, activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
         let cancellation = request
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let timeout_ms = request_timeout_ms(&request);
         let kv_room = self
             .kv_room_wait(model_id, timeout_ms, &cancellation)
             .map(|wait| (wait, request.clone()));
         let start = pool.infer_stream(request, priority, force_cpu);
-        let stream = if let Some(timeout_ms) = timeout_ms {
+        let started = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), start).await {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => {
                     cancellation.cancel();
                     return Err(EngineError::timeout(format!(
@@ -262,8 +294,10 @@ impl InferenceService {
                 }
             }
         } else {
-            start.await?
+            start.await
         };
+        let stream =
+            started.map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let stream = match kv_room {
             Some((wait, request)) => {
                 let pool = Arc::clone(&pool);
@@ -276,9 +310,10 @@ impl InferenceService {
         };
 
         let guard = CancelOnDrop(cancellation);
+        let models = Arc::clone(&self.models);
         Ok(Box::pin(stream.map(move |item| {
-            let _hold = (&guard, &activity, &admitted);
-            item
+            let _hold = (&guard, &admitted);
+            item.map_err(|error| error_after_drain(&models, model_id, &activity, error))
         })))
     }
 
@@ -290,7 +325,7 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<OpenAiWireResponse, EngineError> {
         let priority = admitted.priority();
-        let (pool, _activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
         }
@@ -299,6 +334,7 @@ impl InferenceService {
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         let timeout_ms = openai_wire_timeout_ms(&request);
         let started = Instant::now();
@@ -316,6 +352,8 @@ impl InferenceService {
         } else {
             infer.await
         };
+        let result =
+            result.map_err(|error| error_after_drain(&self.models, model_id, &activity, error));
 
         if result.is_ok() {
             self.telemetry
@@ -336,7 +374,7 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
         let priority = admitted.priority();
-        let (pool, activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
         }
@@ -345,12 +383,13 @@ impl InferenceService {
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let guard = CancelOnDrop(cancellation.clone());
         let timeout_ms = openai_wire_timeout_ms(&request);
         let start = pool.infer_openai_wire_stream(request, priority, force_cpu);
-        let response = if let Some(timeout_ms) = timeout_ms {
+        let started = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), start).await {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => {
                     cancellation.cancel();
                     return Err(EngineError::timeout(format!(
@@ -359,14 +398,17 @@ impl InferenceService {
                 }
             }
         } else {
-            start.await?
+            start.await
         };
+        let response =
+            started.map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
 
+        let models = Arc::clone(&self.models);
         Ok(OpenAiWireStreamResponse {
             head: response.head,
             body: Box::pin(response.body.map(move |item| {
-                let _hold = (&guard, &activity, &admitted);
-                item
+                let _hold = (&guard, &admitted);
+                item.map_err(|error| error_after_drain(&models, model_id, &activity, error))
             })),
         })
     }
@@ -439,6 +481,11 @@ impl InferenceService {
                     return Err(EngineError::overloaded("Model pool is overloaded"));
                 }
                 return Ok((pool, activity));
+            }
+            // Being drained, or stopped, for a higher weight: no request
+            // loads it again.
+            if let Some(by_model) = self.models.preempted_by(model_id) {
+                return Err(IdleReloadError::preempted(model_id, by_model).into_engine_error());
             }
             let Some(reloader) = &self.idle_reloader else {
                 break;

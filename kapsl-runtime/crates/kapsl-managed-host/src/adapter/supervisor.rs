@@ -3,8 +3,8 @@
 //! A model that serves is looked at on every tick. Its adapter failed when
 //! the process exited, when the connection to it closed, when it failed
 //! several health checks in a row, or when it did not end a request it was
-//! told to cancel. A failed adapter is stopped as a whole process group.
-//! Only when the group is proven gone is its memory free, and only then is
+//! told to cancel. A failed adapter is stopped with everything it started.
+//! Only when all of it is proven gone is its memory free, and only then is
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 

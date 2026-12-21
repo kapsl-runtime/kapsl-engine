@@ -204,8 +204,24 @@ pub(super) async fn load_runtime_backend(
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
 
     if let Err(error) = backend.load(model_file_path).await {
+        // A backend that takes its KV memory from the engine asks for it
+        // while it loads. What it was refused is read before the unload
+        // ends what its host knows of the replica.
+        let refused_kv = matches!(error, EngineError::ResourceExhausted { .. })
+            .then(|| resources.take_refused_kv_grant(model_id, replica_id))
+            .flatten();
         backend.unload();
-        return Err(Box::new(BackendLoadFailure::new(load_context, error)));
+        let failure = BackendLoadFailure::new(load_context, error);
+        let Some(refused_kv) = refused_kv else {
+            return Err(Box::new(failure));
+        };
+        // The engine itself refused the memory, so this is a denial like
+        // one of the load's own plan: the lifecycle can make room for the
+        // plan and the KV pool together, and load again (#485).
+        return Err(Box::new(
+            MemoryAdmissionFailure::new(owner, priority_weight, &plan, failure.to_string())
+                .needing(&refused_kv),
+        ));
     }
 
     let actual_report = backend.actual_memory();

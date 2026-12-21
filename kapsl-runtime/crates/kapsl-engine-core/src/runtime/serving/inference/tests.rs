@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::runtime::model::{IdleUnloadConfig, LoadedModel};
+use crate::runtime::model::{IdleUnloadConfig, LoadedModel, Preempted};
 use crate::runtime::resources::RuntimePressureConfig;
 use kapsl_auth::ApiPrincipal;
 use kapsl_core::{ModelInfo, ModelRegistry};
@@ -602,6 +602,166 @@ async fn without_idle_reload_a_stopped_model_is_not_loaded_again() {
     assert!(service
         .scheduler_for_transport(&local_caller(), MODEL_ID)
         .is_none());
+}
+
+fn stopped_for_model_nine() -> Preempted {
+    Preempted {
+        by_model: 9,
+        held: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn no_request_reloads_a_model_that_is_stopped_for_a_higher_weight() {
+    // Idle reload is on, and would load the model again if it were idle.
+    let (service, models, loads) = idle_unloaded_service(Ok(()));
+    models.begin_preemption(MODEL_ID, stopped_for_model_nine());
+    models.stop_runtime(MODEL_ID);
+
+    let refusal = service
+        .ensure_loaded(MODEL_ID)
+        .await
+        .expect_err("stopped for model 9");
+    assert!(matches!(refusal, IdleReloadError::Preempted { .. }));
+    assert_eq!(refusal.retry_after_seconds(), Some(15));
+    assert!(
+        refusal.to_string().contains("room for model 9"),
+        "{refusal}"
+    );
+    let error = service
+        .infer(
+            MODEL_ID,
+            request(10),
+            admitted(Priority::LatencyCritical),
+            false,
+        )
+        .await
+        .expect_err("stopped for model 9");
+    assert!(matches!(error, EngineError::ResourceExhausted { .. }));
+    assert!(error.to_string().contains("room for model 9"), "{error}");
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    assert!(!models.contains_pool(MODEL_ID));
+    // A native transport still finds the model, and gets the same answer.
+    assert!(service
+        .scheduler_for_transport(&local_caller(), MODEL_ID)
+        .is_some());
+}
+
+/// Runs until its request is cancelled, like a long generation.
+struct UntilCancelledEngine {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Engine for UntilCancelledEngine {
+    async fn load(&mut self, _model_path: &Path) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        self.entered.notify_one();
+        let Some(cancellation) = request.cancellation.clone() else {
+            return Err(EngineError::backend("the request carries no cancellation"));
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancellation.is_cancelled() {
+            if Instant::now() > deadline {
+                return Err(EngineError::backend("the request was never cancelled"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(EngineError::cancelled("cancelled"))
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> kapsl_engine_api::EngineStream {
+        let packet = request.input.clone();
+        Box::pin(futures::stream::once(async move { Ok(packet) }))
+    }
+
+    fn unload(&mut self) {}
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_a_drain_cancels_fails_with_the_reason_its_model_was_stopped() {
+    let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let engine: EngineHandle = Arc::new(UntilCancelledEngine {
+        entered: entered.clone(),
+    });
+    let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
+    let pool = ReplicaPool::new();
+    pool.add_replica(0, scheduler);
+    models.install_loaded(
+        MODEL_ID,
+        PathBuf::from("/test/model"),
+        Arc::new(pool),
+        vec![],
+    );
+    let pressure = ResourcePressure::new(
+        Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8)),
+        pressure_config(),
+    );
+    let service = InferenceService::new(
+        models.clone(),
+        pressure,
+        Arc::new(ModelTelemetry::default()),
+    );
+    let running = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .infer(
+                    MODEL_ID,
+                    request(10),
+                    admitted(Priority::LatencyCritical),
+                    false,
+                )
+                .await
+        }
+    });
+    entered.notified().await;
+
+    // The drain closes the model: a new request is refused with the reason
+    // and the one that runs goes on.
+    let activity = models.activity(MODEL_ID).expect("loaded");
+    models.begin_preemption(MODEL_ID, stopped_for_model_nine());
+    activity.close_to_new_requests();
+    let refused = service
+        .infer(
+            MODEL_ID,
+            request(10),
+            admitted(Priority::LatencyCritical),
+            false,
+        )
+        .await
+        .expect_err("closed to new requests");
+    assert!(matches!(refused, EngineError::ResourceExhausted { .. }));
+    assert!(
+        refused.to_string().contains("room for model 9"),
+        "{refused}"
+    );
+    assert_eq!(activity.in_flight(), 1);
+
+    // The grace period ends.
+    assert_eq!(activity.cancel_in_flight(), 1);
+    assert!(activity.wait_until_quiet(Duration::from_secs(10)).await);
+    let error = running
+        .await
+        .expect("the request task ended")
+        .expect_err("cancelled by the drain");
+    assert!(
+        matches!(error, EngineError::ResourceExhausted { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("room for model 9"), "{error}");
 }
 
 #[tokio::test]

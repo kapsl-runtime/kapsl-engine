@@ -57,6 +57,10 @@ impl fmt::Display for ReleaseLevel {
 pub(crate) enum ReclaimTrigger {
     /// A model's load or replica was refused for memory.
     Demand { model_id: u32, priority_weight: u32 },
+    /// A model that starts with the runtime was refused for memory. It may
+    /// take the KV memory a `Demand` may, and it stops no model: the
+    /// operator asked for every model that starts with the runtime.
+    StartupLoad { model_id: u32, priority_weight: u32 },
     /// A model's KV pool could not grow for lack of room. It may take what a
     /// `Demand` may, except KV from a pool of its own weight that grew a
     /// moment ago (see [`ReclaimPolicy::kv_growth_guard`]).
@@ -79,6 +83,9 @@ pub(crate) struct ReclaimPolicy {
     /// How long a KV pool that grew is left alone by the KV growth of
     /// another model of the same weight.
     pub(crate) kv_growth_guard: Duration,
+    /// Whether the load of a model may drain and stop a model of a lower
+    /// weight that is serving requests.
+    pub(crate) drain_busy: bool,
 }
 
 impl Default for ReclaimPolicy {
@@ -88,12 +95,16 @@ impl Default for ReclaimPolicy {
             pressure_may_unload: false,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
             kv_growth_guard: DEFAULT_KV_GROWTH_GUARD,
+            drain_busy: false,
         }
     }
 }
 
 /// Default for `--reclaim-idle-floor-seconds`.
 pub const DEFAULT_RECLAIM_IDLE_FLOOR: Duration = Duration::from_secs(300);
+/// Default for `--preempt-grace-seconds`: how long the requests of a model
+/// that is stopped for a higher weight may still run.
+pub const DEFAULT_PREEMPT_GRACE: Duration = Duration::from_secs(30);
 /// Default idle half-life of the chance that a model is needed again.
 pub(crate) const DEFAULT_REUSE_HALF_LIFE: Duration = Duration::from_secs(300);
 /// Reload time assumed for a model whose load was never measured, when no
@@ -169,6 +180,12 @@ pub(crate) enum ReclaimAction {
     },
     /// Stop the primary and every replica still running.
     StopModel,
+    /// The same for a model that is serving: close it to new requests, give
+    /// the running ones the grace period, cancel what is left, then stop it.
+    /// `for_model` is the model whose load takes the room.
+    DrainModel {
+        for_model: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +294,10 @@ fn may_trim(model: &ReclaimModel, trigger: ReclaimTrigger) -> bool {
             model_id,
             priority_weight,
         }
+        | ReclaimTrigger::StartupLoad {
+            model_id,
+            priority_weight,
+        }
         | ReclaimTrigger::KvGrowth {
             model_id,
             priority_weight,
@@ -381,7 +402,28 @@ fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPol
                             .equal_weight_idle_floor
                             .is_some_and(|floor| idle_for >= floor)))
         }
+        ReclaimTrigger::StartupLoad { .. } => false,
         ReclaimTrigger::Pressure => policy.pressure_may_unload,
+    }
+}
+
+/// The model whose load may drain `model` and stop it while it serves
+/// requests. Only a refused load of a higher weight may; the growth of a KV
+/// pool, pressure, and a model that starts with the runtime never do.
+fn may_drain(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPolicy) -> Option<u32> {
+    let busy = model.idle_for.is_none() || model.queued;
+    match trigger {
+        ReclaimTrigger::Demand {
+            model_id,
+            priority_weight,
+        } if policy.drain_busy
+            && busy
+            && model.model_id != model_id
+            && model.priority_weight < priority_weight =>
+        {
+            Some(model_id)
+        }
+        _ => None,
     }
 }
 
@@ -399,10 +441,13 @@ fn expected_reload_cost(model: &ReclaimModel, policy: &ReclaimPolicy) -> f64 {
 /// 1. KV slack (L1) from every model the trigger may trim; it costs no
 ///    service, so it goes before anything is stopped. A pool gives only the
 ///    blocks the need calls for, the pool with the most to give first.
-/// 2. Unloads (L4), by priority weight from lowest to highest. Priority is
-///    a hard order: a higher weight is reached only after every lower-weight
-///    option has been taken.
+/// 2. Unloads (L4) of idle models, by priority weight from lowest to
+///    highest. Priority is a hard order: a higher weight is reached only
+///    after every lower-weight option has been taken.
 /// 3. Within one weight, by expected reload cost per useful byte.
+/// 4. For a refused load, and when the policy allows it: models of a lower
+///    weight that are serving, drained and then stopped, in the same order.
+///    An idle model the drains made unnecessary stays loaded.
 ///
 /// Within one model, extra replicas go before the primary, highest replica
 /// ID first. The returned plan holds steps even when they fall short; the
@@ -421,7 +466,7 @@ pub(crate) fn plan_reclaim(
     let mut steps = Vec::new();
     // KV bytes already counted per (model, replica), so a later unload of
     // the same replica counts only what is left.
-    let mut trimmed = HashMap::<(u32, u32), Vec<(MemoryDomain, usize)>>::new();
+    let mut trimmed = CountedBytes::new();
 
     let mut trims = models
         .iter()
@@ -467,7 +512,7 @@ pub(crate) fn plan_reclaim(
     }
 
     // Each model offers its extra replicas, highest ID first, then itself.
-    let mut queues = models
+    let idle = models
         .iter()
         .filter(|model| may_unload(model, trigger, policy))
         .map(|model| {
@@ -477,58 +522,120 @@ pub(crate) fn plan_reclaim(
                 .filter(|replica| replica.replica_id != 0)
                 .collect::<Vec<_>>();
             replicas.sort_by_key(|replica| Reverse(replica.replica_id));
-            (model, VecDeque::from(replicas), false)
+            UnloadQueue {
+                model,
+                replicas: VecDeque::from(replicas),
+                whole: ReclaimAction::StopModel,
+                done: false,
+            }
         })
         .collect::<Vec<_>>();
-    let unload_bytes =
-        |model: &ReclaimModel,
-         replica: &ReclaimReplica,
-         trimmed: &HashMap<(u32, u32), Vec<(MemoryDomain, usize)>>| {
-            trimmed
-                .get(&(model.model_id, replica.replica_id))
-                .map_or_else(
-                    || replica.bytes.clone(),
-                    |already| subtract_domain_bytes(&replica.bytes, already),
-                )
-        };
+    take_unloads(idle, &mut remaining, &mut trimmed, &mut steps, policy);
 
+    // Models that are serving come last, and only as a whole: requests are
+    // counted per model, so one replica cannot be drained by itself.
+    if !remaining.is_empty() {
+        let busy = models
+            .iter()
+            .filter_map(|model| {
+                may_drain(model, trigger, policy).map(|for_model| UnloadQueue {
+                    model,
+                    replicas: VecDeque::new(),
+                    whole: ReclaimAction::DrainModel { for_model },
+                    done: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let drains_from = steps.len();
+        take_unloads(busy, &mut remaining, &mut trimmed, &mut steps, policy);
+        if remaining.is_empty() && steps.len() > drains_from {
+            spare_idle_models(&mut steps, need);
+        }
+    }
+
+    ReclaimPlan {
+        steps,
+        shortfall: remaining,
+    }
+}
+
+/// One model in a tier of unloads: its extra replicas, offered one at a
+/// time, and then the model as a whole.
+struct UnloadQueue<'a> {
+    model: &'a ReclaimModel,
+    /// Extra replicas not yet taken, the next one in front.
+    replicas: VecDeque<&'a ReclaimReplica>,
+    /// The action that takes the whole model.
+    whole: ReclaimAction,
+    /// The model was taken, or it has nothing useful left to give.
+    done: bool,
+}
+
+/// Bytes a plan already counts per (model, replica), so a later step for the
+/// same replica counts only what is left.
+type CountedBytes = HashMap<(u32, u32), Vec<(MemoryDomain, usize)>>;
+
+/// What unloading `replica` frees beyond the bytes already counted for it.
+fn unload_bytes(
+    model: &ReclaimModel,
+    replica: &ReclaimReplica,
+    counted: &CountedBytes,
+) -> Vec<(MemoryDomain, usize)> {
+    counted
+        .get(&(model.model_id, replica.replica_id))
+        .map_or_else(
+            || replica.bytes.clone(),
+            |already| subtract_domain_bytes(&replica.bytes, already),
+        )
+}
+
+/// Take unloads from `queues`, the best by [`UnloadOption::cmp_rank`] each
+/// time, until the need is covered or nothing useful is left.
+fn take_unloads(
+    mut queues: Vec<UnloadQueue<'_>>,
+    remaining: &mut Vec<(MemoryDomain, usize)>,
+    counted: &mut CountedBytes,
+    steps: &mut Vec<ReclaimStep>,
+    policy: &ReclaimPolicy,
+) {
     while !remaining.is_empty() {
         let mut best: Option<UnloadOption<'_>> = None;
-        for (index, (model, queue, done)) in queues.iter_mut().enumerate() {
-            let model: &ReclaimModel = *model;
-            if *done {
+        for (index, queue) in queues.iter_mut().enumerate() {
+            if queue.done {
                 continue;
             }
+            let model = queue.model;
             // Skip extra replicas that free nothing useful; they keep running.
             while queue
+                .replicas
                 .front()
-                .is_some_and(|replica| useful_bytes(&replica.bytes, &remaining) == 0)
+                .is_some_and(|replica| useful_bytes(&replica.bytes, &remaining[..]) == 0)
             {
-                queue.pop_front();
+                queue.replicas.pop_front();
             }
-            let (bytes, action) = match queue.front() {
+            let (bytes, action) = match queue.replicas.front() {
                 Some(replica) => (
-                    unload_bytes(model, replica, &trimmed),
+                    unload_bytes(model, replica, counted),
                     ReclaimAction::RemoveReplica {
                         replica_id: replica.replica_id,
                         unique_id: replica.unique_id,
                     },
                 ),
                 None => {
-                    // Stopping the model stops every replica not yet taken.
+                    // Taking the model takes every replica not yet taken.
                     let mut bytes = Vec::new();
                     for replica in &model.replicas {
-                        for (domain, held) in unload_bytes(model, replica, &trimmed) {
+                        for (domain, held) in unload_bytes(model, replica, counted) {
                             add_domain_bytes(&mut bytes, &domain, held);
                         }
                     }
-                    (bytes, ReclaimAction::StopModel)
+                    (bytes, queue.whole.clone())
                 }
             };
-            let useful = useful_bytes(&bytes, &remaining);
+            let useful = useful_bytes(&bytes, &remaining[..]);
             if useful == 0 {
-                if matches!(action, ReclaimAction::StopModel) {
-                    *done = true;
+                if queue.replicas.is_empty() {
+                    queue.done = true;
                 }
                 continue;
             }
@@ -549,6 +656,7 @@ pub(crate) fn plan_reclaim(
         }
         let Some(UnloadOption {
             index,
+            model,
             bytes,
             action,
             ..
@@ -556,17 +664,17 @@ pub(crate) fn plan_reclaim(
         else {
             break;
         };
-        let (model, queue, done) = &mut queues[index];
+        let queue = &mut queues[index];
         match &action {
             ReclaimAction::RemoveReplica { replica_id, .. } => {
-                queue.pop_front();
-                // Counted now, so stopping the model later does not count
-                // this replica twice.
-                trimmed.insert((model.model_id, *replica_id), bytes.clone());
+                queue.replicas.pop_front();
+                // Counted now, so taking the model later does not count this
+                // replica twice.
+                counted.insert((model.model_id, *replica_id), bytes.clone());
             }
-            _ => *done = true,
+            _ => queue.done = true,
         }
-        cover_need(&mut remaining, &bytes);
+        cover_need(remaining, &bytes);
         steps.push(ReclaimStep {
             model_id: model.model_id,
             priority_weight: model.priority_weight,
@@ -575,10 +683,38 @@ pub(crate) fn plan_reclaim(
             bytes,
         });
     }
+}
 
-    ReclaimPlan {
-        steps,
-        shortfall: remaining,
+/// Whether a step unloads a model, or one of its replicas, that is idle.
+fn unloads_idle(step: &ReclaimStep) -> bool {
+    matches!(
+        step.action,
+        ReclaimAction::RemoveReplica { .. } | ReclaimAction::StopModel
+    )
+}
+
+/// Drop the unloads of idle models that the drains made unnecessary.
+///
+/// Idle models are taken first, because stopping one fails no request. When
+/// they do not cover the need, a busy model is drained too, and what it
+/// frees may be enough for some of the idle models to stay loaded. The one
+/// taken last is the most costly to reload, so it is the first to stay.
+fn spare_idle_models(steps: &mut Vec<ReclaimStep>, need: &[(MemoryDomain, usize)]) {
+    let mut taken = Vec::new();
+    for step in steps.iter().rev().filter(|step| unloads_idle(step)) {
+        if !taken.contains(&step.model_id) {
+            taken.push(step.model_id);
+        }
+    }
+    for model_id in taken {
+        let unloads_it = |step: &ReclaimStep| step.model_id == model_id && unloads_idle(step);
+        let mut left = need.to_vec();
+        for step in steps.iter().filter(|step| !unloads_it(step)) {
+            cover_need(&mut left, &step.bytes);
+        }
+        if left.is_empty() {
+            steps.retain(|step| !unloads_it(step));
+        }
     }
 }
 
@@ -724,6 +860,35 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_load_takes_kv_slack_and_stops_no_model() {
+        let startup = ReclaimTrigger::StartupLoad {
+            model_id: 9,
+            priority_weight: 5,
+        };
+        let models = [
+            model(1, 1, Some(3600), 10),
+            with_trim(model(2, 1, Some(10), 8), 4),
+        ];
+        let plan = plan_reclaim(&models, &need(3), startup, &ReclaimPolicy::default());
+        assert!(plan.covers_need());
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Kv)]);
+
+        // Past the slack a demand unloads the idle lower-weight model. A
+        // startup load leaves it and stays short.
+        let plan = plan_reclaim(&models, &need(6), startup, &ReclaimPolicy::default());
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Kv)]);
+        assert_eq!(plan.shortfall, need(2));
+        let plan = plan_reclaim(&models, &need(6), demand(9, 5), &ReclaimPolicy::default());
+        assert!(plan.covers_need());
+        assert!(actions(&plan).contains(&(1, ReleaseLevel::Unload)));
+
+        // Like a demand, it takes nothing from a higher weight.
+        let heavier = [with_trim(model(1, 7, Some(7200), 8), 4)];
+        let plan = plan_reclaim(&heavier, &need(2), startup, &ReclaimPolicy::default());
+        assert!(plan.steps.is_empty());
+    }
+
+    #[test]
     fn a_lower_weight_is_unloaded_before_a_higher_one_however_long_idle() {
         let models = [model(1, 5, Some(7200), 8), model(2, 1, Some(60), 8)];
         let plan = plan_reclaim(&models, &need(4), demand(9, 10), &ReclaimPolicy::default());
@@ -794,6 +959,132 @@ mod tests {
         );
         assert_eq!(plan.shortfall, need(2));
         assert!(!plan.covers_need());
+    }
+
+    fn draining() -> ReclaimPolicy {
+        ReclaimPolicy {
+            drain_busy: true,
+            ..ReclaimPolicy::default()
+        }
+    }
+
+    fn drains(plan: &ReclaimPlan) -> Vec<(u32, u32)> {
+        plan.steps
+            .iter()
+            .filter_map(|step| match step.action {
+                ReclaimAction::DrainModel { for_model } => Some((step.model_id, for_model)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_busy_lower_weight_model_is_drained_after_everything_idle() {
+        let models = [model(1, 1, Some(60), 4), with_trim(model(2, 1, None, 8), 2)];
+        let plan = plan_reclaim(&models, &need(9), demand(9, 5), &draining());
+        assert!(plan.covers_need());
+        assert_eq!(
+            actions(&plan),
+            [
+                (2, ReleaseLevel::Kv),
+                (1, ReleaseLevel::Unload),
+                (2, ReleaseLevel::Unload)
+            ]
+        );
+        assert_eq!(drains(&plan), [(2, 9)]);
+        // The drain counts what the trim left.
+        assert_eq!(plan.steps[2].bytes, need(6));
+
+        // Turned off, the busy model keeps everything but its KV slack.
+        let plan = plan_reclaim(&models, &need(9), demand(9, 5), &ReclaimPolicy::default());
+        assert!(drains(&plan).is_empty());
+        assert_eq!(plan.shortfall, need(3));
+    }
+
+    #[test]
+    fn only_the_load_of_a_higher_weight_drains_a_busy_model() {
+        let busy = [model(1, 5, None, 8)];
+        let queued = [ReclaimModel {
+            queued: true,
+            ..model(1, 1, Some(7200), 8)
+        }];
+        // The same weight never drains, however the other model is doing.
+        let plan = plan_reclaim(&busy, &need(4), demand(9, 5), &draining());
+        assert!(plan.steps.is_empty());
+        // Nor does the model that asks drain itself.
+        let plan = plan_reclaim(&busy, &need(4), demand(1, 9), &draining());
+        assert!(plan.steps.is_empty());
+        // A higher weight does, and a model with requests queued is busy.
+        let plan = plan_reclaim(&busy, &need(4), demand(9, 6), &draining());
+        assert_eq!(drains(&plan), [(1, 9)]);
+        let plan = plan_reclaim(&queued, &need(4), demand(9, 6), &draining());
+        assert_eq!(drains(&plan), [(1, 9)]);
+
+        // KV growth, pressure, and a model that starts with the runtime
+        // leave a busy model alone.
+        let pressure = ReclaimPolicy {
+            pressure_may_unload: true,
+            ..draining()
+        };
+        let startup = ReclaimTrigger::StartupLoad {
+            model_id: 9,
+            priority_weight: 9,
+        };
+        for (trigger, policy) in [
+            (kv_growth(9, 9), draining()),
+            (ReclaimTrigger::Pressure, pressure),
+            (startup, draining()),
+        ] {
+            let plan = plan_reclaim(&busy, &need(4), trigger, &policy);
+            assert!(plan.steps.is_empty(), "{trigger:?}");
+            assert_eq!(plan.shortfall, need(4));
+        }
+    }
+
+    #[test]
+    fn busy_models_are_drained_lowest_weight_first_and_whole() {
+        let mut two_replicas = model(1, 2, None, 6);
+        two_replicas.replicas.push(replica(1, 6));
+        let models = [two_replicas, model(2, 1, None, 4)];
+
+        let plan = plan_reclaim(&models, &need(3), demand(9, 5), &draining());
+        assert!(plan.covers_need());
+        assert_eq!(drains(&plan), [(2, 9)]);
+
+        // The next weight goes as one model, its extra replica with it.
+        let plan = plan_reclaim(&models, &need(10), demand(9, 5), &draining());
+        assert!(plan.covers_need());
+        assert_eq!(drains(&plan), [(2, 9), (1, 9)]);
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[1].bytes, need(12));
+
+        // Short of the need, the plan says so and the caller runs none of it.
+        let plan = plan_reclaim(&models, &need(20), demand(9, 5), &draining());
+        assert_eq!(plan.shortfall, need(4));
+    }
+
+    #[test]
+    fn an_idle_model_stays_when_the_drains_make_the_room_without_it() {
+        let models = [
+            model(1, 1, Some(3600), 4),
+            model(2, 1, Some(60), 3),
+            model(3, 1, None, 12),
+        ];
+        // Both idle models are too small together, so the busy one goes,
+        // and by itself it frees enough.
+        let plan = plan_reclaim(&models, &need(10), demand(9, 5), &draining());
+        assert!(plan.covers_need());
+        assert_eq!(actions(&plan), [(3, ReleaseLevel::Unload)]);
+        assert_eq!(drains(&plan), [(3, 9)]);
+
+        // A need above what the busy model holds takes one idle model too:
+        // the one idle longer, which is the less likely to be needed again.
+        let plan = plan_reclaim(&models, &need(15), demand(9, 5), &draining());
+        assert!(plan.covers_need());
+        assert_eq!(
+            actions(&plan),
+            [(1, ReleaseLevel::Unload), (3, ReleaseLevel::Unload)]
+        );
     }
 
     #[test]
