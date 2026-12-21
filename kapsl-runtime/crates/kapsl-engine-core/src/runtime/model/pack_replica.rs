@@ -88,7 +88,7 @@ pub(super) async fn load_pack_replica(
         }
     }
 
-    let backend = host.create_engine(
+    let backend = host.spin_up(
         &resources,
         PackReplicaRequest {
             pack: &installed,

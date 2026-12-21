@@ -202,7 +202,7 @@ impl PackHost for ScriptedHost {
         self.mode
     }
 
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
         _resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,

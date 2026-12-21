@@ -2,11 +2,16 @@
 //! engines on it.
 
 use crate::native::kv_native::NativeKvHost;
-use crate::native::{load_native_backend_pack, native_pack_engine, ActiveNativePack};
+use crate::native::lifecycle::NativeReplica;
+use crate::native::{
+    load_native_backend_pack, native_pack_engine, ActiveNativePack, NativePackInstance,
+};
 use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::model::InstalledPack;
-use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_engine_core::runtime::resources::{
+    PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources,
+};
 use kapsl_pack_manifest::{ExecutionMode, KvMode, PackManifest, BACKEND_DEVICE_ALLOCATION};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -92,6 +97,8 @@ impl From<&PackManifest> for NativePackManifest {
 #[derive(Default)]
 pub struct NativePackHost {
     active: Mutex<Vec<Arc<ActiveNativePack>>>,
+    /// The replicas the host spun up whose engines the runtime still holds.
+    replicas: Mutex<Vec<Arc<NativeReplica>>>,
 }
 
 impl NativePackHost {
@@ -148,17 +155,28 @@ impl NativePackHost {
         }
         self.activate(&NativePackManifest::from(manifest), &pack.root)
     }
+
+    /// Keep the lifecycle of a replica the host spun up, for as long as the
+    /// runtime holds the replica's engine.
+    fn register(&self, model_id: u32, replica_id: u32, instance: &Arc<NativePackInstance>) {
+        let mut replicas = self
+            .replicas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        replicas.retain(|replica| replica.is_alive());
+        replicas.push(Arc::new(NativeReplica::new(model_id, replica_id, instance)));
+    }
 }
 
 /// The replicas of a native pack are engines inside the process. The model
 /// runtime owns them, so the host keeps the port's defaults for KV memory
-/// and shutdown.
+/// and for the shutdown of the process.
 impl PackHost for NativePackHost {
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Native
     }
 
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
         resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
@@ -174,7 +192,7 @@ impl PackHost for NativePackHost {
         let pack = self.activate_installed(replica.pack)?;
         let settings = replica.settings.as_object().clone();
         let kv = engine_kv(resources, &replica, device_id)?;
-        native_pack_engine(
+        let engine = native_pack_engine(
             pack,
             replica.manifest,
             resources,
@@ -183,7 +201,19 @@ impl PackHost for NativePackHost {
             replica.replica_id,
             &settings,
             kv,
-        )
+        )?;
+        self.register(replica.model_id, replica.replica_id, &engine.instance);
+        Ok(Box::new(engine))
+    }
+
+    fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.replicas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|replica| replica.model_id == model_id && replica.is_alive())
+            .map(|replica| Arc::clone(replica) as Arc<dyn ReplicaLifecycle>)
+            .collect()
     }
 }
 

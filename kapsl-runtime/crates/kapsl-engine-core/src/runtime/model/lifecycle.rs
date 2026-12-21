@@ -1,6 +1,6 @@
 use crate::runtime::memory::{MemorySnapshot, MemorySnapshotRow};
 use crate::runtime::model::manager::ModelManager;
-use crate::runtime::resources::RuntimeResources;
+use crate::runtime::resources::{RuntimeResources, TearDown};
 use kapsl_core::{ModelInfo, ModelStatus};
 
 pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) -> usize {
@@ -10,6 +10,15 @@ pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) ->
         .filter(|row| row.owner.model_id == model_id)
         .map(MemorySnapshotRow::used_bytes)
         .fold(0usize, usize::saturating_add)
+}
+
+/// How the replicas of a model that is stopped end.
+#[derive(Clone, Copy)]
+enum Release {
+    /// The model is expected to serve again: its replicas are idled.
+    Idle,
+    /// The model was stopped or removed: its replicas are torn down.
+    TearDown,
 }
 
 /// Stop every runtime replica for one logical model and retain its registry
@@ -23,26 +32,50 @@ pub(crate) fn stop_model_and_replicas(
     models: &ModelManager,
     resources: &RuntimeResources,
 ) -> Result<Vec<ModelInfo>, String> {
+    release_model_and_replicas(base_model_id, models, resources, Release::TearDown)
+}
+
+/// Stop every runtime replica of a model that serves nothing and is expected
+/// to serve again: one the idle unloader or the memory reclaim stops. Its
+/// replicas are idled, so each placement keeps what makes the next start
+/// sooner. Otherwise as [`stop_model_and_replicas`].
+pub(crate) fn idle_model_and_replicas(
+    base_model_id: u32,
+    models: &ModelManager,
+    resources: &RuntimeResources,
+) -> Result<Vec<ModelInfo>, String> {
+    release_model_and_replicas(base_model_id, models, resources, Release::Idle)
+}
+
+fn release_model_and_replicas(
+    base_model_id: u32,
+    models: &ModelManager,
+    resources: &RuntimeResources,
+    release: Release,
+) -> Result<Vec<ModelInfo>, String> {
     let replicas = models.registry().list_replicas(base_model_id);
 
-    // A pack host's replica may run outside this process and import
-    // Kapsl-owned CUDA memory. Prove that its process group has exited and
-    // retire its KV participant before removing the scheduler and engine
-    // handles that release ordinary model authority. If the fence fails,
-    // keep the runtime and its charges.
-    for host in resources.pack_hosts() {
-        let mode = host.execution_mode().as_str();
-        match host.shutdown_model(base_model_id) {
-            Ok(count) if count > 0 => {
-                log::info!("Stopped {count} {mode} pack runtime(s) for model {base_model_id}")
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return Err(format!(
-                    "{mode} pack teardown for model {base_model_id} did not complete: {error}"
-                ));
-            }
+    // A replica may run outside this process and import Kapsl-owned CUDA
+    // memory. Its lifecycle proves that nothing of it is left before the
+    // scheduler and engine handles that release ordinary model authority
+    // are removed. If the proof fails, keep the runtime and its charges.
+    let mut ended = 0_usize;
+    for lifecycle in resources.replica_lifecycles(base_model_id) {
+        let (outcome, verb) = match release {
+            Release::Idle => (lifecycle.idle(), "idled"),
+            Release::TearDown => (lifecycle.tear_down(), "torn down"),
+        };
+        if let TearDown::Unproven(reason) = outcome {
+            return Err(format!(
+                "replica {} of model {base_model_id} ({}) could not be {verb}: {reason}",
+                lifecycle.replica_id(),
+                lifecycle.placement().as_str()
+            ));
         }
+        ended += 1;
+    }
+    if ended > 0 {
+        log::info!("Ended {ended} replica(s) of model {base_model_id} through their lifecycles");
     }
 
     for replica in &replicas {
@@ -208,11 +241,10 @@ mod tests {
         );
     }
 
-    /// A replica a pack host runs outside the process is fenced before the
-    /// model's handles go: a host that cannot prove its replicas are gone
-    /// keeps the model as it is.
+    /// A replica is ended through its lifecycle before the model's handles
+    /// go: a replica that cannot be proven gone keeps the model as it is.
     #[tokio::test]
-    async fn a_pack_host_fences_its_replicas_before_a_model_stops() {
+    async fn a_replica_is_torn_down_before_its_model_stops() {
         use crate::runtime::resources::ScriptedPackHost;
 
         let registry = Arc::new(ModelRegistry::new());
@@ -234,17 +266,52 @@ mod tests {
         resources.install_pack_host(host.clone()).unwrap();
         let _lifecycle_guard = models.lock_lifecycle(7).await;
 
-        *host.shutdown_error.lock().unwrap() = Some("the adapter is still running".to_string());
+        *host.tear_down_error.lock().unwrap() = Some("the adapter is still running".to_string());
         assert_eq!(
             stop_model_and_replicas(7, &models, &resources).unwrap_err(),
-            "managed pack teardown for model 7 did not complete: the adapter is still running"
+            "replica 0 of model 7 (process) could not be torn down: the adapter is still running"
+        );
+        assert_eq!(
+            idle_model_and_replicas(7, &models, &resources).unwrap_err(),
+            "replica 0 of model 7 (process) could not be idled: the adapter is still running"
         );
         assert!(models.contains_pool(7));
         assert_eq!(registry.count_active_replicas(7), 1);
 
-        *host.shutdown_error.lock().unwrap() = None;
+        *host.tear_down_error.lock().unwrap() = None;
         stop_model_and_replicas(7, &models, &resources).unwrap();
-        assert_eq!(host.calls(), ["stop model 7"]);
+        assert_eq!(host.calls(), ["tear down model 7"]);
+        assert!(!models.contains_pool(7));
+        assert_eq!(registry.count_active_replicas(7), 0);
+    }
+
+    /// A model that is stopped to serve again later has its replicas idled,
+    /// not torn down.
+    #[tokio::test]
+    async fn a_model_that_will_serve_again_has_its_replicas_idled() {
+        use crate::runtime::resources::ScriptedPackHost;
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            7,
+            "model".to_string(),
+            "1".to_string(),
+            "safetensors".to_string(),
+            "example".to_string(),
+            "basic".to_string(),
+            "/tmp/model.aimod".to_string(),
+        ));
+        let models = ModelManager::new(registry.clone());
+        let pool: Arc<ReplicaPool<Scheduler>> = Arc::new(ReplicaPool::new());
+        models.install_loaded(7, PathBuf::from("/tmp/model.aimod"), pool, Vec::new());
+        let resources = RuntimeResources::new(&test_device_info(), NoBackendPacks::shared())
+            .expect("runtime resources");
+        let host = Arc::new(ScriptedPackHost::default());
+        resources.install_pack_host(host.clone()).unwrap();
+        let _lifecycle_guard = models.lock_lifecycle(7).await;
+
+        idle_model_and_replicas(7, &models, &resources).unwrap();
+        assert_eq!(host.calls(), ["idle model 7"]);
         assert!(!models.contains_pool(7));
         assert_eq!(registry.count_active_replicas(7), 0);
     }

@@ -19,12 +19,14 @@ mod cuda_versions;
 mod gpu_sampler;
 mod monitor;
 mod pack_hosts;
+mod replica_lifecycle;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
 pub use monitor::*;
 pub use pack_hosts::*;
+pub use replica_lifecycle::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
 pub struct ResourcePressure {
@@ -228,6 +230,14 @@ impl RuntimeResources {
     /// Every installed pack host, in installation order.
     pub fn pack_hosts(&self) -> Vec<Arc<dyn PackHost>> {
         self.pack_hosts.read().clone()
+    }
+
+    /// The lifecycle of each replica of the model, across every pack host.
+    pub fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.pack_hosts()
+            .into_iter()
+            .flat_map(|host| host.replica_lifecycles(model_id))
+            .collect()
     }
 
     /// The ledger owner each out-of-process replica's KV pool is charged to,

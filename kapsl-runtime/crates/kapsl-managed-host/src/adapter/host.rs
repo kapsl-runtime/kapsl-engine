@@ -7,6 +7,7 @@ use super::kv::{participant_base, KvLink};
 use super::kv_resize::ResizePolicy;
 use super::launch::Launch;
 use super::launcher::AdapterLauncher;
+use super::lifecycle::{ManagedLifecycle, Replicas};
 use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
@@ -17,12 +18,14 @@ use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLaunche
 use kapsl_engine_core::runtime::memory::{
     KvGrowthDemand, KvTrimCandidate, MemoryDomain, MemoryOwner,
 };
-use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_engine_core::runtime::resources::{
+    PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources, TearDown,
+};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
@@ -37,7 +40,7 @@ pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
     launcher: Arc<dyn AdapterLauncher>,
-    replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
+    replicas: Replicas,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
     supervision: Supervision,
@@ -195,6 +198,22 @@ impl ManagedPackHost {
         of_model.retain(|candidate| candidate.strong_count() > 0);
         of_model.push(Arc::downgrade(replica));
     }
+
+    /// The lifecycle of each replica the host knows: of `model_id`, or of
+    /// every model. A replica that was stopped and could not be proven gone
+    /// is among them, so that it can be stopped again.
+    fn lifecycles(&self, model_id: Option<u32>) -> Vec<ManagedLifecycle> {
+        self.replicas
+            .lock()
+            .iter()
+            .filter(|(model, _)| model_id.is_none_or(|wanted| wanted == **model))
+            .flat_map(|(_, of_model)| of_model.iter().filter_map(Weak::upgrade))
+            .map(|replica| ManagedLifecycle {
+                replica,
+                replicas: Arc::clone(&self.replicas),
+            })
+            .collect()
+    }
 }
 
 /// A directory only the engine's user can enter: it holds the adapter's log
@@ -261,7 +280,7 @@ impl PackHost for ManagedPackHost {
     /// Start the pack's adapter for the replica, check it against the signed
     /// manifest and initialize it. The model is planned, admitted and loaded
     /// through the engine this returns.
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
         _resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
@@ -513,46 +532,22 @@ impl PackHost for ManagedPackHost {
         }
     }
 
-    /// Stop the adapters of a model's replicas at the lifecycle boundary,
+    /// The runtime stops the adapters of a model's replicas through these,
     /// without waiting for the scheduler to drop their engines.
-    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
-        let replicas = self
-            .replicas
-            .lock()
-            .remove(&model_id)
-            .unwrap_or_default()
+    fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.lifecycles(Some(model_id))
             .into_iter()
-            .filter_map(|replica| replica.upgrade())
-            .collect::<Vec<_>>();
-        let still_running = replicas
-            .iter()
-            .filter(|replica| !replica.stop())
-            .map(|replica| replica.label().to_string())
-            .collect::<Vec<_>>();
-        if still_running.is_empty() {
-            return Ok(replicas.len());
-        }
-        // They stay known, so a later stop can try again.
-        self.replicas
-            .lock()
-            .entry(model_id)
-            .or_default()
-            .extend(replicas.iter().map(Arc::downgrade));
-        Err(format!(
-            "{} could not be stopped completely: a process of its adapter may be alive, or its \
-             KV participants are not retired",
-            still_running.join(", ")
-        ))
+            .map(|lifecycle| Arc::new(lifecycle) as Arc<dyn ReplicaLifecycle>)
+            .collect()
     }
 
     fn shutdown_all(&self) -> Result<usize, String> {
-        let model_ids = self.replicas.lock().keys().copied().collect::<Vec<_>>();
         let mut stopped = 0_usize;
         let mut failures = Vec::new();
-        for model_id in model_ids {
-            match self.shutdown_model(model_id) {
-                Ok(count) => stopped = stopped.saturating_add(count),
-                Err(error) => failures.push(error),
+        for lifecycle in self.lifecycles(None) {
+            match lifecycle.tear_down() {
+                TearDown::Proven => stopped = stopped.saturating_add(1),
+                TearDown::Unproven(reason) => failures.push(reason),
             }
         }
         if failures.is_empty() {

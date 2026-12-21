@@ -135,14 +135,12 @@ async fn the_model_runtime_serves_a_model_on_a_pack_it_knows_only_by_its_manifes
         .expect("the model is listed");
     assert_eq!(listed.device, "cpu");
 
-    // The lifecycle stops a model's adapters through the hosts it was given.
-    let stopped: usize = fixture
-        .resources
-        .pack_hosts()
-        .iter()
-        .map(|host| host.shutdown_model(MODEL).unwrap())
-        .sum();
-    assert_eq!(stopped, 1);
+    // The runtime ends a model's replicas through the lifecycles its hosts
+    // keep.
+    let lifecycles = fixture.resources.replica_lifecycles(MODEL);
+    assert_eq!(lifecycles.len(), 1);
+    assert_eq!(lifecycles[0].stage(), LifecycleStage::Ready);
+    assert_eq!(lifecycles[0].tear_down(), TearDown::Proven);
     let error = engine.infer(&tensor(&[1])).unwrap_err();
     assert!(error.to_string().contains("was stopped"), "{error}");
     drop((pool, handles));

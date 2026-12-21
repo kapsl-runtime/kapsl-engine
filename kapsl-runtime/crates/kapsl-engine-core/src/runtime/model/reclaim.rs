@@ -28,7 +28,7 @@ use crate::runtime::memory::{
     ReclaimPlan, ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
 };
 use crate::runtime::model::activity::ModelActivity;
-use crate::runtime::model::lifecycle::stop_model_and_replicas;
+use crate::runtime::model::lifecycle::idle_model_and_replicas;
 use crate::runtime::model::manager::{ModelManager, Preempted};
 use crate::runtime::model::scaling::scale_down_model;
 use crate::runtime::model::ModelRuntime;
@@ -495,7 +495,7 @@ async fn run_step(
                 return Err("a request is in flight".to_string());
             }
             models.begin_idle_unload(model_id);
-            match stop_model_and_replicas(model_id, models, resources) {
+            match idle_model_and_replicas(model_id, models, resources) {
                 Ok(_) => Ok(None),
                 Err(error) => {
                     models.cancel_idle_unload(model_id);
@@ -550,7 +550,7 @@ async fn run_step(
                     },
                 );
             }
-            stop_model_and_replicas(model_id, models, resources)?;
+            idle_model_and_replicas(model_id, models, resources)?;
             drain.stopped = true;
             Ok(None)
         }

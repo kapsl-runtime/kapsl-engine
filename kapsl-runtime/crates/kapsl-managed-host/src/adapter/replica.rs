@@ -15,6 +15,7 @@ use kapsl_engine_api::{
     MemoryReport,
 };
 use kapsl_engine_core::runtime::kv::ManagedParticipantState;
+use kapsl_engine_core::runtime::resources::LifecycleStage;
 use kapsl_managed_abi::{Admission, Capabilities};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -103,6 +104,11 @@ pub(super) struct ReplicaState {
     /// Adapters that were started and never served, and that could not be
     /// proven gone.
     pub(super) orphans: Vec<Arc<AdapterSession>>,
+    /// The last stop proved that nothing of the replica is left.
+    proven_gone: bool,
+    /// The replica was stopped while its model serves nothing, to serve
+    /// again later.
+    idled: bool,
 }
 
 /// The requests the adapter is working on, and when each was told to stop.
@@ -203,6 +209,8 @@ impl ManagedReplica {
                 kv: None,
                 kv_gate: None,
                 orphans: Vec::new(),
+                proven_gone: false,
+                idled: false,
             }),
             slot,
             in_flight: Arc::default(),
@@ -242,6 +250,28 @@ impl ManagedReplica {
 
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(self.state.lock().phase, Phase::Stopped)
+    }
+
+    /// Where the replica is in its life.
+    pub(crate) fn stage(&self) -> LifecycleStage {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Running if state.loaded.is_some() => LifecycleStage::Ready,
+            Phase::Running => LifecycleStage::Starting,
+            Phase::Restarting(reason) => LifecycleStage::Restarting(reason.clone()),
+            Phase::Failed(reason) => LifecycleStage::Failed(reason.clone()),
+            Phase::Stopped if !state.proven_gone => LifecycleStage::Stopping,
+            Phase::Stopped if state.idled => LifecycleStage::Idle,
+            Phase::Stopped => LifecycleStage::Gone,
+        }
+    }
+
+    /// Stop the replica as [`Self::stop`] does, and remember whether it was
+    /// idled, to serve again later, or torn down.
+    pub(crate) fn end(&self, idle: bool) -> bool {
+        let gone = self.stop();
+        self.state.lock().idled = idle && gone;
+        gone
     }
 
     /// Whether the replica's backend may register with the engine's KV
@@ -529,20 +559,21 @@ impl ManagedReplica {
                 state.actual = Sampled::never(MemoryReport::default());
             }
         }
-        if !gone {
-            // A process may still import the KV memory.
-            return false;
-        }
-        match self.launch.retire_kv() {
-            Ok(()) => true,
-            Err(error) => {
-                log::error!(
-                    "the KV participants of {} could not be retired: {error}",
-                    self.label()
-                );
-                false
-            }
-        }
+        // While a process may still import the KV memory, its participants
+        // are not retired.
+        let gone = gone
+            && match self.launch.retire_kv() {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!(
+                        "the KV participants of {} could not be retired: {error}",
+                        self.label()
+                    );
+                    false
+                }
+            };
+        self.state.lock().proven_gone = gone;
+        gone
     }
 
     pub(super) fn planned_memory(&self, model_path: &Path) -> Result<MemoryReport, EngineError> {
