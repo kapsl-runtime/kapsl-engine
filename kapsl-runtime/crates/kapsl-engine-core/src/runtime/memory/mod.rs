@@ -12,7 +12,8 @@
 //! `gpu_shared_pool` adapts isolated exported leases to the external KV protocol.
 //! Authority grants cover physical backing until fenced retirement succeeds.
 //! `elastic_kv` is the block pool an in-process backend's KV grows and
-//! shrinks in, on its own VMM region.
+//! shrinks in, on its own VMM region. `elastic_memory` is the lease for what
+//! a backend in its own process takes and gives back while its model serves.
 
 mod accounting;
 mod arena_hold;
@@ -24,6 +25,7 @@ mod device_budget;
 mod device_limits;
 mod domain;
 mod elastic_kv;
+mod elastic_memory;
 mod error;
 #[cfg(feature = "gpu-device-pool")]
 pub mod gpu_pool;
@@ -52,6 +54,7 @@ pub use elastic_kv::{
     ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
     ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
 };
+pub use elastic_memory::ElasticMemoryLease;
 pub use error::*;
 pub(crate) use gpu_region_metrics::GpuRegionMetrics;
 pub(crate) use gpu_regions::GpuRegionSnapshot;

@@ -80,6 +80,14 @@ on:
       - ".github/scripts/certify-managed-sglang-pack.sh"
       - ".github/scripts/managed_sglang_gpu_conformance.py"
       - ".github/scripts/test_managed_sglang_gpu_conformance.py"
+      - ".github/scripts/bootstrap-transformers-backend.sh"
+      - ".github/scripts/package-linux-transformers-backend.sh"
+      - ".github/scripts/managed-transformers-cpu.lock"
+      - ".github/scripts/managed-transformers-cu130.lock"
+      - ".github/scripts/test-bootstrap-transformers-backend.sh"
+      - ".github/scripts/verify-transformers-integration-checkout.sh"
+      - ".github/scripts/test-managed-transformers-release-contract.sh"
+      - ".github/transformers-integration.lock"
       - ".github/scripts/managed_vllm_gpu_conformance.py"
       - ".github/scripts/test_managed_vllm_gpu_conformance.py"
       - ".github/scripts/managed_vllm_scaling_conformance.py"
@@ -261,6 +269,11 @@ jobs:
           bash -n .github/scripts/test-verify-managed-sglang-adapter-wheel.sh
           bash -n .github/scripts/test-managed-sglang-release-contract.sh
           bash -n .github/scripts/certify-managed-sglang-pack.sh
+          bash -n .github/scripts/bootstrap-transformers-backend.sh
+          bash -n .github/scripts/package-linux-transformers-backend.sh
+          bash -n .github/scripts/test-bootstrap-transformers-backend.sh
+          bash -n .github/scripts/verify-transformers-integration-checkout.sh
+          bash -n .github/scripts/test-managed-transformers-release-contract.sh
           bash -n .github/scripts/test-generate-backend-index.sh
           bash -n .github/scripts/verify-public-backend-release.sh
           python3 -m py_compile .github/scripts/generate-backend-index.py
@@ -364,6 +377,14 @@ jobs:
       - name: Test managed-SGLang signed-pack qualification probe
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/test_managed_sglang_gpu_conformance.py
+
+      - name: Test Transformers backend bootstrap
+        if: ${{ !cancelled() }}
+        run: .github/scripts/test-bootstrap-transformers-backend.sh
+
+      - name: Test Transformers release pins
+        if: ${{ !cancelled() }}
+        run: .github/scripts/test-managed-transformers-release-contract.sh
 
       - name: Test managed-vLLM GPU conformance evidence parser
         if: ${{ !cancelled() }}

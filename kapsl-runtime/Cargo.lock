@@ -2626,9 +2626,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-managed-abi"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88774bffe3e7b01f28917b67eff52b2266eeb99bc5cfee4e5b7b7518de7efe46"
+checksum = "bd4db793b399c8b4adeb550809c7d0f5564f830e4ee58091748da273b84b0b98"
 dependencies = [
  "kapsl-engine-api",
  "serde",
