@@ -15,8 +15,17 @@
 //! each replica it spun up, see
 //! [`PackHost::replica_lifecycles`](super::PackHost::replica_lifecycles).
 
+use kapsl_pack_manifest::ExecutionMode;
+use serde::{Deserialize, Serialize};
+
 /// Where the backend of a replica runs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+///
+/// A pack runs where it is made to run unless a load asks otherwise, with
+/// `--placement` or the package's `metadata.serving.placement`: a pack that
+/// brings a library runs inside the engine, a pack that brings a program in
+/// a process.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Placement {
     /// A library loaded into the engine process.
     Native,
@@ -27,11 +36,43 @@ pub enum Placement {
 }
 
 impl Placement {
+    /// Every placement, in the order a person is told of them.
+    pub const ALL: [Self; 3] = [Self::Native, Self::Process, Self::Container];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
             Self::Process => "process",
             Self::Container => "container",
+        }
+    }
+
+    /// Read a placement as a person or a package writes it.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let name = value.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|placement| placement.as_str() == name)
+            .ok_or_else(|| {
+                format!("`{value}` is not a placement: expected `native`, `process` or `container`")
+            })
+    }
+
+    /// Where a pack of `mode` runs when its load does not ask: a library
+    /// inside the engine, a program in a process.
+    pub fn of_pack(mode: ExecutionMode) -> Self {
+        match mode {
+            ExecutionMode::Native => Self::Native,
+            ExecutionMode::Managed => Self::Process,
+        }
+    }
+
+    /// Where a backend in this placement runs, as the end of a sentence.
+    pub fn described(self) -> &'static str {
+        match self {
+            Self::Native => "inside the engine",
+            Self::Process => "in a process of its own",
+            Self::Container => "in a container",
         }
     }
 }
@@ -114,8 +155,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_placement_is_read_as_it_is_written() {
+        for placement in Placement::ALL {
+            assert_eq!(Placement::parse(placement.as_str()), Ok(placement));
+            assert_eq!(serde_json::to_value(placement).unwrap(), placement.as_str());
+        }
+        assert_eq!(Placement::parse(" Process "), Ok(Placement::Process));
+        assert_eq!(
+            Placement::parse("vm").unwrap_err(),
+            "`vm` is not a placement: expected `native`, `process` or `container`"
+        );
+        assert_eq!(
+            serde_json::from_str::<Placement>("\"container\"").unwrap(),
+            Placement::Container
+        );
+        assert_eq!(Placement::of_pack(ExecutionMode::Native), Placement::Native);
+        assert_eq!(
+            Placement::of_pack(ExecutionMode::Managed),
+            Placement::Process
+        );
+    }
+
+    #[test]
     fn placements_and_stages_have_stable_names() {
-        let placements = [Placement::Native, Placement::Process, Placement::Container];
+        let placements = Placement::ALL;
         assert_eq!(
             placements.map(Placement::as_str),
             ["native", "process", "container"]

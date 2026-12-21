@@ -81,6 +81,7 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "tp_degree": 1,
   "idle_unload_seconds": 600,
   "serving_backend": "vllm",
+  "placement": "process",
   "pack_settings": {}
 }
 ```
@@ -106,6 +107,10 @@ such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load inste
 of the package's `metadata.serving.backend`. A value that cannot be a backend
 ID is `400`; a backend no pack declares, or one the model cannot use, fails
 the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`placement` (`native`, `process` or `container`) says where the backend of
+this load runs, instead of the package's `metadata.serving.placement`
+([Where a backend runs](configuration.md#where-a-backend-runs)). A value that
+is no placement is `400`; one the pack cannot run in fails the load.
 `pack_settings` is an object of settings for the backend pack that serves the
 load, on top of the package's; a `null` value removes a setting. A load that
 no such pack serves fails when it is given pack settings.

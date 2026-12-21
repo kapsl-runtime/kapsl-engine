@@ -8,7 +8,6 @@ use crate::runtime::memory::{
 };
 use crate::runtime::model::BackendPacks;
 use kapsl_hal::device::DeviceInfo;
-use kapsl_pack_manifest::ExecutionMode;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicU8;
@@ -218,12 +217,13 @@ impl RuntimeResources {
         Ok(())
     }
 
-    /// The host that runs packs of `mode`, if the process installed one.
-    pub fn pack_host(&self, mode: ExecutionMode) -> Option<Arc<dyn PackHost>> {
+    /// The host that runs replicas in `placement`, if the process installed
+    /// one.
+    pub fn pack_host_in(&self, placement: Placement) -> Option<Arc<dyn PackHost>> {
         self.pack_hosts
             .read()
             .iter()
-            .find(|host| host.execution_mode() == mode)
+            .find(|host| host.runs_in(placement))
             .cloned()
     }
 

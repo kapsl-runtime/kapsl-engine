@@ -1,7 +1,8 @@
 //! Loading a replica that a backend pack serves.
 //!
-//! The plan names the pack ([`PackRoute`]). The catalog makes it ready, the
-//! host of its execution mode builds the replica's engine on it, and from
+//! The plan names the pack ([`PackRoute`]) and where the replica runs. The
+//! catalog makes the pack ready, the host of that placement spins the
+//! replica up on it and gives the engine through which it is served, and from
 //! there the load is the one every backend gets: the engine's memory plan is
 //! admitted, the model is loaded, and the engine goes behind a scheduler.
 //! Nothing here names a backend.
@@ -53,7 +54,6 @@ pub(super) async fn load_pack_replica(
     let pack = route.pack();
     let name = route.pack_name();
     let model = &plan.loader.manifest.project_name;
-    let mode = pack.execution_mode;
 
     if plan.use_pipeline_backend {
         return Err(format!(
@@ -62,25 +62,29 @@ pub(super) async fn load_pack_replica(
         )
         .into());
     }
-    if plan.isolate_process && mode == ExecutionMode::Managed {
+    // The replica runs where its load asks, or where its pack is made to
+    // run. The host of that placement spins it up, whatever the pack brings.
+    let runs_in = plan.runs_in();
+    let in_worker = plan.in_isolated_worker();
+    if plan.isolate_process && !in_worker {
         log::info!(
-            "Ignoring the process-isolation request of model {}: backend pack {name} \
-             already runs in a process of its own",
-            plan.base_model_id
+            "Ignoring the process-isolation request of model {}: its replica on backend pack \
+             {name} runs {}",
+            plan.base_model_id,
+            runs_in.described()
         );
     }
-    let host = resources.pack_host(mode).ok_or_else(|| {
+    let host = resources.pack_host_in(runs_in).ok_or_else(|| {
         format!(
-            "backend pack {name} is a {} pack, and this engine runs no {} packs",
-            mode.as_str(),
-            mode.as_str()
+            "backend pack {name} cannot run {} here: this engine has no host for that placement",
+            runs_in.described()
         )
     })?;
     let placement = place_pack_replica(&plan, role, device_info, route, plan.replica_id)?;
     let installed = route.install()?;
     // An in-process pack asked to run apart runs in an isolated worker: a
     // Kapsl process of its own that plans the same load on the same pack.
-    if plan.isolate_process && mode == ExecutionMode::Native {
+    if in_worker {
         if let Some(replica) =
             load_in_worker(&plan, role, device_info, route, &resources, shared_metrics).await?
         {

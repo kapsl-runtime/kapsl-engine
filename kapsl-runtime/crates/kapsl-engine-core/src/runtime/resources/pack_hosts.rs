@@ -16,8 +16,8 @@ use crate::runtime::memory::{
 };
 use crate::runtime::model::{InstalledPack, PackSettings};
 #[cfg(test)]
-use crate::runtime::resources::{LifecycleStage, Placement, TearDown};
-use crate::runtime::resources::{ReplicaLifecycle, RuntimeResources};
+use crate::runtime::resources::{LifecycleStage, TearDown};
+use crate::runtime::resources::{Placement, ReplicaLifecycle, RuntimeResources};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::Engine;
 use kapsl_monitor::metrics::KapslMetrics;
@@ -60,6 +60,13 @@ pub trait PackHost: Send + Sync {
     /// The execution mode of the packs this host runs. At most one host is
     /// installed per mode.
     fn execution_mode(&self) -> ExecutionMode;
+
+    /// Whether this host runs replicas in `placement`. A host runs them
+    /// where the packs of its mode are made to run, unless it says
+    /// otherwise.
+    fn runs_in(&self, placement: Placement) -> bool {
+        placement == Placement::of_pack(self.execution_mode())
+    }
 
     /// Spin up one replica on its pack: start what its backend runs in and
     /// build its engine. The model is not loaded until the engine is.
@@ -330,7 +337,7 @@ mod tests {
     #[test]
     fn one_host_is_installed_per_execution_mode() {
         let resources = resources();
-        assert!(resources.pack_host(ExecutionMode::Native).is_none());
+        assert!(resources.pack_host_in(Placement::Native).is_none());
 
         let install = |mode| resources.install_pack_host(Arc::new(ModeOnly(mode)));
         install(ExecutionMode::Native).unwrap();
@@ -346,8 +353,15 @@ mod tests {
             .map(|host| host.execution_mode())
             .collect();
         assert_eq!(modes, [ExecutionMode::Native, ExecutionMode::Managed]);
-        let managed = resources.pack_host(ExecutionMode::Managed).unwrap();
-        assert_eq!(managed.execution_mode(), ExecutionMode::Managed);
+        // A host runs replicas where the packs of its mode are made to run.
+        let host_in = |placement| {
+            resources
+                .pack_host_in(placement)
+                .map(|host| host.execution_mode())
+        };
+        assert_eq!(host_in(Placement::Native), Some(ExecutionMode::Native));
+        assert_eq!(host_in(Placement::Process), Some(ExecutionMode::Managed));
+        assert_eq!(host_in(Placement::Container), None);
     }
 
     #[test]

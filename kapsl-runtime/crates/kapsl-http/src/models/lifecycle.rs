@@ -5,6 +5,7 @@ use kapsl_engine_core::runtime::config::DeviceUnavailable;
 use kapsl_engine_core::runtime::memory::{MemoryAdmissionFailure, MemoryHolder};
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_engine_core::runtime::model::{BackendRequest, ModelRuntime, SettingOverride};
+use kapsl_engine_core::runtime::resources::Placement;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -145,6 +146,10 @@ pub(crate) fn build_model_lifecycle_routes(
         /// or another backend by pack id or alias. Omitted means the package
         /// decides.
         serving_backend: Option<BackendRequest>,
+        /// Where the backend of this model runs, in place of the package's
+        /// `metadata.serving.placement`: `native`, `process` or `container`.
+        /// Omitted means the package decides, and then the pack.
+        placement: Option<Placement>,
         /// Settings for the backend pack that serves this model, on top of
         /// the ones the package holds for it. `null` removes a setting.
         #[serde(default)]
@@ -274,6 +279,7 @@ pub(crate) fn build_model_lifecycle_routes(
                     req.topology,
                     req.tp_degree,
                     req.serving_backend,
+                    req.placement,
                     pack_settings,
                 );
                 log::info!(
