@@ -23,7 +23,7 @@ EXPECTED_VERSIONS = {
     "kapsl-kv-abi": "0.6.4",
     "kapsl-llm": "0.6.1",
     "kapsl-loader": "0.4.0",
-    "kapsl-managed-abi": "0.1.1",
+    "kapsl-managed-abi": "0.2.0",
     "kapsl-monitor": "0.4.0",
     "kapsl-pack-manifest": "0.1.0",
     "kapsl-rag": "0.4.0",

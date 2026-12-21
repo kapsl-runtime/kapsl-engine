@@ -105,6 +105,7 @@ fn descriptor_of(manifest: &PackManifest) -> Descriptor {
         concurrent_inference: manifest.capabilities.concurrent_inference,
         openai_wire: manifest.capabilities.openai_wire,
         kv_participation: manifest.capabilities.kv_participation,
+        elastic_memory: false,
     };
     let mut methods = vec![
         Method::Describe,
@@ -898,6 +899,21 @@ async fn a_pack_that_cannot_serve_is_refused_with_its_reason() {
         create_error(&claims_less, json!({})),
         "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
          capability `batching` is false, the manifest says true"
+    );
+    // No manifest this engine reads can sign elastic memory.
+    let claims_elastic_memory = Fixture::with(
+        |_| {},
+        |descriptor| {
+            descriptor.capabilities.elastic_memory = true;
+            descriptor
+                .methods
+                .extend([Method::MemoryDemand, Method::ResizeMemory]);
+        },
+    );
+    assert_eq!(
+        create_error(&claims_elastic_memory, json!({})),
+        "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
+         capability `elastic_memory` is true, the manifest says false"
     );
     let other_tasks = Fixture::with(
         |_| {},
