@@ -45,7 +45,18 @@ use registration::*;
 pub use shared_pool::*;
 
 #[cfg(unix)]
+mod client;
+#[cfg(unix)]
+mod participant;
+#[cfg(unix)]
 mod unix;
+
+#[cfg(unix)]
+pub use client::KvControlClient;
+#[cfg(unix)]
+pub use participant::{
+    ImportedKvPool, ImportedKvPoolRequest, ImportedKvRoom, KvRoomRefusal, KvSegmentMapper,
+};
 
 #[cfg(unix)]
 pub(crate) use unix::Server as KvControlServer;
