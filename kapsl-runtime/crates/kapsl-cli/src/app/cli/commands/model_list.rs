@@ -311,7 +311,7 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_listed_models, render_model_list, status_look, ListedModel};
+    use super::{parse_listed_models, render_model_list, status_look, ListedModel, ListedReplica};
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
     use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
