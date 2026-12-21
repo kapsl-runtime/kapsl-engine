@@ -121,7 +121,8 @@ pub(crate) fn resolve_axis_triple(
     let model_type = pick(axes.model_type).unwrap_or_else(|| {
         match task_hint.as_deref() {
             Some("embed") => "embedding",
-            Some("classify") => "seq-classifier",
+            // A reranker scores a query with a document: a classifier.
+            Some("classify") | Some("rerank") => "seq-classifier",
             Some("generate") => "causal-lm",
             _ => default_model_type_for_format(&format),
         }
