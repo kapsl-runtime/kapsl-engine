@@ -16,7 +16,6 @@
 //! a backend in its own process takes and gives back while its model serves.
 
 mod accounting;
-mod arena_hold;
 mod authority;
 #[cfg(feature = "gpu-device-pool")]
 mod device;
@@ -68,8 +67,6 @@ pub(crate) use priority::*;
 use provider::*;
 pub use reclaim::*;
 pub use snapshot::*;
-
-pub(crate) use arena_hold::ArenaHold;
 
 #[cfg(test)]
 mod tests;

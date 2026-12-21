@@ -1,7 +1,6 @@
 //! Admission: reserving a plan's claims and returning the lease or the
 //! load transaction that holds them.
 
-use crate::runtime::memory::ArenaHold;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{owner_for_device, MemorySwapLease};
 use crate::runtime::memory::{
@@ -160,9 +159,6 @@ impl MemoryAuthority {
             },
             #[cfg(feature = "gpu-device-pool")]
             cuda: Vec::new(),
-            arena_hold: crate::runtime::model::load_plan::onnx_arena_claims_held(kind)
-                .then(|| ArenaHold::from_plan(plan.claims()))
-                .flatten(),
             reconciled: false,
         };
 

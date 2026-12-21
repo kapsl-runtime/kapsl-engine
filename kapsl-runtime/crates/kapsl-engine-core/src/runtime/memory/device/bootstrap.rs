@@ -48,7 +48,7 @@ impl DeviceBootstrapDemand {
 }
 
 /// Why a dynamic load that needs a bigger pool than the one already admitted is refused. The harness
-/// (`claude/gpu-verify/lib/gv.py`, check e on the pool opt-in path) parses exactly this text.
+/// (`claude/gpu-verify/lib/gv.py`, check e) parses exactly this text.
 pub fn pool_floor_refusal(
     device_id: usize,
     current_capacity: usize,

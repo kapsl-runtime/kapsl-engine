@@ -22,7 +22,7 @@ use crate::runtime::serving::{
 };
 use crate::DynError;
 use kapsl_core::loader::Manifest;
-use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_core::PackageLoader;
 use kapsl_hal::device::DeviceInfo;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_hal::pool_backend::PoolBackend;
@@ -650,60 +650,6 @@ pub(crate) fn pack_workspace_bytes(
     .max(memory.minimum_workspace_bytes.unwrap_or(0))
 }
 
-/// Opt-in that puts ONNX CUDA sessions back on the shared Kapsl GPU pool.
-///
-/// By default ONNX models use ORT's own per-session arenas: run 5 and run 6
-/// showed CUDA 700 (illegal memory access) and hangs when concurrent ONNX
-/// sessions drew from the pool, and none with the pool off. GGUF and native
-/// models keep the pool either way.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) const ONNX_CUDA_POOL_ENV: &str = "KAPSL_ONNX_CUDA_POOL";
-
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn onnx_cuda_pool_opt_in() -> bool {
-    std::env::var(ONNX_CUDA_POOL_ENV)
-        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
-        .unwrap_or(false)
-}
-
-/// Whether an engine's CUDA claim is ORT's own arena, which the memory
-/// authority holds at its peak plan and observed high-water mark rather than
-/// following the arena down to its idle size (a second model must not be
-/// admitted against memory the first reclaims under load).
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn onnx_arena_claims_held(kind: EngineKind) -> bool {
-    arena_claims_held(kind, onnx_cuda_pool_opt_in())
-}
-
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn arena_claims_held(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
-    // Only the opt-in puts an ONNX session on the shared pool.
-    kind.uses_onnx_session() && !onnx_pool_opt_in
-}
-
-/// Per-session workspace an ONNX CUDA session reaches under concurrent load
-/// with ORT's own arena: `max(0.9 x model, 384 MiB)`. The ledger rows measured
-/// in runs 5 and 6 (4 sessions all busy) were: YOLOX-nano 130,023,424 B,
-/// ResNet-50 1,761,607,680 B, ZFNet-512 2,437,110,191 B, BERT-base
-/// 2,810,119,568 B. Beyond the weights that is 29, 337, 255 and 267 MB per
-/// session, which is driven by activations and cuDNN workspaces, not file
-/// size, so a floor (set by ResNet-50) and a share of the model cover them.
-pub(crate) const ONNX_ARENA_WORKSPACE_FLOOR_BYTES: usize = 384 * 1024 * 1024;
-
-pub(crate) fn onnx_arena_workspace_per_session_bytes(model_bytes: usize) -> usize {
-    (model_bytes.saturating_mul(9) / 10).max(ONNX_ARENA_WORKSPACE_FLOOR_BYTES)
-}
-
-/// Device bytes an ONNX CUDA model on ORT's own arena can reach with every
-/// session busy: weights and workspace per session. Admission reserves this,
-/// not the load-time figure (ResNet-50 loads at 950 MB and reaches 1758 MB).
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub fn onnx_arena_peak_bytes(model_bytes: usize, sessions: usize) -> usize {
-    model_bytes
-        .saturating_add(onnx_arena_workspace_per_session_bytes(model_bytes))
-        .saturating_mul(sessions.max(1))
-}
-
 /// Spawn the isolated worker, if the plan asks for one. `memory` is the
 /// parent's reservation for it (see [`reserve_isolated_worker_memory`]): it is
 /// tied to the worker's life, and dropped here when no worker is kept.
@@ -781,59 +727,6 @@ pub(super) async fn start_isolated_worker(
             );
             Ok(None)
         }
-    }
-}
-
-#[cfg(all(test, feature = "gpu-device-pool"))]
-mod device_memory_plan_tests {
-    use super::*;
-
-    #[test]
-    fn only_onnx_on_its_own_arena_has_its_claim_held() {
-        for kind in [
-            EngineKind::OnnxForward,
-            EngineKind::OnnxDetect,
-            EngineKind::OnnxClassify,
-        ] {
-            assert!(
-                arena_claims_held(kind, false),
-                "{kind:?} on ORT's arena is held"
-            );
-            assert!(
-                !arena_claims_held(kind, true),
-                "{kind:?} on the pool is not held"
-            );
-        }
-        // GGUF and native claims keep following the backend's report.
-        for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            assert!(!arena_claims_held(kind, false), "{kind:?}");
-            assert!(!arena_claims_held(kind, true), "{kind:?}");
-        }
-    }
-
-    /// Ledger rows (4 sessions all busy, ORT's own arena) from GPU runs 5 and 6.
-    const MEASURED_ARENA_PEAKS: [(&str, usize, usize); 4] = [
-        ("yolox-nano", 3_702_598, 130_023_424),
-        ("resnet50", 102_576_593, 1_761_607_680),
-        ("zfnet512", 349_005_501, 2_437_110_191),
-        ("bert-base", 435_852_736, 2_810_119_568),
-    ];
-
-    #[test]
-    fn the_onnx_arena_peak_plan_covers_every_measured_run_5_and_6_peak() {
-        for (name, model_bytes, measured) in MEASURED_ARENA_PEAKS {
-            let plan = onnx_arena_peak_bytes(model_bytes, 4);
-            assert!(
-                plan >= measured / 100 * 110,
-                "{name}: plan {plan} must cover the measured peak {measured} with 10% margin"
-            );
-        }
-        // ResNet-50 loads at about 950 MB; the load-time figure is not the plan.
-        assert!(onnx_arena_peak_bytes(102_576_593, 4) > 950_009_856 * 2);
-        // Larger models scale with 0.9 x model per session beyond the floor.
-        let big = 3_000_000_000usize;
-        assert_eq!(onnx_arena_workspace_per_session_bytes(big), big / 10 * 9);
-        assert_eq!(onnx_arena_peak_bytes(big, 0), big + big / 10 * 9);
     }
 }
 

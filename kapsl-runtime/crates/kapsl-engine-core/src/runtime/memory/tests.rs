@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod arena_hold;
 mod domains;
 mod elastic_memory;
 mod first_fitting;
@@ -18,11 +17,11 @@ mod lease;
 mod multi_device;
 mod provider;
 #[cfg(feature = "gpu-device-pool")]
+mod reported_growth;
+#[cfg(feature = "gpu-device-pool")]
 mod request_without_a_pool;
 mod runtime_overhead;
 mod sampling;
-#[cfg(feature = "gpu-device-pool")]
-mod yolox_beside_qwen;
 
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
