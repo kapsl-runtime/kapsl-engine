@@ -21,7 +21,6 @@ use crate::runtime::model::{select_replica_device_ids, PackRoute};
 use crate::runtime::resources::{PackReplicaRequest, Placement, RuntimeResources};
 use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
-use kapsl_core::EngineKind;
 use kapsl_engine_api::MemoryReport;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
@@ -131,7 +130,6 @@ pub(super) async fn load_pack_replica(
         &resources,
         plan.base_model_id,
         plan.replica_id,
-        EngineKind::Native,
         plan.priority_weight,
         &role.load_context(&plan, placement.device_ids.first().copied()),
     )
@@ -199,7 +197,6 @@ async fn load_in_worker(
         resources,
         plan.base_model_id,
         plan.replica_id,
-        EngineKind::Native,
         plan.priority_weight,
         planned.as_ref().map_err(String::as_str),
     )

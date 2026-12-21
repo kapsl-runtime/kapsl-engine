@@ -7,7 +7,6 @@ use crate::runtime::memory::{
 use crate::runtime::model::backend::estimated_model_memory;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-use kapsl_core::EngineKind;
 use kapsl_engine_api::MemoryReport;
 use std::path::Path;
 use std::sync::Arc;
@@ -226,14 +225,12 @@ pub(in crate::runtime::model) fn isolated_reservation_line(
 /// Admit and commit the parent-side reservation for an isolated worker. Runs
 /// before the child process is spawned; a denial is the same typed
 /// [`MemoryAdmissionFailure`] an in-process load would produce.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
     model_file_path: &Path,
     domains: &[MemoryDomain],
     resources: &Arc<RuntimeResources>,
     model_id: u32,
     replica_id: u32,
-    engine_kind: EngineKind,
     priority_weight: u32,
     planned: Result<&MemoryReport, &str>,
 ) -> Result<IsolatedWorkerMemory, DynError> {
@@ -287,7 +284,7 @@ pub(in crate::runtime::model) async fn reserve_isolated_worker_memory(
     // process's device pool.
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, false, None)
+        .begin_load(&plan, None)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
     admission

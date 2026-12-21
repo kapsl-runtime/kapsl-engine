@@ -9,7 +9,6 @@ use crate::runtime::model::backend::{
 };
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
-use kapsl_core::EngineKind;
 use kapsl_engine_api::{
     MemoryAllocationClass as EngineMemoryClass, MemoryAllocationSource, MemoryReport,
 };
@@ -323,7 +322,6 @@ async fn a_planned_isolated_worker_is_leased_at_the_plan_and_released_with_it() 
         &resources,
         73,
         0,
-        EngineKind::GgufGenerate,
         1,
         Ok(&planned),
     )
@@ -361,7 +359,6 @@ async fn an_isolated_worker_holds_a_parent_lease_until_it_exits() {
         &resources,
         71,
         0,
-        EngineKind::Native,
         1,
         Err("test: no plan"),
     )
@@ -389,7 +386,6 @@ async fn an_isolated_worker_that_does_not_fit_is_denied_before_spawning() {
         &resources,
         72,
         0,
-        EngineKind::Native,
         1,
         Err("test: no plan"),
     )

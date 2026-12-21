@@ -190,7 +190,6 @@ impl KvCoordinatorInner {
         owner: MemoryOwner,
         request: &InferenceRequest,
         fallback_claims: &[MemoryClaim],
-        reserve_host_fallback: bool,
     ) -> MemoryPlan {
         const KV_BYTES_PER_BLOCK: usize = 2 * 1024 * 1024;
         const KV_BLOCK_SIZE: usize = 16;
@@ -234,30 +233,6 @@ impl KvCoordinatorInner {
                 0,
             ));
         }
-        if reserve_host_fallback
-            && claims
-                .iter()
-                .any(|claim| matches!(claim.domain, MemoryDomain::Cuda { .. }))
-            && !claims.iter().any(|claim| {
-                matches!(
-                    claim.domain,
-                    MemoryDomain::Host
-                        | MemoryDomain::HostPinned { .. }
-                        | MemoryDomain::HostMapped { .. }
-                )
-            })
-        {
-            // Older SDK backends expose only the CUDA KV template. Reserve the
-            // host destination in the same transaction so provider fallback
-            // can never create an unleased second copy.
-            claims.push(MemoryClaim::runtime(
-                MemoryDomain::Host,
-                owner,
-                MemoryAllocationClass::KvCache,
-                0,
-            ));
-        }
-
         let mut plan = MemoryPlan::new();
         for mut claim in claims {
             claim.bytes = blocks.saturating_mul(KV_BYTES_PER_BLOCK);
@@ -478,7 +453,7 @@ mod vram_clamp_tests {
     }
 
     #[test]
-    fn legacy_cuda_request_plan_reserves_the_host_fallback_too() {
+    fn a_cuda_kv_template_plans_the_request_on_its_device_only() {
         let device_id = 4252;
         let owner = crate::runtime::memory::MemoryOwner::new(77, 1);
         let state = coordinator(&device_info(vec![cuda_device(device_id, 8 * 1024)]));
@@ -501,28 +476,13 @@ mod vram_clamp_tests {
             0,
         );
         let templates = vec![template];
-        let plan = state.request_memory_plan(owner, &request, &templates, true);
+        let plan = state.request_memory_plan(owner, &request, &templates);
 
-        assert_eq!(plan.claims().len(), 2);
+        assert_eq!(plan.claims().len(), 1);
         assert!(plan
             .claims()
             .iter()
-            .any(|claim| claim.domain == MemoryDomain::Cuda { device_id }));
-        assert!(plan
-            .claims()
-            .iter()
-            .any(|claim| claim.domain == MemoryDomain::Host));
-        assert!(plan.claims().iter().all(|claim| claim.bytes > 0));
-
-        let native_plan = state.request_memory_plan(owner, &request, &templates, false);
-        assert!(native_plan
-            .claims()
-            .iter()
-            .any(|claim| claim.domain == MemoryDomain::Cuda { device_id }));
-        assert!(!native_plan
-            .claims()
-            .iter()
-            .any(|claim| claim.domain == MemoryDomain::Host));
+            .all(|claim| claim.domain == MemoryDomain::Cuda { device_id } && claim.bytes > 0));
     }
 
     #[test]
