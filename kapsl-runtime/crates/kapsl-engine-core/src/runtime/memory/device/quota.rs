@@ -2,17 +2,11 @@
 //! why an admission is refused.
 
 use crate::runtime::env::{
-    GPU_DEVICE_POOL_BYTES_ENV, GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV,
-    GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV, GPU_ONNX_GUARANTEED_BYTES_ENV,
-    GPU_ONNX_MAX_BYTES_ENV, GPU_PACK_GUARANTEED_BYTES_ENV, GPU_PACK_MAX_BYTES_ENV,
+    GPU_DEVICE_POOL_BYTES_ENV, GPU_PACK_GUARANTEED_BYTES_ENV, GPU_PACK_MAX_BYTES_ENV,
 };
-use crate::runtime::memory::device::{
-    configured_bytes, configured_pack_bytes, GGUF_POOL_BACKEND, ONNX_POOL_BACKEND,
-};
+use crate::runtime::memory::device::{configured_pack_bytes, GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
 use kapsl_hal::gpu_arena::{GpuDevicePoolSnapshot, PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
-use parking_lot::Mutex;
-use std::collections::HashSet;
 
 /// The pool quota an operator configured for a workload's backend.
 pub(super) struct ConfiguredQuota {
@@ -30,17 +24,12 @@ pub(super) fn configured_quota(
     device_id: usize,
 ) -> Result<ConfiguredQuota, String> {
     let backend = owner.backend();
-    let (old_guaranteed, old_max) = settings_of_0_3_2(backend);
     let capacity = pool.capacity_bytes();
-    let (max, _) = quota_bound(GPU_PACK_MAX_BYTES_ENV, old_max, backend, device_id)?;
+    let (max, _) = quota_bound(GPU_PACK_MAX_BYTES_ENV, backend, device_id)?;
     let max = max.unwrap_or(capacity);
     // Explicit per-owner settings retain full control (including zero).
-    let (guaranteed, guarantee_setting) = quota_bound(
-        GPU_PACK_GUARANTEED_BYTES_ENV,
-        old_guaranteed,
-        backend,
-        device_id,
-    )?;
+    let (guaranteed, guarantee_setting) =
+        quota_bound(GPU_PACK_GUARANTEED_BYTES_ENV, backend, device_id)?;
     if guaranteed.is_some_and(|guaranteed| guaranteed > max) || max > capacity {
         return Err(format!(
             "invalid quota for {owner:?} on device {device_id}: guaranteed={}, max={max}, pool_capacity={capacity}",
@@ -58,18 +47,9 @@ pub(super) fn configured_quota(
 /// pool, so that they are meant to draw from it. A setting that cannot be
 /// read counts too: admission to the pool reports it.
 pub(crate) fn pack_quota_is_set(backend: PoolBackend, device_id: usize) -> bool {
-    let (old_guaranteed, old_max) = settings_of_0_3_2(backend);
-    [
-        (GPU_PACK_GUARANTEED_BYTES_ENV, old_guaranteed),
-        (GPU_PACK_MAX_BYTES_ENV, old_max),
-    ]
-    .into_iter()
-    .any(|(setting, old_setting)| {
-        !matches!(
-            quota_bound(setting, old_setting, backend, device_id),
-            Ok((None, _))
-        )
-    })
+    [GPU_PACK_GUARANTEED_BYTES_ENV, GPU_PACK_MAX_BYTES_ENV]
+        .into_iter()
+        .any(|setting| !matches!(quota_bound(setting, backend, device_id), Ok((None, _))))
 }
 
 /// The pack ids the quota settings name a workload by. A backend pack's
@@ -84,52 +64,24 @@ pub(super) fn quota_names(backend: PoolBackend) -> Vec<&'static str> {
     names
 }
 
-/// The 0.3.2 settings of `backend`: those of its group, by the pack's id.
-/// Any backend that is neither ONNX Runtime nor llama.cpp has the settings
-/// of native backends, as it had then.
-pub(super) fn settings_of_0_3_2(backend: PoolBackend) -> (&'static str, &'static str) {
-    if backend == ONNX_POOL_BACKEND || matches!(backend.name(), "onnxruntime" | "ort") {
-        (GPU_ONNX_GUARANTEED_BYTES_ENV, GPU_ONNX_MAX_BYTES_ENV)
-    } else if backend == GGUF_POOL_BACKEND
-        || matches!(backend.name(), "llama-cpp" | "llama_cpp" | "llama.cpp")
-    {
-        (GPU_GGUF_GUARANTEED_BYTES_ENV, GPU_GGUF_MAX_BYTES_ENV)
-    } else {
-        (GPU_NATIVE_GUARANTEED_BYTES_ENV, GPU_NATIVE_MAX_BYTES_ENV)
-    }
-}
-
-/// One bound of a workload's quota and the setting that controls it: the
-/// list setting `pack_setting` when it names the workload, else the 0.3.2
-/// setting `old_setting`, which is read for one more release, with a
-/// warning.
+/// One bound of a workload's quota, from the list setting `pack_setting`,
+/// and how to write that setting for the workload, for messages.
+///
+/// Kapsl 0.3.2 set quotas per backend group with
+/// `KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES`; 0.3.3 still read
+/// them, with a warning, and 0.3.4 does not.
 fn quota_bound(
     pack_setting: &str,
-    old_setting: &'static str,
     backend: PoolBackend,
     device_id: usize,
 ) -> Result<(Option<usize>, String), String> {
     let names = quota_names(backend);
-    if let Some(bytes) = configured_pack_bytes(pack_setting, &names, device_id)? {
-        return Ok((Some(bytes), format!("{pack_setting} ({}=...)", names[0])));
-    }
-    let bytes = configured_bytes(old_setting, device_id)?;
-    if bytes.is_none() {
-        return Ok((None, format!("{pack_setting} ({}=<bytes>)", names[0])));
-    }
-    static WARNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    if WARNED
-        .lock()
-        .get_or_insert_with(HashSet::new)
-        .insert(old_setting)
-    {
-        log::warn!(
-            "{old_setting} is the 0.3.2 form of {pack_setting} and a later release stops reading it; \
-             set {pack_setting}={}=<bytes> instead",
-            names[0]
-        );
-    }
-    Ok((bytes, old_setting.to_string()))
+    let bytes = configured_pack_bytes(pack_setting, &names, device_id)?;
+    let setting = match bytes {
+        Some(_) => format!("{pack_setting} ({}=...)", names[0]),
+        None => format!("{pack_setting} ({}=<bytes>)", names[0]),
+    };
+    Ok((bytes, setting))
 }
 
 /// The share of a pool a workload is guaranteed when its operator set none.

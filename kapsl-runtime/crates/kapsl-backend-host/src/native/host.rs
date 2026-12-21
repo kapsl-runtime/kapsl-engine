@@ -172,7 +172,7 @@ impl PackHost for NativePackHost {
             ));
         };
         let pack = self.activate_installed(replica.pack)?;
-        let settings = replica.settings.for_the_pack();
+        let settings = replica.settings.as_object().clone();
         let kv = engine_kv(resources, &replica, device_id)?;
         native_pack_engine(
             pack,

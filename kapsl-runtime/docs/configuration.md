@@ -402,10 +402,8 @@ may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
 suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
 them for device `N`, and a pack the device's list does not name takes the
 value of the list for every device. The 0.3.2 settings
-`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` still apply to a pack
-the new lists do not name (ONNX to `onnx`, GGUF to `llama-cpp`, NATIVE to
-every other pack), with a warning; the release after 0.3.3 stops reading
-them. Models on managed packs such as vLLM and SGLang, and isolated
+`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` are not read since
+0.3.4; Kapsl warns at startup when one is set. Models on managed packs such as vLLM and SGLang, and isolated
 workers, reserve their memory on the device but hold no share of the pool, so
 they do not shrink what pooled models can use.
 
@@ -459,9 +457,10 @@ metadata:
 
 `metadata.serving.kv` holds the settings of Kapsl's own KV memory, so the key
 does not name a backend.
-`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
-still read in this release, with a warning; a package that turns it on there
-and also sets this key is refused. The same key works for the
+Since 0.3.4 only this key turns it on. `live_resize` in a backend's own
+section (`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write
+it) is a setting of the pack like any other, and a pack that does not know it
+refuses the load and names it. The same key works for the
 [vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. With an
 elastic pool:
 
@@ -735,8 +734,7 @@ metadata:
         shrink_idle_seconds: 60         # default 60, at most 3600
 ```
 
-`live_resize: true` uses the defaults, and `sglang.live_resize`, as 0.3.2
-packages write it, is still read in this release, with a warning. In this mode:
+`live_resize: true` uses the defaults. In this mode:
 
 - Load admits only weights and workspace. Before each start Kapsl reserves a
   grant for the smallest pool (one full context plus SGLang's padding token)

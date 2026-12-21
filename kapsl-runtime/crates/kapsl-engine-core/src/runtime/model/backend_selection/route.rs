@@ -132,7 +132,7 @@ impl PackRouting {
             .map(|defaults| (defaults, model_id));
         let settings =
             PackSettings::for_load(manifest, &decision.selected.manifest, host, overrides)?;
-        let kv = kv_serving_for(manifest, &decision.selected.manifest, &settings)?;
+        let kv = kv_serving_for(manifest, &decision.selected.manifest)?;
         Ok(PackRoute {
             decision,
             settings,

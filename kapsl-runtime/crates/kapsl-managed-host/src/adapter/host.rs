@@ -353,7 +353,7 @@ impl PackHost for ManagedPackHost {
                 pack_version: manifest.pack_version.clone(),
                 devices,
                 manifest: model_manifest,
-                options: replica.settings.for_the_pack().into_iter().collect(),
+                options: replica.settings.as_object().clone().into_iter().collect(),
                 kv_connection: kv.as_ref().map(|kv| {
                     kv.connection(
                         &participant_base,
