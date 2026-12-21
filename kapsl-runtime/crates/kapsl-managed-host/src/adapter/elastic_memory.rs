@@ -23,6 +23,7 @@ use kapsl_engine_core::runtime::memory::{
     ElasticMemoryLease, KvTrimCandidate, MemoryAuthority, MemoryDomain, MemoryOwner,
 };
 use kapsl_managed_abi::ElasticAllocation;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,12 +57,12 @@ pub(super) enum ControlFailure {
 
 /// When the engine resizes an elastic allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ElasticPolicy {
+pub(crate) struct ElasticPolicy {
     /// An allocation shrinks once its work could have done with less for this
     /// long.
-    pub(super) shrink_idle: Duration,
+    pub(crate) shrink_idle: Duration,
     /// How long the adapter is asked for no resize after it refused one.
-    pub(super) refused_pause: Duration,
+    pub(crate) refused_pause: Duration,
 }
 
 impl Default for ElasticPolicy {
@@ -181,6 +182,52 @@ fn blocks(bytes: usize) -> u64 {
     u64::try_from(bytes.div_ceil(TRIM_BLOCK_BYTES)).unwrap_or(u64::MAX)
 }
 
+/// What is charged above the model's plan for one elastic allocation.
+struct Charge {
+    /// The name the reclaim planner knows the allocation by.
+    trim_id: String,
+    allocation_id: String,
+    domain: BackendMemoryDomain,
+    planned: usize,
+    bytes: usize,
+}
+
+/// What the elastic leases of a replica pay for, kept where a reader does
+/// not wait for a resize that is under way: the adapter may take a while to
+/// answer one.
+#[derive(Clone, Default)]
+pub(super) struct ElasticCharges(Arc<Mutex<Vec<Charge>>>);
+
+impl ElasticCharges {
+    /// `report`, the adapter's live memory, without the bytes the elastic
+    /// leases pay for. The runtime reconciles the model's own lease with the
+    /// result, and would charge those bytes a second time.
+    pub(super) fn without_extra(&self, mut report: MemoryReport) -> MemoryReport {
+        let charges = self.0.lock();
+        for row in &mut report.allocations {
+            let Some(charge) = charges.iter().find(|charge| {
+                charge.allocation_id == row.allocation_id && charge.domain == row.domain
+            }) else {
+                continue;
+            };
+            // The adapter may hold less than its grant allows.
+            let own = row.bytes.min(charge.planned);
+            row.bytes = row.bytes.saturating_sub(charge.bytes).max(own);
+        }
+        drop(charges);
+        report
+    }
+
+    /// Whether the reclaim planner knows one of the allocations as
+    /// `participant_id`.
+    pub(super) fn owns(&self, participant_id: &str) -> bool {
+        self.0
+            .lock()
+            .iter()
+            .any(|charge| charge.trim_id == participant_id)
+    }
+}
+
 /// The elastic allocations of one replica's model, and what is charged for
 /// them above the model's plan.
 pub(super) struct ElasticMemory {
@@ -194,6 +241,8 @@ pub(super) struct ElasticMemory {
     paused_until: Option<Instant>,
     /// Why nobody knows any more what the adapter holds.
     lost: Option<String>,
+    /// What the leases pay for, as of the last change.
+    charges: ElasticCharges,
     /// Which obstacle to a growth was logged last.
     pub(super) obstacle: RepeatingNotice<Obstacle>,
 }
@@ -213,8 +262,29 @@ impl ElasticMemory {
             allocations: Vec::new(),
             paused_until: None,
             lost: None,
+            charges: ElasticCharges::default(),
             obstacle: RepeatingNotice::default(),
         }
+    }
+
+    /// What the leases pay for, for the replica's reports.
+    pub(super) fn charges(&self) -> ElasticCharges {
+        self.charges.clone()
+    }
+
+    /// Show the reports what is charged now.
+    fn publish(&self) {
+        *self.charges.0.lock() = self
+            .allocations
+            .iter()
+            .map(|granted| Charge {
+                trim_id: self.trim_id(&granted.allocation_id),
+                allocation_id: granted.allocation_id.clone(),
+                domain: granted.domain.clone(),
+                planned: granted.planned,
+                bytes: granted.lease.bytes(),
+            })
+            .collect();
     }
 
     /// Why the adapter has to be replaced: it gave no usable answer to a new
@@ -232,9 +302,11 @@ impl ElasticMemory {
         self.paused_until = None;
         self.lost = None;
         self.obstacle = RepeatingNotice::default();
+        self.publish();
     }
 
     /// Bytes charged above the model's plan, over all allocations.
+    #[cfg(test)]
     pub(super) fn charged_bytes(&self) -> usize {
         self.allocations
             .iter()
@@ -252,35 +324,9 @@ impl ElasticMemory {
                 .any(|granted| Some(&granted.granted) < granted.steps.last())
     }
 
-    /// `report`, the adapter's live memory, without the bytes the elastic
-    /// leases pay for. The runtime reconciles the model's own lease with the
-    /// result, and would charge those bytes a second time.
-    pub(super) fn without_extra(&self, mut report: MemoryReport) -> MemoryReport {
-        for row in &mut report.allocations {
-            let Some(granted) = self
-                .allocations
-                .iter()
-                .find(|granted| granted.names(&row.allocation_id, &row.domain))
-            else {
-                continue;
-            };
-            // The adapter may hold less than its grant allows.
-            let own = row.bytes.min(granted.planned);
-            row.bytes = row.bytes.saturating_sub(granted.lease.bytes()).max(own);
-        }
-        report
-    }
-
     /// The name the reclaim planner knows an allocation by.
     fn trim_id(&self, allocation_id: &str) -> String {
         format!("{}/memory/{allocation_id}", self.participant_base)
-    }
-
-    /// Whether `participant_id` names one of these allocations.
-    pub(super) fn owns(&self, participant_id: &str) -> bool {
-        self.allocations
-            .iter()
-            .any(|granted| self.trim_id(&granted.allocation_id) == participant_id)
     }
 
     /// A newly seen allocation, at the step the adapter loaded it with.
@@ -372,6 +418,7 @@ impl ElasticMemory {
                 None
             };
         }
+        self.publish();
         Ok(())
     }
 
@@ -431,6 +478,9 @@ impl ElasticMemory {
         if unchanged {
             return Ok(step);
         }
+        // A report that comes while the adapter grows is read without the
+        // bytes reserved for the growth.
+        self.publish();
         match self.send(control, planned, &targets, &reserved, now)? {
             Ok(resized) => step.resized = Some(resized),
             Err(reason) => {
@@ -477,6 +527,7 @@ impl ElasticMemory {
                         );
                     }
                 }
+                self.publish();
                 return Ok(Err(reason));
             }
             Err(ControlFailure::Lost(reason)) => {
@@ -500,6 +551,7 @@ impl ElasticMemory {
             granted.granted = *target;
             granted.underused = None;
         }
+        self.publish();
         Ok(Ok(resized))
     }
 

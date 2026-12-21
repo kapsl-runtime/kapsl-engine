@@ -394,15 +394,18 @@ fn the_live_memory_is_reported_without_what_the_elastic_leases_pay_for() {
     let mut elastic = elastic(&authority);
 
     // Nothing is known of the allocation before the first reading.
-    assert_eq!(elastic.without_extra(report(2 * MIB)), report(2 * MIB));
+    assert_eq!(
+        elastic.charges().without_extra(report(2 * MIB)),
+        report(2 * MIB)
+    );
 
     adapter.work(8 * MIB, 8 * MIB);
     elastic.step(&adapter, &plan(), Instant::now()).unwrap();
-    assert_eq!(elastic.without_extra(report(8 * MIB)), plan());
+    assert_eq!(elastic.charges().without_extra(report(8 * MIB)), plan());
     // An adapter that holds less than its grant is not reported below its
     // plan.
-    assert_eq!(elastic.without_extra(report(4 * MIB)), plan());
-    assert_eq!(elastic.without_extra(report(MIB)), report(MIB));
+    assert_eq!(elastic.charges().without_extra(report(4 * MIB)), plan());
+    assert_eq!(elastic.charges().without_extra(report(MIB)), report(MIB));
 }
 
 #[test]
@@ -412,12 +415,12 @@ fn spare_memory_is_offered_to_the_reclaim_planner_and_trimmed_to_a_step() {
     let mut elastic = elastic(&authority);
     let now = Instant::now();
     assert_eq!(elastic.trim_candidate(now), None);
-    assert!(!elastic.owns(TRIM_ID));
+    assert!(!elastic.charges().owns(TRIM_ID));
 
     adapter.work(4 * MIB, 16 * MIB);
     elastic.step(&adapter, &plan(), now).unwrap();
-    assert!(elastic.owns(TRIM_ID));
-    assert!(!elastic.owns("kapsl-demo-7-2"));
+    assert!(elastic.charges().owns(TRIM_ID));
+    assert!(!elastic.charges().owns("kapsl-demo-7-2"));
     assert_eq!(
         elastic.trim_candidate(now + Duration::from_secs(5)),
         Some(KvTrimCandidate {

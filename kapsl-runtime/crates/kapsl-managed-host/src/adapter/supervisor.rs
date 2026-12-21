@@ -8,6 +8,7 @@
 //! a new adapter started and the model loaded again, inside the memory the
 //! runtime admitted for it. A replica that keeps failing is given up.
 
+use super::elastic_memory::Obstacle as MemoryObstacle;
 use super::kv_resize::{self, Obstacle, Resize, ResizeWatch};
 use super::replica::{ManagedReplica, ModelReports, Phase, Sampled, KV_ACTIVATION_POLL};
 use super::session::{AdapterSession, CONTROL_DEADLINE};
@@ -202,7 +203,8 @@ impl ManagedReplica {
         let health = session
             .health()
             .and_then(|()| self.confirm_kv())
-            .and_then(|()| self.resize_kv(resize));
+            .and_then(|()| self.resize_kv(resize))
+            .and_then(|()| self.resize_memory(&session));
         let failure = health.clone().err();
         self.state.lock().health = Sampled::now(health);
         let Some(failure) = failure else {
@@ -212,6 +214,10 @@ impl ManagedReplica {
         // A pool the control plane fenced does not come back on this adapter.
         if let Some(fenced) = self.kv_pool_fenced() {
             return Look::Replace(fenced);
+        }
+        // Nor does an adapter whose memory nobody knows any more.
+        if let Some(lost) = self.elastic_memory_lost() {
+            return Look::Replace(lost);
         }
         *health_failures = health_failures.saturating_add(1);
         if *health_failures < policy.health_failures {
@@ -293,10 +299,80 @@ impl ManagedReplica {
                         self.label()
                     );
                 }
-                kv.report_growth_refused(self.model_id(), missing);
+                self.launch().growth.refused(self.model_id(), missing);
             }
         }
         Ok(())
+    }
+
+    /// Read the memory demand of the replica's adapter and replace the
+    /// model's grant when an elastic allocation should grow or shrink. Only
+    /// a pack with elastic memory has any. A growth the devices have no
+    /// room for is reported to the runtime, which may free memory for it.
+    /// What keeps an allocation from growing is logged.
+    fn resize_memory(&self, session: &AdapterSession) -> Result<(), String> {
+        let Some(elastic) = self.elastic() else {
+            return Ok(());
+        };
+        let planned = self.state.lock().planned.clone().unwrap_or_default();
+        let mut elastic = elastic.lock();
+        let step = elastic
+            .step(&self.elastic_control(session), &planned, Instant::now())
+            .map_err(|error| format!("its elastic memory cannot be resized: {error}"))?;
+        if let Some(resized) = step.resized {
+            elastic.obstacle = Default::default();
+            log::info!(
+                "the elastic memory of {} grew by {} bytes and shrank by {}",
+                self.label(),
+                resized.grown_bytes,
+                resized.shrunk_bytes
+            );
+        }
+        if let Some(reason) = step.declined {
+            if elastic.obstacle.is_due(MemoryObstacle::Declined) {
+                log::info!(
+                    "the adapter of {} did not follow a new memory grant and holds what it \
+                     held: {reason}",
+                    self.label()
+                );
+            }
+        }
+        let Some(refused) = step.refused else {
+            return Ok(());
+        };
+        if refused.missing.is_empty() {
+            if elastic.obstacle.is_due(MemoryObstacle::NoSpareRoom) {
+                log::info!(
+                    "the elastic memory of {} could use more and has no room to grow: {}",
+                    self.label(),
+                    refused.reason
+                );
+            }
+            return Ok(());
+        }
+        if elastic.obstacle.is_due(MemoryObstacle::NoRoom) {
+            log::info!(
+                "the elastic memory of {} has no room to grow for waiting work, so other \
+                 models are asked for {:?}: {}",
+                self.label(),
+                refused.missing,
+                refused.reason
+            );
+        }
+        drop(elastic);
+        self.launch()
+            .growth
+            .refused(self.model_id(), refused.missing);
+        Ok(())
+    }
+
+    /// Why the replica's adapter cannot go on: it gave no usable answer to a
+    /// new memory grant, so nobody knows what it holds.
+    fn elastic_memory_lost(&self) -> Option<String> {
+        let lost = self.elastic()?.lock().lost()?.to_string();
+        Some(format!(
+            "its adapter did not answer a new memory grant: {lost}"
+        ))
     }
 
     /// A reservation was turned away for lack of mapped KV memory. Grow the
@@ -369,6 +445,10 @@ impl ManagedReplica {
             while failed.channel().closed_reason().is_none() && Instant::now() < closed_by {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // The old adapter holds nothing any more: what was charged for
+            // its elastic memory is free, and the new adapter loads the
+            // model at its smallest steps.
+            self.reset_elastic_memory();
             // What the old backend registered with the KV control plane goes
             // before a new backend registers under the same name.
             if let Err(error) = self.launch().retire_kv() {
