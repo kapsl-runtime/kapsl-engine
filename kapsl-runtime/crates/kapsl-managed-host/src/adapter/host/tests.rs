@@ -26,6 +26,7 @@ use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod runner;
 mod runtime;
 
 const MODEL: u32 = 7;

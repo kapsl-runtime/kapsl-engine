@@ -6,6 +6,10 @@
 //! [`ManagedPackHost`] knows no backend: it is the core's `PackHost` for
 //! packs whose manifest says `execution_mode: managed`.
 //!
+//! [`runner`] is the other end of the protocol for a backend that is an
+//! engine in this process: with it, the engine itself is the adapter of a
+//! pack that brings a library and no program.
+//!
 //! The crate is built on `kapsl-engine-core`, which does not depend on it.
 //! The process entry point builds the host and installs it in the
 //! runtime's resources.
@@ -18,6 +22,7 @@ mod child_output;
 mod kv_pool;
 mod kv_sizing;
 mod process_group;
+pub mod runner;
 
 pub use adapter::{ManagedPackHost, PreparedManagedPackHost};
 #[cfg(unix)]
