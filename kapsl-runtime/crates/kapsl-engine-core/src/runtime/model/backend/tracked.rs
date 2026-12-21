@@ -1,6 +1,7 @@
 //! An engine wrapped with its memory lease: the lease follows the
 //! backend's reports and is released when the engine unloads.
 
+use crate::runtime::kv::request_kv_plan;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::MemorySwapLease;
 use crate::runtime::memory::{
@@ -90,11 +91,7 @@ impl MemoryTrackedEngine {
                     })
                     .unwrap_or_default();
                 if persistent_kv_bytes == 0 && !templates.is_empty() {
-                    request_plan.extend(
-                        self.resources
-                            .kv()
-                            .request_memory_plan(self.owner, request, &templates),
-                    );
+                    request_plan.extend(request_kv_plan(request, &templates));
                 }
             }
             plan.extend(request_plan);

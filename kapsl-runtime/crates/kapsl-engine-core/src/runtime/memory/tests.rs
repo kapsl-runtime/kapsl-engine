@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 mod domains;
 mod elastic_memory;
+mod external_ceiling;
 mod first_fitting;
 mod host_reports;
 mod lease;

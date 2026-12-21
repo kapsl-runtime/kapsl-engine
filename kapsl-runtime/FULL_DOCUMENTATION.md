@@ -771,20 +771,19 @@ Thresholds are configured via env vars (see Section 12). Memory decides the emer
 
 ## 14. LLM Shared KV Cache
 
-There are two related layers. `SharedKvState` coordinates logical token/block
-budgets across LLM engines. In the stable CUDA profile, `GpuDevicePool` also
-provides one physical byte backing allocation per used device for ORT and
-compatible paged-KV consumers. The physical pool is geometry-neutral and is
-sized once before backend sessions are constructed.
+The engine holds no token or block scheduler of its own. A backend pack
+accounts for its own KV cache and reports it to the engine's memory authority.
+In the stable CUDA profile, `GpuDevicePool` provides one physical byte backing
+allocation per used device for ORT and compatible paged-KV consumers. The
+physical pool is geometry-neutral and is sized once before backend sessions
+are constructed.
 
 Key details:
 
-- The logical coordinator uses nominal 2 MiB / 16-token accounting blocks.
+- When a backend reports where its KV cache lives but not what one request
+  takes, the engine plans the request at a nominal 2 MiB for every 16 tokens.
 - Physical paged-KV block bytes are derived from the model geometry; they are
-  not necessarily the logical coordinator's nominal size.
-- The `SharedKvState` coordinates device-level block allocator pools and a `GlobalKvScheduler`.
-- Each LLM engine attaches to the shared pool on startup and detaches on shutdown.
-- Cross-model token-budget coordination prevents any single engine from monopolising device memory.
+  not necessarily that nominal size.
 
 ## 15. Example API Calls
 
