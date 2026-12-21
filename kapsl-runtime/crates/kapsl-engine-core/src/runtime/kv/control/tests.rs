@@ -28,6 +28,8 @@ mod draining_shrink;
 mod lifecycle;
 mod live_resize;
 mod managed_participants;
+#[cfg(unix)]
+mod participant;
 mod provisional_grants;
 mod provisional_launcher;
 mod provisioning;
