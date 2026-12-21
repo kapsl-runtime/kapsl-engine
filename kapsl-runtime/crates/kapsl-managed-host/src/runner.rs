@@ -12,20 +12,151 @@
 //! thread of its own, so the command reader stays free for a cancel while a
 //! request runs. Logs belong on standard error: standard output carries the
 //! protocol.
+//!
+//! The host starts the runner with [`runner_arguments`] and leaves the
+//! pack's signed manifest where they say. The runner describes the pack
+//! with [`library_pack_descriptor`], which is also how the host knows
+//! beforehand that a pack cannot leave the engine process.
 
 use futures::StreamExt;
 use kapsl_engine_api::{
     CancellationToken, Engine, EngineError, EngineModelInfo, InferenceRequest, MemoryReport,
 };
 use kapsl_managed_abi::{
-    read_frame, write_frame, Admission, Command, Descriptor, Envelope, ErrorCode, Failure,
-    Initialize, Input, InstanceIdentity, Output, Request, Response, ResultItem,
+    read_frame, write_frame, Admission, Capabilities, Command, Envelope, ErrorCode, Failure, Input,
+    Method, Output, Request, Response, ResultItem, MANAGED_BACKEND_PROTOCOL_VERSION,
 };
+use kapsl_pack_manifest::{AdapterAbi, ExecutionMode, KvMode, PackManifest};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
+
+/// What a [`RunnerBackend`] is written with.
+pub use kapsl_managed_abi::{Descriptor, Initialize, InstanceIdentity};
+
+/// The first argument of the engine's executable when it is started as the
+/// runner of a library pack.
+pub const RUNNER_COMMAND: &str = "pack-runner";
+/// The argument that names the directory the pack is installed in.
+pub const PACK_ROOT_ARGUMENT: &str = "--pack-root";
+/// The argument that names the file with the pack's signed manifest.
+pub const PACK_MANIFEST_ARGUMENT: &str = "--pack-manifest";
+/// The name of that file in the directory of a replica.
+pub const PACK_MANIFEST_FILE: &str = "pack-manifest.json";
+
+/// What the engine's executable is given to run as the runner of the pack
+/// installed at `pack_root`, whose signed manifest is the file
+/// `pack_manifest`. The host adds the argument that names the protocol.
+pub fn runner_arguments(pack_root: &Path, pack_manifest: &Path) -> Vec<OsString> {
+    vec![
+        RUNNER_COMMAND.into(),
+        PACK_ROOT_ARGUMENT.into(),
+        pack_root.into(),
+        PACK_MANIFEST_ARGUMENT.into(),
+        pack_manifest.into(),
+    ]
+}
+
+/// Leave the signed manifest of a pack where its runner reads it.
+pub fn write_pack_manifest(path: &Path, manifest: &PackManifest) -> Result<(), String> {
+    let written = serde_json::to_vec(manifest)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| std::fs::write(path, bytes).map_err(|error| error.to_string()));
+    written.map_err(|error| format!("write the pack's manifest to {}: {error}", path.display()))
+}
+
+/// The manifest the engine that started this runner left for it: the pack's
+/// entry in the signed index, which that engine verified.
+pub fn read_pack_manifest(path: &Path) -> Result<PackManifest, String> {
+    let failed = |error: String| format!("read the pack's manifest {}: {error}", path.display());
+    let bytes = std::fs::read(path).map_err(|error| failed(error.to_string()))?;
+    let value = serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))?;
+    PackManifest::from_value(value).map_err(|error| failed(error.to_string()))
+}
+
+/// What the runner of a library pack says the pack is: the claims of its
+/// signed manifest, in the words of an adapter.
+///
+/// An error says what keeps the pack inside the engine process. Memory the
+/// engine owns does not cross a process boundary yet: neither its KV pools
+/// nor the device memory it lends through its allocator.
+pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, String> {
+    if manifest.execution_mode != ExecutionMode::Native
+        || manifest.adapter_abi != AdapterAbi::KapslBackendV1
+    {
+        return Err("it does not bring a library".to_string());
+    }
+    let signed = &manifest.capabilities;
+    if signed.kv_participation || manifest.kv_mode == Some(KvMode::SharedPool) {
+        return Err(
+            "it takes its KV memory from the engine, which reaches a pack only inside the \
+             engine process"
+                .to_string(),
+        );
+    }
+    if signed.governed_device_allocator || signed.scoped_device_allocator {
+        return Err(
+            "it takes its device memory from the engine's allocator, which reaches a pack \
+             only inside the engine process"
+                .to_string(),
+        );
+    }
+    if signed.openai_wire {
+        return Err("it takes OpenAI requests unchanged, which the runner does not pass on".into());
+    }
+    let capabilities = Capabilities {
+        batching: signed.batching,
+        streaming: signed.streaming,
+        cancellation: signed.cancellation,
+        memory_reporting: signed.memory_reporting,
+        concurrent_inference: signed.concurrent_inference,
+        openai_wire: false,
+        kv_participation: false,
+        elastic_memory: false,
+    };
+    let mut methods = vec![
+        Method::Describe,
+        Method::Initialize,
+        Method::PlannedMemory,
+        Method::Load,
+        Method::PlannedRequestMemory,
+        Method::Infer,
+        Method::ActualMemory,
+        Method::Metrics,
+        Method::ModelInfo,
+        Method::BatchingPolicy,
+        Method::Health,
+        Method::Unload,
+        Method::Shutdown,
+    ];
+    for (declared, method) in [
+        (capabilities.batching, Method::InferBatch),
+        (capabilities.streaming, Method::InferStream),
+        (capabilities.cancellation, Method::Cancel),
+    ] {
+        if declared {
+            methods.push(method);
+        }
+    }
+    let descriptor = Descriptor {
+        schema_version: 1,
+        protocol_version: MANAGED_BACKEND_PROTOCOL_VERSION,
+        execution_mode: "managed".to_string(),
+        backend: manifest.backend.clone(),
+        profile: manifest.profile.clone(),
+        pack_version: manifest.pack_version.clone(),
+        formats: manifest.formats.clone(),
+        model_types: manifest.model_types.clone(),
+        tasks: manifest.tasks.clone(),
+        capabilities,
+        methods: methods.into_iter().collect(),
+    };
+    descriptor.validate()?;
+    Ok(descriptor)
+}
 
 /// The backend a runner serves: what it says it is, and how its engine is
 /// built.

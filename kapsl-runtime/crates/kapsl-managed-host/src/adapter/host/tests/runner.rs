@@ -4,7 +4,10 @@
 //! process.
 
 use super::*;
-use crate::runner::{serve, RunnerBackend, RunnerEnd};
+use crate::runner::{
+    library_pack_descriptor, read_pack_manifest, runner_arguments, serve, RunnerBackend, RunnerEnd,
+    PACK_MANIFEST_FILE,
+};
 use kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, EngineStream, MemoryAllocationClass, MemoryReport,
 };
@@ -206,6 +209,8 @@ impl Engine for ReversingEngine {
 struct RunnerThreads {
     backend: Reversing,
     runtime: tokio::runtime::Handle,
+    /// What the host asked to be started, in order.
+    specs: Arc<Mutex<Vec<AdapterProcessSpec>>>,
     /// Why each runner returned, in the order they ended.
     ends: Arc<Mutex<Vec<RunnerEnd>>>,
 }
@@ -215,7 +220,8 @@ struct RunnerThread {
 }
 
 impl AdapterLauncher for RunnerThreads {
-    fn launch(&self, _spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
+    fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
+        self.specs.lock().push(spec.clone());
         let (runner_input, commands) = io::pipe()?;
         let (answers, runner_output) = io::pipe()?;
         let ended = Arc::new(AtomicBool::new(false));
@@ -257,32 +263,107 @@ impl RunningAdapter for RunnerThread {
     }
 }
 
-/// The default pack, served by the runner around the reversing engine.
+/// The signed manifest of a pack that brings a library and keeps its memory
+/// to itself.
+fn library_manifest() -> PackManifest {
+    let entrypoint = format!(
+        "lib/{}fake{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let digest = "0".repeat(64);
+    PackManifest::from_value(json!({
+        "schema_version": 1,
+        "backend": "fake-library",
+        "profile": "cpu",
+        "pack_version": "1.0.0",
+        "runtime_abi": 1,
+        "adapter_abi": "kapsl-backend-v1",
+        "compatible_kapsl": "*",
+        "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "accelerator_profile": "cpu",
+        "accelerator_requirements": {
+            "kind": "cpu",
+            "execution_providers": ["cpu"],
+            "implicit_cpu_fallback": false
+        },
+        "execution_mode": "native",
+        "formats": ["onnx"],
+        "tasks": ["forward"],
+        "capabilities": {
+            "batching": true,
+            "streaming": true,
+            "cancellation": true,
+            "memory_reporting": true,
+            "governed_device_allocator": false,
+            "scoped_device_allocator": false,
+            "kv_participation": false,
+            "concurrent_inference": true
+        },
+        "memory_behavior": {
+            "device_allocation": "backend",
+            "planned_reporting": true,
+            "live_reporting": true,
+            "request_reporting": true,
+            "synchronize_before_free": false
+        },
+        "entrypoint": entrypoint,
+        "installed_bytes": 1,
+        "files": { (entrypoint.as_str()): digest, "LICENSE": digest },
+        "licenses": [{ "name": "Apache-2.0", "path": "LICENSE" }]
+    }))
+    .unwrap()
+}
+
+/// A pack served by the runner around the reversing engine.
 struct OnRunner {
     fixture: Fixture,
     seen: Arc<Seen>,
+    specs: Arc<Mutex<Vec<AdapterProcessSpec>>>,
     ends: Arc<Mutex<Vec<RunnerEnd>>>,
 }
 
 impl OnRunner {
-    /// The runner works on the runtime of the test that calls this.
+    /// The default pack, whose adapter is the runner. The runner works on
+    /// the runtime of the test that calls this.
     fn new() -> Self {
         // An engine in the runner's process takes tensors only.
-        let mut fixture =
-            Fixture::with(|manifest| manifest.capabilities.openai_wire = false, |_| {});
+        let fixture = Fixture::with(|manifest| manifest.capabilities.openai_wire = false, |_| {});
+        let descriptor = descriptor_of(&fixture.pack.manifest);
+        Self::around(fixture, descriptor)
+    }
+
+    /// A pack that brings a library, with these changes to its signed
+    /// manifest. Its runner says what the engine's own runner would.
+    fn library(sign: impl FnOnce(&mut PackManifest)) -> Self {
+        let mut fixture = Fixture::new();
+        let mut manifest = library_manifest();
+        sign(&mut manifest);
+        // A pack the host refuses is never asked to describe itself.
+        let descriptor = library_pack_descriptor(&manifest)
+            .unwrap_or_else(|_| descriptor_of(&fixture.pack.manifest));
+        fixture.pack.manifest = manifest;
+        Self::around(fixture, descriptor)
+    }
+
+    fn around(mut fixture: Fixture, descriptor: Descriptor) -> Self {
         let seen = Arc::new(Seen::default());
+        let specs = Arc::new(Mutex::new(Vec::new()));
         let ends = Arc::new(Mutex::new(Vec::new()));
         Arc::get_mut(&mut fixture.host).unwrap().launcher = Arc::new(RunnerThreads {
             backend: Reversing {
-                descriptor: descriptor_of(&fixture.pack.manifest),
+                descriptor,
                 seen: Arc::clone(&seen),
             },
             runtime: tokio::runtime::Handle::current(),
+            specs: Arc::clone(&specs),
             ends: Arc::clone(&ends),
         });
         Self {
             fixture,
             seen,
+            specs,
             ends,
         }
     }
@@ -486,4 +567,77 @@ async fn what_the_backend_refuses_is_the_reason_the_replica_does_not_start() {
     assert!(engine.actual_memory().allocations.is_empty());
     drop(engine);
     on_runner.wait_for_an_end();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_that_brings_a_library_is_started_through_the_engines_own_runner() {
+    let on_runner = OnRunner::library(|_| {});
+    let fixture = &on_runner.fixture;
+    let engine = fixture.serving(json!({})).await;
+
+    // The host starts this engine's executable as the runner, and tells it
+    // where the pack is and where its signed manifest was left.
+    let directory = fixture
+        .runtime_root()
+        .join(format!("model-{MODEL}-replica-{REPLICA}"));
+    let signed = directory.join(PACK_MANIFEST_FILE);
+    {
+        let specs = on_runner.specs.lock();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].entrypoint, std::env::current_exe().unwrap());
+        assert_eq!(
+            specs[0].arguments,
+            runner_arguments(&fixture.pack.root, &signed)
+        );
+        assert_eq!(specs[0].working_dir, directory);
+    }
+    assert_eq!(
+        read_pack_manifest(&signed),
+        Ok(fixture.pack.manifest.clone())
+    );
+
+    // The pack is initialized under its own names and serves.
+    {
+        let initialized = on_runner.seen.initialized.lock();
+        let (_, config) = &initialized[0];
+        assert_eq!(config.backend, "fake-library");
+        assert_eq!(config.profile, "cpu");
+    }
+    assert_eq!(engine.infer(&tensor(&[1, 2, 3])).unwrap().data, [3, 2, 1]);
+    let lifecycles = fixture.host.replica_lifecycles(MODEL);
+    assert_eq!(lifecycles[0].stage(), LifecycleStage::Ready);
+    assert_eq!(tear_down_model(&fixture.host, MODEL), Ok(1));
+    assert_eq!(*on_runner.ends.lock(), [RunnerEnd::Shutdown]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_that_needs_the_engines_memory_stays_inside_the_engine() {
+    fn lent_device_memory(manifest: &mut PackManifest) {
+        manifest.capabilities.governed_device_allocator = true;
+    }
+    fn engine_kv(manifest: &mut PackManifest) {
+        manifest.kv_mode = Some(kapsl_pack_manifest::KvMode::SharedPool);
+    }
+    let cases: [(fn(&mut PackManifest), &str); 2] = [
+        (
+            lent_device_memory,
+            "it takes its device memory from the engine's allocator, which reaches a pack only \
+             inside the engine process",
+        ),
+        (
+            engine_kv,
+            "it takes its KV memory from the engine, which reaches a pack only inside the \
+             engine process",
+        ),
+    ];
+    for (sign, reason) in cases {
+        let on_runner = OnRunner::library(sign);
+        assert_eq!(
+            create_error(&on_runner.fixture, json!({})),
+            format!("backend pack fake-library/cpu cannot run in a process of its own: {reason}")
+        );
+        // Nothing was started for it.
+        assert!(on_runner.specs.lock().is_empty());
+        assert!(!on_runner.fixture.runtime_root().exists());
+    }
 }

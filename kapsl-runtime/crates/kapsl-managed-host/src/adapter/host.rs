@@ -287,7 +287,15 @@ impl PackHost for ManagedPackHost {
     ) -> Result<Box<dyn Engine>, String> {
         let manifest = &replica.pack.manifest;
         let pack = format!("{}/{}", manifest.backend, manifest.profile);
-        if manifest.execution_mode != ExecutionMode::Managed
+        // A managed pack brings its adapter. A pack that brings a library
+        // is served by this engine's own executable, started as its runner.
+        let library = manifest.execution_mode == ExecutionMode::Native
+            && manifest.adapter_abi == AdapterAbi::KapslBackendV1;
+        if library {
+            crate::runner::library_pack_descriptor(manifest).map_err(|reason| {
+                format!("backend pack {pack} cannot run in a process of its own: {reason}")
+            })?;
+        } else if manifest.execution_mode != ExecutionMode::Managed
             || manifest.adapter_abi != AdapterAbi::KapslManagedV1
         {
             return Err(format!(
@@ -330,8 +338,22 @@ impl PackHost for ManagedPackHost {
             .runtime_root
             .join(format!("model-{model_id}-replica-{replica_id}"));
         private_directory(&directory)?;
+        let (entrypoint, arguments) = if library {
+            // The runner starts in the replica's directory, and reads the
+            // manifest this engine verified from there.
+            let failed = |reason: String| format!("backend pack {pack}: {reason}");
+            let signed = directory.join(crate::runner::PACK_MANIFEST_FILE);
+            crate::runner::write_pack_manifest(&signed, manifest).map_err(&failed)?;
+            let engine = std::env::current_exe()
+                .map_err(|error| failed(format!("find this engine's executable: {error}")))?;
+            let root = crate::absolute_path(&replica.pack.root).map_err(&failed)?;
+            (engine, crate::runner::runner_arguments(&root, &signed))
+        } else {
+            (replica.pack.root.join(&manifest.entrypoint), Vec::new())
+        };
         let spec = AdapterProcessSpec {
-            entrypoint: replica.pack.root.join(&manifest.entrypoint),
+            entrypoint,
+            arguments,
             log_path: directory.join("adapter.log"),
             working_dir: directory,
             environment: Vec::new(),
