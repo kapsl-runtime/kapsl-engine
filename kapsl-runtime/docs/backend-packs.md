@@ -96,6 +96,12 @@ kapsl backend list            # --json for every field
 kapsl backend prune           # --old-versions also removes other runtime versions' caches
 ```
 
+These commands see the host as `kapsl run` does. When the process can use
+none of the host's GPUs, for example with `CUDA_VISIBLE_DEVICES=` set to
+nothing, they plan, ensure and install the CPU packs that `kapsl run` then
+serves with. To prepare for another host, pass `--cuda true` to
+`backend-plan` or `--target` to `backend ensure` and `backend install`.
+
 `backend-plan` reports obvious GPU overcapacity without fetching the pack; its
 fields are listed in [Model Packaging](model-packaging.md#serving-backend-policy).
 `backend install` takes a backend by the id or an alias of its packs

@@ -6,7 +6,7 @@ use crate::manager::{BackendAccelerator, BackendManager};
 use crate::pack_route::{routed_pack, RoutedPack};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::{inspect_serving_manifest, BackendRequest};
-use kapsl_engine_core::runtime::resources::probe_devices;
+use kapsl_engine_core::runtime::resources::{probe_devices, probe_usable_devices};
 use kapsl_engine_core::DynError;
 use kapsl_pack_manifest::ExecutionMode;
 use std::path::PathBuf;
@@ -69,7 +69,12 @@ pub fn execute_backend_plan_command(args: BackendPlanRequest) -> Result<(), DynE
         )
     })?;
     let manifest = inspect_serving_manifest(&absolute_path)?;
-    let planned_device_info = probe_devices();
+    // With `--cuda` the plan is for the host the flag describes. Without it
+    // the plan is for this process, which may see none of the host's GPUs.
+    let planned_device_info = match args.cuda {
+        Some(_) => probe_devices(),
+        None => probe_usable_devices(),
+    };
     let (has_cuda, cuda_source) = match args.cuda {
         Some(value) => (value, "override"),
         None => (planned_device_info.has_cuda, "detected"),
