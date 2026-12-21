@@ -33,7 +33,7 @@ pub(super) fn configured_quota(
     if guaranteed.is_some_and(|guaranteed| guaranteed > max) || max > capacity {
         return Err(format!(
             "invalid quota for {owner:?} on device {device_id}: guaranteed={}, max={max}, pool_capacity={capacity}",
-            guaranteed.unwrap_or_else(|| default_guarantee_share(capacity, max))
+            guaranteed.map_or_else(|| "default".to_string(), |bytes| bytes.to_string())
         ));
     }
     Ok(ConfiguredQuota {
@@ -76,7 +76,10 @@ fn quota_bound(
     device_id: usize,
 ) -> Result<(Option<usize>, String), String> {
     let names = quota_names(backend);
-    let bytes = configured_pack_bytes(pack_setting, &names, device_id)?;
+    // A guarantee of zero turns the default off; a maximum of zero is a
+    // mistake.
+    let zero_allowed = pack_setting == GPU_PACK_GUARANTEED_BYTES_ENV;
+    let bytes = configured_pack_bytes(pack_setting, &names, device_id, zero_allowed)?;
     let setting = match bytes {
         Some(_) => format!("{pack_setting} ({}=...)", names[0]),
         None => format!("{pack_setting} ({}=<bytes>)", names[0]),
@@ -84,15 +87,25 @@ fn quota_bound(
     Ok((bytes, setting))
 }
 
-/// The share of a pool a workload is guaranteed when its operator set none.
-/// Protect a useful share for each admitted backend by default. Four-way
-/// sharing covers backend sessions plus multiple KV owners.
-pub(super) fn default_guarantee_share(capacity: usize, max: usize) -> usize {
-    (capacity / 4).min(max)
+/// The share of a pool a workload is guaranteed when its operator set none:
+/// the bytes its load `planned` on the device, at most a quarter of the pool
+/// and its maximum. A load that plans no pool bytes gets the quarter.
+///
+/// A workload is one model replica. Until 0.3.4 each one was guaranteed a
+/// quarter of the pool whatever it planned, so four models reserved the
+/// whole pool and a fifth could allocate nothing (#538).
+pub(super) fn default_guarantee_share(capacity: usize, max: usize, planned: usize) -> usize {
+    let quarter = (capacity / 4).min(max);
+    if planned == 0 {
+        quarter
+    } else {
+        planned.min(quarter)
+    }
 }
 
 /// The guarantee of a workload whose operator set none: its share of the
-/// pool, or as much of that share as the pool can still protect.
+/// pool ([`default_guarantee_share`]), or as much of that share as the pool
+/// can still protect.
 ///
 /// The pool refuses a guarantee that does not fit beside the unused guarantees
 /// of the workloads already admitted. With the full share that turned away a
@@ -102,10 +115,11 @@ pub(super) fn default_guarantee_share(capacity: usize, max: usize) -> usize {
 pub(super) fn default_guarantee(
     capacity: usize,
     max: usize,
+    planned: usize,
     snapshot: &GpuDevicePoolSnapshot,
     owner: PoolOwner,
 ) -> usize {
-    default_guarantee_share(capacity, max).min(unprotected_free_bytes(snapshot, owner))
+    default_guarantee_share(capacity, max, planned).min(unprotected_free_bytes(snapshot, owner))
 }
 
 /// The unused part of every other admitted workload's guarantee: bytes that
