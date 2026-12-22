@@ -8,14 +8,16 @@
 
 use super::KvPoolGeometry;
 use crate::native::imported_kv::CurrentImportedPool;
-use cudarc::driver::CudaStream;
+use cudarc::driver::{result, sys, CudaStream};
 use kapsl_engine_core::runtime::kv::{EngineKvConnection, ImportedKvPoolRequest, KvSegmentMapper};
 use kapsl_engine_core::runtime::memory::{ElasticKvBeforeRelease, ElasticKvGeometry, LiveResize};
+use kapsl_hal::gpu_vmm_import::GpuVmmImport;
 use kapsl_kv_abi::{
     KvAdapterProfile, KvCacheGeometry, KvCacheGroup, KvCachePolicy, KvElementType, KvLayerId,
     KvMemoryDomain, KvShard, KvTensorLayout, KvTopology, KAPSL_KV_ABI_VERSION,
 };
 use sha2::{Digest, Sha256};
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 /// The layout of a `kapsl-kv-native` v1 block, in the KV ABI's words.
@@ -113,6 +115,77 @@ pub(super) fn reserve_mapper(
     device: &Arc<CudaStream>,
     virtual_bytes: usize,
 ) -> Result<Box<dyn KvSegmentMapper>, String> {
-    let _ = (device, virtual_bytes);
-    Err("mapping KV memory another process exports needs kapsl-hal 0.4.1".to_string())
+    let import = GpuVmmImport::reserve(Arc::clone(device), virtual_bytes)
+        .map_err(|error| format!("reserve the addresses of a KV pool the engine owns: {error}"))?;
+    let base = import
+        .base_ptr()
+        .map_err(|error| format!("read the base of a KV pool the engine owns: {error}"))?
+        as usize;
+    Ok(Box::new(ImportedRange {
+        import,
+        device: Arc::clone(device),
+        base,
+    }))
+}
+
+/// The address range of one pool, onto which the engine's segments are
+/// mapped: they are memory the engine process created and exported.
+struct ImportedRange {
+    import: GpuVmmImport,
+    device: Arc<CudaStream>,
+    base: usize,
+}
+
+impl KvSegmentMapper for ImportedRange {
+    fn base_address(&self) -> usize {
+        self.base
+    }
+
+    fn map(
+        &self,
+        handle: BorrowedFd<'_>,
+        offset_bytes: usize,
+        length_bytes: usize,
+    ) -> Result<(), String> {
+        self.import
+            .map_segment(handle, offset_bytes, length_bytes)
+            .map_err(|error| format!("map KV memory the engine handed over: {error}"))
+    }
+
+    fn zero(&self, ranges: &[(usize, usize)]) -> Result<(), String> {
+        self.device
+            .context()
+            .bind_to_thread()
+            .map_err(|error| format!("bind CUDA device to clear KV blocks: {error}"))?;
+        for (offset, bytes) in ranges {
+            // SAFETY: the pool passes ranges inside its mapped segments,
+            // and the blocks in them are not handed out until this
+            // returns.
+            unsafe {
+                result::memset_d8_async(
+                    (self.base + *offset) as sys::CUdeviceptr,
+                    0,
+                    *bytes,
+                    self.device.cu_stream(),
+                )
+            }
+            .map_err(|error| format!("clear KV blocks: {error}"))?;
+        }
+        self.device
+            .synchronize()
+            .map_err(|error| format!("wait for cleared KV blocks: {error}"))
+    }
+
+    unsafe fn unmap_tail(&self, target_bytes: usize) -> Result<(), String> {
+        // SAFETY: the caller's contract; the import synchronizes the
+        // device context before it unmaps.
+        unsafe { self.import.unmap_tail_after_fence(target_bytes) }
+            .map_err(|error| format!("unmap the tail of a KV pool: {error}"))
+    }
+
+    unsafe fn release(&self) -> Result<(), String> {
+        // SAFETY: the caller's contract.
+        unsafe { self.import.release_after_fence() }
+            .map_err(|error| format!("release a KV pool: {error}"))
+    }
 }
