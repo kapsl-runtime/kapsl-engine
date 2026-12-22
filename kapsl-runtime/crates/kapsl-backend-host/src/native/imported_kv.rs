@@ -32,6 +32,8 @@ const KV_ROOM_WAIT: Duration = Duration::from_secs(30);
 pub(crate) struct CurrentImportedPool(Mutex<Weak<ImportedKvPool>>);
 
 impl CurrentImportedPool {
+    /// Only the CUDA pools make an imported pool.
+    #[cfg(feature = "gpu-device-pool")]
     pub(crate) fn set(&self, pool: &Arc<ImportedKvPool>) {
         *self
             .0
