@@ -55,7 +55,8 @@ mod unix;
 pub use client::KvControlClient;
 #[cfg(unix)]
 pub use participant::{
-    ImportedKvPool, ImportedKvPoolRequest, ImportedKvRoom, KvRoomRefusal, KvSegmentMapper,
+    EngineKvConnection, ImportedKvPool, ImportedKvPoolRequest, ImportedKvRoom, KvRoomRefusal,
+    KvSegmentMapper,
 };
 
 #[cfg(unix)]
