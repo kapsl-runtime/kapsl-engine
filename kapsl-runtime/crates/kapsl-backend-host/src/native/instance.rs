@@ -16,6 +16,19 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// Run a wait that blocks the calling thread so that a runtime worker doing
+/// it does not leave the runtime without one. On a multi-thread runtime the
+/// worker's tasks move to another thread for the wait; anywhere else the
+/// wait runs as it is.
+fn wait_off_the_worker<T>(wait: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}
+
 pub(super) struct NativePackInstance {
     pub(super) pack: Arc<ActiveNativePack>,
     pub(super) handle: *mut c_void,
@@ -237,8 +250,36 @@ impl NativePackInstance {
     /// waited until every running request had ended, and held back the
     /// requests that arrived meanwhile, so the pack served one group of
     /// requests after another instead of side by side.
+    ///
+    /// A report can still have to wait: for a pack without concurrent
+    /// inference, behind the request it runs, and for any pack, behind a
+    /// load or unload. It is asked for on a runtime worker, and what ends
+    /// the request it waits for, a stream's consumer, is a task on that same
+    /// runtime. So the wait hands the worker over first, and a blocked
+    /// report never takes the runtime's last worker.
     pub(super) fn report_guard(&self) -> NativeCallGuard<'_> {
-        self.inference_guard()
+        if let Some(guard) = self.try_inference_guard() {
+            return guard;
+        }
+        wait_off_the_worker(|| self.inference_guard())
+    }
+
+    /// [`Self::inference_guard`], unless taking it would wait.
+    fn try_inference_guard(&self) -> Option<NativeCallGuard<'_>> {
+        if self.pack.api.capabilities & KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE == 0 {
+            return self.try_exclusive_guard();
+        }
+        match self.call_lock.try_read() {
+            Ok(read) => Some(NativeCallGuard {
+                _read: Some(read),
+                _write: None,
+            }),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(NativeCallGuard {
+                _read: Some(poisoned.into_inner()),
+                _write: None,
+            }),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(super) fn exclusive_guard(&self) -> NativeCallGuard<'_> {

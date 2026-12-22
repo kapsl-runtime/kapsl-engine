@@ -18,26 +18,36 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+fn load_test_pack() -> Arc<ActiveNativePack> {
+    let executable = std::env::current_exe().unwrap();
+    let root = executable.parent().unwrap();
+    let filename = format!(
+        "{}kapsl_native_test_adapter{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    assert!(
+        root.join(&filename).is_file(),
+        "Cargo must build the native adapter cdylib at {}",
+        root.join(&filename).display()
+    );
+    let mut manifest = tests::test_manifest("cuda", kapsl_native_test_adapter::CAPABILITIES);
+    manifest.backend = "fake-native".into();
+    manifest.entrypoint = filename;
+    load_native_backend_pack(&manifest, root).unwrap()
+}
+
 fn pack() -> Arc<ActiveNativePack> {
     static PACK: OnceLock<Arc<ActiveNativePack>> = OnceLock::new();
-    Arc::clone(PACK.get_or_init(|| {
-        let executable = std::env::current_exe().unwrap();
-        let root = executable.parent().unwrap();
-        let filename = format!(
-            "{}kapsl_native_test_adapter{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        assert!(
-            root.join(&filename).is_file(),
-            "Cargo must build the native adapter cdylib at {}",
-            root.join(&filename).display()
-        );
-        let mut manifest = tests::test_manifest("cuda", kapsl_native_test_adapter::CAPABILITIES);
-        manifest.backend = "fake-native".into();
-        manifest.entrypoint = filename;
-        load_native_backend_pack(&manifest, root).unwrap()
-    }))
+    Arc::clone(PACK.get_or_init(load_test_pack))
+}
+
+/// The adapter as a pack that does not declare concurrent inference: every
+/// call into it, a report as much as a request, takes the exclusive guard.
+fn serial_pack() -> Arc<ActiveNativePack> {
+    let mut pack = load_test_pack();
+    Arc::get_mut(&mut pack).unwrap().api.capabilities &= !KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE;
+    pack
 }
 
 fn model(mode: &str) -> Manifest {
@@ -62,17 +72,19 @@ fn engine_with_options(
     mode: &str,
     options: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NativePackedEngine, String> {
+    engine_on_pack(pack(), pool, owner, mode, options)
+}
+
+fn engine_on_pack(
+    pack: Arc<ActiveNativePack>,
+    pool: &Arc<FakePool>,
+    owner: (u32, u32),
+    mode: &str,
+    options: &serde_json::Map<String, serde_json::Value>,
+) -> Result<NativePackedEngine, String> {
     let host = pool.host(owner.0, owner.1, 2048);
-    NativePackInstance::initialize_with_host(
-        pack(),
-        &model(mode),
-        host,
-        0,
-        owner.0,
-        owner.1,
-        options,
-    )
-    .map(|instance| NativePackedEngine { instance })
+    NativePackInstance::initialize_with_host(pack, &model(mode), host, 0, owner.0, owner.1, options)
+        .map(|instance| NativePackedEngine { instance })
 }
 
 fn request() -> InferenceRequest {
@@ -448,6 +460,93 @@ async fn reports_answer_while_a_request_runs() {
     assert_eq!(planned.allocations[0].bytes, 64);
     engine.instance.unload().unwrap();
     assert_eq!(pool.bytes((7, 2)), 0);
+}
+
+/// The scheduler asks for metrics and for a request's memory on the runtime's
+/// workers. A pack that does not run requests side by side holds its guard
+/// for a whole stream, and a stream ends only when its consumer, a task on
+/// the same runtime, drains it. Reports that wait for that guard on every
+/// worker leave no worker for the consumer.
+///
+/// The elapsed time is measured and not given to `tokio::time::timeout`: with
+/// every worker blocked, nothing drives the timer either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serial_packs_reports_leave_the_runtime_workers_to_the_streams_consumer() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine_on_pack(
+        serial_pack(),
+        &pool,
+        (7, 3),
+        "stream-wait-cancel",
+        &serde_json::Map::new(),
+    )
+    .unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let mut stream = engine.infer_stream(&request());
+    assert_eq!(stream.next().await.unwrap().unwrap().data, [42]);
+
+    let engine = Arc::new(engine);
+    let started = std::time::Instant::now();
+    let reports = (0..4)
+        .map(|_| {
+            let reporting = Arc::clone(&engine);
+            tokio::spawn(async move { reporting.metrics() })
+        })
+        .collect::<Vec<_>>();
+    let consumer = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        drop(stream);
+    });
+    for report in reports {
+        report.await.unwrap();
+    }
+    consumer.await.unwrap();
+    // The adapter gives a stream nobody cancels five seconds.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the reports held every worker until the stream gave up: {:?}",
+        started.elapsed()
+    );
+    engine.instance.unload().unwrap();
+}
+
+/// The same cycle through a queued writer: a pack that runs requests side by
+/// side still blocks new readers behind an unload that waits for a running
+/// stream, and the reports are readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_behind_a_queued_unload_leave_the_runtime_workers_to_the_streams_consumer() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine(&pool, (7, 4), "stream-wait-cancel").unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let mut stream = engine.infer_stream(&request());
+    assert_eq!(stream.next().await.unwrap().unwrap().data, [42]);
+
+    let engine = Arc::new(engine);
+    let instance = Arc::clone(&engine.instance);
+    let unloading = tokio::task::spawn_blocking(move || instance.unload());
+    // Let the unload queue for the exclusive guard.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let reports = (0..4)
+        .map(|_| {
+            let reporting = Arc::clone(&engine);
+            tokio::spawn(async move { reporting.metrics() })
+        })
+        .collect::<Vec<_>>();
+    let consumer = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        drop(stream);
+    });
+    for report in reports {
+        report.await.unwrap();
+    }
+    consumer.await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the reports held every worker until the stream gave up: {:?}",
+        started.elapsed()
+    );
+    unloading.await.unwrap().unwrap();
 }
 
 #[tokio::test]
