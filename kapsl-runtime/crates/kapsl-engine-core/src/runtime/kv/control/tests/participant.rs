@@ -7,11 +7,13 @@ use crate::runtime::kv::control::tests::{
     TestElasticBacking, TestElasticProvisioner,
 };
 use crate::runtime::kv::control::{
-    ExternalKvCoordinator, ImportedKvPool, ImportedKvPoolRequest, KvControlServer, KvRoomRefusal,
-    KvSegmentMapper, ProvisionalKvLauncher, ProvisionalKvLauncherPermit, ProvisionedSharedPools,
-    SharedPoolProvisioner,
+    EngineKvConnection, ExternalKvCoordinator, ImportedKvPool, ImportedKvPoolRequest,
+    KvControlServer, KvRoomRefusal, KvSegmentMapper, ProvisionalKvLauncher,
+    ProvisionalKvLauncherPermit, ProvisionedSharedPools, SharedPoolProvisioner,
 };
-use crate::runtime::memory::{ElasticKvBeforeRelease, ElasticKvGeometry, MemoryLease, MemoryOwner};
+use crate::runtime::memory::{
+    ElasticKvBeforeRelease, ElasticKvGeometry, LiveResize, MemoryLease, MemoryOwner,
+};
 use kapsl_kv_abi::{KvContractError, KvMemoryDomain, KvParticipantRegistration};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -148,12 +150,17 @@ impl Drop for Engine {
 }
 
 async fn engine() -> Engine {
+    engine_mapping(2).await
+}
+
+/// An engine that maps `initial_block_count` blocks for a new pool.
+async fn engine_mapping(initial_block_count: u64) -> Engine {
     let coordinator = ExternalKvCoordinator::new_with_shared_pool_provisioner(
         test_memory(),
         Duration::from_secs(30),
         Some(Arc::new(Aligned(TestElasticProvisioner {
             backing: Arc::new(TestElasticBacking::default()),
-            initial_block_count: 2,
+            initial_block_count,
         }))),
         allowed_test_profiles(),
     )
@@ -205,6 +212,7 @@ impl Engine {
                 reserved_blocks: 1,
                 max_sequences: 2,
             },
+            fixed_size: false,
             before_release: None,
         }
     }
@@ -465,6 +473,60 @@ async fn a_pool_that_lost_its_engine_hands_out_no_more_blocks() {
         Err(KvRoomRefusal::Failed(_))
     ));
     release(&pool);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_the_engine_does_not_resize_takes_its_maximum_at_once() {
+    let engine = engine_mapping(8).await;
+    let mut request = engine.request();
+    request.fixed_size = true;
+    let (pool, mapped) = engine.attach(request);
+
+    assert_eq!(pool.blocks_in_service(), 8);
+    assert_eq!(mapped.segments(), [(0, 8 * BLOCK)]);
+    assert_eq!(engine.mapped_blocks(), 8);
+    assert_eq!(pool.allocate(8).unwrap(), (0..8).collect::<Vec<u32>>());
+    pool.free(&(0..8).collect::<Vec<u32>>());
+    release(&pool);
+}
+
+#[test]
+fn the_connection_an_engine_sends_is_read() {
+    let sent = |live_resize: Option<serde_json::Value>| {
+        let mut connection = serde_json::json!({
+            "kapsl_control_endpoint": "unix:///run/kapsl/kv.sock",
+            "kapsl_participant_id": "kapsl-chat-1-0",
+            "lease_ttl_ms": 30_000,
+            "target_concurrency": 4,
+        });
+        if let Some(live_resize) = live_resize {
+            connection["live_resize"] = live_resize;
+        }
+        EngineKvConnection::parse(&connection)
+    };
+
+    let connection = sent(Some(serde_json::json!({
+        "grow_utilization_percent": 90,
+        "shrink_utilization_percent": 10,
+        "shrink_idle_seconds": 120,
+    })))
+    .unwrap();
+    assert_eq!(connection.control_endpoint, "unix:///run/kapsl/kv.sock");
+    assert_eq!(connection.participant_base, "kapsl-chat-1-0");
+    assert_eq!(connection.lease_ttl, Duration::from_secs(30));
+    let resize = connection.live_resize.on().unwrap();
+    assert_eq!(resize.grow_utilization_percent, 90);
+    assert_eq!(resize.shrink_utilization_percent, 10);
+    assert_eq!(resize.shrink_idle, Duration::from_secs(120));
+
+    assert_eq!(
+        sent(Some(serde_json::json!(false))).unwrap().live_resize,
+        LiveResize::Off
+    );
+    assert_eq!(sent(None).unwrap().live_resize, LiveResize::Unset);
+    let error =
+        EngineKvConnection::parse(&serde_json::json!({ "lease_ttl_ms": 30_000 })).unwrap_err();
+    assert!(error.contains("kapsl_control_endpoint"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

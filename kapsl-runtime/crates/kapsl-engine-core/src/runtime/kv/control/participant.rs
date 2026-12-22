@@ -24,7 +24,7 @@
 //!   the tail out of service, then unmap it.
 
 use super::client::KvControlClient;
-use crate::runtime::memory::{ElasticKvBeforeRelease, ElasticKvGeometry};
+use crate::runtime::memory::{ElasticKvBeforeRelease, ElasticKvGeometry, LiveResize};
 use kapsl_kv_abi::{
     KvAdapterProfile, KvAttachmentView, KvBackendCapabilities, KvCapacityGroup, KvCapacityModel,
     KvContractError, KvFeature, KvGroupReservation, KvMemoryDomain, KvParticipantRegistration,
@@ -34,6 +34,7 @@ use kapsl_kv_abi::{
     KvSharedPoolDetachRequest, KvTopology, KvVmmSegmentDescriptor,
 };
 use parking_lot::{Condvar, Mutex};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +94,49 @@ pub trait KvSegmentMapper: Send + Sync {
     unsafe fn release(&self) -> Result<(), String>;
 }
 
+/// What the engine tells a backend it started in a process of its own
+/// about its KV control plane: the `kv_connection` of `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineKvConnection {
+    /// `unix://<socket>` of the control plane.
+    pub control_endpoint: String,
+    /// The name the engine announced for the participants of the
+    /// replica.
+    pub participant_base: String,
+    pub lease_ttl: Duration,
+    /// Whether the engine resizes the replica's pool, and how.
+    pub live_resize: LiveResize,
+}
+
+impl EngineKvConnection {
+    /// Read the `kv_connection` an engine sends.
+    pub fn parse(connection: &Value) -> Result<Self, String> {
+        let text = |key: &str| {
+            connection
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("kv_connection.{key} must be a non-empty string"))
+        };
+        let lease_ttl_ms = connection
+            .get("lease_ttl_ms")
+            .and_then(Value::as_u64)
+            .filter(|milliseconds| *milliseconds > 0)
+            .ok_or_else(|| "kv_connection.lease_ttl_ms must be a positive integer".to_string())?;
+        let live_resize = match connection.get("live_resize") {
+            None | Some(Value::Null) => LiveResize::Unset,
+            Some(raw) => LiveResize::parse(raw, "kv_connection.live_resize")?,
+        };
+        Ok(Self {
+            control_endpoint: text("kapsl_control_endpoint")?,
+            participant_base: text("kapsl_participant_id")?,
+            lease_ttl: Duration::from_millis(lease_ttl_ms),
+            live_resize,
+        })
+    }
+}
+
 /// One pool to take from the engine.
 pub struct ImportedKvPoolRequest {
     /// `unix://<socket>` of the engine's KV control plane.
@@ -115,6 +159,11 @@ pub struct ImportedKvPoolRequest {
     /// `floor_blocks` stay mapped for the life of the pool. The engine
     /// starts the pool with them.
     pub geometry: ElasticKvGeometry,
+    /// The engine keeps the pool at the size it starts with
+    /// (`live_resize: false`). The pool then asks for its maximum at once,
+    /// and is refused when the engine has not that much. Otherwise it
+    /// starts at its floor and the engine grows it on demand.
+    pub fixed_size: bool,
     pub before_release: Option<ElasticKvBeforeRelease>,
 }
 
@@ -370,6 +419,8 @@ impl ImportedKvPool {
         let floor = blocks_up(floor, alignment)
             .ok_or_else(too_large)?
             .min(maximum);
+        // A pool the engine does not resize keeps all of it for its life.
+        let floor = if request.fixed_size { maximum } else { floor };
 
         let pool_id = format!("{}.pool.0", request.backend);
         let grant = client
@@ -385,7 +436,11 @@ impl ImportedKvPool {
                 candidates: vec![KvProvisionalCandidate {
                     block_count: floor,
                     bytes_per_block,
-                    effective_target_concurrency: 1,
+                    effective_target_concurrency: if request.fixed_size {
+                        geometry.max_sequences.max(1) as u64
+                    } else {
+                        1
+                    },
                 }],
                 maximum_block_count: Some(maximum),
                 stripe_count: None,
