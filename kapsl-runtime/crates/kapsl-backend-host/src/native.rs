@@ -18,6 +18,8 @@ mod cancel;
 mod engine;
 mod ffi;
 mod host;
+#[cfg(unix)]
+pub(crate) mod imported_kv;
 mod instance;
 // Only a runtime with GPU pool authority gives a pack engine-owned KV.
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
