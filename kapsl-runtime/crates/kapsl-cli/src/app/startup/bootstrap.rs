@@ -147,6 +147,7 @@ impl RuntimeBootstrap {
         let resources = RuntimeResources::new(&self.device_info, SignedBackendPacks::shared())?;
         #[cfg(feature = "gpu-device-pool")]
         resources.attach_device_memory_metrics(shared_metrics.clone());
+        resources.set_pressure_admission(self.config.reclaim.on_pressure);
 
         // Fixed before the first load: llama.cpp reads its thread count from
         // the environment when a context is created.

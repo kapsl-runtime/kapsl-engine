@@ -5,7 +5,7 @@ use crate::app::config::constants::{
     ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
     FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
     MODEL_IDLE_UNLOAD_SECONDS_ENV, PREEMPT_GRACE_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV,
-    RECLAIM_ON_PRESSURE_ENV, TCP_AUTH_TOKEN_ENV,
+    RECLAIM_ON_PRESSURE_ENV, RECLAIM_PRESSURE_IDLE_SECONDS_ENV, TCP_AUTH_TOKEN_ENV,
 };
 use crate::app::config::model_loading::ModelLoadingConfig;
 use crate::app::config::performance::apply_performance_profile;
@@ -19,7 +19,9 @@ use kapsl_engine_core::runtime::config::{
 };
 use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
 use kapsl_engine_core::runtime::kv::KvControlConfig;
-use kapsl_engine_core::runtime::memory::{DEFAULT_PREEMPT_GRACE, DEFAULT_RECLAIM_IDLE_FLOOR};
+use kapsl_engine_core::runtime::memory::{
+    DEFAULT_PREEMPT_GRACE, DEFAULT_PRESSURE_IDLE_FLOOR, DEFAULT_RECLAIM_IDLE_FLOOR,
+};
 use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
 use kapsl_engine_core::runtime::serving::{
     parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode, DEFAULT_LATENCY_SLOTS_PER_CALLER,
@@ -280,6 +282,12 @@ pub(crate) fn resolve_runtime_config(
             args.preempt_grace_seconds,
             std::env::var(PREEMPT_GRACE_SECONDS_ENV).ok().as_deref(),
         )?,
+        pressure_idle_floor: resolve_pressure_idle_floor(
+            args.reclaim_pressure_idle_seconds,
+            std::env::var(RECLAIM_PRESSURE_IDLE_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+        )?,
     };
     let startup_fail_fast = args.fail_fast || env_flag(FAIL_FAST_ENV);
     let startup_summary = RuntimeStartupSummary {
@@ -396,6 +404,22 @@ fn resolve_preempt_grace(
         PREEMPT_GRACE_SECONDS_ENV,
         DEFAULT_PREEMPT_GRACE,
     )
+}
+
+/// Resolve how long a model must have no request before a pressure release
+/// may stop it. The flag wins over the environment; 0 from either stops a
+/// model in any gap between requests.
+fn resolve_pressure_idle_floor(
+    flag_seconds: Option<u64>,
+    env_value: Option<&str>,
+) -> Result<Duration, String> {
+    resolve_reclaim_seconds(
+        flag_seconds,
+        env_value,
+        RECLAIM_PRESSURE_IDLE_SECONDS_ENV,
+        DEFAULT_PRESSURE_IDLE_FLOOR,
+    )
+    .map(Option::unwrap_or_default)
 }
 
 /// A memory reclaim setting in whole seconds: the flag, else the value of

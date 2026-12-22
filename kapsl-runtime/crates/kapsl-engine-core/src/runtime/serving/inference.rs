@@ -40,7 +40,10 @@ fn error_after_drain(
     if !activity.drained() {
         return error;
     }
-    match models.preempted_by(model_id) {
+    match models
+        .is_preempted(model_id)
+        .then(|| models.preempted_by(model_id))
+    {
         Some(by_model) => IdleReloadError::preempted(model_id, by_model).into_engine_error(),
         None => EngineError::resource_exhausted(format!(
             "model {model_id} was stopped to make room for a model with a higher priority \
@@ -145,8 +148,11 @@ impl InferenceService {
     /// loads it again by itself, and a reload for this request would only be
     /// refused.
     pub async fn ensure_loaded(&self, model_id: u32) -> Result<(), IdleReloadError> {
-        if let Some(by_model) = self.models.preempted_by(model_id) {
-            return Err(IdleReloadError::preempted(model_id, by_model));
+        if self.models.is_preempted(model_id) {
+            return Err(IdleReloadError::preempted(
+                model_id,
+                self.models.preempted_by(model_id),
+            ));
         }
         if self.models.contains_pool(model_id) {
             return Ok(());
@@ -484,8 +490,12 @@ impl InferenceService {
             }
             // Being drained, or stopped, for a higher weight: no request
             // loads it again.
-            if let Some(by_model) = self.models.preempted_by(model_id) {
-                return Err(IdleReloadError::preempted(model_id, by_model).into_engine_error());
+            if self.models.is_preempted(model_id) {
+                return Err(IdleReloadError::preempted(
+                    model_id,
+                    self.models.preempted_by(model_id),
+                )
+                .into_engine_error());
             }
             let Some(reloader) = &self.idle_reloader else {
                 break;

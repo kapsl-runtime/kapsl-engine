@@ -119,7 +119,8 @@ no such pack serves fails when it is given pack settings.
 startup is `inactive` with `load_error`; an idle-stopped one has
 `idle_unloaded: true` and `reloads_on_request`. A model that is stopped for one
 of a higher priority weight, or is still finishing its requests before that
-stop, has `preempted_by` with that model's ID
+stop, has `preempted: true`, and `preempted_by` with the ID of the model whose
+load took the memory (`null` when memory pressure did, with no model loading)
 ([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
 `backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
 `execution_mode`); it is `null` for a model that is not loaded. `replica`

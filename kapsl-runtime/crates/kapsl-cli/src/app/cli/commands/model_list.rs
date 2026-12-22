@@ -50,6 +50,10 @@ pub(super) struct ListedModel {
     /// being drained for.
     #[serde(default)]
     preempted_by: Option<u32>,
+    /// Stopped, or being drained, by memory reclaim; with `preempted_by` null
+    /// when it was for memory pressure with no model loading.
+    #[serde(default)]
+    preempted: bool,
     /// Why the last load failed; the runtime clears it once the model loads.
     #[serde(default)]
     load_error: Option<String>,
@@ -78,13 +82,15 @@ impl ListedModel {
     /// model of a higher priority weight, and one whose load failed are told
     /// apart from one that was stopped explicitly.
     fn display_status(&self) -> Cow<'_, str> {
-        if let Some(by_model) = self.preempted_by {
+        if self.preempted || self.preempted_by.is_some() {
             // Still loaded while its running requests finish.
-            return Cow::Owned(if self.status == "inactive" {
-                format!("preempted by {by_model}")
-            } else {
-                format!("draining for {by_model}")
-            });
+            let stopped = self.status == "inactive";
+            return match (self.preempted_by, stopped) {
+                (Some(by_model), true) => Cow::Owned(format!("preempted by {by_model}")),
+                (Some(by_model), false) => Cow::Owned(format!("draining for {by_model}")),
+                (None, true) => Cow::Borrowed("preempted"),
+                (None, false) => Cow::Borrowed("draining"),
+            };
         }
         Cow::Borrowed(match (self.idle_unloaded, self.reloads_on_request) {
             (true, true) => "idle (reloads)",
@@ -112,8 +118,12 @@ fn status_look(status: &str) -> (&'static str, Style) {
     match status {
         "active" => ("●", Style::Green),
         "starting" | "loading" | "stopping" => ("◐", Style::Yellow),
-        draining if draining.starts_with("draining for ") => ("◐", Style::Yellow),
-        preempted if preempted.starts_with("preempted by ") => ("○", Style::Yellow),
+        draining if draining == "draining" || draining.starts_with("draining for ") => {
+            ("◐", Style::Yellow)
+        }
+        preempted if preempted == "preempted" || preempted.starts_with("preempted by ") => {
+            ("○", Style::Yellow)
+        }
         "idle" | "idle (reloads)" => ("○", Style::Teal),
         "failed" => ("✗", Style::Red),
         _ => ("○", Style::Dim),
@@ -332,6 +342,7 @@ mod tests {
             idle_unloaded: false,
             reloads_on_request: false,
             preempted_by: None,
+            preempted: false,
             load_error: None,
             replica: Some(ListedReplica {
                 placement: "native".to_string(),
@@ -464,7 +475,9 @@ mod tests {
             r#"[{"id":1,"name":"stopped","status":"inactive"},
                 {"id":2,"name":"preempted","status":"inactive","preempted_by":5},
                 {"id":3,"name":"draining","status":"active","preempted_by":5},
-                {"id":5,"name":"heavy","status":"starting","preempted_by":null}]"#,
+                {"id":5,"name":"heavy","status":"starting","preempted_by":null},
+                {"id":6,"name":"pressure","status":"inactive","preempted":true,"preempted_by":null},
+                {"id":7,"name":"pressure-draining","status":"active","preempted":true,"preempted_by":null}]"#,
         )
         .expect("parse model list");
 
@@ -473,6 +486,11 @@ mod tests {
         assert_eq!(status_cell(&output, 2), "preempted by 5");
         assert_eq!(status_cell(&output, 3), "draining for 5");
         assert_eq!(status_cell(&output, 4), "starting");
+        // Stopped for memory pressure with no model loading: no cause to name.
+        assert_eq!(status_cell(&output, 5), "preempted");
+        assert_eq!(status_cell(&output, 6), "draining");
+        assert_eq!(status_look("preempted").0, "○");
+        assert_eq!(status_look("draining").0, "◐");
         assert_eq!(status_look("preempted by 5").0, "○");
         assert_eq!(status_look("draining for 5").0, "◐");
     }

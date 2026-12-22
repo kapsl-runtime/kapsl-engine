@@ -213,11 +213,21 @@ pub(crate) struct Args {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) preempt_grace_seconds: Option<u64>,
 
+    /// With --reclaim-on-pressure, a model is stopped for pressure only
+    /// after it has had no request in flight or arriving for this many
+    /// seconds. A gap between two requests of a busy model does not count.
+    /// Default 30; 0 stops a model in any gap. Also read from
+    /// KAPSL_RECLAIM_PRESSURE_IDLE_SECONDS.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) reclaim_pressure_idle_seconds: Option<u64>,
+
     /// Release memory when a GPU is above 92% of its budget, or a process
     /// outside Kapsl (for example a training job) squeezes it: trim idle KV
-    /// pools, then unload idle models, lowest priority weight first, until
-    /// use is back at 85%. Off by default. Also read from
-    /// KAPSL_RECLAIM_ON_PRESSURE.
+    /// pools, then unload models that have had no request for
+    /// --reclaim-pressure-idle-seconds, lowest priority weight first and
+    /// never one above a model that is loading, until use is back at 85%.
+    /// Also refuses a load that would take a device above 92%. Off by
+    /// default. Also read from KAPSL_RECLAIM_ON_PRESSURE.
     #[arg(long)]
     pub(crate) reclaim_on_pressure: bool,
 

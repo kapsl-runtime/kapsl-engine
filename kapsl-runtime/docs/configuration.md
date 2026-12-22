@@ -27,7 +27,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--placement <P>` | pack's | Where the backends of those models run: `native`, `process` or `container`. See [Where a backend runs](#where-a-backend-runs). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
-| `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
+| `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-pressure-idle-seconds`, `--reclaim-on-pressure` | `300`, `30`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 
@@ -309,7 +309,9 @@ models do not free enough, and only if the load fits afterwards.
   model is stopped. Starting or stopping it yourself ends that.
 - `kapsl list` shows the model as `draining for N` while its requests finish
   and as `preempted by N` once it is stopped, where N is the model that took
-  the memory. `GET /api/models` reports `preempted_by: N` in both states.
+  the memory, or as `draining` and `preempted` when no model's load did (memory
+  pressure with no model loading). `GET /api/models` reports `preempted: true`
+  in both states, and `preempted_by: N` when a model's load took the memory.
 
 Models of the same or a higher weight are never stopped this way, and KV
 growth and memory pressure never stop a model that is serving. Every model
@@ -322,9 +324,33 @@ fails when the idle models do not free enough.
 With `--reclaim-on-pressure` (or `KAPSL_RECLAIM_ON_PRESSURE=1`), Kapsl checks
 every 5 seconds whether a GPU is above 92% of its budget or squeezed by a
 process outside Kapsl. If so it trims idle KV pools, then unloads idle models,
-lowest weight first and regardless of the idle floor, until use is back at
-85%, then waits 30 seconds before releasing again. Unlike a load, pressure
-releases what it can even when that is not enough.
+lowest weight first, until use is back at 85%, then waits 30 seconds before
+releasing again. Unlike a load, pressure releases what it can even when that is
+not enough, except while a model is loading (see below).
+
+A model counts as idle for pressure only after it has had no request in flight
+or arriving for `--reclaim-pressure-idle-seconds` (default 30; also
+`KAPSL_RECLAIM_PRESSURE_IDLE_SECONDS`; 0 stops a model in any gap between
+requests). The check runs again when the stop happens, not only when it is
+planned.
+
+While a model loads, pressure is that load's: it never stops a model with a
+higher priority weight than the loading one, and a model of the same weight only
+after `--reclaim-idle-floor-seconds`. If what those rules allow would not free
+enough, only idle KV is trimmed and no model is stopped.
+
+Without `--idle-reload`, every model that memory reclaim stops (for a load, for
+KV growth, or for pressure, including pressure with no model loading) is
+answered with 503 and `Retry-After: 15`, not 404, and Kapsl loads it again once
+the memory it held is free. `preempted` in `/api/models` is `true` for every such
+model; `preempted_by` names the model whose load took the memory and is `null`
+for a pressure stop with no model loading (and for a model that is not stopped). With `--idle-reload` a stopped
+model is loaded again by its next request, as before.
+
+With `--reclaim-on-pressure`, a load is also refused (409 `memory_admission`)
+when it would take a GPU above the 92% line, after freeing what the weight and
+idle rules allow, so that the pressure release does not have to take the memory
+back from another model.
 
 Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
 [FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own

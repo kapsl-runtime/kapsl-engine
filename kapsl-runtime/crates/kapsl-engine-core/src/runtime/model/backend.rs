@@ -197,6 +197,30 @@ pub(super) async fn load_runtime_backend(
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
     let priority_lease = resources.priority().register(owner, priority_weight);
+    if resources.priority().pressure_admission() {
+        // A load that takes a device above the watermark would be taken
+        // back by the pressure release, from whatever model that finds.
+        let memory = resources.memory();
+        let failure = MemoryAdmissionFailure::new(owner, priority_weight, &plan, "");
+        let snapshot = memory.snapshot();
+        let over = super::reclaim::watermark_overshoot(
+            failure.requested_bytes(),
+            &snapshot,
+            &|domain: &MemoryDomain, available: usize| memory.grantable_bytes(domain, available),
+        );
+        if let Some((domain, bytes)) = over.first() {
+            return Err(MemoryAdmissionFailure::new(
+                owner,
+                priority_weight,
+                &plan,
+                format!(
+                    "admitting this load would put {domain} {bytes} bytes above the pressure \
+                     high watermark that releases memory from other models"
+                ),
+            )
+            .into());
+        }
+    }
     let mut admission = resources
         .memory()
         .begin_load(&plan, engine_kind, uses_device_pool, backend.pool_backend)

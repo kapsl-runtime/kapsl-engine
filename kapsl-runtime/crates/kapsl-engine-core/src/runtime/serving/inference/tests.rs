@@ -606,7 +606,7 @@ async fn without_idle_reload_a_stopped_model_is_not_loaded_again() {
 
 fn stopped_for_model_nine() -> Preempted {
     Preempted {
-        by_model: 9,
+        by_model: Some(9),
         held: Vec::new(),
     }
 }

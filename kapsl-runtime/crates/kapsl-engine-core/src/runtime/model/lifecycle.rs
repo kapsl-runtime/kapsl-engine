@@ -131,9 +131,11 @@ mod tests {
         MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryLease,
         MemoryOwner, MemoryPlan, ModelPriorityLease,
     };
+    use crate::runtime::memory::{ReclaimAction, ReclaimPlan, ReclaimStep, ReleaseLevel};
     use crate::runtime::model::manager::MemoryReclaimConfig;
     use crate::runtime::model::reclaim::{
-        has_room_for, reclaim_for_load, AdmissionReclaim, LoadReclaim,
+        execute_reclaim_plan, has_room_for, loading_requester, reclaim_for_load, AdmissionReclaim,
+        LoadReclaim, StopRules,
     };
     use crate::runtime::model::NoBackendPacks;
     use kapsl_core::ModelRegistry;
@@ -396,8 +398,245 @@ mod tests {
         let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared())
             .expect("runtime resources");
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        models.attach_priority(resources.priority().clone());
         let room = host_available(&resources);
         (models, resources, room)
+    }
+
+    fn stop_plan(model_id: u32, priority_weight: u32, bytes: usize) -> ReclaimPlan {
+        ReclaimPlan {
+            steps: vec![ReclaimStep {
+                model_id,
+                priority_weight,
+                level: ReleaseLevel::Unload,
+                action: ReclaimAction::StopModel,
+                bytes: vec![(MemoryDomain::Host, bytes)],
+            }],
+            shortfall: Vec::new(),
+        }
+    }
+
+    /// The model was planned as idle and then served a request: the stop is
+    /// judged again when it runs, and a model that is not quiet stays.
+    #[tokio::test]
+    async fn a_stop_for_pressure_leaves_a_model_that_had_a_request_a_moment_ago() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 4, room / 2);
+        let rules = StopRules {
+            idle_floor: Duration::from_secs(30),
+            requester: Some(9),
+        };
+        let outcomes = execute_reclaim_plan(
+            &stop_plan(1, 4, room / 2),
+            "test",
+            &models,
+            &resources,
+            rules,
+            |_| false,
+        )
+        .await;
+        assert!(outcomes.is_empty());
+        assert!(models.contains_pool(1));
+        assert_eq!(models.preempted_by(1), None);
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Active
+        );
+    }
+
+    /// Without `--idle-reload` nothing loads a stopped model on a request,
+    /// and a model that is neither loaded nor marked is a 404. A model that
+    /// pressure from a load stops is marked as stopped for that load, so its
+    /// requests are told to retry and the runtime loads it again.
+    #[tokio::test]
+    async fn a_model_stopped_for_pressure_from_a_load_is_preempted_not_gone() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let rules = StopRules {
+            idle_floor: Duration::ZERO,
+            requester: Some(9),
+        };
+        let outcomes = execute_reclaim_plan(
+            &stop_plan(1, 1, room / 2),
+            "test",
+            &models,
+            &resources,
+            rules,
+            |_| false,
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(!models.contains_pool(1));
+        assert_eq!(models.preempted_by(1), Some(9));
+        assert!(!models.is_idle_unloaded(1));
+        assert!(models.can_serve(1), "its requests must not be a 404");
+        assert_eq!(models.preempted_models().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_loading_model_is_the_one_whose_registration_is_not_finished() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 0, 4, room / 4);
+        assert_eq!(loading_requester(&resources), None);
+
+        let _loading = resources.priority().register(MemoryOwner::new(1, 0), 3);
+        let _lighter = resources.priority().register(MemoryOwner::new(2, 0), 1);
+        // The lowest weight decides, so no resident is stopped that any
+        // load outranks.
+        assert_eq!(loading_requester(&resources), Some((2, 1)));
+    }
+
+    /// A load registers its weight before it asks for memory, and its engine
+    /// is built well before the model is installed. The model is a load
+    /// until `install_loaded` has run: the steps between (the scheduler, the
+    /// pool, the registry) are still the load.
+    #[tokio::test]
+    async fn a_model_counts_as_loading_until_install_loaded_completes() {
+        let (models, resources, _room) = host_fixture();
+        let lease = resources.priority().register(MemoryOwner::new(5, 0), 2);
+        // The engine exists and the pool is built: still loading.
+        let pool = Arc::new(ReplicaPool::new());
+        assert_eq!(loading_requester(&resources), Some((5, 2)));
+        models.install_loaded(5, PathBuf::from("/tmp/model-5.aimod"), pool, Vec::new());
+        assert_eq!(loading_requester(&resources), None);
+        // The engine, and its registration, go on serving.
+        assert_eq!(resources.priority().model_weights().get(&5), Some(&2));
+        drop(lease);
+    }
+
+    /// A replica an autoscaler adds registers like a load of its own, and
+    /// its engine handle is added to the model once it is in the pool.
+    #[tokio::test]
+    async fn a_replica_counts_as_loading_until_its_handle_is_added() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 0, 4, room / 4);
+        assert_eq!(loading_requester(&resources), None);
+        let _replica = resources.priority().register(MemoryOwner::new(0, 1), 4);
+        assert_eq!(loading_requester(&resources), Some((0, 4)));
+        let handle: EngineHandle = Arc::new(LeasedTestEngine {
+            lease: std::sync::Mutex::new(None),
+            priority: std::sync::Mutex::new(None),
+        });
+        models.add_swap_handle(0, handle);
+        assert_eq!(loading_requester(&resources), None);
+    }
+
+    #[tokio::test]
+    async fn a_load_that_failed_is_not_loading() {
+        let (_models, resources, _room) = host_fixture();
+        let failed = resources.priority().register(MemoryOwner::new(5, 0), 1);
+        assert_eq!(loading_requester(&resources), Some((5, 1)));
+        // A failed load returns its error and drops its registration.
+        drop(failed);
+        assert_eq!(loading_requester(&resources), None);
+    }
+
+    /// A stopped model keeps its registration until its engine is dropped,
+    /// which waits for its scheduler queue: for those moments it has a
+    /// weight and no pool, as a model that loads does.
+    #[tokio::test]
+    async fn a_stopped_model_whose_engine_is_still_winding_down_is_not_loading() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        models.stop_runtime(1);
+        assert!(!models.contains_pool(1));
+        assert_eq!(loading_requester(&resources), None);
+    }
+
+    #[tokio::test]
+    async fn a_preempted_model_and_an_idle_unloaded_model_are_not_loading() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 4);
+        install_host_model(&models, &resources, 2, 1, room / 4);
+        models.begin_preemption(
+            1,
+            crate::runtime::model::Preempted {
+                by_model: Some(9),
+                held: Vec::new(),
+            },
+        );
+        models.stop_runtime(1);
+        models.begin_idle_unload(2);
+        models.stop_runtime(2);
+        assert!(models.is_preempted(1) && models.is_idle_unloaded(2));
+        // Both engines are still alive here, so both registrations exist.
+        assert_eq!(loading_requester(&resources), None);
+    }
+
+    /// With nothing loading, pressure has no model to name. Without
+    /// `--idle-reload` the model it stops is still preempted, and its
+    /// requests are told to retry.
+    #[tokio::test]
+    async fn a_pressure_stop_with_nothing_loading_is_preempted_without_a_cause() {
+        use crate::runtime::resources::{
+            ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
+        };
+        use crate::runtime::serving::InferenceService;
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let rules = StopRules {
+            idle_floor: Duration::ZERO,
+            requester: None,
+        };
+        let outcomes = execute_reclaim_plan(
+            &stop_plan(1, 1, room / 2),
+            "test",
+            &models,
+            &resources,
+            rules,
+            |_| false,
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(models.is_preempted(1));
+        assert_eq!(models.preempted_by(1), None);
+        assert!(!models.is_idle_unloaded(1));
+        assert!(models.can_serve(1));
+        let pressure = ResourcePressure::new(
+            Arc::new(std::sync::atomic::AtomicU8::new(
+                RuntimePressureState::Normal as u8,
+            )),
+            Arc::new(RuntimePressureConfig {
+                memory_conserve_ratio: 0.8,
+                memory_emergency_ratio: 0.9,
+                gpu_util_conserve_ratio: 0.8,
+                gpu_util_emergency_ratio: Some(0.9),
+                gpu_mem_conserve_ratio: 0.8,
+                gpu_mem_emergency_ratio: 0.9,
+                conserve_max_new_tokens: Some(11),
+                emergency_max_new_tokens: Some(5),
+            }),
+        );
+        let service = InferenceService::new(models, pressure, Arc::new(ModelTelemetry::default()));
+        assert!(matches!(
+            service.ensure_loaded(1).await,
+            Err(crate::runtime::model::IdleReloadError::Preempted { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn with_idle_reload_a_pressure_stop_with_nothing_loading_is_idle_unloaded() {
+        let (models, resources, room) = host_fixture();
+        models.configure_idle_unload(crate::runtime::model::IdleUnloadConfig {
+            reload_on_request: true,
+            ..crate::runtime::model::IdleUnloadConfig::default()
+        });
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let rules = StopRules {
+            idle_floor: Duration::ZERO,
+            requester: None,
+        };
+        execute_reclaim_plan(
+            &stop_plan(1, 1, room / 2),
+            "test",
+            &models,
+            &resources,
+            rules,
+            |_| false,
+        )
+        .await;
+        assert!(models.is_idle_unloaded(1));
+        assert!(!models.is_preempted(1));
     }
 
     #[tokio::test]
@@ -416,8 +655,11 @@ mod tests {
             models.registry().get(1).unwrap().status,
             ModelStatus::Inactive
         );
-        // Marked like an idle unload, so `--idle-reload` can bring it back.
-        assert!(models.is_idle_unloaded(1));
+        // Nothing reloads it on a request without `--idle-reload`, so it is
+        // marked as stopped for the load: its requests are told to retry,
+        // not told it does not exist.
+        assert_eq!(models.preempted_by(1), Some(9));
+        assert!(!models.is_idle_unloaded(1));
         assert!(resources
             .memory()
             .snapshot()
@@ -425,6 +667,63 @@ mod tests {
             .iter()
             .all(|row| row.owner.model_id != 1));
         assert!(host_available(&resources) >= room * 3 / 4);
+    }
+
+    /// With `--idle-reload` the stop keeps its idle-unload marking, and the
+    /// next request reloads the model, as before.
+    #[tokio::test]
+    async fn with_idle_reload_a_stopped_model_is_idle_unloaded_and_not_preempted() {
+        let (models, resources, room) = host_fixture();
+        models.configure_idle_unload(crate::runtime::model::IdleUnloadConfig {
+            reload_on_request: true,
+            ..crate::runtime::model::IdleUnloadConfig::default()
+        });
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        assert!(models.is_idle_unloaded(1));
+        assert_eq!(models.preempted_by(1), None);
+    }
+
+    /// What the serving layer says to a request for the model that a stop
+    /// left: without a reloader it is told to retry, and was `NotLoaded`
+    /// (a 404 on the routes) when the stop marked it as an idle unload.
+    #[tokio::test]
+    async fn a_request_for_a_model_reclaim_stopped_is_told_to_retry_not_that_it_is_gone() {
+        use crate::runtime::resources::{
+            ModelTelemetry, ResourcePressure, RuntimePressureConfig, RuntimePressureState,
+        };
+        use crate::runtime::serving::InferenceService;
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        let pressure = ResourcePressure::new(
+            Arc::new(std::sync::atomic::AtomicU8::new(
+                RuntimePressureState::Normal as u8,
+            )),
+            Arc::new(RuntimePressureConfig {
+                memory_conserve_ratio: 0.8,
+                memory_emergency_ratio: 0.9,
+                gpu_util_conserve_ratio: 0.8,
+                gpu_util_emergency_ratio: Some(0.9),
+                gpu_mem_conserve_ratio: 0.8,
+                gpu_mem_emergency_ratio: 0.9,
+                conserve_max_new_tokens: Some(11),
+                emergency_max_new_tokens: Some(5),
+            }),
+        );
+        let service = InferenceService::new(models, pressure, Arc::new(ModelTelemetry::default()));
+        assert!(matches!(
+            service.ensure_loaded(1).await,
+            Err(crate::runtime::model::IdleReloadError::Preempted { .. })
+        ));
     }
 
     /// A model that starts with the runtime takes idle KV memory only: the

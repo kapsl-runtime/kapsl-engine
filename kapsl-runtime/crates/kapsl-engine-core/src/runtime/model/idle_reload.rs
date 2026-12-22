@@ -83,14 +83,19 @@ impl IdleReloadError {
     }
 
     /// What a request gets for a model that is stopped, or is being
-    /// drained, for `by_model`.
-    pub(crate) fn preempted(model_id: u32, by_model: u32) -> Self {
-        Self::Preempted {
-            message: format!(
+    /// drained, for `by_model`, or for memory pressure when none is given.
+    pub(crate) fn preempted(model_id: u32, by_model: Option<u32>) -> Self {
+        let message = match by_model {
+            Some(by_model) => format!(
                 "model {model_id} was stopped to make room for model {by_model}, which has a higher priority weight. \
                  It is loaded again when that memory is free. Retry later."
             ),
-        }
+            None => format!(
+                "model {model_id} was stopped to relieve memory pressure on the device. \
+                 It is loaded again when that memory is free. Retry later."
+            ),
+        };
+        Self::Preempted { message }
     }
 
     /// Seconds after which a retry may succeed, for errors worth retrying.

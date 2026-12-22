@@ -401,3 +401,56 @@ async fn an_isolated_worker_that_does_not_fit_is_denied_before_spawning() {
         "typed, so the API answers 409 and the arbiter may reclaim: {error}"
     );
 }
+
+/// The reservation is made before the worker process starts. Its model is
+/// still loading while the worker starts and until the model is installed,
+/// for the pressure release that must not stop a model that outranks it.
+#[tokio::test]
+async fn an_isolated_worker_load_counts_as_loading_until_the_model_is_installed() {
+    use crate::runtime::model::reclaim::loading_requester;
+    let resources = RuntimeResources::new(&roomy_host_info(), NoBackendPacks::shared()).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(64 * MIB as u64).unwrap();
+    assert_eq!(loading_requester(&resources), None);
+    let memory = reserve_isolated_worker_memory(
+        file.path(),
+        &[MemoryDomain::Host],
+        &resources,
+        74,
+        0,
+        EngineKind::Native,
+        3,
+        Err("test: no plan"),
+    )
+    .await
+    .expect("fits");
+    // Reserved, worker not started: loading.
+    assert_eq!(loading_requester(&resources), Some((74, 3)));
+    // Not even a ready worker ends it: only the install does.
+    assert_eq!(loading_requester(&resources), Some((74, 3)));
+    resources.priority().finish_loading_of(74);
+    assert_eq!(loading_requester(&resources), None);
+    drop(memory);
+}
+
+/// A reservation that is refused leaves no registration behind.
+#[tokio::test]
+async fn a_refused_isolated_worker_reservation_leaves_no_loading_registration() {
+    use crate::runtime::model::reclaim::loading_requester;
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(9 * 1024 * MIB as u64).unwrap();
+    let outcome = reserve_isolated_worker_memory(
+        file.path(),
+        &[MemoryDomain::Host],
+        &resources,
+        75,
+        0,
+        EngineKind::Native,
+        1,
+        Err("test: no plan"),
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(loading_requester(&resources), None);
+}

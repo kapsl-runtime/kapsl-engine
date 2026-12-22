@@ -13,6 +13,7 @@ use kapsl_engine_api::{EngineError, EngineHandle};
 use kapsl_engine_core::runtime::memory::DevicePoolError;
 use kapsl_engine_core::runtime::model::{
     BackendLoadFailure, IdleReloadError, IdleReloader, IdleUnloadConfig, LoadedModel, ModelManager,
+    Preempted,
 };
 use kapsl_engine_core::runtime::resources::{
     ModelTelemetry, ResourcePressure, RuntimePressureState,
@@ -391,4 +392,142 @@ async fn other_backend_failures_of_an_idle_reload_stay_500_without_retry_after()
         message.contains("--max-model-len must be positive"),
         "{message}"
     );
+}
+
+/// A model that memory reclaim stopped, on an engine started without
+/// `--idle-reload`: no request reloads it, so the runtime does, and until it
+/// has the request is told to retry. The 0.3.3 answer was a 404.
+fn reclaim_stopped_model() -> (Arc<ModelManager>, Arc<InferenceService>) {
+    reclaim_stopped_model_for(Some(9))
+}
+
+fn reclaim_stopped_model_for(by_model: Option<u32>) -> (Arc<ModelManager>, Arc<InferenceService>) {
+    const MODEL_ID: u32 = 7;
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register(ModelInfo::new(
+        MODEL_ID,
+        "test-model".to_string(),
+        "1".to_string(),
+        "gguf".to_string(),
+        "cpu".to_string(),
+        "all".to_string(),
+        "/tmp/test-model.aimod".to_string(),
+    ));
+    let models = ModelManager::new(registry);
+    models.install_loaded(
+        MODEL_ID,
+        PathBuf::from("/tmp/test-model.aimod"),
+        Arc::new(ReplicaPool::new()),
+        vec![],
+    );
+    models.begin_preemption(
+        MODEL_ID,
+        Preempted {
+            by_model,
+            held: Vec::new(),
+        },
+    );
+    models.stop_runtime(MODEL_ID);
+    let inference = InferenceService::new(
+        models.clone(),
+        ResourcePressure::new(
+            Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8)),
+            test_pressure_config(),
+        ),
+        Arc::new(ModelTelemetry::default()),
+    );
+    (models, inference)
+}
+
+#[tokio::test]
+async fn openai_requests_for_a_model_reclaim_stopped_get_503_and_retry_after_not_404() {
+    let (models, inference) = reclaim_stopped_model();
+    let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
+        models,
+        inference,
+    });
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        ("/v1/responses", r#"{"model":"7","input":"hi"}"#),
+    ] {
+        let response = local_request()
+            .method("POST")
+            .path(path)
+            .header("content-type", "application/json")
+            .body(body)
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(response.headers()["retry-after"], "15", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn native_infer_for_a_model_reclaim_stopped_is_503_with_retry_after_not_404() {
+    let (models, inference) = reclaim_stopped_model();
+    let infer = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
+        models,
+        inference,
+        log_sensitive_ids: false,
+        rag: generation_rag("reclaim-stopped-infer-rag"),
+    });
+    let response = local_request()
+        .method("POST")
+        .path("/api/models/7/infer")
+        .header("content-type", "application/json")
+        .body(format!(r#"{{{GEN_INPUT}}}"#))
+        .reply(&infer)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "15");
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
+    assert_eq!(body["reason"], "model_preempted");
+}
+
+/// Memory pressure with no model loading stops a model for no model in
+/// particular. It is still a 503 with `Retry-After`, not a 404.
+#[tokio::test]
+async fn requests_for_a_model_pressure_stopped_with_nothing_loading_are_503_not_404() {
+    let (models, inference) = reclaim_stopped_model_for(None);
+    let routes = build_openai_routes(OpenAiRoutesConfig {
+        auth: open_auth(),
+        models: models.clone(),
+        inference: inference.clone(),
+    });
+    let response = local_request()
+        .method("POST")
+        .path("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#)
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "15");
+    let infer = build_model_infer_route(ModelInferRouteConfig {
+        auth: open_auth(),
+        models,
+        inference,
+        log_sensitive_ids: false,
+        rag: generation_rag("pressure-stopped-infer-rag"),
+    });
+    let response = local_request()
+        .method("POST")
+        .path("/api/models/7/infer")
+        .header("content-type", "application/json")
+        .body(format!(r#"{{{GEN_INPUT}}}"#))
+        .reply(&infer)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "15");
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error json");
+    assert_eq!(body["reason"], "model_preempted");
+    assert!(body["error"]
+        .as_str()
+        .expect("error")
+        .contains("memory pressure"));
 }

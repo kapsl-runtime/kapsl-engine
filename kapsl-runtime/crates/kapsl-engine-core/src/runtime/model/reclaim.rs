@@ -252,6 +252,54 @@ fn missing_bytes(
     missing
 }
 
+/// Per device, the bytes by which admitting `requested` would carry its use
+/// above the pressure high watermark (the same one a pressure release starts
+/// at). Empty when every device stays at or below it.
+pub(crate) fn watermark_overshoot(
+    requested: &[(MemoryDomain, usize)],
+    snapshot: &MemorySnapshot,
+    grantable: &impl Fn(&MemoryDomain, usize) -> usize,
+) -> Vec<(MemoryDomain, usize)> {
+    let mut over = Vec::new();
+    for (domain, bytes) in requested {
+        let Some(item) = snapshot.domain(domain) else {
+            continue;
+        };
+        if !matches!(item.domain, MemoryDomain::Cuda { .. }) || item.budget_bytes == 0 {
+            continue;
+        }
+        let high = watermark_bytes(item.budget_bytes, PRESSURE_HIGH_WATERMARK_PERCENT);
+        let used = pressure_used_bytes(item, grantable);
+        let beyond = used.saturating_add(*bytes).saturating_sub(high);
+        if beyond > 0 {
+            add_domain_bytes(&mut over, domain, beyond);
+        }
+    }
+    over
+}
+
+/// What a refused load still lacks: what the ledger would not grant and,
+/// with `watermark`, what would carry a device above the pressure high
+/// watermark, whichever is more per domain.
+fn admission_need(
+    requested: &[(MemoryDomain, usize)],
+    snapshot: &MemorySnapshot,
+    grantable: &impl Fn(&MemoryDomain, usize) -> usize,
+    watermark: bool,
+) -> Vec<(MemoryDomain, usize)> {
+    let mut need = missing_bytes(requested, snapshot, grantable);
+    if !watermark {
+        return need;
+    }
+    for (domain, over) in watermark_overshoot(requested, snapshot, grantable) {
+        match need.iter_mut().find(|(needed, _)| *needed == domain) {
+            Some((_, bytes)) => *bytes = (*bytes).max(over),
+            None => need.push((domain, over)),
+        }
+    }
+    need
+}
+
 /// Whether the memory budget has room for `bytes` now.
 pub(crate) fn has_room_for(resources: &RuntimeResources, bytes: &[(MemoryDomain, usize)]) -> bool {
     let memory = resources.memory();
@@ -414,10 +462,28 @@ fn describe(step: &ReclaimStep, kv_blocks_reached: Option<u64>) -> String {
 /// skipped rather than waited for. Only a drain waits: for the requests of
 /// the model it stops. A KV trim returns the block count it left the pool
 /// at.
+/// What a step that stops a model must still find true when it runs, which
+/// can be a while after the plan was made: a KV trim may take 30 seconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StopRules {
+    /// The model has had no request in flight or arriving for this long.
+    pub(crate) idle_floor: Duration,
+    /// The model a stop is for: the one whose load or KV growth asked for
+    /// the memory, or `None` for pressure with no model loading. Without
+    /// `--idle-reload` nothing loads a stopped model on a request, and a
+    /// model that is neither loaded nor marked is a 404; so every model
+    /// reclaim stops is marked preempted, by this model if there is one: its
+    /// requests are told to retry, and the runtime loads it again once its
+    /// memory is free. With `--idle-reload` the stop keeps the idle-unload
+    /// marking and the next request reloads it.
+    pub(crate) requester: Option<u32>,
+}
+
 async fn run_step(
     step: &ReclaimStep,
     models: &ModelManager,
     resources: &RuntimeResources,
+    rules: StopRules,
 ) -> Result<Option<u64>, String> {
     let model_id = step.model_id;
     match &step.action {
@@ -467,9 +533,9 @@ async fn run_step(
             if models
                 .activity(model_id)
                 .and_then(|activity| activity.idle_for(Instant::now()))
-                .is_none()
+                .is_none_or(|idle| idle < rules.idle_floor)
             {
-                return Err("a request is in flight".to_string());
+                return Err("a request is in flight or arrived a moment ago".to_string());
             }
             scale_down_model(model_id, *replica_id, *unique_id, models)
                 .await
@@ -490,15 +556,30 @@ async fn run_step(
                 return Err("requests are queued".to_string());
             }
             // Closes the model to new requests in the same step that proves
-            // none is in flight.
-            if !activity.try_claim_idle(Duration::ZERO, Instant::now()) {
-                return Err("a request is in flight".to_string());
+            // none is in flight and none arrived within the floor.
+            if !activity.try_claim_idle(rules.idle_floor, Instant::now()) {
+                return Err("a request is in flight or arrived a moment ago".to_string());
             }
-            models.begin_idle_unload(model_id);
+            let preempt = !models.idle_reload_configured();
+            if preempt {
+                models.begin_preemption(
+                    model_id,
+                    Preempted {
+                        by_model: rules.requester,
+                        held: held_bytes(model_id, models, resources),
+                    },
+                );
+            } else {
+                models.begin_idle_unload(model_id);
+            }
             match idle_model_and_replicas(model_id, models, resources) {
                 Ok(_) => Ok(None),
                 Err(error) => {
-                    models.cancel_idle_unload(model_id);
+                    if preempt {
+                        models.cancel_preemption(model_id);
+                    } else {
+                        models.cancel_idle_unload(model_id);
+                    }
                     activity.release_idle_claim();
                     Err(error)
                 }
@@ -525,7 +606,7 @@ async fn run_step(
             models.begin_preemption(
                 model_id,
                 Preempted {
-                    by_model: *for_model,
+                    by_model: Some(*for_model),
                     held: held_bytes(model_id, models, resources),
                 },
             );
@@ -609,6 +690,7 @@ pub(crate) async fn execute_reclaim_plan(
     reason: &str,
     models: &ModelManager,
     resources: &RuntimeResources,
+    rules: StopRules,
     satisfied: impl Fn(&MemorySnapshot) -> bool,
 ) -> Vec<ReclaimOutcome> {
     let mut outcomes = Vec::new();
@@ -618,7 +700,7 @@ pub(crate) async fn execute_reclaim_plan(
             break;
         }
         let used_before = domain_used_bytes(&before, &step.bytes);
-        let kv_blocks_reached = match run_step(step, models, resources).await {
+        let kv_blocks_reached = match run_step(step, models, resources, rules).await {
             Ok(reached) => reached,
             Err(error) => {
                 log::info!(
@@ -676,7 +758,8 @@ pub(crate) async fn reclaim_for_load(
     };
     let snapshot = memory.snapshot();
     let requested = failure.requested_bytes().to_vec();
-    let need = missing_bytes(&requested, &snapshot, &grantable);
+    let watermark = resources.priority().pressure_admission();
+    let need = admission_need(&requested, &snapshot, &grantable, watermark);
     if need.is_empty() {
         return AdmissionReclaim::NothingShort;
     }
@@ -707,9 +790,17 @@ pub(crate) async fn reclaim_for_load(
         return AdmissionReclaim::CannotCover;
     }
     let reason = format!("loading model {}", failure.owner().model_id);
-    let outcomes = execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
-        missing_bytes(&requested, snapshot, &grantable).is_empty()
-    })
+    let outcomes = execute_reclaim_plan(
+        &plan,
+        &reason,
+        models,
+        resources,
+        StopRules {
+            requester: Some(model_id),
+            ..StopRules::default()
+        },
+        |snapshot| admission_need(&requested, snapshot, &grantable, watermark).is_empty(),
+    )
     .await;
     if outcomes.is_empty() {
         AdmissionReclaim::CannotCover
@@ -756,9 +847,17 @@ pub(crate) async fn reclaim_for_kv_growth(
     }
     let reason = format!("KV growth of model {}", demand.model_id);
     let bytes = demand.bytes.clone();
-    let outcomes = execute_reclaim_plan(&plan, &reason, models, resources, |snapshot| {
-        missing_bytes(&bytes, snapshot, &grantable).is_empty()
-    })
+    let outcomes = execute_reclaim_plan(
+        &plan,
+        &reason,
+        models,
+        resources,
+        StopRules {
+            requester: Some(demand.model_id),
+            ..StopRules::default()
+        },
+        |snapshot| missing_bytes(&bytes, snapshot, &grantable).is_empty(),
+    )
     .await;
     if outcomes.is_empty() {
         Err(NoGrowthRoom::NothingReleased)
@@ -785,12 +884,25 @@ pub(crate) async fn reclaim_for_pressure(
         return Vec::new();
     }
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
-    let plan = plan_reclaim(
+    let config = models.reclaim_config();
+    let loading = loading_requester(resources);
+    let mut plan = plan_reclaim(
         &inputs,
         &need,
-        ReclaimTrigger::Pressure,
-        &models.reclaim_config().policy(),
+        ReclaimTrigger::Pressure {
+            requester_weight: loading.map(|(_, weight)| weight),
+        },
+        &config.policy(),
     );
+    // While a model loads, stopping a model that does not free what the
+    // need calls for costs service and leaves the pressure. A release that
+    // covers the need runs whole; otherwise only KV slack is taken. The load
+    // is not stopped: it was admitted before this ran, and nothing here
+    // cancels an admitted load.
+    if loading.is_some() && !plan.covers_need() {
+        plan.steps
+            .retain(|step| matches!(step.action, ReclaimAction::TrimKv { .. }));
+    }
     if plan.steps.is_empty() {
         return Vec::new();
     }
@@ -798,10 +910,32 @@ pub(crate) async fn reclaim_for_pressure(
         .iter()
         .map(|(domain, _)| domain.clone())
         .collect::<Vec<_>>();
-    execute_reclaim_plan(&plan, "memory pressure", models, resources, |snapshot| {
-        pressure_relieved(snapshot, &devices, &grantable)
-    })
+    let rules = StopRules {
+        idle_floor: config.pressure_idle_floor,
+        requester: loading.map(|(model_id, _)| model_id),
+    };
+    execute_reclaim_plan(
+        &plan,
+        "memory pressure",
+        models,
+        resources,
+        rules,
+        |snapshot| pressure_relieved(snapshot, &devices, &grantable),
+    )
     .await
+}
+
+/// The model whose load is in progress, with its weight: the lowest weight
+/// if several load. A load registers its weight before it asks for memory
+/// and marks the registration as finished when the engine is up (or drops
+/// it when the load fails); a model that was stopped keeps no such mark, so
+/// it is not mistaken for one that loads while its engine winds down.
+pub(crate) fn loading_requester(resources: &RuntimeResources) -> Option<(u32, u32)> {
+    resources
+        .priority()
+        .loading_weights()
+        .into_iter()
+        .min_by_key(|(model_id, weight)| (*weight, *model_id))
 }
 
 pub struct MemoryReclaimTaskConfig {
@@ -967,6 +1101,52 @@ mod tests {
         assert_eq!(
             describe_holders(&on_host),
             "no other model holds memory there"
+        );
+    }
+
+    #[test]
+    fn admission_counts_the_pressure_high_watermark() {
+        let budget = 48 * GIB;
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        // 28 GiB in use of a 48 GiB budget, as in the report: a second 18 GiB
+        // model fits the ledger (46 of 48) and passes the watermark (92
+        // percent, 44.16 GiB) by almost 2 GiB.
+        let snapshot = MemorySnapshot {
+            domains: vec![cuda_domain(budget, budget - 28 * GIB)],
+            ..MemorySnapshot::default()
+        };
+        let requested = [(cuda.clone(), 18 * GIB)];
+        assert!(missing_bytes(&requested, &snapshot, &as_is).is_empty());
+        let over = watermark_overshoot(&requested, &snapshot, &as_is);
+        assert_eq!(
+            over,
+            [(
+                cuda.clone(),
+                46 * GIB - watermark_bytes(budget, PRESSURE_HIGH_WATERMARK_PERCENT)
+            )]
+        );
+        assert_eq!(admission_need(&requested, &snapshot, &as_is, true), over);
+        // Off, admission is the ledger alone.
+        assert!(admission_need(&requested, &snapshot, &as_is, false).is_empty());
+        // A load that stays under the watermark is not touched.
+        let small = [(cuda, 10 * GIB)];
+        assert!(watermark_overshoot(&small, &snapshot, &as_is).is_empty());
+    }
+
+    #[test]
+    fn the_watermark_need_is_the_larger_of_it_and_the_ledgers() {
+        let budget = 100 * GIB;
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        // 90 GiB used: a 20 GiB load lacks 10 GiB at the ledger and 18 GiB
+        // against the 92 GiB watermark.
+        let snapshot = MemorySnapshot {
+            domains: vec![cuda_domain(budget, 10 * GIB)],
+            ..MemorySnapshot::default()
+        };
+        let requested = [(cuda.clone(), 20 * GIB)];
+        assert_eq!(
+            admission_need(&requested, &snapshot, &as_is, true),
+            [(cuda, 18 * GIB)]
         );
     }
 
@@ -1144,14 +1324,26 @@ mod tests {
             bytes: candidate.bytes.clone(),
         };
         assert_eq!(
-            run_step(&trim(&candidate.participant_id), &models, &resources).await,
+            run_step(
+                &trim(&candidate.participant_id),
+                &models,
+                &resources,
+                StopRules::default()
+            )
+            .await,
             Ok(Some(4))
         );
         assert_eq!(pool.mapped_bytes(), 4 * MIB);
         assert!(resources.elastic_kv().trim_candidates(7, now).is_empty());
 
         // A name that no pool and no managed deployment knows is refused.
-        let unknown = run_step(&trim("elastic-kv:gone"), &models, &resources).await;
+        let unknown = run_step(
+            &trim("elastic-kv:gone"),
+            &models,
+            &resources,
+            StopRules::default(),
+        )
+        .await;
         assert!(unknown.unwrap_err().contains("elastic-kv:gone"));
         // SAFETY: the test backing maps nothing.
         unsafe { pool.release_after_fence() }.unwrap();
@@ -1234,7 +1426,10 @@ mod tests {
             },
             bytes: candidate.bytes.clone(),
         };
-        assert_eq!(run_step(&step, &models, &resources).await, Ok(Some(32)));
+        assert_eq!(
+            run_step(&step, &models, &resources, StopRules::default()).await,
+            Ok(Some(32))
+        );
         assert_eq!(host.calls(), ["trim adapter:7:0 to 32"]);
     }
 

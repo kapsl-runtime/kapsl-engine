@@ -1,8 +1,8 @@
 //! Runtime-owned model registry state and lifecycle serialization.
 
 use crate::runtime::memory::{
-    MemoryDomain, ReclaimPolicy, DEFAULT_PREEMPT_GRACE, DEFAULT_RECLAIM_IDLE_FLOOR,
-    DEFAULT_REUSE_HALF_LIFE,
+    MemoryDomain, PriorityArbiter, ReclaimPolicy, DEFAULT_PREEMPT_GRACE,
+    DEFAULT_PRESSURE_IDLE_FLOOR, DEFAULT_RECLAIM_IDLE_FLOOR, DEFAULT_REUSE_HALF_LIFE,
 };
 use crate::runtime::model::activity::{ModelActivity, ModelActivityGuard};
 use crate::runtime::model::load_plan::ModelLoadOptions;
@@ -105,15 +105,26 @@ struct IdleUnloaded {
     reload_on_request: bool,
 }
 
-/// Why a model that was serving is stopped: the load of a model with a
-/// higher priority weight needed its memory.
+/// Why a model that was serving is stopped: memory reclaim took its memory,
+/// for the load of a model with a higher priority weight or, with
+/// `by_model` `None`, for memory pressure with no model loading.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preempted {
-    /// The model whose load took the room.
-    pub by_model: u32,
+    /// The model whose load took the room, if one did.
+    pub by_model: Option<u32>,
     /// What the model held when it was stopped, per memory domain. It is
     /// loaded again once this much is free.
     pub held: Vec<(MemoryDomain, usize)>,
+}
+
+impl Preempted {
+    /// What took the memory, for the log.
+    pub(crate) fn cause(&self) -> String {
+        self.by_model
+            .map_or("memory pressure".to_string(), |model| {
+                format!("model {model}")
+            })
+    }
 }
 
 /// Process-wide idle unloading policy, fixed at startup. The default keeps
@@ -143,6 +154,9 @@ pub struct MemoryReclaimConfig {
     /// then they are cancelled. `None`: a model that is serving is never
     /// stopped for another.
     pub preempt_grace: Option<Duration>,
+    /// A model counts as idle for a pressure release only after this long
+    /// with no request in flight or arriving.
+    pub pressure_idle_floor: Duration,
 }
 
 impl Default for MemoryReclaimConfig {
@@ -151,6 +165,7 @@ impl Default for MemoryReclaimConfig {
             equal_weight_idle_floor: Some(DEFAULT_RECLAIM_IDLE_FLOOR),
             on_pressure: false,
             preempt_grace: Some(DEFAULT_PREEMPT_GRACE),
+            pressure_idle_floor: DEFAULT_PRESSURE_IDLE_FLOOR,
         }
     }
 }
@@ -160,6 +175,7 @@ impl MemoryReclaimConfig {
         ReclaimPolicy {
             equal_weight_idle_floor: self.equal_weight_idle_floor,
             pressure_may_unload: self.on_pressure,
+            pressure_idle_floor: self.pressure_idle_floor,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
             drain_busy: self.preempt_grace.is_some(),
             ..ReclaimPolicy::default()
@@ -177,6 +193,9 @@ pub struct ModelManager {
     next_replica_unique_id: AtomicU32,
     idle_unload: RwLock<IdleUnloadConfig>,
     reclaim: RwLock<MemoryReclaimConfig>,
+    /// Told when a load's model is installed, so the registration of the
+    /// load stops counting as one. Attached by the runtime.
+    priority: RwLock<Option<Arc<PriorityArbiter>>>,
 }
 
 impl ModelManager {
@@ -189,6 +208,7 @@ impl ModelManager {
             next_replica_unique_id: AtomicU32::new(1000),
             idle_unload: RwLock::new(IdleUnloadConfig::default()),
             reclaim: RwLock::new(MemoryReclaimConfig::default()),
+            priority: RwLock::new(None),
         })
     }
 
@@ -196,6 +216,17 @@ impl ModelManager {
     /// model is loaded.
     pub fn configure_idle_unload(&self, config: IdleUnloadConfig) {
         *self.idle_unload.write() = config;
+    }
+
+    /// Let installing a model end the load registered in `priority`.
+    pub(crate) fn attach_priority(&self, priority: Arc<PriorityArbiter>) {
+        *self.priority.write() = Some(priority);
+    }
+
+    fn finish_loading(&self, model_id: u32) {
+        if let Some(priority) = self.priority.read().as_ref() {
+            priority.finish_loading_of(model_id);
+        }
     }
 
     /// Install the startup memory reclaim policy.
@@ -298,7 +329,7 @@ impl ModelManager {
     /// from here its requests are refused with that reason, and the stop
     /// leaves it preempted. Callers hold the model's lifecycle lock and call
     /// [`Self::cancel_preemption`] if the stop fails.
-    pub(crate) fn begin_preemption(&self, model_id: u32, preempted: Preempted) {
+    pub fn begin_preemption(&self, model_id: u32, preempted: Preempted) {
         if let Some(entry) = self.entries.write().get_mut(&model_id) {
             entry.preemption_pending = Some(preempted);
         }
@@ -313,12 +344,24 @@ impl ModelManager {
 
     /// The model that this model is stopped for, or is being drained for
     /// right now. `None` for every other model, loaded or not.
+    ///
+    /// `None` also for a model stopped for memory pressure with no model
+    /// loading: use [`Self::is_preempted`] to tell that from a model that is
+    /// not preempted.
     pub fn preempted_by(&self, model_id: u32) -> Option<u32> {
         self.entries
             .read()
             .get(&model_id)
             .and_then(ModelEntry::preemption)
-            .map(|preempted| preempted.by_model)
+            .and_then(|preempted| preempted.by_model)
+    }
+
+    /// Whether the model is stopped, or being drained, by memory reclaim.
+    pub fn is_preempted(&self, model_id: u32) -> bool {
+        self.entries
+            .read()
+            .get(&model_id)
+            .is_some_and(|entry| entry.preemption().is_some())
     }
 
     /// Forget that the model is stopped for a higher weight, so it stays
@@ -358,6 +401,12 @@ impl ModelManager {
             .write()
             .get_mut(&model_id)
             .is_some_and(|entry| entry.idle_unloaded.take().is_some())
+    }
+
+    /// Whether a model stopped for being idle is loaded again by the next
+    /// request (`--idle-reload`).
+    pub(crate) fn idle_reload_configured(&self) -> bool {
+        self.idle_unload.read().reload_on_request
     }
 
     /// Whether the model is stopped for being idle and a request reloads it.
@@ -531,6 +580,8 @@ impl ModelManager {
         entry.preempted = None;
         entry.preemption_pending = None;
         entry.load_error = None;
+        drop(entries);
+        self.finish_loading(model_id);
     }
 
     /// Keep a model whose load failed as a stopped model. With its package
@@ -552,6 +603,8 @@ impl ModelManager {
             .and_then(|entry| entry.load_error.clone())
     }
 
+    /// The engine of a replica that was added to a model's pool: its load
+    /// is over.
     pub(crate) fn add_swap_handle(&self, model_id: u32, handle: EngineHandle) {
         self.entries
             .write()
@@ -559,6 +612,7 @@ impl ModelManager {
             .or_insert_with(ModelEntry::empty)
             .swap_handles
             .push(handle);
+        self.finish_loading(model_id);
     }
 
     pub(crate) fn pop_swap_handle(&self, model_id: u32) {
@@ -871,7 +925,7 @@ mod tests {
         let registry = Arc::new(ModelRegistry::new());
         let manager = ModelManager::new(registry);
         let preempted = Preempted {
-            by_model: 9,
+            by_model: Some(9),
             held: vec![(MemoryDomain::Cuda { device_id: 0 }, 1 << 30)],
         };
         let load = |manager: &ModelManager| {

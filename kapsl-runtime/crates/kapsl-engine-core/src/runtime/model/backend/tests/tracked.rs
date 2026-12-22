@@ -8,6 +8,7 @@ use crate::runtime::model::backend::tests::{device_info, MIB};
 use crate::runtime::model::backend::{
     load_runtime_backend, MemoryTrackedEngine, PoolUse, PreparedBackend,
 };
+use crate::runtime::model::reclaim::loading_requester;
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
@@ -46,6 +47,7 @@ enum LoadFailure {
     Loading,
     Cancellation,
     Reconciliation,
+    Panic,
 }
 
 struct LifecycleEngine {
@@ -102,6 +104,9 @@ impl kapsl_engine_api::Engine for LifecycleEngine {
         }
         if self.failure == LoadFailure::Loading {
             return Err(EngineError::backend("load failure"));
+        }
+        if self.failure == LoadFailure::Panic {
+            panic!("the backend panicked while loading");
         }
         Ok(())
     }
@@ -164,11 +169,20 @@ async fn every_load_outcome_destroys_the_backend_and_releases_its_memory() {
         if failure == LoadFailure::Cancellation {
             assert!(futures::poll!(loading.as_mut()).is_pending());
             assert!(events.lock().unwrap().contains(&"load"));
+            // Admitted and waiting for the backend: this model is loading.
+            assert_eq!(loading_requester(&resources), Some((61, 1)));
             drop(loading);
         } else {
             let result = loading.await;
             if failure == LoadFailure::None {
                 let mut backend = result.unwrap();
+                // The engine exists but nobody has installed the model: the
+                // registration still counts as a load, and lives on in the
+                // engine once the model is installed.
+                assert_eq!(loading_requester(&resources), Some((61, 1)));
+                assert_eq!(resources.priority().model_weights().len(), 1);
+                resources.priority().finish_loading_of(61);
+                assert_eq!(loading_requester(&resources), None);
                 backend.unload();
                 assert!(!events.lock().unwrap().contains(&"destroy"));
                 drop(backend);
@@ -176,6 +190,8 @@ async fn every_load_outcome_destroys_the_backend_and_releases_its_memory() {
                 assert!(result.is_err(), "{failure:?} should reject loading");
             }
         }
+        // Whatever the outcome, no registration is left that counts as a load.
+        assert_eq!(loading_requester(&resources), None, "{failure:?}");
         let events = events.lock().unwrap();
         assert_eq!(events.first(), Some(&"plan"));
         assert_eq!(events.last(), Some(&"destroy"));
@@ -193,6 +209,38 @@ async fn every_load_outcome_destroys_the_backend_and_releases_its_memory() {
             .filter(|row| row.owner == MemoryOwner::new(61, 0))
             .all(|row| row.reserved_bytes == 0));
     }
+}
+
+/// A panic inside the backend's load unwinds through the load and drops its
+/// registration with everything else it held. (The runtime runs a load in a
+/// spawned task, where the panic ends as a join error; the unwinding is the
+/// same.)
+#[tokio::test]
+async fn a_panic_while_the_backend_loads_leaves_no_registration() {
+    use futures::FutureExt;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let resources = RuntimeResources::new(&device_info(), NoBackendPacks::shared()).unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prepared = PreparedBackend::from(Box::new(LifecycleEngine {
+        events,
+        failure: LoadFailure::Panic,
+    }));
+    let outcome = std::panic::AssertUnwindSafe(load_runtime_backend(
+        prepared,
+        file.path(),
+        &[MemoryDomain::Host],
+        &resources,
+        62,
+        0,
+        EngineKind::Native,
+        1,
+        "fake adapter panic",
+    ))
+    .catch_unwind()
+    .await;
+    assert!(outcome.is_err(), "the load must have panicked");
+    assert_eq!(loading_requester(&resources), None);
+    assert!(resources.priority().model_weights().is_empty());
 }
 
 #[cfg(feature = "gpu-device-pool")]

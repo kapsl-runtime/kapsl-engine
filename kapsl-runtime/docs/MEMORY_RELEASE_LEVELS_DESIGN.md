@@ -83,8 +83,14 @@ before it frees (`ReleaseLevel`).
    included, because live resize already trims idle KV on its own schedule.
    It checks every 5 s, starts at 92% of a device's budget, releases down to
    85%, and waits 30 s between releases. Use beyond a budget that a co-tenant
-   has squeezed counts as need. Under pressure every idle model is eligible,
-   lowest weight first, regardless of the idle floor.
+   has squeezed counts as need. A model is eligible under pressure only after
+   `--reclaim-pressure-idle-seconds` (default 30) without a request, lowest
+   weight first. While a model loads, pressure is that load's: it takes
+   nothing from a higher weight, an equal weight only past the idle floor, and
+   when that would not free enough only KV is trimmed. With the flag, a load
+   that would carry a device above 92% is refused at its own admission (the
+   load plan only; a managed pack's KV grant is admitted separately and is not
+   checked).
 9. **Participant KV counts toward its model.** Managed vLLM and SGLang KV is
    charged to an external participant owner, not to the model. The planner
    adds each participant's ledger rows to its model and replica; without that,
@@ -113,7 +119,7 @@ before it frees (`ReleaseLevel`).
 |---|---|---|
 | `Demand` | a model load refused for memory: the start API and idle reload (`load_model_with_reclaim`) | the load is retried after the plan runs; the only trigger that drains a busy model |
 | `KvGrowth` | a managed vLLM or elastic SGLang pool refused growth for memory; supervisors send `KvGrowthDemand` on a channel | 10 s cooldown per model; asks only for the blocks the waiting reservation needs |
-| `Pressure` | the reclaim task, with `--reclaim-on-pressure` | sees processes outside Kapsl only with `KAPSL_COTENANCY_GUARD=1` |
+| `Pressure { requester_weight }` (a stop it makes is preempted with no cause when nothing loads) | the reclaim task, with `--reclaim-on-pressure`; the requester is the lowest weight among the models loading, `None` if none is | sees processes outside Kapsl only with `KAPSL_COTENANCY_GUARD=1` |
 
 `GET /api/system/stats` reports, under `memory_reclaim`, the settings and,
 per model, its weight, idle time, reload estimate, and the bytes `kv` and

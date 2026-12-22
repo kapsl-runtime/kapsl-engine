@@ -3,7 +3,7 @@
 use crate::runtime::memory::MemoryOwner;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -11,6 +11,9 @@ use tokio::sync::Mutex as AsyncMutex;
 struct PriorityRegistrationRecord {
     owner: MemoryOwner,
     weight: u32,
+    /// True from the registration until the model it belongs to is installed
+    /// (see [`PriorityArbiter::finish_loading_of`]).
+    loading: bool,
 }
 
 /// Backend-neutral priority policy built over the authority snapshot.
@@ -22,6 +25,9 @@ pub(crate) struct PriorityArbiter {
     registrations: Mutex<HashMap<u64, PriorityRegistrationRecord>>,
     next_registration_id: AtomicU64,
     reclamation: AsyncMutex<()>,
+    /// Admission also counts the pressure high watermark: set with
+    /// `--reclaim-on-pressure`, which is what releases memory above it.
+    pressure_admission: AtomicBool,
 }
 
 impl PriorityArbiter {
@@ -30,7 +36,18 @@ impl PriorityArbiter {
             registrations: Mutex::new(HashMap::new()),
             next_registration_id: AtomicU64::new(1),
             reclamation: AsyncMutex::new(()),
+            pressure_admission: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn set_pressure_admission(&self, on: bool) {
+        self.pressure_admission.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether a load is refused that would take a device above the
+    /// pressure high watermark.
+    pub(crate) fn pressure_admission(&self) -> bool {
+        self.pressure_admission.load(Ordering::Relaxed)
     }
 
     pub(crate) fn register(
@@ -44,6 +61,7 @@ impl PriorityArbiter {
             PriorityRegistrationRecord {
                 owner,
                 weight: weight.max(1),
+                loading: true,
             },
         );
         ModelPriorityLease {
@@ -61,6 +79,36 @@ impl PriorityArbiter {
     pub(crate) fn model_weights(&self) -> HashMap<u32, u32> {
         let mut weights = HashMap::<u32, u32>::new();
         for registration in self.registrations.lock().values() {
+            weights
+                .entry(registration.owner.model_id)
+                .and_modify(|weight| *weight = (*weight).max(registration.weight))
+                .or_insert(registration.weight);
+        }
+        weights
+    }
+
+    /// The load of `model_id` is over: it is installed, or its replica is.
+    /// Called by the model manager when it installs what a load built. Until
+    /// then every registration of the model counts as a load, whatever its
+    /// engine has finished.
+    pub(crate) fn finish_loading_of(&self, model_id: u32) {
+        for registration in self.registrations.lock().values_mut() {
+            if registration.owner.model_id == model_id {
+                registration.loading = false;
+            }
+        }
+    }
+
+    /// Priority weight of every model whose load is in progress: registered,
+    /// and not yet installed. A load that failed has dropped its
+    /// registration, and a stopped model was installed long before it
+    /// stopped.
+    pub(crate) fn loading_weights(&self) -> HashMap<u32, u32> {
+        let mut weights = HashMap::<u32, u32>::new();
+        for registration in self.registrations.lock().values() {
+            if !registration.loading {
+                continue;
+            }
             weights
                 .entry(registration.owner.model_id)
                 .and_modify(|weight| *weight = (*weight).max(registration.weight))

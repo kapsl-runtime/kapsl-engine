@@ -124,6 +124,7 @@ impl ModelRuntime {
         models: Arc<ModelManager>,
         shared_metrics: kapsl_monitor::metrics::KapslMetrics,
     ) -> Self {
+        models.attach_priority(resources.priority().clone());
         Self {
             load_planner,
             resources,
@@ -308,7 +309,7 @@ impl ModelRuntime {
             let Some(_lifecycle) = self.models.try_lock_lifecycle(model_id) else {
                 continue;
             };
-            if self.models.contains_pool(model_id) || self.models.preempted_by(model_id).is_none() {
+            if self.models.contains_pool(model_id) || !self.models.is_preempted(model_id) {
                 continue;
             }
             let Some((path, options)) = self.kept_load(model_id) else {
@@ -318,8 +319,8 @@ impl ModelRuntime {
             let _ = registry.set_status(model_id, ModelStatus::Starting);
             log::info!(
                 "[memory-reclaim] loading model {model_id} again: the memory it gave up for \
-                 model {} is free",
-                preempted.by_model,
+                 {} is free",
+                preempted.cause(),
             );
             let started = Instant::now();
             let loaded = self
@@ -340,8 +341,8 @@ impl ModelRuntime {
                     // It stays preempted, so a later pass tries again.
                     let _ = registry.set_status(model_id, ModelStatus::Inactive);
                     log::warn!(
-                        "[memory-reclaim] model {model_id} stays stopped for model {}: {error}",
-                        preempted.by_model,
+                        "[memory-reclaim] model {model_id} stays stopped for {}: {error}",
+                        preempted.cause(),
                     );
                 }
             }

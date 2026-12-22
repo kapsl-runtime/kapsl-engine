@@ -66,8 +66,11 @@ pub(crate) enum ReclaimTrigger {
     /// moment ago (see [`ReclaimPolicy::kv_growth_guard`]).
     KvGrowth { model_id: u32, priority_weight: u32 },
     /// The GPU is above the high watermark, or a process outside Kapsl is
-    /// squeezing it.
-    Pressure,
+    /// squeezing it. `requester_weight` is the weight of the model whose
+    /// load is in progress, the lowest if several are, and `None` when no
+    /// load is. A load takes nothing from a higher weight, and pressure it
+    /// causes is the load's own.
+    Pressure { requester_weight: Option<u32> },
 }
 
 /// Operator settings the planner applies.
@@ -78,6 +81,10 @@ pub(crate) struct ReclaimPolicy {
     pub(crate) equal_weight_idle_floor: Option<Duration>,
     /// Whether pressure may unload models, not only trim KV.
     pub(crate) pressure_may_unload: bool,
+    /// A model counts as idle for a pressure release only after this long
+    /// with no request in flight or arriving. A gap between two requests of
+    /// a busy model is not idle.
+    pub(crate) pressure_idle_floor: Duration,
     /// Idle time after which a model is half as likely to be needed soon.
     pub(crate) reuse_half_life: Duration,
     /// How long a KV pool that grew is left alone by the KV growth of
@@ -93,6 +100,7 @@ impl Default for ReclaimPolicy {
         Self {
             equal_weight_idle_floor: Some(DEFAULT_RECLAIM_IDLE_FLOOR),
             pressure_may_unload: false,
+            pressure_idle_floor: DEFAULT_PRESSURE_IDLE_FLOOR,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
             kv_growth_guard: DEFAULT_KV_GROWTH_GUARD,
             drain_busy: false,
@@ -102,6 +110,9 @@ impl Default for ReclaimPolicy {
 
 /// Default for `--reclaim-idle-floor-seconds`.
 pub const DEFAULT_RECLAIM_IDLE_FLOOR: Duration = Duration::from_secs(300);
+/// Default for `--reclaim-pressure-idle-seconds`: how long a model has no
+/// request before a pressure release may stop it.
+pub const DEFAULT_PRESSURE_IDLE_FLOOR: Duration = Duration::from_secs(30);
 /// Default for `--preempt-grace-seconds`: how long the requests of a model
 /// that is stopped for a higher weight may still run.
 pub const DEFAULT_PREEMPT_GRACE: Duration = Duration::from_secs(30);
@@ -302,7 +313,7 @@ fn may_trim(model: &ReclaimModel, trigger: ReclaimTrigger) -> bool {
             model_id,
             priority_weight,
         } => model.model_id != model_id && model.priority_weight <= priority_weight,
-        ReclaimTrigger::Pressure => true,
+        ReclaimTrigger::Pressure { .. } => true,
     }
 }
 
@@ -403,7 +414,17 @@ fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPol
                             .is_some_and(|floor| idle_for >= floor)))
         }
         ReclaimTrigger::StartupLoad { .. } => false,
-        ReclaimTrigger::Pressure => policy.pressure_may_unload,
+        ReclaimTrigger::Pressure { requester_weight } => {
+            policy.pressure_may_unload
+                && idle_for >= policy.pressure_idle_floor
+                && requester_weight.is_none_or(|weight| {
+                    model.priority_weight < weight
+                        || (model.priority_weight == weight
+                            && policy
+                                .equal_weight_idle_floor
+                                .is_some_and(|floor| idle_for >= floor))
+                })
+        }
     }
 }
 
@@ -898,10 +919,10 @@ mod tests {
             pressure_may_unload: true,
             ..ReclaimPolicy::default()
         };
-        let plan = plan_reclaim(&models, &need(4), ReclaimTrigger::Pressure, &pressure);
+        let plan = plan_reclaim(&models, &need(4), pressure_from(None), &pressure);
         assert_eq!(actions(&plan), [(2, ReleaseLevel::Unload)]);
         // Both, lowest weight first, when one is not enough.
-        let plan = plan_reclaim(&models, &need(12), ReclaimTrigger::Pressure, &pressure);
+        let plan = plan_reclaim(&models, &need(12), pressure_from(None), &pressure);
         assert_eq!(
             actions(&plan),
             [(2, ReleaseLevel::Unload), (1, ReleaseLevel::Unload)]
@@ -1032,7 +1053,7 @@ mod tests {
         };
         for (trigger, policy) in [
             (kv_growth(9, 9), draining()),
-            (ReclaimTrigger::Pressure, pressure),
+            (pressure_from(None), pressure),
             (startup, draining()),
         ] {
             let plan = plan_reclaim(&busy, &need(4), trigger, &policy);
@@ -1093,7 +1114,7 @@ mod tests {
         let plan = plan_reclaim(
             &models,
             &need(6),
-            ReclaimTrigger::Pressure,
+            pressure_from(None),
             &ReclaimPolicy::default(),
         );
         assert_eq!(actions(&plan), [(1, ReleaseLevel::Kv)]);
@@ -1288,7 +1309,7 @@ mod tests {
         // So do a model load and pressure.
         let plan = plan_reclaim(&just_grew, &need, demand(2, 1), &policy);
         assert_eq!(trim_targets(&plan), [(1, 4_128)]);
-        let plan = plan_reclaim(&just_grew, &need, ReclaimTrigger::Pressure, &policy);
+        let plan = plan_reclaim(&just_grew, &need, pressure_from(None), &policy);
         assert_eq!(trim_targets(&plan), [(1, 4_128)]);
     }
 
@@ -1313,6 +1334,104 @@ mod tests {
             actions(&plan_reclaim(&idle, &need(4), kv_growth(9, 1), &policy)),
             [(1, ReleaseLevel::Unload)]
         );
+    }
+
+    /// Pressure caused by the load of a model of weight `loading`, or by
+    /// nothing in Kapsl.
+    fn pressure_from(loading: Option<u32>) -> ReclaimTrigger {
+        ReclaimTrigger::Pressure {
+            requester_weight: loading,
+        }
+    }
+
+    /// Pressure may unload, and a model counts as idle after `floor_secs`.
+    fn pressure_policy(floor_secs: u64) -> ReclaimPolicy {
+        ReclaimPolicy {
+            pressure_may_unload: true,
+            pressure_idle_floor: Duration::from_secs(floor_secs),
+            ..ReclaimPolicy::default()
+        }
+    }
+
+    #[test]
+    fn pressure_from_a_load_never_takes_a_model_of_a_higher_weight() {
+        // The weight-4 model has been quiet for 100 s, well past any floor.
+        let models = [model(0, 4, Some(100), 18)];
+        let plan = plan_reclaim(
+            &models,
+            &need(4),
+            pressure_from(Some(1)),
+            &pressure_policy(30),
+        );
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert_eq!(plan.shortfall, need(4));
+        // It is the load's own weight that counts, not the order of ids.
+        let plan = plan_reclaim(
+            &models,
+            &need(4),
+            pressure_from(Some(4)),
+            &pressure_policy(30),
+        );
+        assert!(
+            plan.steps.is_empty(),
+            "an equal weight needs the idle floor"
+        );
+        let plan = plan_reclaim(
+            &models,
+            &need(4),
+            pressure_from(Some(5)),
+            &pressure_policy(30),
+        );
+        assert_eq!(actions(&plan), [(0, ReleaseLevel::Unload)]);
+    }
+
+    #[test]
+    fn pressure_from_a_load_takes_a_lower_weight_that_is_idle_past_the_floor() {
+        let models = [model(1, 1, Some(100), 18), model(0, 4, Some(100), 18)];
+        let plan = plan_reclaim(
+            &models,
+            &need(4),
+            pressure_from(Some(4)),
+            &pressure_policy(30),
+        );
+        assert_eq!(actions(&plan), [(1, ReleaseLevel::Unload)]);
+    }
+
+    #[test]
+    fn pressure_from_a_load_takes_an_equal_weight_only_after_the_equal_floor() {
+        let policy = pressure_policy(30);
+        let recent = [model(1, 1, Some(100), 8)];
+        assert!(
+            plan_reclaim(&recent, &need(4), pressure_from(Some(1)), &policy)
+                .steps
+                .is_empty()
+        );
+        let idle = [model(1, 1, Some(400), 8)];
+        assert_eq!(
+            actions(&plan_reclaim(
+                &idle,
+                &need(4),
+                pressure_from(Some(1)),
+                &policy
+            )),
+            [(1, ReleaseLevel::Unload)]
+        );
+    }
+
+    #[test]
+    fn pressure_does_not_count_a_gap_between_requests_as_idle() {
+        // The report's victim: a request every half second, a gap of 0.8 s.
+        let policy = pressure_policy(30);
+        let gap = [model(0, 4, Some(1), 18)];
+        for loading in [None, Some(1)] {
+            let plan = plan_reclaim(&gap, &need(4), pressure_from(loading), &policy);
+            assert!(plan.steps.is_empty(), "{loading:?}: {:?}", plan.steps);
+        }
+        // With nothing loading, the same model goes once it has been quiet
+        // for the floor.
+        let quiet = [model(0, 4, Some(31), 18)];
+        let plan = plan_reclaim(&quiet, &need(4), pressure_from(None), &policy);
+        assert_eq!(actions(&plan), [(0, ReleaseLevel::Unload)]);
     }
 
     #[test]

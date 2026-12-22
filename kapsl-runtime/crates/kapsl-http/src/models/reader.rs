@@ -122,8 +122,12 @@ pub(crate) fn build_model_reader_routes(
             reloads_on_request: bool,
             /// The model of a higher priority weight this one is stopped
             /// for, or is being drained for; the runtime loads it again
-            /// when there is room. `null` for every other model.
+            /// when there is room. `null` for every other model, and for a
+            /// model stopped for memory pressure with no model loading.
             preempted_by: Option<u32>,
+            /// Stopped, or being drained, by memory reclaim, with or without
+            /// a model to name in `preempted_by`.
+            preempted: bool,
             /// Idle timeout that applies to this model, if any.
             idle_unload_seconds: Option<u64>,
             /// Why the model's last load failed, for example a startup model
@@ -239,6 +243,7 @@ pub(crate) fn build_model_reader_routes(
             let idle_unloaded = models_for_list.is_idle_unloaded(model.base_model_id);
             let reloads_on_request = models_for_list.reloads_on_request(model.base_model_id);
             let preempted_by = models_for_list.preempted_by(model.base_model_id);
+            let preempted = models_for_list.is_preempted(model.base_model_id);
             let idle_unload_seconds = models_for_list
                 .idle_timeout(model.base_model_id)
                 .map(|timeout| timeout.as_secs());
@@ -273,6 +278,7 @@ pub(crate) fn build_model_reader_routes(
                 idle_unloaded,
                 reloads_on_request,
                 preempted_by,
+                preempted,
                 idle_unload_seconds,
                 load_error,
                 backend_pack,
@@ -327,6 +333,7 @@ pub(crate) fn build_model_reader_routes(
                     /// The model of a higher priority weight this one is
                     /// stopped for, or is being drained for.
                     preempted_by: Option<u32>,
+                    preempted: bool,
                     /// Idle timeout that applies to this model, if any.
                     idle_unload_seconds: Option<u64>,
                     /// Why the model's last load failed; `null` once it has
@@ -449,6 +456,7 @@ pub(crate) fn build_model_reader_routes(
                         let reloads_on_request =
                             models_for_get.reloads_on_request(model.base_model_id);
                         let preempted_by = models_for_get.preempted_by(model.base_model_id);
+                        let preempted = models_for_get.is_preempted(model.base_model_id);
                         let idle_unload_seconds = models_for_get
                             .idle_timeout(model.base_model_id)
                             .map(|timeout| timeout.as_secs());
@@ -482,6 +490,7 @@ pub(crate) fn build_model_reader_routes(
                             idle_unloaded,
                             reloads_on_request,
                             preempted_by,
+                            preempted,
                             idle_unload_seconds,
                             load_error,
                             backend_pack,
@@ -625,5 +634,68 @@ mod tests {
         assert_eq!(model["preprocess"], "audio");
         // No backend pack serves a model that is not loaded.
         assert!(model.as_object().unwrap()["backend_pack"].is_null());
+        assert_eq!(model["preempted"], false);
+    }
+
+    /// A model that memory pressure stopped with no model loading is
+    /// preempted without a cause: it stays listed, and `preempted_by` is null.
+    #[tokio::test]
+    async fn a_model_stopped_for_pressure_with_nothing_loading_is_listed_with_a_null_cause() {
+        use kapsl_engine_core::runtime::model::Preempted;
+        use std::path::PathBuf;
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register(ModelInfo::new(
+            3,
+            "echo".to_string(),
+            "1".to_string(),
+            "onnx".to_string(),
+            "cpu".to_string(),
+            "all".to_string(),
+            "/models/echo/model.onnx".to_string(),
+        ));
+        let models = ModelManager::new(registry);
+        models.install_loaded(
+            3,
+            PathBuf::from("/models/echo/model.onnx"),
+            Arc::new(kapsl_scheduler::ReplicaPool::new()),
+            vec![],
+        );
+        models.begin_preemption(
+            3,
+            Preempted {
+                by_model: None,
+                held: Vec::new(),
+            },
+        );
+        models.stop_runtime(3);
+        assert!(models.is_preempted(3));
+        let routes = build_model_reader_routes(ModelReaderRoutesConfig {
+            models,
+            shared_metrics: kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(
+                prometheus::Registry::new(),
+            )),
+            telemetry: Arc::new(ModelTelemetry::default()),
+            replica_state: Arc::new(|_, _| None),
+        });
+        let response = warp::test::request()
+            .method("GET")
+            .path("/api/models")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 200);
+        let listed: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        assert!(listed[0].as_object().unwrap().contains_key("preempted_by"));
+        assert!(listed[0]["preempted_by"].is_null());
+        assert_eq!(listed[0]["preempted"], true);
+        let response = warp::test::request()
+            .method("GET")
+            .path("/api/models/3")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 200);
+        let one: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(one["preempted"], true, "{one}");
+        assert!(one["preempted_by"].is_null());
     }
 }

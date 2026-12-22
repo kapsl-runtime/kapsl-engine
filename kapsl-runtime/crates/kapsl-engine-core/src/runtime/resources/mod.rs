@@ -162,6 +162,13 @@ impl RuntimeResources {
         &self.priority
     }
 
+    /// Make admission count the pressure high watermark, so that a load is
+    /// not admitted into memory that a pressure release would then take
+    /// back. Set with `--reclaim-on-pressure`.
+    pub fn set_pressure_admission(&self, on: bool) {
+        self.priority.set_pressure_admission(on);
+    }
+
     /// The elastic KV pools of in-process backends.
     pub fn elastic_kv(&self) -> &Arc<ElasticKvPools> {
         &self.elastic_kv
