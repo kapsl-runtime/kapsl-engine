@@ -23,7 +23,7 @@ kapsl-engine-core = { path = "../kapsl-engine-core" }
 kapsl-core = "=0.4.1"
 # Contract v1 pack manifests, which the pack catalog reads from the signed index.
 kapsl-pack-manifest = "=0.1.0"
-kapsl-hal = "=0.4.0"
+kapsl-hal = "=0.4.1"
 kapsl-engine-api = "0.3.3"
 # Only `cuda_ordinal`, which needs neither llama.cpp nor ONNX Runtime.
 kapsl-llm = { version = "0.6.1", default-features = false }

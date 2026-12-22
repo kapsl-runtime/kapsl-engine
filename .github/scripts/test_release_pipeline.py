@@ -127,7 +127,7 @@ class PublishedSdkTests(TestCase):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
