@@ -22,6 +22,8 @@ on:
       - ".github/ort-release.lock.json"
       - ".github/ort-cpu-parity.lock.json"
       - ".github/scripts/certify-ort-cpu-parity.sh"
+      - ".github/scripts/smoke-pack-placement.py"
+      - ".github/scripts/test_smoke_pack_placement.py"
       - ".github/scripts/test-package-ort-cpu-backend.sh"
       - ".github/scripts/test-package-linux-ort-accelerator-backends.sh"
       - ".github/scripts/test-verify-ort-integration-checkout.sh"
@@ -277,6 +279,8 @@ jobs:
           bash -n .github/scripts/test-generate-backend-index.sh
           bash -n .github/scripts/verify-public-backend-release.sh
           python3 -m py_compile .github/scripts/generate-backend-index.py
+          python3 -m py_compile .github/scripts/smoke-pack-placement.py
+          python3 -m py_compile .github/scripts/test_smoke_pack_placement.py
           python3 -m py_compile .github/scripts/package-managed-adapter-pack.py
           python3 -m py_compile .github/scripts/backend_neutrality.py
           python3 -m py_compile .github/scripts/import-signed-backend-release.py
@@ -324,6 +328,10 @@ jobs:
       - name: Test ONNX backend release contract
         if: ${{ !cancelled() }}
         run: .github/scripts/test-onnx-backend-release-contract.sh
+
+      - name: Test the pack placement smoke
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_smoke_pack_placement.py
 
       - name: Test fast release preflight, build isolation and artifact assembly
         if: ${{ !cancelled() }}

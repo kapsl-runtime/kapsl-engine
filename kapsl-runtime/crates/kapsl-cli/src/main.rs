@@ -1,7 +1,7 @@
 use crate::app::cli::{
     execute_add_model_command, execute_backend_command, execute_build_command,
     execute_bundle_command, execute_chat_command, execute_extension_command, execute_list_command,
-    execute_login_command, execute_pull_command, execute_push_command,
+    execute_login_command, execute_pack_runner_command, execute_pull_command, execute_push_command,
     execute_remove_model_command, execute_try_command, parse_runtime_args_and_matches,
     runtime_argv_from_invocation, Cli, KapslCommand,
 };
@@ -59,6 +59,7 @@ async fn run() -> Result<(), DynError> {
         Some(KapslCommand::Chat(args)) => return execute_chat_command(args),
         Some(KapslCommand::Try(args)) => return execute_try_command(args),
         Some(KapslCommand::RemoveModel(args)) => return execute_remove_model_command(args),
+        Some(KapslCommand::PackRunner(args)) => return execute_pack_runner_command(args),
         Some(KapslCommand::Run(_)) | None => {}
     }
 

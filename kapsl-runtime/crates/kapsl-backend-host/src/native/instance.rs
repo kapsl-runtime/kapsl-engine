@@ -252,6 +252,19 @@ impl NativePackInstance {
         }
     }
 
+    /// The exclusive guard, unless a call into the pack is running.
+    fn try_exclusive_guard(&self) -> Option<NativeCallGuard<'_>> {
+        let write = match self.call_lock.try_write() {
+            Ok(write) => write,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(NativeCallGuard {
+            _read: None,
+            _write: Some(write),
+        })
+    }
+
     pub(super) fn require_loaded(&self) -> Result<(), EngineError> {
         if self.loaded.load(Ordering::Acquire) && !self.cleanup_required.load(Ordering::Acquire) {
             Ok(())
@@ -264,6 +277,18 @@ impl NativePackInstance {
 
     pub(super) fn unload(&self) -> Result<(), EngineError> {
         let _guard = self.exclusive_guard();
+        self.unload_guarded()
+    }
+
+    /// Unload the model unless a call into the pack is running. `None` says
+    /// that one is, and that the model stays loaded.
+    pub(super) fn unload_if_quiet(&self) -> Option<Result<(), EngineError>> {
+        let _guard = self.try_exclusive_guard()?;
+        Some(self.unload_guarded())
+    }
+
+    /// The caller holds the exclusive guard.
+    fn unload_guarded(&self) -> Result<(), EngineError> {
         let _cancel_pause = self.cancel_target.pause();
         let result = self.unload_locked();
         self.request_profile.flush(|line| log::info!("{line}"));

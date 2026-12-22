@@ -19,6 +19,7 @@ mod kv;
 mod kv_resize;
 mod launch;
 mod launcher;
+mod lifecycle;
 mod process;
 mod replica;
 mod session;

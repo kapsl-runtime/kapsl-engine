@@ -10,6 +10,7 @@ on:
       - ".github/ort-cpu-parity.lock.json"
       - ".github/licenses/ONNX-RUNTIME-LICENSE"
       - ".github/scripts/certify-ort-cpu-parity.sh"
+      - ".github/scripts/smoke-pack-placement.py"
       - ".github/scripts/generate-backend-index.py"
       - ".github/scripts/package-ort-cpu-backend.sh"
       - ".github/scripts/verify-ort-integration-checkout.sh"

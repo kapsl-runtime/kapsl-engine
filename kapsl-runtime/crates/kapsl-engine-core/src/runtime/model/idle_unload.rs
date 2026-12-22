@@ -9,7 +9,7 @@
 //! API, or by the next request when idle reload is enabled.
 
 use super::lifecycle::model_authority_bytes;
-use crate::runtime::model::lifecycle::stop_model_and_replicas;
+use crate::runtime::model::lifecycle::idle_model_and_replicas;
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::RuntimeResources;
@@ -94,7 +94,7 @@ pub(crate) fn unload_idle_models(
         // Announced first, so dropping the pool and marking the model
         // idle-unloaded is one step for concurrent requests.
         models.begin_idle_unload(model_id);
-        match stop_model_and_replicas(model_id, models, resources) {
+        match idle_model_and_replicas(model_id, models, resources) {
             Ok(_) => {
                 log::info!(
                     "[idle-unload] stopped model {} after {}s without inference requests ({} bytes of tracked memory); {}",

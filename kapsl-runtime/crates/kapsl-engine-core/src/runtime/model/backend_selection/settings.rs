@@ -1,6 +1,8 @@
 //! The settings one load hands to its backend pack.
 
-use super::request::{serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY};
+use super::request::{
+    serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY, PLACEMENT_METADATA_KEY,
+};
 use crate::runtime::memory::KV_SERVING_KEY;
 use jsonschema::paths::{Location, LocationSegment};
 use kapsl_core::loader::Manifest;
@@ -151,6 +153,14 @@ impl PackSettings {
         overrides
     }
 
+    /// Settings another process of this engine resolved for `pack` and
+    /// handed over whole: the engine that started this one as the pack's
+    /// runner. They are held against the pack's `settings_schema` again.
+    pub fn resolved(pack: &PackManifest, settings: Map<String, Value>) -> Result<Self, String> {
+        check(pack, &settings)?;
+        Ok(Self(settings))
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)
     }
@@ -181,11 +191,12 @@ fn apply(settings: &mut Map<String, Value>, overrides: &[SettingOverride]) {
 }
 
 /// The keys of `metadata.serving` that are the engine's own: two name the
-/// backend, one holds the settings of the engine's KV memory. They are
-/// never a pack's section, whatever a pack is called.
-const ENGINE_KEYS: [&str; 3] = [
+/// backend, one says where it runs, one holds the settings of the engine's
+/// KV memory. They are never a pack's section, whatever a pack is called.
+const ENGINE_KEYS: [&str; 4] = [
     BACKEND_METADATA_KEY,
     BACKEND_PACK_METADATA_KEY,
+    PLACEMENT_METADATA_KEY,
     KV_SERVING_KEY,
 ];
 

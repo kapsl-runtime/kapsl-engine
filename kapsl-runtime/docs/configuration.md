@@ -24,6 +24,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
 | `--serving-backend <B>` | package's | Backend for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
+| `--placement <P>` | pack's | Where the backends of those models run: `native`, `process` or `container`. See [Where a backend runs](#where-a-backend-runs). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
 | `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
@@ -508,6 +509,46 @@ or an alias of its signed pack, such as `llama-cpp`, `vllm` or `sglang`;
 `--pack-setting <key>=<value>` (or `pack_settings` in the start API) then sets
 that pack's settings for the load on top of the package's
 `metadata.serving.<backend id>`.
+
+### Where a backend runs
+
+A backend runs in one of three places:
+
+| Placement | The backend runs |
+| --- | --- |
+| `native` | inside the engine process, as a library the engine loads |
+| `process` | in a process of its own, which the engine starts, supervises and stops |
+| `container` | in a container, which the engine starts, supervises and stops |
+
+Without a setting, a backend runs where its pack is made to run: a pack that
+brings a library (llama.cpp, ONNX Runtime) inside the engine, and a pack that
+brings its own program (vLLM, SGLang) in a process. The package field
+`metadata.serving.placement` asks for another placement:
+
+```yaml
+metadata:
+  serving:
+    backend: onnx
+    placement: process
+```
+
+`--placement` on `kapsl run` and `kapsl add-model` (or `placement` in
+`POST /api/models/start`) asks for that load, in place of the package.
+
+A model is served the same way in every placement. Not every pack runs in
+every placement, and a load that asks for one its pack cannot run in is
+refused with the reason:
+
+- A pack that brings its own program does not run inside the engine.
+- A pack that brings a library runs in a process only when it keeps its
+  memory to itself, as the `cpu` profiles of the llama.cpp and ONNX packs do.
+  A pack that takes its KV memory or its device memory from the engine (their
+  CUDA profiles) runs inside the engine only. A request or an answer that
+  crosses to the process holds about 6 MB of tensor data at most.
+- No pack runs in a container yet.
+
+`KAPSL_LLM_ISOLATE_PROCESS` and `metadata.llm.isolate_process_strict` still
+start an isolated worker for a load that names no placement.
 
 ### vLLM
 
