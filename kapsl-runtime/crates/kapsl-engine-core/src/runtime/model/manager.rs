@@ -52,6 +52,11 @@ pub(crate) struct ModelEntry {
     /// How long the model's last successful load (or replica load) took.
     /// The reclaim planner prices an unload with it.
     last_load: Option<Duration>,
+    /// Where the model's `.aimod` package was unpacked, so that its next
+    /// load (an idle reload, a reload after reclaim, a replica) reads those
+    /// files instead of unpacking the archive again. Kept across a stop;
+    /// gone with the identity.
+    unpacked_package: Option<crate::runtime::model::UnpackedPackage>,
     /// Why the last load of this model failed. A later successful load or
     /// the removal of the model clears it.
     load_error: Option<String>,
@@ -73,6 +78,7 @@ impl ModelEntry {
             preemption_pending: None,
             idle_timeout_override: None,
             last_load: None,
+            unpacked_package: None,
             load_error: None,
         }
     }
@@ -222,6 +228,31 @@ impl ModelManager {
             .read()
             .get(&model_id)
             .and_then(|entry| entry.last_load)
+    }
+
+    /// Remember where the model's `.aimod` package is unpacked, for its next
+    /// load; `None` forgets it.
+    pub(crate) fn keep_unpacked_package(
+        &self,
+        model_id: u32,
+        package: Option<crate::runtime::model::UnpackedPackage>,
+    ) {
+        self.entries
+            .write()
+            .entry(model_id)
+            .or_insert_with(ModelEntry::empty)
+            .unpacked_package = package;
+    }
+
+    /// Where the last load of the model unpacked its `.aimod` package.
+    pub(crate) fn unpacked_package(
+        &self,
+        model_id: u32,
+    ) -> Option<crate::runtime::model::UnpackedPackage> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .and_then(|entry| entry.unpacked_package.clone())
     }
 
     /// Median of the last measured load of every model, for pricing a model
@@ -653,6 +684,7 @@ impl ModelManager {
             entry.load_options = None;
             entry.idle_timeout_override = None;
             entry.last_load = None;
+            entry.unpacked_package = None;
             entry.load_error = None;
         }
         entry.pool = None;
@@ -687,6 +719,18 @@ mod tests {
         drop(first);
         let again = manager.lock_lifecycle(7).await;
         drop(again);
+    }
+
+    #[test]
+    fn an_unpacked_package_is_kept_across_a_stop_and_forgotten_with_the_identity() {
+        let manager = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let package = crate::runtime::model::UnpackedPackage::at(dir.path());
+        manager.keep_unpacked_package(4, Some(package.clone()));
+        manager.stop_runtime(4);
+        assert_eq!(manager.unpacked_package(4), Some(package));
+        manager.remove(4);
+        assert_eq!(manager.unpacked_package(4), None);
     }
 
     #[test]

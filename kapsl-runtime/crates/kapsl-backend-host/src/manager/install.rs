@@ -15,7 +15,11 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A pack checksum check that takes longer than this is logged at info: it
+/// is part of the time a load takes (issue #573).
+const SLOW_CHECKSUM_CHECK: Duration = Duration::from_secs(1);
 
 impl BackendManager {
     pub(crate) fn ensure_pack(&self, pack: &BackendPackManifest) -> ManagerResult<PathBuf> {
@@ -191,7 +195,14 @@ impl BackendManager {
             None => (&expected.files, checksums::Algorithm::Sha256),
         };
         let valid = checksums::verify_installed_files(&root, files, algorithm)?;
-        log::debug!(
+        // A check that takes long is part of a load's time, so it is shown.
+        let level = if started.elapsed() > SLOW_CHECKSUM_CHECK {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
             "Installed backend pack checksums {}/{} files={} valid={} elapsed_ms={:.3} algorithm={:?}",
             expected.backend,
             expected.profile,

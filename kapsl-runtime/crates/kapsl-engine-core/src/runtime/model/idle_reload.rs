@@ -274,8 +274,20 @@ impl IdleReloader {
 
     async fn reload(&self, model_id: u32) -> ReloadResult {
         // Serializes with the idle unloader, explicit start/stop/remove, hot
-        // swap, and autoscaling for this model.
-        let _lifecycle = self.models.lock_lifecycle(model_id).await;
+        // swap, and autoscaling for this model. Waiting for one of those is
+        // said, so that a slow stop does not look like a silent wake.
+        let waiting = Instant::now();
+        let _lifecycle = match self.models.try_lock_lifecycle(model_id) {
+            Some(lifecycle) => lifecycle,
+            None => {
+                log::info!(
+                    "[idle-reload] model {model_id} waits for a stop, start or swap of it that \
+                     is running"
+                );
+                self.models.lock_lifecycle(model_id).await
+            }
+        };
+        let waited = waiting.elapsed();
         if self.models.contains_pool(model_id) {
             return Ok(());
         }
@@ -299,8 +311,11 @@ impl IdleReloader {
                 self.models.install_loaded(model_id, path, pool, handles);
                 let _ = registry.set_status(model_id, ModelStatus::Active);
                 log::info!(
-                    "[idle-reload] model {} is loaded again after {:.1}s",
+                    "[idle-reload] model {} is loaded again after {:.1}s: {:.1}s waiting for \
+                     its lifecycle lock, then {:.1}s loading",
                     model_id,
+                    waiting.elapsed().as_secs_f64(),
+                    waited.as_secs_f64(),
                     started.elapsed().as_secs_f64()
                 );
                 Ok(())

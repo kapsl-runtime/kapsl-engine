@@ -424,13 +424,30 @@ impl ModelRuntime {
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
         let started = Instant::now();
         self.preflight_package_admission(model_id, model_path, options)?;
-        let plan = self
-            .load_planner
-            .prepare(model_id, model_id, 0, model_path, Some(options))?;
+        let unpacked = self.models.unpacked_package(model_id);
+        let plan = self.load_planner.prepare_reusing(
+            model_id,
+            model_id,
+            0,
+            model_path,
+            Some(options),
+            unpacked.as_ref(),
+        )?;
+        let package = started.elapsed();
+        let package_read = plan.package_read();
+        self.models
+            .keep_unpacked_package(model_id, plan.unpacked_package().cloned());
         let loaded = self.load_prepared_model(plan).await?;
         // Package preparation is part of what a reload costs.
-        self.models
-            .record_load_duration(model_id, started.elapsed());
+        let took = started.elapsed();
+        self.models.record_load_duration(model_id, took);
+        log::info!(
+            "Model {model_id} loaded in {:.1}s: package {:.1}s ({}), backend {:.1}s",
+            took.as_secs_f64(),
+            package.as_secs_f64(),
+            package_read.describe(),
+            took.saturating_sub(package).as_secs_f64(),
+        );
         Ok(loaded)
     }
 

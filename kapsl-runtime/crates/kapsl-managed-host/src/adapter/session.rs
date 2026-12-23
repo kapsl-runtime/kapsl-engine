@@ -326,7 +326,20 @@ impl AdapterSession {
 
     /// Release the model. The adapter answers when its memory is free.
     pub(crate) fn unload(&self) -> Result<(), EngineError> {
-        self.ask(Command::Unload, UNLOAD_DEADLINE).map(|_| ())
+        log::info!(
+            "{}: unloading the model; the adapter answers once its running requests end, \
+             within {}s",
+            self.label,
+            UNLOAD_DEADLINE.as_secs()
+        );
+        let started = std::time::Instant::now();
+        self.ask(Command::Unload, UNLOAD_DEADLINE)?;
+        log::info!(
+            "{}: the model was unloaded in {:.1}s",
+            self.label,
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     /// Ask the adapter to shut down, then stop it and everything it started.
