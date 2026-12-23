@@ -4,13 +4,15 @@
 //! The engine's KV control plane knows the pool a backend registered and
 //! the grant it registered with: a scrape publishes both, for each device
 //! of the pool. The replica counts the adapters it started, the requests it
-//! relayed to them and the requests whose callers stopped waiting.
+//! relayed to them and the requests whose callers stopped waiting, and times
+//! the steps of each request (issue #576).
 
 use kapsl_engine_core::runtime::kv::{ManagedKvDeviceSnapshot, ManagedKvGrantSnapshot};
 use kapsl_managed_abi::Input;
 use kapsl_monitor::metrics::KapslMetrics;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// How a request reaches the adapter: as tensors, or as an OpenAI request
 /// passed through as it is.
@@ -34,6 +36,33 @@ impl Relay {
         match self {
             Self::Tensor => "tensor",
             Self::Wire => "wire",
+        }
+    }
+}
+
+/// A step of one request on its way through the replica, timed in
+/// `kapsl_managed_backend_bridge_stage_seconds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The adapter's plan of the request's memory: one round trip.
+    Plan,
+    /// The wait for one of the replica's request slots.
+    SlotWait,
+    /// From the dispatch to the adapter's answer.
+    Answer,
+    /// From the dispatch to the head of a streamed answer.
+    StreamHead,
+}
+
+impl Stage {
+    const ALL: [Self; 4] = [Self::Plan, Self::SlotWait, Self::Answer, Self::StreamHead];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::SlotWait => "slot_wait",
+            Self::Answer => "answer",
+            Self::StreamHead => "stream_head",
         }
     }
 }
@@ -177,6 +206,17 @@ impl ReplicaGauges {
         }
     }
 
+    /// One request of the replica spent `elapsed` in `stage`.
+    pub(crate) fn timed(&self, relay: Relay, stage: Stage, elapsed: Duration) {
+        if self.shown.lock().is_some() {
+            self.metrics
+                .managed_backend
+                .bridge_stage_seconds
+                .with_label_values(&self.stage_labels(relay, stage))
+                .observe(elapsed.as_secs_f64());
+        }
+    }
+
     /// Take the replica's series away: it is gone.
     pub(crate) fn clear(&self) {
         let Some(shown) = self.shown.lock().take() else {
@@ -207,6 +247,11 @@ impl ReplicaGauges {
             let _ = metrics
                 .bridge_cancellations_total
                 .remove_label_values(&self.bridge_labels(relay, None));
+            for stage in Stage::ALL {
+                let _ = metrics
+                    .bridge_stage_seconds
+                    .remove_label_values(&self.stage_labels(relay, stage));
+            }
         }
     }
 
@@ -230,6 +275,16 @@ impl ReplicaGauges {
             labels.push(if stream { "true" } else { "false" });
         }
         labels
+    }
+
+    fn stage_labels(&self, relay: Relay, stage: Stage) -> [&str; 5] {
+        [
+            &self.backend,
+            &self.model,
+            &self.replica,
+            relay.label(),
+            stage.label(),
+        ]
     }
 
     fn set_pool(&self, device: &str, snapshot: Option<&ManagedKvDeviceSnapshot>) {
@@ -436,6 +491,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replica_times_the_steps_of_its_requests() {
+        let registry = Arc::new(Registry::new());
+        let gauges = ReplicaGauges::new(KapslMetrics::new(&registry), "fake-managed", "demo", 2);
+
+        gauges.timed(Relay::Wire, Stage::Plan, Duration::from_millis(3));
+        gauges.timed(Relay::Wire, Stage::Plan, Duration::from_millis(4));
+        gauges.timed(Relay::Wire, Stage::Answer, Duration::from_millis(120));
+        gauges.timed(Relay::Tensor, Stage::SlotWait, Duration::ZERO);
+        let text = scrape(&registry);
+        let count = |mode: &str, stage: &str, value: u64| {
+            format!(
+                "kapsl_managed_backend_bridge_stage_seconds_count{{backend=\"fake-managed\",mode=\"{mode}\",model=\"demo\",replica=\"2\",stage=\"{stage}\"}} {value}"
+            )
+        };
+        for expected in [
+            count("wire", "plan", 2),
+            count("wire", "answer", 1),
+            count("tensor", "slot_wait", 1),
+        ] {
+            assert!(text.contains(&expected), "{expected}\n{text}");
+        }
+        assert!(!text.contains("stage=\"stream_head\""), "{text}");
+
+        gauges.clear();
+        assert!(!scrape(&registry).contains("bridge_stage_seconds_count{"));
+    }
+
+    #[test]
     fn a_replica_that_is_gone_leaves_no_series() {
         let registry = Arc::new(Registry::new());
         let metrics = KapslMetrics::new(&registry);
@@ -446,6 +529,7 @@ mod tests {
             gauges.set_generation(2);
             gauges.relayed(Relay::Wire, true, 1);
             gauges.cancelled(Relay::Tensor, 1);
+            gauges.timed(Relay::Wire, Stage::StreamHead, Duration::from_millis(5));
         }
 
         gone.clear();

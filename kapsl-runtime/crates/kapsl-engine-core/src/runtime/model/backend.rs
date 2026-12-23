@@ -268,5 +268,33 @@ pub(super) fn monitor_runtime_backend(
     Arc::from(engine_box)
 }
 
+/// Feeds `kapsl_queue_wait_seconds{model}` with every wait in a model's
+/// scheduler queues. The scheduler reports them, but nothing listened, so
+/// Kapsl's own queue time was missing from `/metrics` (issue #576).
+struct QueueWaitMetrics(prometheus::Histogram);
+
+impl kapsl_scheduler::SchedulerObserver for QueueWaitMetrics {
+    fn observe_queue_wait(
+        &self,
+        _priority: kapsl_scheduler::Priority,
+        _operation: &'static str,
+        elapsed: std::time::Duration,
+    ) {
+        self.0.observe(elapsed.as_secs_f64());
+    }
+}
+
+/// The observer that exports the queue waits of model `model_id`.
+pub(super) fn queue_wait_observer(
+    model_id: u32,
+    shared_metrics: &kapsl_monitor::metrics::KapslMetrics,
+) -> Arc<dyn kapsl_scheduler::SchedulerObserver> {
+    Arc::new(QueueWaitMetrics(
+        shared_metrics
+            .queue_wait_hist
+            .with_label_values(&[&model_id.to_string()]),
+    ))
+}
+
 #[cfg(test)]
 mod tests;

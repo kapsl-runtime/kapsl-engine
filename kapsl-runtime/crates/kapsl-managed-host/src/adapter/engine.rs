@@ -9,7 +9,7 @@
 //! completely, and not when the caller stops waiting.
 
 use super::channel::{ChannelError, Hold, StreamEvent};
-use super::gauges::Relay;
+use super::gauges::{Relay, Stage};
 use super::replica::ManagedReplica;
 use super::session::{blocking, AdapterSession};
 use crate::DEFAULT_REQUEST_TIMEOUT;
@@ -160,31 +160,50 @@ impl Requests {
     fn plan_now(&self, input: Input) -> Result<PlannedRequest, EngineError> {
         let session = self.replica.serving()?;
         let request_id = self.replica.next_request_id();
-        session
+        let relay = Relay::of(&input);
+        let started = Instant::now();
+        let planned = session
             .planned_request_memory(Request { request_id, input })
             .map(|report| PlannedRequest { request_id, report })
-            .map_err(|error| self.replica.failed(&session, error))
+            .map_err(|error| self.replica.failed(&session, error));
+        self.timed(relay, Stage::Plan, started);
+        planned
     }
 
     async fn plan_now_async(&self, input: Input) -> Result<PlannedRequest, EngineError> {
         let session = self.replica.serving()?;
         let request_id = self.replica.next_request_id();
-        session
+        let relay = Relay::of(&input);
+        let started = Instant::now();
+        let planned = session
             .planned_request_memory_async(Request { request_id, input })
             .await
             .map(|report| PlannedRequest { request_id, report })
-            .map_err(|error| self.replica.failed(&session, error))
+            .map_err(|error| self.replica.failed(&session, error));
+        self.timed(relay, Stage::Plan, started);
+        planned
     }
 
-    fn slot_blocking(&self) -> Option<OwnedSemaphorePermit> {
+    /// Record the time from `started` to now in `stage`.
+    fn timed(&self, relay: Relay, stage: Stage, started: Instant) {
+        self.replica.gauges().timed(relay, stage, started.elapsed());
+    }
+
+    fn slot_blocking(&self, relay: Relay) -> Option<OwnedSemaphorePermit> {
         let slot = Arc::clone(self.replica.slot.as_ref()?);
+        let started = Instant::now();
         // The semaphore is never closed.
-        blocking(|| futures::executor::block_on(slot.acquire_owned())).ok()
+        let permit = blocking(|| futures::executor::block_on(slot.acquire_owned())).ok();
+        self.timed(relay, Stage::SlotWait, started);
+        permit
     }
 
-    async fn slot(&self) -> Option<OwnedSemaphorePermit> {
+    async fn slot(&self, relay: Relay) -> Option<OwnedSemaphorePermit> {
         let slot = Arc::clone(self.replica.slot.as_ref()?);
-        slot.acquire_owned().await.ok()
+        let started = Instant::now();
+        let permit = slot.acquire_owned().await.ok();
+        self.timed(relay, Stage::SlotWait, started);
+        permit
     }
 
     /// Dispatch a command of tensor requests that has one answer and wait
@@ -249,7 +268,7 @@ impl Requests {
             Some(planned) => planned,
             None => self.plan_now(tensor_input(request))?,
         };
-        let slot = self.slot_blocking();
+        let slot = self.slot_blocking(Relay::Tensor);
         // The adapter of the moment: it may have been replaced while the
         // request waited for its turn.
         let session = self.replica.serving()?;
@@ -266,6 +285,7 @@ impl Requests {
                 .grant(&session, vec![request_id], planned.report),
         };
         self.replica.gauges().relayed(Relay::Tensor, false, 1);
+        let dispatched = Instant::now();
         let response = self.run(
             &session,
             command,
@@ -274,6 +294,7 @@ impl Requests {
             request.cancellation.as_ref(),
             Box::new((memory, slot, in_flight)),
         )?;
+        self.timed(Relay::Tensor, Stage::Answer, dispatched);
         match response {
             Response::Result { result } => tensor(&session, result.output),
             _ => Err(session.wrong_answer()),
@@ -306,7 +327,7 @@ impl Requests {
             });
             deadline = deadline.max(tensor_deadline(request));
         }
-        let slot = self.slot_blocking();
+        let slot = self.slot_blocking(Relay::Tensor);
         let session = self.replica.serving()?;
         let in_flight = self.replica.in_flight(&request_ids);
         let command = Command::InferBatch {
@@ -371,7 +392,7 @@ impl Requests {
                     .await?
             }
         };
-        let slot = self.slot().await;
+        let slot = self.slot(Relay::Wire).await;
         let session = self.replica.serving()?;
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
@@ -394,6 +415,7 @@ impl Requests {
             settled: false,
         };
         self.replica.gauges().relayed(Relay::Wire, false, 1);
+        let dispatched = Instant::now();
         let answer = session.channel().call_async(
             command,
             wire_deadline(request),
@@ -411,6 +433,7 @@ impl Requests {
             },
             None => answer.await,
         };
+        self.timed(Relay::Wire, Stage::Answer, dispatched);
         if matches!(answer, Err(ChannelError::TimedOut { .. })) {
             unanswered.expire();
         } else {
@@ -446,12 +469,12 @@ impl Requests {
             Some(planned) => planned,
             None => self.plan_now_async(input.clone()).await?,
         };
-        let slot = self.slot().await;
+        let relay = Relay::of(&input);
+        let slot = self.slot(relay).await;
         let session = self.replica.serving()?;
         let memory = admission.acquire()?;
         let request_id = planned.request_id;
         let in_flight = self.replica.in_flight(&[request_id]);
-        let relay = Relay::of(&input);
         let command = Command::InferStream {
             request: Request { request_id, input },
             admission: self
@@ -464,6 +487,7 @@ impl Requests {
             .map_err(|error| self.replica.failed(&session, error))?;
         self.replica.gauges().relayed(relay, true, 1);
         Ok(StreamRun {
+            opened: Instant::now(),
             events,
             replica: Arc::clone(&self.replica),
             session,
@@ -520,6 +544,8 @@ struct StreamRun {
     relay: Relay,
     cancellation: Option<CancellationToken>,
     deadline: tokio::time::Instant,
+    /// When the stream was dispatched.
+    opened: Instant,
     cancel_sent: bool,
     finished: bool,
 }
@@ -724,7 +750,11 @@ impl Engine for ManagedPackEngine {
             .await?;
         // The head comes first, so the route can answer with the backend's
         // status before it commits to a body.
-        let head = match run.next().await {
+        let head = run.next().await;
+        run.replica
+            .gauges()
+            .timed(run.relay, Stage::StreamHead, run.opened.elapsed());
+        let head = match head {
             Some(Ok(Output::OpenaiHead(head))) => head,
             Some(Err(error)) => return Err(error),
             Some(Ok(_)) | None => return Err(run.session.wrong_answer()),
