@@ -1029,8 +1029,8 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertNotIn("sha256sum", certifier)
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
@@ -1090,8 +1090,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
@@ -1194,8 +1194,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("</dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', certifier)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', certifier)
 
     def test_the_model_is_pinned_and_verified_before_use(self):
         model = self.lock["model"]

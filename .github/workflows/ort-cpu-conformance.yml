@@ -244,9 +244,10 @@ jobs:
           fi
           key_file="$RUNNER_TEMP/ort-cpu-test-key.pem"
           # Git Bash on Windows rewrites an argument or environment value that
-          # starts with / as a Windows path, so this test key never does.
+          # starts with /, or with plus signs and then /, as a Windows path, so
+          # this test key never does.
           public_key=/
-          while [[ "$public_key" == /* ]]; do
+          while [[ "$public_key" =~ ^\+*/ ]]; do
             openssl genpkey -algorithm ED25519 -out "$key_file"
             public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
           done
