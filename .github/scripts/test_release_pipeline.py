@@ -1153,9 +1153,14 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         self.assertIn("    container: ${{ matrix.container }}\n", block)
         self.assertNotIn("apt-get", block)
         self.assertLess(block.index("dnf -y install git-core"), block.index("uses: actions/checkout"))
-        deps = block.index("run: .github/scripts/install-rocky-linux-9-build-deps.sh")
+        deps = block.index("name: Install Rocky Linux 9 build dependencies")
         self.assertLess(block.index("uses: actions/checkout"), deps)
         self.assertLess(deps, block.index("Resolve exact parity inputs"))
+        step = block[deps:block.index("\n\n", deps)]
+        self.assertIn(".github/scripts/install-rocky-linux-9-build-deps.sh", step)
+        # The image names no PATH: without these, the first GITHUB_PATH entry
+        # (rustup's) would be the job's whole PATH.
+        self.assertIn("/usr/local/bin /usr/local/sbin >> \"$GITHUB_PATH\"", step)
         python = block[block.index("name: Set up Python"):]
         self.assertIn("if: runner.os != 'Linux'", python[:python.index("\n\n")])
 

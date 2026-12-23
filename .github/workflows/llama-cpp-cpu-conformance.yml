@@ -88,9 +88,14 @@ jobs:
       - name: Checkout engine
         uses: actions/checkout@v4
 
+      # rockylinux:9 declares no PATH, so once a step adds a directory to
+      # GITHUB_PATH, the runner runs later steps with the added directories
+      # alone, without bash. Each line goes in front of the earlier ones.
       - name: Install Rocky Linux 9 build dependencies
         if: matrix.container != ''
-        run: .github/scripts/install-rocky-linux-9-build-deps.sh
+        run: |
+          .github/scripts/install-rocky-linux-9-build-deps.sh
+          printf '%s\n' /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin >> "$GITHUB_PATH"
 
       - name: Set up Python
         if: runner.os != 'Linux'

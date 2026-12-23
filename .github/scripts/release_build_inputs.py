@@ -55,25 +55,23 @@ ROCKY_CUDA_IMAGE = {"image": "nvidia/cuda:12.6.3-cudnn-devel-rockylinux9", "dist
 
 def components(stable, cache_only=False):
     result = [
-        {"component": "engine", "target": "target", "profile": "", **UBUNTU_CUDA_IMAGE},
-        {"component": "llama-cpu", "target": "target-llama/cpu", "profile": "cpu",
-         **ROCKY_CUDA_IMAGE},
-        {"component": "llama-cuda12", "target": "target-llama/cuda12", "profile": "cuda12",
-         **ROCKY_CUDA_IMAGE},
+        {"component": "engine", "target": "target", "profile": ""},
+        {"component": "llama-cpu", "target": "target-llama/cpu", "profile": "cpu"},
+        {"component": "llama-cuda12", "target": "target-llama/cuda12", "profile": "cuda12"},
     ]
     if not cache_only:
-        result.append({"component": "vllm", "target": "", "profile": "", **UBUNTU_CUDA_IMAGE})
+        result.append({"component": "vllm", "target": "", "profile": ""})
         # The stable GPU gate qualifies the signed SGLang pack of the exact
         # candidate (certify-managed-sglang-pack.sh), so stable ships it too.
-        result.append({"component": "sglang", "target": "", "profile": "", **UBUNTU_CUDA_IMAGE})
+        result.append({"component": "sglang", "target": "", "profile": ""})
         result.extend(
-            {"component": f"transformers-{profile}", "target": "", "profile": profile,
-             **UBUNTU_CUDA_IMAGE}
+            {"component": f"transformers-{profile}", "target": "", "profile": profile}
             for profile in TRANSFORMERS_PROFILES
         )
         if not stable:
-            result.append({"component": "ort-cpu", "target": "", "profile": "",
-                           **UBUNTU_CUDA_IMAGE})
+            result.append({"component": "ort-cpu", "target": "", "profile": ""})
+    for item in result:
+        item.update(ROCKY_CUDA_IMAGE if item["component"].startswith("llama-") else UBUNTU_CUDA_IMAGE)
     return result
 
 
