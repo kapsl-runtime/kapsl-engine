@@ -16,6 +16,7 @@ format first ([Model Packaging](model-packaging.md)).
 | llama.cpp (signed pack) | CPU everywhere; NVIDIA CUDA on Linux x86_64 | GGUF generation and pooled tasks (embed, rerank, classify) |
 | Managed vLLM | NVIDIA GPU, Linux | SafeTensors causal-LM generation |
 | Managed SGLang | NVIDIA GPU, Linux | The same, only when the package asks for `sglang` |
+| Transformers (managed pack, since 0.3.4) | CPU or one NVIDIA GPU, Linux x86_64 | SafeTensors embedding, classification and rerank models, run with PyTorch |
 | Native | NVIDIA GPU, builds with the `native` feature | SafeTensors |
 
 ## Pages

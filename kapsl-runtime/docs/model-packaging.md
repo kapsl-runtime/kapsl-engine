@@ -26,7 +26,7 @@ with `POST /api/engine/package` ([HTTP API](http-api.md#package-management)).
 |--------|-----------|-------|
 | ONNX | `.onnx` | Widest backend support |
 | GGUF | `.gguf` | LLMs and pooled tasks through llama.cpp |
-| SafeTensors | `.safetensors` | A backend pack that serves it, such as vLLM or SGLang on Linux CUDA |
+| SafeTensors | `.safetensors` | A backend pack that serves it: vLLM or SGLang on Linux CUDA for generation, the Transformers pack on Linux x86_64 for embedding, classification and rerank models |
 
 PyTorch (`.pt`, `.pth`), TensorFlow (`.pb`), and unknown model extensions are
 rejected at build and load; Kapsl never treats them as ONNX. Export to a

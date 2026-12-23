@@ -184,6 +184,7 @@ impl MemoryAuthority {
         if let Some(manager) = self.cuda.as_ref() {
             for device_id in admission.cuda_plan.cuda_device_ids() {
                 let report = admission.cuda_plan.external_report_for_cuda(device_id);
+                let pool_planned = admission.cuda_plan.runtime_bytes_for_cuda(device_id);
                 let owner = owner_for_device(&admission.cuda_plan, device_id)?;
                 if let Some(cuda) = manager
                     .begin_admission(
@@ -193,6 +194,7 @@ impl MemoryAuthority {
                         &report,
                         uses_device_pool,
                         pool_backend,
+                        pool_planned,
                     )
                     .await?
                 {

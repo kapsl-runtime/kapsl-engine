@@ -90,6 +90,7 @@ The options used most often:
 | `--offline` | off | No network access; backend packs must be cached or come from a bundle |
 | `--serving-backend <B>` | package's | Backend for the models given here, in place of the package's `metadata.serving.backend`: `auto`, or a backend by the ID or an alias of its pack, such as `llama-cpp`, `onnx`, `vllm` or `sglang` (see [Backends and offline bundles](#backends-and-offline-bundles)) |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models, on top of the package's; repeat for more (see [Backends and offline bundles](#backends-and-offline-bundles)) |
+| `--placement <P>` | pack's | Where the backends of the models given here run, in place of the package's `metadata.serving.placement`: `native` (inside the engine), `process` or `container` (see [Where a backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs)) |
 | `--transport <MODE>` | `socket` | `socket`, `tcp`, `shm`, `hybrid` or `auto` (see [Transports](#transports)) |
 | `--http-bind <IP>` | `127.0.0.1` | HTTP server address; a non-loopback address needs `KAPSL_ALLOW_INSECURE_HTTP=1` and belongs behind a TLS proxy |
 | `--metrics-port <PORT>` | `9095` | HTTP server port (API, dashboard and metrics) |
@@ -256,8 +257,10 @@ kapsl list --json            # the complete GET /api/models response
 ```
 
 The table shows each model's ID, name, version, format, device, memory,
-status and health. MEMORY is the model's current lease from the memory
-authority (`GET /api/system/stats`), or `-` when the runtime reports none.
+status, health and placement. MEMORY is the model's current lease from the
+memory authority (`GET /api/system/stats`), or `-` when the runtime reports
+none. PLACEMENT is where the model's backend runs: `native` (inside the
+engine), `process` or `container`; `-` for a model that is not loaded.
 Piped or redirected, the output is a plain table. Options: the connection
 options, `--json`, and `--timeout-ms` (default `30000`).
 

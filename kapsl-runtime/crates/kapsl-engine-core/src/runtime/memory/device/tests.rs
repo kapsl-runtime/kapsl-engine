@@ -92,11 +92,11 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
 
     // Admission used to ask for the full quarter. The pool refuses a
     // guarantee that does not fit beside the 1,000 bytes already held.
-    let share = default_guarantee_share(2_400, 2_400);
+    let share = default_guarantee_share(2_400, 2_400, 0);
     assert_eq!(share, 600);
     assert!(1_000 + share > snapshot.free_bytes);
     // The default now asks for what is left, which the pool accepts.
-    let guaranteed = default_guarantee(2_400, 2_400, &snapshot, DETECTOR);
+    let guaranteed = default_guarantee(2_400, 2_400, 0, &snapshot, DETECTOR);
     assert_eq!(guaranteed, 500);
     assert!(1_000 + guaranteed <= snapshot.free_bytes);
 
@@ -104,8 +104,8 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
     assert_eq!(unprotected_free_bytes(&snapshot, STT), 1_000);
     // An emptier pool still gives the full quarter, capped by the maximum.
     let quiet = pool_snapshot(2_400, vec![admitted(STT, 100, 600)]);
-    assert_eq!(default_guarantee(2_400, 2_400, &quiet, DETECTOR), 600);
-    assert_eq!(default_guarantee(2_400, 256, &quiet, DETECTOR), 256);
+    assert_eq!(default_guarantee(2_400, 2_400, 0, &quiet, DETECTOR), 600);
+    assert_eq!(default_guarantee(2_400, 256, 0, &quiet, DETECTOR), 256);
     // Nothing left to protect is a guarantee of zero, not a refusal.
     let full = pool_snapshot(
         2_400,
@@ -120,7 +120,46 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
             ),
         ],
     );
-    assert_eq!(default_guarantee(2_400, 2_400, &full, DETECTOR), 0);
+    assert_eq!(default_guarantee(2_400, 2_400, 0, &full, DETECTOR), 0);
+}
+
+#[test]
+fn a_default_guarantee_is_what_the_load_plans_so_a_fifth_model_still_fits() {
+    const POOL: usize = 1_200;
+    let fourth = PoolOwner::new(NATIVE_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache);
+    // #538: with a quarter each, four models that use 80 bytes reserved the
+    // whole pool. A fifth got a guarantee of nothing, and every free byte
+    // was held for someone else.
+    let quarters = pool_snapshot(
+        POOL,
+        vec![
+            admitted(STT, 80, 300),
+            admitted(LLM, 80, 300),
+            admitted(TTS, 80, 300),
+            admitted(fourth, 80, 300),
+        ],
+    );
+    assert_eq!(unprotected_free_bytes(&quarters, DETECTOR), 0);
+    // Each guarantees what its load planned instead, and the fifth gets its
+    // own plan.
+    let planned = pool_snapshot(
+        POOL,
+        vec![
+            admitted(STT, 80, 100),
+            admitted(LLM, 80, 100),
+            admitted(TTS, 80, 100),
+            admitted(fourth, 80, 100),
+        ],
+    );
+    assert_eq!(unprotected_free_bytes(&planned, DETECTOR), 800);
+    assert_eq!(default_guarantee(POOL, POOL, 100, &planned, DETECTOR), 100);
+
+    // A plan is capped at a quarter of the pool and at the maximum; a load
+    // that plans nothing gets the quarter.
+    assert_eq!(default_guarantee_share(POOL, POOL, 100), 100);
+    assert_eq!(default_guarantee_share(POOL, POOL, 1_000), 300);
+    assert_eq!(default_guarantee_share(POOL, 50, 100), 50);
+    assert_eq!(default_guarantee_share(POOL, POOL, 0), 300);
 }
 
 #[test]
@@ -616,31 +655,57 @@ fn the_pool_floor_refusal_text_is_the_one_the_harness_parses() {
 fn a_pack_quota_list_gives_each_pack_its_bytes() {
     const NAME: &str = "KAPSL_GPU_PACK_MAX_BYTES";
     let list = " onnx=2G, llama-cpp = 512m ,vendor.backend-1=4096,";
-    assert_eq!(pack_bytes_in(list, NAME, &["onnx"]), Ok(Some(2 << 30)));
     assert_eq!(
-        pack_bytes_in(list, NAME, &["llama-cpp"]),
+        pack_bytes_in(list, NAME, &["onnx"], false),
+        Ok(Some(2 << 30))
+    );
+    assert_eq!(
+        pack_bytes_in(list, NAME, &["llama-cpp"], false),
         Ok(Some(512 << 20))
     );
     assert_eq!(
-        pack_bytes_in(list, NAME, &["vendor.backend-1"]),
+        pack_bytes_in(list, NAME, &["vendor.backend-1"], false),
         Ok(Some(4096))
     );
-    assert_eq!(pack_bytes_in(list, NAME, &["sglang"]), Ok(None));
-    assert_eq!(pack_bytes_in("", NAME, &["onnx"]), Ok(None));
+    assert_eq!(pack_bytes_in(list, NAME, &["sglang"], false), Ok(None));
+    assert_eq!(pack_bytes_in("", NAME, &["onnx"], false), Ok(None));
     // The first of the names a workload goes by wins, wherever the list puts
     // it, and a name is taken as it is written.
     assert_eq!(
-        pack_bytes_in("llama-cpp=1G,gguf=2G", NAME, &["gguf", "llama-cpp"]),
+        pack_bytes_in("llama-cpp=1G,gguf=2G", NAME, &["gguf", "llama-cpp"], false),
         Ok(Some(2 << 30))
     );
-    assert_eq!(pack_bytes_in("ONNX=1G", NAME, &["onnx"]), Ok(None));
+    assert_eq!(pack_bytes_in("ONNX=1G", NAME, &["onnx"], false), Ok(None));
 
     // A mistake anywhere in the list is refused, whichever pack is asked for.
-    for list in ["onnx", "=1G", "onnx=", "onnx=lots", "onnx=1G,llama-cpp"] {
-        let error = pack_bytes_in(list, NAME, &["sglang"]).unwrap_err();
+    for list in [
+        "onnx",
+        "=1G",
+        "onnx=",
+        "onnx=lots",
+        "onnx=1G,llama-cpp",
+        "onnx=0",
+    ] {
+        let error = pack_bytes_in(list, NAME, &["sglang"], false).unwrap_err();
         assert!(error.starts_with("invalid entry `"), "{list}: {error}");
         assert!(error.contains(NAME), "{error}");
     }
+
+    // A guarantee may be zero, which turns the default guarantee off.
+    const GUARANTEED: &str = "KAPSL_GPU_PACK_GUARANTEED_BYTES";
+    assert_eq!(
+        pack_bytes_in("onnx=0", GUARANTEED, &["onnx"], true),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        pack_bytes_in("onnx=0g", GUARANTEED, &["onnx"], true),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        pack_bytes_in("onnx=64m", GUARANTEED, &["onnx"], true),
+        Ok(Some(64 << 20))
+    );
+    assert!(pack_bytes_in("onnx=-1", GUARANTEED, &["onnx"], true).is_err());
 }
 
 #[test]

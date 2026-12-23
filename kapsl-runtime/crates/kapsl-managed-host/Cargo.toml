@@ -22,7 +22,7 @@ kapsl-engine-api = "0.3.3"
 kapsl-monitor = "0.4.0"
 kapsl-kv-abi = "0.6.4"
 # The protocol a managed pack's adapter speaks.
-kapsl-managed-abi = "=0.1.1"
+kapsl-managed-abi = "=0.2.0"
 # The signed manifest an adapter is checked against.
 kapsl-pack-manifest = "=0.1.0"
 parking_lot = "0.12"
@@ -40,6 +40,6 @@ libc = "0.2"
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 # The tests describe devices, read their own metrics registry and write
 # model directories.
-kapsl-hal = "=0.4.0"
+kapsl-hal = "=0.4.1"
 prometheus = "0.14"
 tempfile = "3.10"

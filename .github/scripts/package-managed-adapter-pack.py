@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Put a managed adapter (backend contract v1) into a bootstrap payload.
 
-package-linux-vllm-backend.sh and package-linux-sglang-backend.sh lay out the
-certified Python environment in PAYLOAD (python/, wheels/, licenses/,
-bootstrap.sh, installed-manifest.json). This script runs the adapter's own
-pack/package.py from the certified kapsl-integrations checkout and then:
+package-linux-vllm-backend.sh, package-linux-sglang-backend.sh and
+package-linux-transformers-backend.sh lay out the certified Python environment
+in PAYLOAD (python/, wheels/, licenses/, bootstrap.sh,
+installed-manifest.json). This script runs the adapter's own pack/package.py
+from the certified kapsl-integrations checkout and then:
 
   PAYLOAD/backend-pack.json  the adapter's payload manifest, unchanged
   PAYLOAD/adapter/           every other file the adapter's pack installs; the
@@ -16,8 +17,12 @@ pack/package.py from the certified kapsl-integrations checkout and then:
                              Kapsl's own license notices
 
   package-managed-adapter-pack.py --package-script PACKAGE_PY --adapter BIN
-      --kapsl-version V --payload PAYLOAD --installed-manifest NAME
-      --template TEMPLATE
+      [--profile PROFILE] --kapsl-version V --payload PAYLOAD
+      --installed-manifest NAME --template TEMPLATE
+
+--profile is for a pack that comes in several profiles (the Transformers
+pack: cpu, cu130): it is handed to pack/package.py, which must answer with
+that profile.
 """
 
 from __future__ import annotations
@@ -53,13 +58,17 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def run_package_script(package_script: Path, adapter: Path, kapsl_version: str, out: Path) -> dict:
+def run_package_script(
+    package_script: Path, adapter: Path, profile: str | None, kapsl_version: str, out: Path
+) -> dict:
     # The integrations checkout must stay byte-identical to its commit.
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     command = [
         sys.executable, "-B", str(package_script),
         "--adapter", str(adapter), "--out", str(out), "--kapsl-version", kapsl_version,
     ]
+    if profile is not None:
+        command += ["--profile", profile]
     subprocess.run(command, check=True, env=env)
     return json.loads((out / "manifest.json").read_text(encoding="utf-8"))
 
@@ -87,9 +96,13 @@ def package(args: argparse.Namespace) -> dict:
 
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch)
-        manifest = run_package_script(args.package_script, args.adapter, args.kapsl_version, out)
+        manifest = run_package_script(
+            args.package_script, args.adapter, args.profile, args.kapsl_version, out)
         if manifest.get("execution_mode") != "managed":
             raise PackError("the adapter's pack is not a managed pack")
+        if args.profile is not None and manifest.get("profile") != args.profile:
+            raise PackError(
+                f"the adapter's pack is profile {manifest.get('profile')}, not {args.profile}")
         if manifest.get("platform") != "linux-x86_64":
             raise PackError(f"the adapter's pack is for {manifest.get('platform')}, not linux-x86_64")
         if manifest.get("installer", {"kind": "extract"}) != {"kind": "extract"}:
@@ -141,7 +154,9 @@ def package(args: argparse.Namespace) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--package-script", type=Path, required=True, help="the adapter's pack/package.py")
-    parser.add_argument("--adapter", type=Path, required=True, help="the built adapter binary")
+    parser.add_argument("--adapter", type=Path, required=True,
+                        help="the built adapter binary, or the launcher of a Python adapter")
+    parser.add_argument("--profile", help="the profile to package, for a pack that has several")
     parser.add_argument("--kapsl-version", required=True)
     parser.add_argument("--payload", type=Path, required=True)
     parser.add_argument("--installed-manifest", required=True,

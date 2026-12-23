@@ -11,7 +11,7 @@ use crate::runtime::model::{
     BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, NoBackendPacks,
     PackCatalog, PackRouting, PackSelection,
 };
-use crate::runtime::resources::PackHost;
+use crate::runtime::resources::{PackHost, Placement};
 use futures::stream;
 use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineMetrics, EngineStream, InferenceRequest,
@@ -202,7 +202,7 @@ impl PackHost for ScriptedHost {
         self.mode
     }
 
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
         _resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
@@ -741,7 +741,8 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
         .unwrap();
     assert_eq!(
         load(plan).await,
-        "backend pack fake-managed/cpu is a managed pack, and this engine runs no managed packs"
+        "backend pack fake-managed/cpu cannot run in a process of its own here: this engine has \
+         no host for that placement"
     );
 
     let in_process = package(dir.path(), fake_model(json!({ "backend": "fake-native" })));
@@ -771,6 +772,128 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
 
     assert!(catalog.ensured.lock().unwrap().is_empty() && gpu.ensured.lock().unwrap().is_empty());
     assert!(native.asked.lock().unwrap().is_empty());
+}
+
+/// Load `model` on an engine that has a host for libraries and a host for
+/// programs, and name the packs each was asked to spin up: first inside the
+/// engine, then in a process.
+async fn hosts_asked(
+    planner: &ModelLoadPlanner,
+    device_info: &DeviceInfo,
+    model: &Path,
+    options: Option<&ModelLoadOptions>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+    let native = ScriptedHost::new(ExecutionMode::Native);
+    let managed = ScriptedHost::new(ExecutionMode::Managed);
+    resources.install_pack_host(native.clone()).unwrap();
+    resources.install_pack_host(managed.clone()).unwrap();
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, model, options)
+        .map_err(|error| error.to_string())?;
+    load_replica(
+        plan,
+        ReplicaLoadRole::Primary,
+        device_info,
+        resources,
+        &metrics(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let packs = |host: &ScriptedHost| -> Vec<String> {
+        let asked = host.asked.lock().unwrap();
+        asked.iter().map(|asked| asked.pack.clone()).collect()
+    };
+    Ok((packs(&native), packs(&managed)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_runs_where_its_load_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+    let package_of = |serving: Value| package(dir.path(), fake_model(serving));
+    let asking =
+        |placement| ModelLoadOptions::new("data-parallel", 1).with_placement(Some(placement));
+    let library = vec!["fake-native/cpu".to_string()];
+    let program = vec!["fake-managed/cpu".to_string()];
+    let nothing = Vec::<String>::new();
+
+    // A pack runs where it is made to run: one that brings a library inside
+    // the engine, one that brings a program in a process.
+    let on_library = package_of(json!({ "backend": "fake-native" }));
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &on_library, None).await,
+        Ok((library.clone(), nothing.clone()))
+    );
+    let on_program = package_of(json!({ "backend": "fake-managed" }));
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &on_program, None).await,
+        Ok((nothing.clone(), program.clone()))
+    );
+
+    // The package asks for a process: the host that starts processes spins
+    // up the pack that brings a library.
+    let apart = package_of(json!({ "backend": "fake-native", "placement": "process" }));
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &apart, None).await,
+        Ok((nothing.clone(), library.clone()))
+    );
+
+    // What the load asks stands over the package.
+    assert_eq!(
+        hosts_asked(
+            &planner,
+            &device_info,
+            &apart,
+            Some(&asking(Placement::Native))
+        )
+        .await,
+        Ok((library.clone(), nothing.clone()))
+    );
+    assert_eq!(
+        hosts_asked(
+            &planner,
+            &device_info,
+            &on_library,
+            Some(&asking(Placement::Process))
+        )
+        .await,
+        Ok((nothing.clone(), library.clone()))
+    );
+
+    // A pack that brings a program has no library to load into the engine.
+    let inside = package_of(json!({ "backend": "fake-managed", "placement": "native" }));
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &inside, None)
+            .await
+            .unwrap_err(),
+        "Backend selection rejected model 7 replica 0: backend pack fake-managed/cpu brings a \
+         program of its own, which cannot run inside the engine; its placement is `process` or \
+         `container`"
+    );
+
+    // No host of this engine starts containers.
+    assert_eq!(
+        hosts_asked(
+            &planner,
+            &device_info,
+            &on_library,
+            Some(&asking(Placement::Container))
+        )
+        .await
+        .unwrap_err(),
+        "backend pack fake-native/cpu cannot run in a container here: this engine has no host \
+         for that placement"
+    );
+
+    // A placement the engine does not know is refused with the ones it knows.
+    let unknown = package_of(json!({ "backend": "fake-native", "placement": "vm" }));
+    assert_eq!(
+        refusal(&planner, &unknown, None),
+        "Backend selection rejected model 7 replica 0: metadata.serving.placement: `vm` is not \
+         a placement: expected `native`, `process` or `container`"
+    );
 }
 
 // With the device pool built in, the admission asks the CUDA driver, which a

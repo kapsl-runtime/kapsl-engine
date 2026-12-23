@@ -100,7 +100,10 @@ impl DeviceMemoryManager {
     /// A workload that takes nothing from the device pool
     /// (`uses_device_pool: false`) is not admitted there: it holds no
     /// guarantee, and it does not keep the pool from being resized or
-    /// released (#443).
+    /// released (#443). `pool_planned_bytes` is what the load plans to take
+    /// from the pool on this device; without a configured guarantee it
+    /// guarantees that much ([`default_guarantee_share`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_admission(
         self: &Arc<Self>,
         device_id: usize,
@@ -109,6 +112,7 @@ impl DeviceMemoryManager {
         planned_report: &ExternalDeviceMemoryReport,
         uses_device_pool: bool,
         pool_backend: Option<PoolBackend>,
+        pool_planned_bytes: usize,
     ) -> Result<Option<DeviceMemoryAdmission>, String> {
         let Some(authority) = self.devices.get(&device_id) else {
             return Ok(None);
@@ -178,7 +182,7 @@ impl DeviceMemoryManager {
         };
         self.publish_metrics(device_id, snapshot);
         if let Some(pool_owner) = pool_owner {
-            if let Err(error) = self.admit_pool(device_id, pool_owner) {
+            if let Err(error) = self.admit_pool(device_id, pool_owner, pool_planned_bytes) {
                 self.release_external_reservations(device_id, &reservations);
                 return Err(error);
             }
@@ -313,7 +317,7 @@ impl DeviceMemoryManager {
         }))
     }
 
-    fn admit_pool(&self, device_id: usize, owner: PoolOwner) -> Result<(), String> {
+    fn admit_pool(&self, device_id: usize, owner: PoolOwner, planned: usize) -> Result<(), String> {
         let Some(authority) = self.devices.get(&device_id) else {
             return Ok(());
         };
@@ -331,10 +335,11 @@ impl DeviceMemoryManager {
             let guaranteed = match quota.guaranteed {
                 Some(guaranteed) => guaranteed,
                 None => {
-                    let share = default_guarantee_share(pool.capacity_bytes(), quota.max);
+                    let share = default_guarantee_share(pool.capacity_bytes(), quota.max, planned);
                     let guaranteed = default_guarantee(
                         pool.capacity_bytes(),
                         quota.max,
+                        planned,
                         &pool.snapshot(),
                         owner,
                     );

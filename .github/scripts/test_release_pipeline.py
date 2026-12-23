@@ -127,7 +127,7 @@ class PublishedSdkTests(TestCase):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
@@ -286,7 +286,8 @@ class BuildPlanTests(TestCase):
         version, matrix = build.plan(self.values, self.manifest, self.lock)
         self.assertEqual(version, "0.2.7")
         self.assertEqual([item["component"] for item in matrix["include"]],
-                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang"])
+                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang",
+                          "transformers-cpu", "transformers-cu130"])
         targets = [item["target"] for item in matrix["include"] if item["target"]]
         self.assertEqual(len(targets), len(set(targets)))
 
@@ -300,6 +301,20 @@ class BuildPlanTests(TestCase):
         self.assertEqual(matrix["include"][-1]["component"], "ort-cpu")
         self.assertIn("sglang", [item["component"] for item in matrix["include"]])
         self.assertFalse(any("onnx" in item["component"] for item in matrix["include"]))
+
+    def test_the_transformers_pack_is_built_once_per_profile_on_every_channel(self):
+        for stable in (True, False):
+            profiles = {item["component"]: item["profile"] for item in build.components(stable)
+                        if item["component"].startswith("transformers-")}
+            self.assertEqual(profiles, {"transformers-cpu": "cpu", "transformers-cu130": "cu130"})
+        self.assertFalse(any(item["component"].startswith("transformers-")
+                             for item in build.components(False, cache_only=True)))
+        source = workflow("build-linux-accelerators")
+        package = source[source.index("Package the Transformers"):]
+        package = package[:package.index("\n\n")]
+        self.assertIn("if: startsWith(matrix.component, 'transformers-')", package)
+        self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
+        self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
 
     def test_cache_warming_is_main_only_and_produces_no_vllm_or_ort_release_parts(self):
         values = self.values | {"CACHE_ONLY": "true", "STABLE_RELEASE": "false",
@@ -357,9 +372,10 @@ class AssemblyTests(TestCase):
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
         # The engine archive and checksum, plus archive, checksum and manifest
-        # for each of the four linux-x86_64 packs (llama CPU and CUDA, vLLM,
-        # SGLang) and the six CPU packs of the other platforms.
-        self.assertEqual(len(list(self.output.iterdir())), 32)
+        # for each of the six linux-x86_64 packs (llama CPU and CUDA, vLLM,
+        # SGLang, Transformers CPU and CUDA) and the six CPU packs of the
+        # other platforms.
+        self.assertEqual(len(list(self.output.iterdir())), 38)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
     def test_a_beta_also_needs_its_linux_ort_packs(self):
@@ -370,8 +386,8 @@ class AssemblyTests(TestCase):
             build.assemble(self.root, self.output, self.version, self.commit, False)
         self.add_parts(["ort-tensorrt10"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 32, plus archive, checksum and manifest for three ORT packs.
-        self.assertEqual(len(list(self.output.iterdir())), 41)
+        # The stable 38, plus archive, checksum and manifest for three ORT packs.
+        self.assertEqual(len(list(self.output.iterdir())), 47)
 
     def test_stable_ships_every_platforms_cpu_packs_and_imports_the_linux_ort_packs(self):
         stable = build.assembled_components(True)
@@ -900,12 +916,34 @@ class CpuSmokeWorkflowTests(TestCase):
             ".github/ort-integration.lock", ".github/ort-cpu-parity.lock.json",
             ".github/licenses/ONNX-RUNTIME-LICENSE",
             ".github/scripts/certify-ort-cpu-parity.sh",
+            ".github/scripts/smoke-pack-placement.py",
             ".github/scripts/generate-backend-index.py",
             ".github/scripts/package-ort-cpu-backend.sh",
             ".github/scripts/verify-ort-integration-checkout.sh",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.matches(path))
+
+    def test_the_pr_smoke_also_serves_the_model_from_a_process_of_its_own(self):
+        certifier = (ROOT / ".github/scripts/certify-ort-cpu-parity.sh").read_text()
+        smoke_mode = certifier.rindex('if [ "$conformance_mode" = "smoke" ]; then')
+        placement = certifier.index('"$repo_root/.github/scripts/smoke-pack-placement.py"')
+        # Only on pull requests, after the parity harness, with its configuration.
+        self.assertLess(certifier.index('"$parity_harness" certify'), smoke_mode)
+        self.assertLess(smoke_mode, placement)
+        self.assertIn('    --config "$config_path" \\\n    --output-dir "$evidence_dir" || placement_status=$?',
+                      certifier[placement:])
+        # A failed parity check is not replaced by a passing placement check.
+        self.assertIn('  if [ "$certification_status" = 0 ]; then\n    certification_status=$placement_status\n  fi',
+                      certifier[placement:])
+        smoke = (ROOT / ".github/scripts/smoke-pack-placement.py").read_text()
+        self.assertIn('("default", None, "native", 0),', smoke)
+        self.assertIn('("process", "process", "process", 1),', smoke)
+        triggers, steps = workflow("installer-smoke").split("\njobs:\n", 1)
+        for path in ("smoke-pack-placement.py", "test_smoke_pack_placement.py"):
+            self.assertIn(f'      - ".github/scripts/{path}"', triggers)
+            self.assertIn(f"python3 -m py_compile .github/scripts/{path}", steps)
+        self.assertIn("run: python3 .github/scripts/test_smoke_pack_placement.py", steps)
 
     def test_ci_authentication_and_test_only_changes_do_not_compile_ort(self):
         for path in (
@@ -991,8 +1029,8 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertNotIn("sha256sum", certifier)
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
@@ -1052,8 +1090,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
@@ -1156,8 +1194,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("</dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', certifier)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', certifier)
 
     def test_the_model_is_pinned_and_verified_before_use(self):
         model = self.lock["model"]
