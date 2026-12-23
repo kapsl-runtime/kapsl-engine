@@ -309,7 +309,7 @@ impl NativePackedEngine {
         last: &Mutex<Option<T>>,
         function: KapslBackendJsonReportFn,
     ) -> Result<T, EngineError> {
-        let report = match self.instance.try_call_json_report(function) {
+        let report = match self.instance.try_call_json_report::<T>(function) {
             Some(report) => report,
             None => {
                 let previous = lock(last).clone();
