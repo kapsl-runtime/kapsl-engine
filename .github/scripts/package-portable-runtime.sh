@@ -33,6 +33,10 @@ if [ ! -f "$binary" ]; then
   echo "Portable runtime binary does not exist: $binary" >&2
   exit 1
 fi
+if [ "$os_name" = linux ]; then
+  # The engine must load on the oldest Linux Kapsl supports (engine #574).
+  python3 "$(dirname "${BASH_SOURCE[0]}")/check-linux-abi-ceiling.py" "$binary"
+fi
 
 checksum() {
   if command -v sha256sum >/dev/null 2>&1; then

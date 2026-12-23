@@ -316,6 +316,51 @@ class BuildPlanTests(TestCase):
         self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
         self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
 
+    def test_the_llama_cpp_packs_build_on_the_oldest_supported_linux(self):
+        # Linked on Ubuntu 22.04 they needed GLIBCXX_3.4.30, which the RHEL 9
+        # family lacks (engine #574); the rest keep the Ubuntu image and its caches.
+        for stable, cache_only in ((True, False), (False, False), (False, True)):
+            for item in build.components(stable, cache_only):
+                with self.subTest(stable=stable, cache_only=cache_only, component=item["component"]):
+                    expected = (build.ROCKY_CUDA_IMAGE if item["component"].startswith("llama-")
+                                else build.UBUNTU_CUDA_IMAGE)
+                    self.assertEqual({"image": item["image"], "distro": item["distro"]}, expected)
+        # The same CUDA and cuDNN, only the distribution differs.
+        self.assertEqual(build.UBUNTU_CUDA_IMAGE["image"].rsplit("-", 1)[0],
+                         build.ROCKY_CUDA_IMAGE["image"].rsplit("-", 1)[0])
+        source = workflow("build-linux-accelerators")
+        block = job(source, "components")
+        self.assertIn("    container:\n      image: ${{ matrix.image }}\n", block)
+        self.assertNotIn("nvidia/cuda:", block)
+        apt = block[block.index("Install CUDA build dependencies"):]
+        self.assertIn("if: matrix.distro == 'ubuntu2204'", apt[:apt.index("\n\n")])
+        self.assertLess(block.index("dnf -y install git-core"), block.index("uses: actions/checkout"))
+        rocky = block[block.index("Install Rocky Linux 9 build dependencies"):]
+        rocky = rocky[:rocky.index("\n\n")]
+        self.assertIn("if: matrix.distro == 'rockylinux9'", rocky)
+        self.assertIn("run: .github/scripts/install-rocky-linux-9-build-deps.sh", rocky)
+        self.assertEqual(re.findall(r"key: (.+)", block),
+                         ["release-linux-x86_64-cuda1263-${{ matrix.distro }}-${{ matrix.component }}"] * 2)
+        # The other Linux pack builds on the host of the arm runner, so it runs
+        # the same packager in a Rocky Linux 9 container.
+        cpu = job(source, "cpu-packs")
+        self.assertNotIn("apt-get", cpu)
+        package = cpu[cpu.index("Package the llama.cpp CPU pack"):]
+        package = package[:package.index("\n\n")]
+        self.assertLess(package.index(".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh"),
+                        package.index(".github/scripts/package-llama-cpp-backend-packs.sh"))
+        self.assertIn('if [ "$RUNNER_OS" = Linux ]; then', package)
+        wrapper = (ROOT / ".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh").read_text()
+        self.assertIn('image="${KAPSL_ROCKY_LINUX_9_IMAGE:-rockylinux:9}"', wrapper)
+        self.assertIn(".github/scripts/install-rocky-linux-9-build-deps.sh", wrapper)
+        self.assertIn(".github/scripts/package-llama-cpp-backend-packs.sh", wrapper)
+        # Every Linux artifact is checked against the floor where it is packaged.
+        for script in ("package-llama-cpp-backend-packs.sh", "package-linux-cuda-runtime.sh",
+                       "package-portable-runtime.sh"):
+            with self.subTest(script=script):
+                self.assertIn("check-linux-abi-ceiling.py",
+                              (ROOT / ".github/scripts" / script).read_text())
+
     def test_cache_warming_is_main_only_and_produces_no_vllm_or_ort_release_parts(self):
         values = self.values | {"CACHE_ONLY": "true", "STABLE_RELEASE": "false",
                                 "GITHUB_REF": "refs/heads/main"}
@@ -451,7 +496,8 @@ class NativeCacheTests(TestCase):
         repo = root / "repo"
         for relative in (".github/scripts", ".github/licenses"):
             (repo / relative).mkdir(parents=True, exist_ok=True)
-        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
+        for relative in (self.PACKAGER, ".github/scripts/check-linux-abi-ceiling.py",
+                         ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
             shutil.copyfile(ROOT / relative, repo / relative)
         verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
         shutil.copyfile(ROOT / verifier, repo / verifier)
@@ -1098,6 +1144,21 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # macOS's own openssl is LibreSSL.
         self.assertIn('echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"', block)
 
+    def test_linux_builds_and_serves_on_the_oldest_supported_linux(self):
+        # Rocky Linux 9, where the release builds its llama.cpp packs (#574).
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        rows = re.findall(r"- platform: (\S+)\n\s+runner: \S+\n(?:\s+container: (\S+)\n)?", block)
+        self.assertEqual(dict(rows), {"linux-x86_64": "rockylinux:9", "linux-aarch64": "rockylinux:9",
+                                      "macos-aarch64": "", "windows-x86_64": ""})
+        self.assertIn("    container: ${{ matrix.container }}\n", block)
+        self.assertNotIn("apt-get", block)
+        self.assertLess(block.index("dnf -y install git-core"), block.index("uses: actions/checkout"))
+        deps = block.index("run: .github/scripts/install-rocky-linux-9-build-deps.sh")
+        self.assertLess(block.index("uses: actions/checkout"), deps)
+        self.assertLess(deps, block.index("Resolve exact parity inputs"))
+        python = block[block.index("name: Set up Python"):]
+        self.assertIn("if: runner.os != 'Linux'", python[:python.index("\n\n")])
+
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
         block = re.split(r"\n  [a-z_]+:\n", block, maxsplit=1)[0]
@@ -1118,6 +1179,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
                 ".github/scripts/package-llama-cpp-backend-packs.sh",
+                ".github/scripts/check-linux-abi-ceiling.py",
+                ".github/scripts/install-rocky-linux-9-build-deps.sh",
                 ".github/backend-contract-integration.lock",
                 ".github/scripts/certify-backend-neutrality.sh",
                 ".github/scripts/backend_neutrality.py",
@@ -1157,10 +1220,18 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             ".github/scripts/certify-backend-neutrality.sh",
             ".github/scripts/backend_neutrality.py",
             ".github/workflows/llama-cpp-cpu-conformance.yml",
+            ".github/scripts/check-linux-abi-ceiling.py",
+            ".github/scripts/test_check_linux_abi_ceiling.py",
+            ".github/scripts/install-rocky-linux-9-build-deps.sh",
+            ".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh",
         ):
             with self.subTest(path=path):
                 self.assertIn(f'      - "{path}"', triggers)
         self.assertIn("run: python3 .github/scripts/test_llama_cpp_cpu_parity.py", steps)
+        self.assertIn("run: python3 .github/scripts/test_check_linux_abi_ceiling.py", steps)
+        self.assertIn("bash -n .github/scripts/install-rocky-linux-9-build-deps.sh", steps)
+        self.assertIn("bash -n .github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh", steps)
+        self.assertIn("python3 -m py_compile .github/scripts/check-linux-abi-ceiling.py", steps)
         self.assertIn("bash -n .github/scripts/certify-backend-neutrality.sh", steps)
         self.assertIn("python3 -m py_compile .github/scripts/backend_neutrality.py", steps)
 

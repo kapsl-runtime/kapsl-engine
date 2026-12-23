@@ -17,6 +17,7 @@ mkdir -p \
 printf 'fixture NVIDIA redistribution terms\n' > "$test_root/NVIDIA-CONTAINER-LICENSE"
 
 cp "$repo_root/.github/scripts/package-llama-cpp-backend-packs.sh" \
+  "$repo_root/.github/scripts/check-linux-abi-ceiling.py" \
   "$test_root/repo/.github/scripts/"
 cp "$repo_root/.github/licenses/LLAMA-CPP-LICENSE" "$test_root/repo/.github/licenses/"
 cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$test_root/repo/"
@@ -88,6 +89,51 @@ if (
   exit 1
 fi
 grep -q 'exports kapsl_llama_cpp_backend_v1' "$test_root/legacy.log"
+rm -rf "$test_root/repo/dist"
+
+# A library that needs a newer C++ runtime than the oldest supported Linux is
+# refused (engine #574: Ubuntu 22.04's GCC 12 libstdc++ gave the 0.3.3 packs
+# GLIBCXX_3.4.30, which the RHEL 9 family lacks). This readelf reports that
+# need for the pack's library when the test asks, and is the real one otherwise.
+real_readelf="$(command -v readelf)"
+cat > "$test_root/bin/readelf" <<EOF
+#!/usr/bin/env sh
+if [ "\${KAPSL_TEST_LIBSTDCXX_TOO_NEW:-}" = 1 ]; then
+  for last in "\$@"; do :; done
+  case "\$last" in
+    */libkapsl_backend_llama_cpp.so)
+      printf "Version needs section '.gnu.version_r' contains 1 entry:\n"
+      printf "  000000: Version: 1  File: libstdc++.so.6  Cnt: 1\n"
+      printf "  0x0010:   Name: GLIBCXX_3.4.30  Flags: none  Version: 2\n"
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_readelf" "\$@"
+EOF
+chmod +x "$test_root/bin/readelf"
+if (
+  cd "$test_root/repo"
+  PATH="$test_root/bin:$PATH" \
+  RUNNER_OS=Linux \
+  RUNNER_ARCH=X64 \
+  RUNNER_TEMP="$test_root/runner" \
+  KAPSL_VERSION=1.2.3 \
+  KAPSL_LLAMA_PACK_PROFILE=cpu \
+  KAPSL_LLAMA_CPU_LIBRARY="$test_root/libllama-cpu.so" \
+  KAPSL_LLAMA_PACK_VERSION="llama.cpp-1.2.3-fixture.4+0123456789ab" \
+  KAPSL_TEST_LIBSTDCXX_TOO_NEW=1 \
+  .github/scripts/package-llama-cpp-backend-packs.sh
+) > "$test_root/too-new.log" 2>&1; then
+  echo "A library that needs GLIBCXX_3.4.30 was packaged." >&2
+  exit 1
+fi
+grep -q 'needs GLIBCXX_3.4.30 from libstdc++.so.6; the floor has GLIBCXX_3.4.29' \
+  "$test_root/too-new.log"
+if compgen -G "$test_root/repo/dist/kapsl-backend-llama-cpp-*.tar.gz" >/dev/null; then
+  echo "A refused llama.cpp pack left an archive behind." >&2
+  exit 1
+fi
 rm -rf "$test_root/repo/dist"
 
 (
