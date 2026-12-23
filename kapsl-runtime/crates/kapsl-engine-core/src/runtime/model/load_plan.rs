@@ -240,12 +240,12 @@ impl ModelLoadPlan {
             && self.pack.pack().execution_mode == ExecutionMode::Native
     }
 
-    /// Whether the load is on a managed backend pack that takes its KV
-    /// memory from the engine, so the runtime has to run a KV control plane
-    /// for it.
+    /// Whether the replica's backend runs out of the engine process and
+    /// takes its KV memory from the engine, so the runtime has to run a KV
+    /// control plane for it. That is a managed pack that says so, or a
+    /// pack that brings a library and is placed in a process of its own.
     pub fn uses_managed_pack_kv(&self) -> bool {
-        let pack = self.pack.pack();
-        pack.execution_mode == ExecutionMode::Managed && pack.capabilities.kv_participation
+        self.runs_in() != Placement::Native && self.pack.pack().capabilities.kv_participation
     }
 
     /// Whether placement runs this model on the CPU provider: a native pack
@@ -519,7 +519,11 @@ fn plan_pack_device_demand(
     let route = &plan.pack;
     let pack = route.pack();
     let governed = super::pack_replica::takes_device_pool(pack);
-    if !governed && !super::pack_replica::takes_engine_kv(pack) {
+    // A replica in a process of its own takes nothing from the pool of
+    // this process: its KV comes through the KV control plane.
+    if plan.runs_in() != Placement::Native
+        || (!governed && !super::pack_replica::takes_engine_kv(pack))
+    {
         return Ok(());
     }
     let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;

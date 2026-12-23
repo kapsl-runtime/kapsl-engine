@@ -12,6 +12,8 @@ use kapsl_core::Manifest;
 use kapsl_engine_api::Engine;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::config::without_cuda_when_none_usable;
+#[cfg(unix)]
+use kapsl_engine_core::runtime::kv::EngineKvConnection;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::install_cuda_ordinal_map;
 use kapsl_engine_core::runtime::memory::KvServing;
@@ -131,6 +133,7 @@ impl RunnerBackend for LibraryPack {
             devices,
             manifest,
             options,
+            kv_connection,
             ..
         } = config;
         let package: Manifest = serde_json::from_value(manifest)
@@ -142,26 +145,58 @@ impl RunnerBackend for LibraryPack {
             .iter()
             .map(|device| device.device_id as usize)
             .collect();
-        NativePackHost::shared().spin_up(
-            &self.resources,
-            PackReplicaRequest {
-                pack: &self.pack,
-                settings: &settings,
-                // A pack that takes its KV memory from the engine is not
-                // run by a runner.
-                kv: KvServing::default(),
-                manifest: &package,
-                // The model's path comes with the plan and the load.
-                model_path: Path::new(""),
-                model_id: owner.model_id,
-                replica_id: owner.replica_id,
-                device_ids: &device_ids,
-                tensor_parallel_size: device_ids.len(),
-                target_concurrency: 1,
-                metrics: &self.metrics,
-            },
-        )
+        let replica = PackReplicaRequest {
+            pack: &self.pack,
+            settings: &settings,
+            // What the package says about elastic KV reaches this process
+            // with the engine's KV connection.
+            kv: KvServing::default(),
+            manifest: &package,
+            // The model's path comes with the plan and the load.
+            model_path: Path::new(""),
+            model_id: owner.model_id,
+            replica_id: owner.replica_id,
+            device_ids: &device_ids,
+            tensor_parallel_size: device_ids.len(),
+            target_concurrency: 1,
+            metrics: &self.metrics,
+        };
+        match kv_connection {
+            None => NativePackHost::shared().spin_up(&self.resources, replica),
+            Some(connection) => on_engine_kv(&self.resources, replica, &connection),
+        }
     }
+}
+
+/// Spin up a replica whose KV memory the engine that started this process
+/// owns: `connection` says where its KV control plane listens.
+#[cfg(unix)]
+fn on_engine_kv(
+    resources: &RuntimeResources,
+    replica: PackReplicaRequest<'_>,
+    connection: &serde_json::Value,
+) -> Result<Box<dyn Engine>, String> {
+    let connection = EngineKvConnection::parse(connection)
+        .map_err(|error| format!("the engine's KV connection cannot be read: {error}"))?;
+    let replica = PackReplicaRequest {
+        kv: KvServing {
+            live_resize: connection.live_resize,
+        },
+        ..replica
+    };
+    NativePackHost::shared().spin_up_on_engine_kv(resources, replica, connection)
+}
+
+#[cfg(not(unix))]
+fn on_engine_kv(
+    _resources: &RuntimeResources,
+    replica: PackReplicaRequest<'_>,
+    _connection: &serde_json::Value,
+) -> Result<Box<dyn Engine>, String> {
+    Err(format!(
+        "backend pack {}/{} takes its KV memory from the engine, which hands it to another process only on Linux",
+        replica.pack.manifest.backend, replica.pack.manifest.profile
+    ))
 }
 
 #[cfg(test)]

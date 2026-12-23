@@ -16,7 +16,7 @@ use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
 use kapsl_engine_core::runtime::memory::{
-    KvGrowthDemand, KvTrimCandidate, MemoryDomain, MemoryOwner,
+    KvGrowthDemand, KvTrimCandidate, LiveResize, MemoryDomain, MemoryOwner,
 };
 use kapsl_engine_core::runtime::resources::{
     PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources, TearDown,
@@ -412,12 +412,15 @@ impl PackHost for ManagedPackHost {
             kv,
             kv_launcher: Mutex::new(kv_launcher),
             kv_fence,
-            resize_policy: replica
-                .kv
-                .live_resize
-                .on()
-                .map(ResizePolicy::from)
-                .unwrap_or_default(),
+            // A backend that keeps its pool for itself when live resize is
+            // off registers one the engine cannot resize. The runner of a
+            // library registers a resizable pool either way, so the policy
+            // says it.
+            resize_policy: match replica.kv.live_resize {
+                LiveResize::Off => None,
+                LiveResize::On(live_resize) => Some(ResizePolicy::from(&live_resize)),
+                LiveResize::Unset => Some(ResizePolicy::default()),
+            },
             gauges,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;

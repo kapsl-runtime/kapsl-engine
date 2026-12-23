@@ -350,6 +350,10 @@ impl PoolTableLayout {
 mod cuda;
 #[cfg(feature = "gpu-device-pool")]
 pub(crate) use cuda::{KvPoolHost, SharedKvPool};
+#[cfg(all(feature = "gpu-device-pool", unix))]
+mod imported;
+#[cfg(all(feature = "gpu-device-pool", unix))]
+pub(crate) use imported::ImportedKvSpec;
 
 #[cfg(test)]
 mod tests;

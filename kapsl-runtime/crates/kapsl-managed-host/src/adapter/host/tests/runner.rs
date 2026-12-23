@@ -610,24 +610,59 @@ async fn a_pack_that_brings_a_library_is_started_through_the_engines_own_runner(
     assert_eq!(*on_runner.ends.lock(), [RunnerEnd::Shutdown]);
 }
 
+/// A pack whose KV memory the engine owns takes part in the engine's KV
+/// control plane from a process of its own, which the engine hands that
+/// memory to on Linux.
+#[test]
+fn a_pack_on_the_engines_kv_takes_part_in_its_control_plane_from_its_own_process() {
+    let mut manifest = library_manifest();
+    manifest.kv_mode = Some(kapsl_pack_manifest::KvMode::SharedPool);
+    manifest.capabilities.kv_participation = true;
+
+    let described = library_pack_descriptor(&manifest);
+    if cfg!(target_os = "linux") {
+        let descriptor = described.unwrap();
+        assert!(descriptor.capabilities.kv_participation);
+        for method in [
+            kapsl_managed_abi::Method::KvCapabilities,
+            kapsl_managed_abi::Method::KvTopology,
+        ] {
+            assert!(descriptor.methods.contains(&method), "{method:?}");
+        }
+    } else {
+        assert_eq!(
+            described.unwrap_err(),
+            "it takes its KV memory from the engine, which hands it to another process only \
+             on Linux"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pack_that_needs_the_engines_memory_stays_inside_the_engine() {
     fn lent_device_memory(manifest: &mut PackManifest) {
         manifest.capabilities.governed_device_allocator = true;
     }
-    fn engine_kv(manifest: &mut PackManifest) {
+    fn engine_kv_unannounced(manifest: &mut PackManifest) {
         manifest.kv_mode = Some(kapsl_pack_manifest::KvMode::SharedPool);
     }
-    let cases: [(fn(&mut PackManifest), &str); 2] = [
+    fn participant_without_pool(manifest: &mut PackManifest) {
+        manifest.capabilities.kv_participation = true;
+    }
+    let cases: [(fn(&mut PackManifest), &str); 3] = [
         (
             lent_device_memory,
             "it takes its device memory from the engine's allocator, which reaches a pack only \
              inside the engine process",
         ),
         (
-            engine_kv,
-            "it takes its KV memory from the engine, which reaches a pack only inside the \
-             engine process",
+            engine_kv_unannounced,
+            "it takes its KV memory from the engine without taking part in the engine's KV \
+             control plane, which hands that memory to another process",
+        ),
+        (
+            participant_without_pool,
+            "it takes part in the engine's KV control plane but keeps its own KV memory",
         ),
     ];
     for (sign, reason) in cases {

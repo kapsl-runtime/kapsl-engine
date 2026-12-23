@@ -2516,9 +2516,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-hal"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faf80afea3e007f92a45137584c90bf38425dd2795c6e265a5b0e6ed2dc84e25"
+checksum = "a26f0750b4130ba3df8495de456e98560336df298314e2b00a0dcc0f6deb56d3"
 dependencies = [
  "cudarc",
  "half",

@@ -292,6 +292,37 @@ mod tests {
         assert_eq!(metrics.memory_usage, 1000);
     }
 
+    /// The runner of a pack that brings a library reads the connection
+    /// with the engine's own reader. It reads back what the host writes.
+    #[cfg(unix)]
+    #[test]
+    fn the_runner_reads_back_the_connection_the_host_writes() {
+        use kapsl_engine_core::runtime::kv::EngineKvConnection;
+        use kapsl_engine_core::runtime::memory::KvLiveResize;
+        use std::time::Duration;
+
+        let link = KvLink::new(Path::new("/run/kapsl/kv.sock"), 30_000).unwrap();
+        let resized = KvLiveResize {
+            maximum_concurrency: Some(8),
+            grow_utilization_percent: 90,
+            shrink_utilization_percent: 10,
+            shrink_idle: Duration::from_secs(120),
+        };
+        for live_resize in [LiveResize::Unset, LiveResize::Off, LiveResize::On(resized)] {
+            let sent = link.connection("kapsl-chat-1-0", 4, &live_resize);
+            assert_eq!(
+                EngineKvConnection::parse(&sent),
+                Ok(EngineKvConnection {
+                    control_endpoint: "unix:///run/kapsl/kv.sock".to_string(),
+                    participant_base: "kapsl-chat-1-0".to_string(),
+                    lease_ttl: Duration::from_secs(30),
+                    live_resize,
+                }),
+                "{sent}"
+            );
+        }
+    }
+
     #[test]
     fn a_report_stays_as_it_is_without_a_pool() {
         let mut metrics = EngineMetrics {

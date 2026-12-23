@@ -114,9 +114,10 @@ pub fn protocol_output() -> std::io::Result<Box<dyn Write + Send>> {
 /// What the runner of a library pack says the pack is: the claims of its
 /// signed manifest, in the words of an adapter.
 ///
-/// An error says what keeps the pack inside the engine process. Memory the
-/// engine owns does not cross a process boundary yet: neither its KV pools
-/// nor the device memory it lends through its allocator.
+/// An error says what keeps the pack inside the engine process. The
+/// engine's KV pools cross the process boundary on Linux, through its KV
+/// control plane; the device memory it lends through its allocator does
+/// not.
 pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, String> {
     if manifest.execution_mode != ExecutionMode::Native
         || manifest.adapter_abi != AdapterAbi::KapslBackendV1
@@ -124,10 +125,20 @@ pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, St
         return Err("it does not bring a library".to_string());
     }
     let signed = &manifest.capabilities;
-    if signed.kv_participation || manifest.kv_mode == Some(KvMode::SharedPool) {
+    let engine_kv = manifest.kv_mode == Some(KvMode::SharedPool);
+    if engine_kv != signed.kv_participation {
+        return Err(if engine_kv {
+            "it takes its KV memory from the engine without taking part in the engine's KV \
+             control plane, which hands that memory to another process"
+        } else {
+            "it takes part in the engine's KV control plane but keeps its own KV memory"
+        }
+        .to_string());
+    }
+    if engine_kv && !cfg!(target_os = "linux") {
         return Err(
-            "it takes its KV memory from the engine, which reaches a pack only inside the \
-             engine process"
+            "it takes its KV memory from the engine, which hands it to another process only \
+             on Linux"
                 .to_string(),
         );
     }
@@ -148,7 +159,7 @@ pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, St
         memory_reporting: signed.memory_reporting,
         concurrent_inference: signed.concurrent_inference,
         openai_wire: false,
-        kv_participation: false,
+        kv_participation: signed.kv_participation,
         elastic_memory: false,
     };
     let mut methods = vec![
@@ -170,6 +181,8 @@ pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, St
         (capabilities.batching, Method::InferBatch),
         (capabilities.streaming, Method::InferStream),
         (capabilities.cancellation, Method::Cancel),
+        (capabilities.kv_participation, Method::KvCapabilities),
+        (capabilities.kv_participation, Method::KvTopology),
     ] {
         if declared {
             methods.push(method);

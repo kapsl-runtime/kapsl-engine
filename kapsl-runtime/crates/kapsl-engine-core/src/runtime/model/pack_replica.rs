@@ -18,7 +18,7 @@ use crate::runtime::model::load_plan::{
 };
 use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, ReplicaLoadRole};
 use crate::runtime::model::{select_replica_device_ids, PackRoute};
-use crate::runtime::resources::{PackReplicaRequest, RuntimeResources};
+use crate::runtime::resources::{PackReplicaRequest, Placement, RuntimeResources};
 use crate::runtime::serving::RemoteEngine;
 use crate::DynError;
 use kapsl_core::EngineKind;
@@ -116,7 +116,13 @@ pub(super) async fn load_pack_replica(
     });
     let prepared = PreparedBackend::from(backend).with_pack_pool(
         PoolBackend::named(&route.pack().backend),
-        pack_pool_use(pack, elastic_kv),
+        // A backend out of the engine process takes nothing from the pool
+        // of this process, whatever its pack does inside it.
+        if runs_in == Placement::Native {
+            pack_pool_use(pack, elastic_kv)
+        } else {
+            PoolUse::Never
+        },
     );
     let backend = load_runtime_backend(
         prepared,
