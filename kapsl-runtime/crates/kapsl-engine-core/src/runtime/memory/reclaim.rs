@@ -66,7 +66,38 @@ pub(crate) enum ReclaimTrigger {
     /// moment ago (see [`ReclaimPolicy::kv_growth_guard`]).
     KvGrowth { model_id: u32, priority_weight: u32 },
     /// The GPU is above the high watermark, or a process outside Kapsl is
-    /// squeezing it.
+    /// squeezing it. `after_load` is the model loaded a moment before, which
+    /// pressure is put down to: then pressure takes only what that model's
+    /// load could have taken, and the last model it stops is that one.
+    Pressure { after_load: Option<PressureCause> },
+}
+
+impl ReclaimTrigger {
+    /// What a model this trigger stops was stopped for.
+    fn stopped_for(self) -> StoppedFor {
+        match self {
+            Self::Demand { model_id, .. }
+            | Self::StartupLoad { model_id, .. }
+            | Self::KvGrowth { model_id, .. } => StoppedFor::Model(model_id),
+            Self::Pressure { .. } => StoppedFor::Pressure,
+        }
+    }
+}
+
+/// The load that pressure is put down to: the newest, finished a moment
+/// before the device went over the high watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressureCause {
+    pub(crate) model_id: u32,
+    pub(crate) priority_weight: u32,
+}
+
+/// What a model was stopped to make room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedFor {
+    /// The load, a replica or the KV growth of this model.
+    Model(u32),
+    /// Memory pressure on its device.
     Pressure,
 }
 
@@ -86,6 +117,15 @@ pub(crate) struct ReclaimPolicy {
     /// Whether the load of a model may drain and stop a model of a lower
     /// weight that is serving requests.
     pub(crate) drain_busy: bool,
+}
+
+impl ReclaimPolicy {
+    /// How long a model must have served no request before pressure may
+    /// unload it: the idle floor, none when the floor is turned off. A
+    /// model between two requests is not idle.
+    fn pressure_idle_floor(&self) -> Duration {
+        self.equal_weight_idle_floor.unwrap_or(Duration::ZERO)
+    }
 }
 
 impl Default for ReclaimPolicy {
@@ -178,8 +218,11 @@ pub(crate) enum ReclaimAction {
         replica_id: u32,
         unique_id: u32,
     },
-    /// Stop the primary and every replica still running.
-    StopModel,
+    /// Stop the primary and every replica still running. The model is
+    /// loaded again once the memory is free.
+    StopModel {
+        stopped_for: StoppedFor,
+    },
     /// The same for a model that is serving: close it to new requests, give
     /// the running ones the grace period, cancel what is left, then stop it.
     /// `for_model` is the model whose load takes the room.
@@ -302,7 +345,11 @@ fn may_trim(model: &ReclaimModel, trigger: ReclaimTrigger) -> bool {
             model_id,
             priority_weight,
         } => model.model_id != model_id && model.priority_weight <= priority_weight,
-        ReclaimTrigger::Pressure => true,
+        // After a load, pressure takes only from what that load could have:
+        // its own slack and that of weights not above it.
+        ReclaimTrigger::Pressure { after_load } => {
+            after_load.is_none_or(|cause| model.priority_weight <= cause.priority_weight)
+        }
     }
 }
 
@@ -403,7 +450,18 @@ fn may_unload(model: &ReclaimModel, trigger: ReclaimTrigger, policy: &ReclaimPol
                             .is_some_and(|floor| idle_for >= floor)))
         }
         ReclaimTrigger::StartupLoad { .. } => false,
-        ReclaimTrigger::Pressure => policy.pressure_may_unload,
+        // Pressure unloads only a model that has served nothing for the idle
+        // floor, and after a load never one of a higher weight than the
+        // model loaded. That model itself is offered last, see
+        // [`plan_reclaim`].
+        ReclaimTrigger::Pressure { after_load } => {
+            policy.pressure_may_unload
+                && idle_for >= policy.pressure_idle_floor()
+                && after_load.is_none_or(|cause| {
+                    model.model_id != cause.model_id
+                        && model.priority_weight <= cause.priority_weight
+                })
+        }
     }
 }
 
@@ -445,7 +503,11 @@ fn expected_reload_cost(model: &ReclaimModel, policy: &ReclaimPolicy) -> f64 {
 ///    highest. Priority is a hard order: a higher weight is reached only
 ///    after every lower-weight option has been taken.
 /// 3. Within one weight, by expected reload cost per useful byte.
-/// 4. For a refused load, and when the policy allows it: models of a lower
+/// 4. For pressure that follows a load: the model just loaded, when it
+///    serves nothing. Its load pushed the device over, so it goes before
+///    any model of a higher weight, and only after the models of its own
+///    weight or lower that have been idle for the floor.
+/// 5. For a refused load, and when the policy allows it: models of a lower
 ///    weight that are serving, drained and then stopped, in the same order.
 ///    An idle model the drains made unnecessary stays loaded.
 ///
@@ -512,6 +574,7 @@ pub(crate) fn plan_reclaim(
     }
 
     // Each model offers its extra replicas, highest ID first, then itself.
+    let stopped_for = trigger.stopped_for();
     let idle = models
         .iter()
         .filter(|model| may_unload(model, trigger, policy))
@@ -525,12 +588,33 @@ pub(crate) fn plan_reclaim(
             UnloadQueue {
                 model,
                 replicas: VecDeque::from(replicas),
-                whole: ReclaimAction::StopModel,
+                whole: ReclaimAction::StopModel { stopped_for },
                 done: false,
             }
         })
         .collect::<Vec<_>>();
     take_unloads(idle, &mut remaining, &mut trimmed, &mut steps, policy);
+
+    if let ReclaimTrigger::Pressure {
+        after_load: Some(cause),
+    } = trigger
+    {
+        if policy.pressure_may_unload && !remaining.is_empty() {
+            let newest = models
+                .iter()
+                .filter(|model| {
+                    model.model_id == cause.model_id && model.idle_for.is_some() && !model.queued
+                })
+                .map(|model| UnloadQueue {
+                    model,
+                    replicas: VecDeque::new(),
+                    whole: ReclaimAction::StopModel { stopped_for },
+                    done: false,
+                })
+                .collect::<Vec<_>>();
+            take_unloads(newest, &mut remaining, &mut trimmed, &mut steps, policy);
+        }
+    }
 
     // Models that are serving come last, and only as a whole: requests are
     // counted per model, so one replica cannot be drained by itself.
@@ -689,7 +773,7 @@ fn take_unloads(
 fn unloads_idle(step: &ReclaimStep) -> bool {
     matches!(
         step.action,
-        ReclaimAction::RemoveReplica { .. } | ReclaimAction::StopModel
+        ReclaimAction::RemoveReplica { .. } | ReclaimAction::StopModel { .. }
     )
 }
 
@@ -830,6 +914,19 @@ mod tests {
             .collect()
     }
 
+    /// Pressure that no recent load explains.
+    const PRESSURE: ReclaimTrigger = ReclaimTrigger::Pressure { after_load: None };
+
+    /// Pressure that follows the load of `model_id`.
+    fn after_load(model_id: u32, priority_weight: u32) -> ReclaimTrigger {
+        ReclaimTrigger::Pressure {
+            after_load: Some(PressureCause {
+                model_id,
+                priority_weight,
+            }),
+        }
+    }
+
     fn demand(model_id: u32, priority_weight: u32) -> ReclaimTrigger {
         ReclaimTrigger::Demand {
             model_id,
@@ -894,14 +991,16 @@ mod tests {
         let plan = plan_reclaim(&models, &need(4), demand(9, 10), &ReclaimPolicy::default());
         assert_eq!(actions(&plan), [(2, ReleaseLevel::Unload)]);
 
+        // Pressure too, with the idle floor off so both may go.
         let pressure = ReclaimPolicy {
             pressure_may_unload: true,
+            equal_weight_idle_floor: None,
             ..ReclaimPolicy::default()
         };
-        let plan = plan_reclaim(&models, &need(4), ReclaimTrigger::Pressure, &pressure);
+        let plan = plan_reclaim(&models, &need(4), PRESSURE, &pressure);
         assert_eq!(actions(&plan), [(2, ReleaseLevel::Unload)]);
         // Both, lowest weight first, when one is not enough.
-        let plan = plan_reclaim(&models, &need(12), ReclaimTrigger::Pressure, &pressure);
+        let plan = plan_reclaim(&models, &need(12), PRESSURE, &pressure);
         assert_eq!(
             actions(&plan),
             [(2, ReleaseLevel::Unload), (1, ReleaseLevel::Unload)]
@@ -1032,7 +1131,8 @@ mod tests {
         };
         for (trigger, policy) in [
             (kv_growth(9, 9), draining()),
-            (ReclaimTrigger::Pressure, pressure),
+            (PRESSURE, pressure.clone()),
+            (after_load(9, 9), pressure),
             (startup, draining()),
         ] {
             let plan = plan_reclaim(&busy, &need(4), trigger, &policy);
@@ -1090,13 +1190,86 @@ mod tests {
     #[test]
     fn pressure_unloads_only_when_allowed() {
         let models = [with_trim(model(1, 1, Some(7200), 8), 2)];
-        let plan = plan_reclaim(
-            &models,
-            &need(6),
-            ReclaimTrigger::Pressure,
-            &ReclaimPolicy::default(),
-        );
+        let plan = plan_reclaim(&models, &need(6), PRESSURE, &ReclaimPolicy::default());
         assert_eq!(actions(&plan), [(1, ReleaseLevel::Kv)]);
+    }
+
+    #[test]
+    fn pressure_unloads_only_models_idle_for_the_floor() {
+        let pressure = ReclaimPolicy {
+            pressure_may_unload: true,
+            ..ReclaimPolicy::default()
+        };
+        // A minute between two requests is not idle: only the model idle for
+        // ten minutes goes, and the rest of the need stays short.
+        let models = [model(1, 4, Some(60), 8), model(2, 1, Some(600), 8)];
+        let plan = plan_reclaim(&models, &need(12), PRESSURE, &pressure);
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Unload)]);
+        assert_eq!(plan.shortfall, need(4));
+        assert_eq!(
+            plan.steps[0].action,
+            ReclaimAction::StopModel {
+                stopped_for: StoppedFor::Pressure
+            }
+        );
+        // With the floor turned off, any idle model may go, lowest weight
+        // first.
+        let no_floor = ReclaimPolicy {
+            equal_weight_idle_floor: None,
+            ..pressure
+        };
+        let plan = plan_reclaim(&models, &need(12), PRESSURE, &no_floor);
+        assert_eq!(
+            actions(&plan),
+            [(2, ReleaseLevel::Unload), (1, ReleaseLevel::Unload)]
+        );
+    }
+
+    #[test]
+    fn pressure_after_a_load_spares_higher_weights_and_stops_the_new_model_last() {
+        let pressure = ReclaimPolicy {
+            pressure_may_unload: true,
+            ..ReclaimPolicy::default()
+        };
+        // Issue #572: a weight-1 model (9) was just loaded beside a weight-4
+        // one. However long the weight 4 has been idle, the new model goes.
+        let models = [model(1, 4, Some(3600), 8), model(9, 1, Some(2), 8)];
+        let plan = plan_reclaim(&models, &need(4), after_load(9, 1), &pressure);
+        assert_eq!(actions(&plan), [(9, ReleaseLevel::Unload)]);
+        assert_eq!(
+            plan.steps[0].action,
+            ReclaimAction::StopModel {
+                stopped_for: StoppedFor::Pressure
+            }
+        );
+
+        // A model of its weight idle for the floor goes before it.
+        let models = [
+            model(1, 4, Some(3600), 8),
+            model(2, 1, Some(600), 8),
+            model(9, 1, Some(2), 8),
+        ];
+        let plan = plan_reclaim(&models, &need(4), after_load(9, 1), &pressure);
+        assert_eq!(actions(&plan), [(2, ReleaseLevel::Unload)]);
+        let plan = plan_reclaim(&models, &need(12), after_load(9, 1), &pressure);
+        assert_eq!(
+            actions(&plan),
+            [(2, ReleaseLevel::Unload), (9, ReleaseLevel::Unload)]
+        );
+
+        // The new model is not stopped while it serves, and nothing else is.
+        let serving = [model(1, 4, Some(3600), 8), model(9, 1, None, 8)];
+        let plan = plan_reclaim(&serving, &need(4), after_load(9, 1), &pressure);
+        assert!(plan.steps.is_empty());
+        assert_eq!(plan.shortfall, need(4));
+
+        // The KV slack of a higher weight is left alone too.
+        let models = [
+            with_trim(model(1, 4, None, 8), 2),
+            with_trim(model(9, 1, None, 8), 2),
+        ];
+        let plan = plan_reclaim(&models, &need(1), after_load(9, 1), &pressure);
+        assert_eq!(actions(&plan), [(9, ReleaseLevel::Kv)]);
     }
 
     #[test]
@@ -1127,7 +1300,12 @@ mod tests {
 
         let plan = plan_reclaim(&models, &need(10), demand(9, 5), &policy);
         assert_eq!(plan.steps.len(), 3);
-        assert_eq!(plan.steps[2].action, ReclaimAction::StopModel);
+        assert_eq!(
+            plan.steps[2].action,
+            ReclaimAction::StopModel {
+                stopped_for: StoppedFor::Model(9)
+            }
+        );
         // Stopping the primary frees only what the removals left.
         assert_eq!(plan.steps[2].bytes, need(4));
         assert!(plan.covers_need());
@@ -1288,7 +1466,7 @@ mod tests {
         // So do a model load and pressure.
         let plan = plan_reclaim(&just_grew, &need, demand(2, 1), &policy);
         assert_eq!(trim_targets(&plan), [(1, 4_128)]);
-        let plan = plan_reclaim(&just_grew, &need, ReclaimTrigger::Pressure, &policy);
+        let plan = plan_reclaim(&just_grew, &need, PRESSURE, &policy);
         assert_eq!(trim_targets(&plan), [(1, 4_128)]);
     }
 
