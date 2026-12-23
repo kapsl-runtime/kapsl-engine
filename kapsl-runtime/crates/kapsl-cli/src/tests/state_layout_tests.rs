@@ -45,8 +45,6 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         reclaim_idle_floor_seconds: None,
         preempt_grace_seconds: None,
         reclaim_on_pressure: false,
-        worker: false,
-        worker_model_id: None,
         onnx_memory_pattern: None,
         onnx_disable_cpu_mem_arena: None,
         onnx_session_buckets: None,

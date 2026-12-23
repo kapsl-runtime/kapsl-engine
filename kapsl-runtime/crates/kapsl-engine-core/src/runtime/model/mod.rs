@@ -6,17 +6,13 @@ use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
 use crate::runtime::resources::{CpuThreadBudget, LifecycleStage, Placement, RuntimeResources};
 use crate::DynError;
-use kapsl_communication::ipc::IpcServer;
-use kapsl_communication::transport::TransportServer;
-use kapsl_core::{ModelInfo, ModelRegistry, ModelStatus};
+use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
-use kapsl_scheduler::{ReplicaPool, ReplicaScheduler, Scheduler};
-use prometheus::Registry;
-use std::collections::HashMap;
+use kapsl_scheduler::{ReplicaPool, Scheduler};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod activity;
 mod autoscaler;
@@ -51,27 +47,6 @@ pub use model_path::*;
 pub use package_manifest::*;
 pub use reclaim::*;
 use replica::*;
-
-/// Worker-only values translated from CLI arguments at the application edge.
-///
-/// Keeping this type in the runtime model layer prevents worker execution from
-/// depending on the CLI's broad argument structure.
-#[derive(Clone, Debug)]
-pub struct WorkerRunConfig {
-    model_id: u32,
-    model_path: PathBuf,
-    socket_path: String,
-}
-
-impl WorkerRunConfig {
-    pub fn new(model_id: u32, model_path: PathBuf, socket_path: String) -> Self {
-        Self {
-            model_id,
-            model_path,
-            socket_path,
-        }
-    }
-}
 
 /// Process-scoped facade for model lifecycle execution.
 ///
@@ -474,70 +449,6 @@ impl ModelRuntime {
 
         Ok((Arc::new(pool), swap_handles))
     }
-}
-
-pub async fn run_worker(
-    config: WorkerRunConfig,
-    load_planner: Arc<ModelLoadPlanner>,
-    backend_packs: Arc<dyn BackendPacks>,
-) -> Result<(), DynError> {
-    let plan = load_planner.prepare(
-        config.model_id,
-        config.model_id,
-        0,
-        &config.model_path,
-        None,
-    )?;
-    #[cfg(feature = "gpu-device-pool")]
-    let bootstrap =
-        device_memory_bootstrap_plan(std::iter::once(&plan), load_planner.device_info())?;
-
-    let registry = Arc::new(Registry::new());
-    let model_registry = Arc::new(ModelRegistry::new());
-    let models = ModelManager::new(model_registry);
-    let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
-    #[cfg(feature = "gpu-device-pool")]
-    let resources = RuntimeResources::new_with_device_memory_plan(
-        load_planner.device_info(),
-        &bootstrap,
-        backend_packs,
-    )?;
-    #[cfg(not(feature = "gpu-device-pool"))]
-    let resources = RuntimeResources::new(load_planner.device_info(), backend_packs)?;
-    let memory_for_reconciliation = resources.memory().clone();
-    let model_runtime = ModelRuntime::new(load_planner, resources, models, shared_metrics);
-    let (pool, handles) = model_runtime.load_prepared_model(plan).await?;
-
-    // Isolated workers do not run the parent HTTP/system monitor. Keep their
-    // process-local authority current as provider arenas and KV allocations
-    // change, using the same cadence as the parent sampler.
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            for handle in &handles {
-                let _ = handle.actual_memory();
-            }
-            if let Some(bytes) = super::memory::host::process_unreclaimable_bytes() {
-                memory_for_reconciliation.observe_process_memory(bytes);
-            }
-        }
-    });
-
-    let mut schedulers = HashMap::new();
-    schedulers.insert(
-        config.model_id,
-        pool as Arc<dyn ReplicaScheduler + Send + Sync>,
-    );
-
-    let server = IpcServer::new(&config.socket_path, schedulers, None);
-    log::info!(
-        "Worker process serving model {} via IPC socket {}",
-        config.model_id,
-        config.socket_path
-    );
-    server.run().await?;
-    Ok(())
 }
 
 #[cfg(test)]

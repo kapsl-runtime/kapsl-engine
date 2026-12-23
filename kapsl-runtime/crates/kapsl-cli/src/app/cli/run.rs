@@ -221,14 +221,6 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) reclaim_on_pressure: bool,
 
-    /// Run as isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker: bool,
-
-    /// Model ID for isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker_model_id: Option<u32>,
-
     /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
     /// instead (`--pack-setting 'onnx_tuning={...}'`).
     /// Enable ONNX Runtime memory-pattern optimisation for all ONNX models.

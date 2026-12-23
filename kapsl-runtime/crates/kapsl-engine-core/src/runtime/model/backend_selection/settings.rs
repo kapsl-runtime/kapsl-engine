@@ -113,46 +113,6 @@ impl PackSettings {
         Ok(Self(settings))
     }
 
-    /// The overrides that give another process planning the same load of
-    /// `manifest` on `pack` these settings: every setting, and `null` for
-    /// each other key the package declares or the pack's schema names, which
-    /// takes away what that process would add for itself. An isolated
-    /// worker gets them on its command line. A key with `=` in it cannot be
-    /// written there and is left out: the worker reads it from the package.
-    pub(in crate::runtime::model) fn worker_overrides(
-        &self,
-        manifest: &Manifest,
-        pack: &PackManifest,
-    ) -> Vec<SettingOverride> {
-        let mut overrides: Vec<SettingOverride> = self
-            .0
-            .iter()
-            .map(|(key, value)| SettingOverride {
-                key: key.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        let declared = declared(manifest, pack).unwrap_or_default();
-        let named = pack
-            .settings_schema
-            .as_ref()
-            .and_then(|schema| schema.get("properties"))
-            .and_then(Value::as_object);
-        let others = declared
-            .keys()
-            .chain(named.into_iter().flat_map(|properties| properties.keys()));
-        for key in others {
-            if !overrides.iter().any(|existing| existing.key == *key) {
-                overrides.push(SettingOverride {
-                    key: key.clone(),
-                    value: Value::Null,
-                });
-            }
-        }
-        overrides.retain(|setting| !setting.key.contains('='));
-        overrides
-    }
-
     /// Settings another process of this engine resolved for `pack` and
     /// handed over whole: the engine that started this one as the pack's
     /// runner. They are held against the pack's `settings_schema` again.

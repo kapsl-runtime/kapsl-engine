@@ -4,7 +4,9 @@
 //! manifests, a catalog and a host.
 
 use super::*;
-use crate::runtime::model::load_plan::{ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner};
+use crate::runtime::model::load_plan::{
+    isolated_placement, Isolation, ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
+};
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
@@ -896,6 +898,160 @@ async fn a_replica_runs_where_its_load_asks() {
     );
 }
 
+#[test]
+fn the_isolation_settings_place_a_library_in_a_process() {
+    let library = pack("fake-native", "native", "cpu", |_| {});
+    let program = pack("fake-managed", "managed", "cpu", |_| {});
+    // A pack for an accelerator that takes the engine's allocator.
+    let inside = pack("fake-native", "native", "cuda", |_| {});
+    let place = |placement, isolation, pack: &PackManifest| {
+        isolated_placement(placement, isolation, pack, "model 7 replica 0")
+    };
+    let process = Some(Placement::Process);
+
+    // Without isolation the placement stays as the load or package named it.
+    for placement in [None, Some(Placement::Native), process] {
+        assert_eq!(
+            place(placement, Isolation::Off, &library),
+            Ok((placement, false))
+        );
+    }
+    // With it, a library runs in a process of its own, and only without
+    // `strict` may it still run inside the engine.
+    assert_eq!(
+        place(None, Isolation::Strict, &library),
+        Ok((process, false))
+    );
+    assert_eq!(
+        place(None, Isolation::Advisory, &library),
+        Ok((process, true))
+    );
+    // A placement the load or package names stands, and a pack that brings
+    // a program runs in a process already.
+    for isolation in [Isolation::Advisory, Isolation::Strict] {
+        for placement in [Some(Placement::Native), Some(Placement::Container)] {
+            assert_eq!(
+                place(placement, isolation, &library),
+                Ok((placement, false))
+            );
+        }
+        assert_eq!(place(None, isolation, &program), Ok((None, false)));
+    }
+    // A library that cannot leave the engine is refused under `strict`, and
+    // runs inside the engine otherwise.
+    assert_eq!(
+        place(None, Isolation::Strict, &inside),
+        Err(
+            "it requires process isolation, but backend pack fake-native/cuda cannot run in a \
+             process of its own: it takes its device memory from the engine's allocator, which \
+             reaches a pack only inside the engine process"
+                .to_string()
+        )
+    );
+    assert_eq!(place(None, Isolation::Advisory, &inside), Ok((None, false)));
+}
+
+// The lock is held across the loads on purpose: the plans read the isolation
+// variables, and no other test may set them meanwhile.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_that_requires_isolation_runs_in_a_process() {
+    let _env = crate::runtime::config::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+    let mut model = fake_model(json!({ "backend": "fake-native" }));
+    model["metadata"]["llm"] = json!({ "isolate_process_strict": true });
+    let isolated = package(dir.path(), model);
+    let library = vec!["fake-native/cpu".to_string()];
+
+    // The host that starts processes spins up the pack that brings a library.
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &isolated, None).await,
+        Ok((Vec::new(), library.clone()))
+    );
+    // A placement the load names stands over the isolation settings.
+    let inside = ModelLoadOptions::new("data-parallel", 1).with_placement(Some(Placement::Native));
+    assert_eq!(
+        hosts_asked(&planner, &device_info, &isolated, Some(&inside)).await,
+        Ok((library, Vec::new()))
+    );
+}
+
+/// A host of programs that cannot start one.
+struct BrokenProcessHost;
+
+#[async_trait::async_trait]
+impl PackHost for BrokenProcessHost {
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Managed
+    }
+
+    fn spin_up(
+        self: Arc<Self>,
+        _resources: &RuntimeResources,
+        _replica: PackReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        Err("the pack runner did not start".to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_isolated_without_strict_runs_inside_when_no_process_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-native" })));
+    let (planner, device_info, model) = (&planner, &device_info, &model);
+    // Load the library as process isolation plans it, with or without
+    // `strict`, and say how many replicas the engine itself spun up.
+    let load = |process_host: Option<Arc<dyn PackHost>>, may_drop: bool| async move {
+        let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+        let native = ScriptedHost::new(ExecutionMode::Native);
+        resources.install_pack_host(native.clone()).unwrap();
+        if let Some(process_host) = process_host {
+            resources.install_pack_host(process_host).unwrap();
+        }
+        let mut plan = planner.prepare(MODEL_ID, MODEL_ID, 0, model, None).unwrap();
+        plan.placement = Some(Placement::Process);
+        plan.isolation_may_drop = may_drop;
+        let loaded = load_replica(
+            plan,
+            ReplicaLoadRole::Primary,
+            device_info,
+            resources,
+            &metrics(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+        let inside = native.asked.lock().unwrap().len();
+        (loaded, inside)
+    };
+    let broken = || -> Option<Arc<dyn PackHost>> { Some(Arc::new(BrokenProcessHost)) };
+
+    // The process does not start, or this engine starts none: the replica
+    // runs inside the engine.
+    assert_eq!(load(broken(), true).await, (Ok(()), 1));
+    assert_eq!(load(None, true).await, (Ok(()), 1));
+    // Under `strict` the load fails instead.
+    assert_eq!(
+        load(broken(), false).await,
+        (Err("the pack runner did not start".to_string()), 0)
+    );
+    assert_eq!(
+        load(None, false).await,
+        (
+            Err(
+                "backend pack fake-native/cpu cannot run in a process of its own here: this \
+                 engine has no host for that placement"
+                    .to_string()
+            ),
+            0
+        )
+    );
+}
+
 // With the device pool built in, the admission asks the CUDA driver, which a
 // test host does not have.
 #[cfg(not(feature = "gpu-device-pool"))]
@@ -1359,60 +1515,4 @@ fn an_onnx_model_takes_half_its_weights_per_session_as_in_kapsl_0_3_2() {
     // No sessions counts as one, and a huge plan saturates.
     assert_eq!(onnx_pool_demand_bytes(100 * MIB, 0), 356 * MIB);
     assert_eq!(onnx_pool_demand_bytes(u64::MAX, 4), u64::MAX);
-}
-
-#[test]
-fn an_isolated_worker_reserves_what_its_pack_estimates() {
-    use kapsl_engine_api::{
-        MemoryAllocationClass as Class, MemoryAllocationSource as Source,
-        MemoryDomain as EngineDomain,
-    };
-    use kapsl_pack_manifest::MemoryEstimate;
-
-    const MIB: u64 = 1 << 20;
-    let mib = |count: u64| usize::try_from(count * MIB).unwrap();
-    let mut gpu = pack("fake-native", "native", "cuda", |_| {});
-    let domains = [MemoryDomain::Cuda { device_id: 1 }, MemoryDomain::Host];
-
-    // A pack that estimates nothing leaves the file-size estimate in place.
-    gpu.memory = MemoryEstimate::default();
-    assert_eq!(
-        pack_memory_report(&gpu, 100 * MIB, &domains, MODEL_ID, 2),
-        Err("backend pack fake-native/cuda estimates no memory".to_string())
-    );
-
-    gpu.memory = MemoryEstimate {
-        host_bytes: Some(8 * MIB),
-        accelerator_bytes: Some(64 * MIB),
-        workspace_weight_ppm: Some(250_000),
-        ..MemoryEstimate::default()
-    };
-    let report = pack_memory_report(&gpu, 400 * MIB, &domains, MODEL_ID, 2).unwrap();
-    let rows: Vec<(EngineDomain, Class, usize)> = report
-        .allocations
-        .iter()
-        .map(|row| (row.domain.clone(), row.class, row.bytes))
-        .collect();
-    // Fixed bytes and weights, then a quarter of the weights as workspace.
-    assert_eq!(
-        rows,
-        [
-            (
-                EngineDomain::Cuda { device_id: 1 },
-                Class::PersistentWeights,
-                mib(464)
-            ),
-            (
-                EngineDomain::Cuda { device_id: 1 },
-                Class::TransientWorkspace,
-                mib(100)
-            ),
-            (EngineDomain::Host, Class::ModelSession, mib(408)),
-            (EngineDomain::Host, Class::TransientWorkspace, mib(100)),
-        ]
-    );
-    assert!(report
-        .allocations
-        .iter()
-        .all(|row| row.source == Source::BackendManaged));
 }

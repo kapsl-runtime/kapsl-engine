@@ -17,27 +17,6 @@ impl DeviceMemoryManager {
         &self,
         bootstrap: &DeviceMemoryBootstrapPlan,
     ) -> Result<(), String> {
-        for (&device_id, authority) in &self.devices {
-            let demand = bootstrap.demand(device_id);
-            if matches!(
-                authority.pool_mode,
-                DevicePoolMode::Auto { explicit: false }
-            ) && demand.has_isolated_worker
-            {
-                // A parent-owned backing allocation would compete with the
-                // child before it can load weights. Keep the existing worker
-                // isolation contract: only an explicit operator pool policy
-                // may override this conservative suppression.
-                authority
-                    .implicit_auto_attempted
-                    .store(true, Ordering::Release);
-                log::info!(
-                    "[device-memory] implicit parent CUDA pool suppressed on device {} because an isolated model worker targets that device",
-                    device_id
-                );
-            }
-        }
-
         // Validate every deterministic sizing decision before allocating the
         // first device pool. Physical allocation failures can still happen
         // later if live free VRAM changes, but a bad configuration cannot leave
