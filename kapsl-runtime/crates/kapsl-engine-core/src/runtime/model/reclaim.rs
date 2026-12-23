@@ -4,23 +4,32 @@
 //! module gathers its inputs from the live runtime and carries the plan out
 //! for three triggers:
 //!
-//! - a model load refused for memory (the start API, idle reload);
+//! - a model load refused for memory (the start API, idle reload, and a
+//!   model that starts with the runtime, which takes idle KV memory only);
 //! - a KV pool (a managed pack's, or an in-process backend's elastic
 //!   pool) that could not grow for lack of room;
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
 //!   Kapsl squeezing it (`--reclaim-on-pressure`).
 //!
-//! A model unloaded here is marked like an idle-unloaded one, so with
+//! An idle model unloaded here is marked like an idle-unloaded one, so with
 //! `--idle-reload` the next request for it loads it again.
+//!
+//! The load of a model may also take the memory of a model of a lower
+//! priority weight that is serving (`--preempt-grace-seconds`). That model
+//! is drained: closed to new requests, its running requests given the grace
+//! period and then cancelled, and stopped. It is marked preempted, its
+//! requests are refused with that reason, and it is loaded again once the
+//! memory it held is free.
 
 use crate::notice::RepeatingNotice;
 use crate::runtime::memory::{
     add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
-    MemoryDomain, MemoryDomainSnapshot, MemorySnapshot, ReclaimAction, ReclaimModel, ReclaimPlan,
-    ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
+    MemoryDomain, MemoryDomainSnapshot, MemoryHolder, MemorySnapshot, ReclaimAction, ReclaimModel,
+    ReclaimPlan, ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
 };
-use crate::runtime::model::lifecycle::stop_model_and_replicas;
-use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::activity::ModelActivity;
+use crate::runtime::model::lifecycle::idle_model_and_replicas;
+use crate::runtime::model::manager::{ModelManager, Preempted};
 use crate::runtime::model::scaling::scale_down_model;
 use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::RuntimeResources;
@@ -53,6 +62,12 @@ pub(crate) const MAX_ADMISSION_RECLAIM_ROUNDS: usize = 4;
 const RELEASE_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the ledger is read while a release settles.
 const RELEASE_SETTLE_POLL: Duration = Duration::from_millis(50);
+/// How long cancelled requests get to end before a drained model is stopped
+/// under them.
+const DRAIN_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the models stopped for a higher weight are looked at, to load
+/// those whose memory is free again.
+const PREEMPTED_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
 
 /// One step of a plan that ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +75,16 @@ pub(crate) struct ReclaimOutcome {
     pub(crate) step: ReclaimStep,
     /// Drop in use of the step's domains, measured after it ran.
     pub(crate) released_bytes: usize,
+}
+
+/// What a refused load may take from the models that are loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadReclaim {
+    /// Idle KV memory first, then idle models by priority weight.
+    KvThenModels,
+    /// Idle KV memory only. For a model that starts with the runtime: the
+    /// operator asked for every one of them, so none is stopped for another.
+    KvOnly,
 }
 
 /// What reclaim did for a refused load.
@@ -227,6 +252,75 @@ fn missing_bytes(
     missing
 }
 
+/// Whether the memory budget has room for `bytes` now.
+pub(crate) fn has_room_for(resources: &RuntimeResources, bytes: &[(MemoryDomain, usize)]) -> bool {
+    let memory = resources.memory();
+    let grantable = |domain: &MemoryDomain, available: usize| -> usize {
+        memory.grantable_bytes(domain, available)
+    };
+    missing_bytes(bytes, &memory.snapshot(), &grantable).is_empty()
+}
+
+/// Everything the replicas of `model_id` hold now, per domain.
+fn held_bytes(
+    model_id: u32,
+    models: &ModelManager,
+    resources: &RuntimeResources,
+) -> Vec<(MemoryDomain, usize)> {
+    let snapshot = resources.memory().snapshot();
+    let mut held = Vec::new();
+    for model in reclaim_models(models, resources, &snapshot, Instant::now()) {
+        if model.model_id != model_id {
+            continue;
+        }
+        for (domain, bytes) in model.replicas.iter().flat_map(|replica| &replica.bytes) {
+            add_domain_bytes(&mut held, domain, *bytes);
+        }
+    }
+    held
+}
+
+/// The models that hold memory where a refused load is still short, each
+/// with its weight and whether it is serving: what stands in the way of a
+/// load that cannot fit.
+fn memory_holders(
+    inputs: &[ReclaimModel],
+    shortfall: &[(MemoryDomain, usize)],
+    model_id: u32,
+) -> Vec<MemoryHolder> {
+    let mut holders = Vec::new();
+    for model in inputs.iter().filter(|model| model.model_id != model_id) {
+        let mut held = Vec::new();
+        for (domain, bytes) in model.replicas.iter().flat_map(|replica| &replica.bytes) {
+            if shortfall
+                .iter()
+                .any(|(short, _)| domains_share_capacity(domain, short))
+            {
+                add_domain_bytes(&mut held, domain, *bytes);
+            }
+        }
+        holders.extend(held.into_iter().map(|(domain, bytes)| MemoryHolder {
+            model_id: model.model_id,
+            priority_weight: model.priority_weight,
+            busy: model.idle_for.is_none() || model.queued,
+            domain,
+            bytes,
+        }));
+    }
+    holders
+}
+
+fn describe_holders(holders: &[MemoryHolder]) -> String {
+    if holders.is_empty() {
+        return "no other model holds memory there".to_string();
+    }
+    holders
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// What a device holds as pressure counts it. The room-based figure includes
 /// the stricter ledger grant, but it stops at the budget, so a budget
 /// squeezed below Kapsl's use needs the ledger's own use to show the
@@ -309,13 +403,17 @@ fn describe(step: &ReclaimStep, kv_blocks_reached: Option<u64>) -> String {
             format!("removed replica {replica_id}")
         }
         ReclaimAction::StopModel => "stopped the model".to_string(),
+        ReclaimAction::DrainModel { for_model } => {
+            format!("was drained and stopped for model {for_model}")
+        }
     }
 }
 
 /// Run one step. Each victim is checked again under its lifecycle lock; a
 /// model that became busy, or that a load, stop, swap, or scale holds, is
-/// skipped rather than waited for. A KV trim returns the block count it left
-/// the pool at.
+/// skipped rather than waited for. Only a drain waits: for the requests of
+/// the model it stops. A KV trim returns the block count it left the pool
+/// at.
 async fn run_step(
     step: &ReclaimStep,
     models: &ModelManager,
@@ -397,7 +495,7 @@ async fn run_step(
                 return Err("a request is in flight".to_string());
             }
             models.begin_idle_unload(model_id);
-            match stop_model_and_replicas(model_id, models, resources) {
+            match idle_model_and_replicas(model_id, models, resources) {
                 Ok(_) => Ok(None),
                 Err(error) => {
                     models.cancel_idle_unload(model_id);
@@ -405,6 +503,77 @@ async fn run_step(
                     Err(error)
                 }
             }
+        }
+        ReclaimAction::DrainModel { for_model } => {
+            let Some(grace) = models.reclaim_config().preempt_grace else {
+                return Err("models that are serving are not stopped for another".to_string());
+            };
+            let _lifecycle = models
+                .try_lock_lifecycle(model_id)
+                .ok_or_else(|| "a lifecycle operation is running".to_string())?;
+            let Some(activity) = models.activity(model_id) else {
+                return Err("it is no longer loaded".to_string());
+            };
+            let mut drain = Drain {
+                models,
+                activity: Arc::clone(&activity),
+                model_id,
+                stopped: false,
+            };
+            // From here its requests are refused with the reason, and the
+            // ones that run have the grace period to finish.
+            models.begin_preemption(
+                model_id,
+                Preempted {
+                    by_model: *for_model,
+                    held: held_bytes(model_id, models, resources),
+                },
+            );
+            activity.close_to_new_requests();
+            log::warn!(
+                "[memory-reclaim] draining model {model_id} (weight {}) for model {for_model}: \
+                 {} request(s) in flight have {:.0}s to finish",
+                step.priority_weight,
+                activity.in_flight(),
+                grace.as_secs_f64(),
+            );
+            if !activity.wait_until_quiet(grace).await {
+                let cancelled = activity.cancel_in_flight();
+                let quiet = activity.wait_until_quiet(DRAIN_CANCEL_TIMEOUT).await;
+                log::warn!(
+                    "[memory-reclaim] model {model_id}: cancelled {cancelled} request(s) that \
+                     ran past the grace period{}",
+                    if quiet {
+                        ""
+                    } else {
+                        "; some have not ended and the model is stopped under them"
+                    },
+                );
+            }
+            idle_model_and_replicas(model_id, models, resources)?;
+            drain.stopped = true;
+            Ok(None)
+        }
+    }
+}
+
+/// A drain that has closed its model. Unless it ends in the stop, the model
+/// is opened again when this is dropped: the stop failed, or the reclaim
+/// itself was dropped while it waited for the requests.
+struct Drain<'a> {
+    models: &'a ModelManager,
+    activity: Arc<ModelActivity>,
+    model_id: u32,
+    stopped: bool,
+}
+
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        if !self.stopped {
+            // Open first: in between, a request is told to retry rather
+            // than that the model is not loaded.
+            self.activity.release_idle_claim();
+            self.models.cancel_preemption(self.model_id);
         }
     }
 }
@@ -488,11 +657,12 @@ pub(crate) async fn execute_reclaim_plan(
     outcomes
 }
 
-/// Free memory for a refused load, if what may be released covers it. Only
-/// a plan that covers the whole shortfall runs: stopping models for a load
-/// that would still not fit helps nobody.
-pub(crate) async fn reclaim_for_admission(
+/// Free memory for a refused load, if what `scope` lets it take covers it.
+/// Only a plan that covers the whole shortfall runs: stopping models for a
+/// load that would still not fit helps nobody.
+pub(crate) async fn reclaim_for_load(
     failure: &MemoryAdmissionFailure,
+    scope: LoadReclaim,
     models: &ModelManager,
     resources: &RuntimeResources,
 ) -> AdmissionReclaim {
@@ -510,19 +680,30 @@ pub(crate) async fn reclaim_for_admission(
     if need.is_empty() {
         return AdmissionReclaim::NothingShort;
     }
-    let trigger = ReclaimTrigger::Demand {
-        model_id: failure.owner().model_id,
-        priority_weight: failure.priority_weight(),
+    let (model_id, priority_weight) = (failure.owner().model_id, failure.priority_weight());
+    let trigger = match scope {
+        LoadReclaim::KvThenModels => ReclaimTrigger::Demand {
+            model_id,
+            priority_weight,
+        },
+        LoadReclaim::KvOnly => ReclaimTrigger::StartupLoad {
+            model_id,
+            priority_weight,
+        },
     };
     let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
     let plan = plan_reclaim(&inputs, &need, trigger, &models.reclaim_config().policy());
     if !plan.covers_need() {
+        let holders = memory_holders(&inputs, &plan.shortfall, model_id);
         log::info!(
-            "[memory-reclaim] cannot make room for model {} (weight {}): {:?} still missing after everything it may take",
+            "[memory-reclaim] cannot make room for model {} (weight {}): {:?} still missing after everything it may take; {}",
             failure.owner().model_id,
             failure.priority_weight(),
             plan.shortfall,
+            describe_holders(&holders),
         );
+        // The refusal the caller reports says who is in the way.
+        failure.note_holders(holders);
         return AdmissionReclaim::CannotCover;
     }
     let reason = format!("loading model {}", failure.owner().model_id);
@@ -628,8 +809,9 @@ pub struct MemoryReclaimTaskConfig {
     pub kv_growth: tokio::sync::mpsc::Receiver<KvGrowthDemand>,
 }
 
-/// Serve refused KV growth, return the idle tails of elastic KV pools, and
-/// with `--reclaim-on-pressure` check pressure every few seconds. Ends when
+/// Serve refused KV growth, return the idle tails of elastic KV pools, load
+/// again the models that were stopped for a higher weight, and with
+/// `--reclaim-on-pressure` check pressure every few seconds. Ends when
 /// neither growth nor pressure has anything left to do.
 pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task::JoinHandle<()> {
     let MemoryReclaimTaskConfig {
@@ -648,6 +830,11 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
         pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut elastic_kv_tick = tokio::time::interval(ELASTIC_KV_IDLE_CHECK_INTERVAL);
         elastic_kv_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut preempted_tick = tokio::time::interval(PREEMPTED_RELOAD_INTERVAL);
+        preempted_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A load can take minutes, so it runs beside this loop, one pass at
+        // a time.
+        let mut preempted_reload: Option<tokio::task::JoinHandle<()>> = None;
         let mut growth_open = true;
         let mut last_growth_reclaim = HashMap::<u32, Instant>::new();
         // A pool that cannot grow asks again many times a second.
@@ -697,6 +884,18 @@ pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task
                 _ = elastic_kv_tick.tick() => {
                     model_runtime.release_idle_elastic_kv().await;
                 }
+                _ = preempted_tick.tick() => {
+                    if preempted_reload
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                        && !model_runtime.models().preempted_models().is_empty()
+                    {
+                        let model_runtime = Arc::clone(&model_runtime);
+                        preempted_reload = Some(tokio::spawn(async move {
+                            model_runtime.reload_preempted_models().await;
+                        }));
+                    }
+                }
             }
         }
     })
@@ -722,6 +921,53 @@ mod tests {
 
     fn as_is(_domain: &MemoryDomain, available: usize) -> usize {
         available
+    }
+
+    #[test]
+    fn a_load_that_cannot_fit_names_who_holds_the_memory() {
+        let cuda = |device_id| MemoryDomain::Cuda { device_id };
+        let model =
+            |model_id, priority_weight, idle: Option<u64>, device_id, gib: usize| ReclaimModel {
+                model_id,
+                priority_weight,
+                idle_for: idle.map(Duration::from_secs),
+                queued: false,
+                reload: Duration::from_secs(30),
+                replicas: vec![ReclaimReplica {
+                    replica_id: 0,
+                    unique_id: model_id,
+                    bytes: vec![(cuda(device_id), gib * GIB)],
+                    kv_trim: None,
+                }],
+            };
+        let inputs = [
+            model(1, 1, Some(60), 1, 4),
+            model(2, 5, None, 0, 9),
+            model(3, 7, Some(60), 0, 6),
+            model(9, 5, Some(60), 0, 2),
+        ];
+        // Model 1 is on another GPU, and model 9 is the one that asks.
+        let holders = memory_holders(&inputs, &[(cuda(0), GIB)], 9);
+        assert_eq!(
+            holders[0],
+            MemoryHolder {
+                model_id: 2,
+                priority_weight: 5,
+                busy: true,
+                domain: cuda(0),
+                bytes: 9 * GIB,
+            }
+        );
+        assert_eq!(
+            describe_holders(&holders),
+            "model 2, weight 5, busy, holds 9.0 GiB on cuda:0; \
+             model 3, weight 7, idle, holds 6.0 GiB on cuda:0"
+        );
+        let on_host = memory_holders(&inputs, &[(MemoryDomain::Host, GIB)], 9);
+        assert_eq!(
+            describe_holders(&on_host),
+            "no other model holds memory there"
+        );
     }
 
     #[test]

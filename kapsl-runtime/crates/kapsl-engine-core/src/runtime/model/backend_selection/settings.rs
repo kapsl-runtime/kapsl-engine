@@ -1,6 +1,8 @@
 //! The settings one load hands to its backend pack.
 
-use super::request::{serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY};
+use super::request::{
+    serving_metadata, BACKEND_METADATA_KEY, BACKEND_PACK_METADATA_KEY, PLACEMENT_METADATA_KEY,
+};
 use crate::runtime::memory::KV_SERVING_KEY;
 use jsonschema::paths::{Location, LocationSegment};
 use kapsl_core::loader::Manifest;
@@ -151,6 +153,14 @@ impl PackSettings {
         overrides
     }
 
+    /// Settings another process of this engine resolved for `pack` and
+    /// handed over whole: the engine that started this one as the pack's
+    /// runner. They are held against the pack's `settings_schema` again.
+    pub fn resolved(pack: &PackManifest, settings: Map<String, Value>) -> Result<Self, String> {
+        check(pack, &settings)?;
+        Ok(Self(settings))
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)
     }
@@ -161,12 +171,6 @@ impl PackSettings {
 
     pub fn as_object(&self) -> &Map<String, Value> {
         &self.0
-    }
-
-    /// What the pack is given: these settings without the switch a 0.3.2
-    /// package turns elastic KV on with, which is the engine's.
-    pub fn for_the_pack(&self) -> Map<String, Value> {
-        super::kv::without_switch_of_0_3_2(&self.0)
     }
 
     pub fn into_object(self) -> Map<String, Value> {
@@ -187,11 +191,12 @@ fn apply(settings: &mut Map<String, Value>, overrides: &[SettingOverride]) {
 }
 
 /// The keys of `metadata.serving` that are the engine's own: two name the
-/// backend, one holds the settings of the engine's KV memory. They are
-/// never a pack's section, whatever a pack is called.
-const ENGINE_KEYS: [&str; 3] = [
+/// backend, one says where it runs, one holds the settings of the engine's
+/// KV memory. They are never a pack's section, whatever a pack is called.
+const ENGINE_KEYS: [&str; 4] = [
     BACKEND_METADATA_KEY,
     BACKEND_PACK_METADATA_KEY,
+    PLACEMENT_METADATA_KEY,
     KV_SERVING_KEY,
 ];
 
@@ -215,8 +220,7 @@ fn check(pack: &PackManifest, settings: &Map<String, Value>) -> Result<(), Strin
         .map_err(|error| {
             format!("the settings schema of backend pack `{pack_name}` cannot be used: {error}")
         })?;
-    // The engine's 0.3.2 switch is not the pack's to accept.
-    let settings = Value::Object(super::kv::without_switch_of_0_3_2(settings));
+    let settings = Value::Object(settings.clone());
     let mut problems = validator.iter_errors(&settings).map(|error| {
         let setting = setting_name(error.instance_path());
         if setting.is_empty() {

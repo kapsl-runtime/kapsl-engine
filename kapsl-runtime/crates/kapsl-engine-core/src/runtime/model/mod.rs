@@ -4,11 +4,11 @@ use crate::runtime::memory::{KvGrowthDemand, MemoryAdmissionFailure, MemorySnaps
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
-use crate::runtime::resources::{CpuThreadBudget, RuntimeResources};
+use crate::runtime::resources::{CpuThreadBudget, LifecycleStage, Placement, RuntimeResources};
 use crate::DynError;
 use kapsl_communication::ipc::IpcServer;
 use kapsl_communication::transport::TransportServer;
-use kapsl_core::{ModelInfo, ModelRegistry};
+use kapsl_core::{ModelInfo, ModelRegistry, ModelStatus};
 use kapsl_engine_api::EngineHandle;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_scheduler::{ReplicaPool, ReplicaScheduler, Scheduler};
@@ -165,11 +165,27 @@ impl ModelRuntime {
         &self.shared_metrics
     }
 
-    pub(crate) async fn reclaim_for_admission(
+    /// Where the backend of one replica of a model runs, and where the
+    /// replica is in its life. `None` for a replica no pack host runs, such
+    /// as one that is not loaded.
+    pub fn replica_state(
+        &self,
+        base_model_id: u32,
+        replica_id: u32,
+    ) -> Option<(Placement, LifecycleStage)> {
+        self.resources
+            .replica_lifecycles(base_model_id)
+            .into_iter()
+            .find(|replica| replica.replica_id() == replica_id)
+            .map(|replica| (replica.placement(), replica.stage()))
+    }
+
+    pub(crate) async fn reclaim_for_load(
         &self,
         failure: &MemoryAdmissionFailure,
+        scope: LoadReclaim,
     ) -> AdmissionReclaim {
-        reclaim_for_admission(failure, &self.models, &self.resources).await
+        reclaim_for_load(failure, scope, &self.models, &self.resources).await
     }
 
     pub(crate) async fn reclaim_for_kv_growth(
@@ -240,6 +256,111 @@ impl ModelRuntime {
         Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
         tokio::task::JoinError,
     > {
+        self.load_model_reclaiming(model_id, model_path, options, LoadReclaim::KvThenModels)
+            .await
+    }
+
+    /// Load again a model that starts with the runtime and was refused for
+    /// memory while the others loaded. The models that did load give back
+    /// the KV memory they hold and do not use, which is what their idle
+    /// pools give back by themselves a little later (#485). No model is
+    /// stopped for it: the operator asked for all of them.
+    ///
+    /// Call it once the models that loaded are installed, so that their KV
+    /// pools are known. Returns `refusal` itself when it is not a memory
+    /// denial, or when the idle KV memory does not cover it.
+    pub async fn load_refused_startup_model(
+        self: &Arc<Self>,
+        model_id: u32,
+        model_path: &Path,
+        refusal: DynError,
+    ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
+        let Some(failure) = refusal.downcast_ref::<MemoryAdmissionFailure>() else {
+            return Err(refusal);
+        };
+        match self.reclaim_for_load(failure, LoadReclaim::KvOnly).await {
+            // With nothing short the denial raced the loads that ran beside
+            // it, and what they held while they loaded is free now.
+            AdmissionReclaim::Released | AdmissionReclaim::NothingShort => {}
+            AdmissionReclaim::CannotCover | AdmissionReclaim::NotReclaimable => {
+                return Err(refusal)
+            }
+        }
+        log::info!("Loading model {model_id} again: it was refused for memory at startup");
+        let options = self.default_load_options();
+        self.load_model_reclaiming(model_id, model_path, &options, LoadReclaim::KvOnly)
+            .await
+            .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()))
+    }
+
+    /// Load again the models that were stopped for a model of a higher
+    /// weight and whose memory is free again. Like a model that starts with
+    /// the runtime, each takes idle KV memory only and stops no model.
+    /// Returns the models that loaded.
+    pub(crate) async fn reload_preempted_models(self: &Arc<Self>) -> Vec<u32> {
+        let mut reloaded = Vec::new();
+        for (model_id, preempted) in self.models.preempted_models() {
+            if !has_room_for(&self.resources, &preempted.held) {
+                continue;
+            }
+            // A start, stop, or removal that is running decides for the
+            // model; the next pass looks again.
+            let Some(_lifecycle) = self.models.try_lock_lifecycle(model_id) else {
+                continue;
+            };
+            if self.models.contains_pool(model_id) || self.models.preempted_by(model_id).is_none() {
+                continue;
+            }
+            let Some((path, options)) = self.kept_load(model_id) else {
+                continue;
+            };
+            let registry = self.models.registry();
+            let _ = registry.set_status(model_id, ModelStatus::Starting);
+            log::info!(
+                "[memory-reclaim] loading model {model_id} again: the memory it gave up for \
+                 model {} is free",
+                preempted.by_model,
+            );
+            let started = Instant::now();
+            let loaded = self
+                .load_model_reclaiming(model_id, &path, &options, LoadReclaim::KvOnly)
+                .await
+                .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()));
+            match loaded {
+                Ok((pool, handles)) => {
+                    self.models.install_loaded(model_id, path, pool, handles);
+                    let _ = registry.set_status(model_id, ModelStatus::Active);
+                    log::info!(
+                        "[memory-reclaim] model {model_id} is loaded again after {:.1}s",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    reloaded.push(model_id);
+                }
+                Err(error) => {
+                    // It stays preempted, so a later pass tries again.
+                    let _ = registry.set_status(model_id, ModelStatus::Inactive);
+                    log::warn!(
+                        "[memory-reclaim] model {model_id} stays stopped for model {}: {error}",
+                        preempted.by_model,
+                    );
+                }
+            }
+        }
+        reloaded
+    }
+
+    /// [`Self::load_model_with_reclaim`] for a load that may take only what
+    /// `scope` allows from the loaded models.
+    async fn load_model_reclaiming(
+        self: &Arc<Self>,
+        model_id: u32,
+        model_path: &Path,
+        options: &ModelLoadOptions,
+        scope: LoadReclaim,
+    ) -> Result<
+        Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
+        tokio::task::JoinError,
+    > {
         let mut reclaim_rounds = 0usize;
         let mut retried_without_reclaim = false;
         loop {
@@ -269,7 +390,7 @@ impl ModelRuntime {
                 return attempt;
             }
             reclaim_rounds += 1;
-            match self.reclaim_for_admission(failure).await {
+            match self.reclaim_for_load(failure, scope).await {
                 AdmissionReclaim::Released => {}
                 // The ledger already shows the room, so the denial raced a
                 // release or came from a gate the ledger does not model.

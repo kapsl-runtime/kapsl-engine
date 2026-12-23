@@ -1,6 +1,9 @@
 //! Runtime-owned model registry state and lifecycle serialization.
 
-use crate::runtime::memory::{ReclaimPolicy, DEFAULT_RECLAIM_IDLE_FLOOR, DEFAULT_REUSE_HALF_LIFE};
+use crate::runtime::memory::{
+    MemoryDomain, ReclaimPolicy, DEFAULT_PREEMPT_GRACE, DEFAULT_RECLAIM_IDLE_FLOOR,
+    DEFAULT_REUSE_HALF_LIFE,
+};
 use crate::runtime::model::activity::{ModelActivity, ModelActivityGuard};
 use crate::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_core::ModelRegistry;
@@ -37,6 +40,12 @@ pub(crate) struct ModelEntry {
     /// The idle unloader is about to stop this model; the stop turns this
     /// into `idle_unloaded`.
     idle_unload_pending: bool,
+    /// Set while the model is stopped for a model of a higher priority
+    /// weight. Any load, explicit stop, or removal clears it.
+    preempted: Option<Preempted>,
+    /// The model is being drained for a higher weight; the stop turns this
+    /// into `preempted`.
+    preemption_pending: Option<Preempted>,
     /// Idle timeout given for this model through the start API. It wins over
     /// startup configuration; the inner `None` keeps the model loaded.
     idle_timeout_override: Option<Option<Duration>>,
@@ -60,9 +69,20 @@ impl ModelEntry {
             load_options: None,
             idle_unloaded: None,
             idle_unload_pending: false,
+            preempted: None,
+            preemption_pending: None,
             idle_timeout_override: None,
             last_load: None,
             load_error: None,
+        }
+    }
+
+    /// The preemption that keeps requests from this model: one that is
+    /// draining it now, or the one it is stopped for.
+    fn preemption(&self) -> Option<&Preempted> {
+        match &self.pool {
+            Some(_) => self.preemption_pending.as_ref(),
+            None => self.preempted.as_ref().filter(|_| self.path.is_some()),
         }
     }
 
@@ -73,12 +93,27 @@ impl ModelEntry {
                 .idle_unloaded
                 .is_some_and(|idle| idle.reload_on_request)
     }
+
+    fn takes_requests(&self) -> bool {
+        self.pool.is_some() || self.reloads_on_request() || self.preemption().is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct IdleUnloaded {
     /// Policy when the model was stopped: reload it for the next request.
     reload_on_request: bool,
+}
+
+/// Why a model that was serving is stopped: the load of a model with a
+/// higher priority weight needed its memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preempted {
+    /// The model whose load took the room.
+    pub by_model: u32,
+    /// What the model held when it was stopped, per memory domain. It is
+    /// loaded again once this much is free.
+    pub held: Vec<(MemoryDomain, usize)>,
 }
 
 /// Process-wide idle unloading policy, fixed at startup. The default keeps
@@ -103,6 +138,11 @@ pub struct MemoryReclaimConfig {
     /// outside Kapsl squeezes it, unloading idle models if KV trims are not
     /// enough.
     pub on_pressure: bool,
+    /// The load of a model may stop a model of a lower priority weight that
+    /// is serving requests: the requests that run get this long to finish,
+    /// then they are cancelled. `None`: a model that is serving is never
+    /// stopped for another.
+    pub preempt_grace: Option<Duration>,
 }
 
 impl Default for MemoryReclaimConfig {
@@ -110,6 +150,7 @@ impl Default for MemoryReclaimConfig {
         Self {
             equal_weight_idle_floor: Some(DEFAULT_RECLAIM_IDLE_FLOOR),
             on_pressure: false,
+            preempt_grace: Some(DEFAULT_PREEMPT_GRACE),
         }
     }
 }
@@ -120,6 +161,7 @@ impl MemoryReclaimConfig {
             equal_weight_idle_floor: self.equal_weight_idle_floor,
             pressure_may_unload: self.on_pressure,
             reuse_half_life: DEFAULT_REUSE_HALF_LIFE,
+            drain_busy: self.preempt_grace.is_some(),
             ..ReclaimPolicy::default()
         }
     }
@@ -252,6 +294,55 @@ impl ModelManager {
         }
     }
 
+    /// Announce that this model is being drained to make room for another:
+    /// from here its requests are refused with that reason, and the stop
+    /// leaves it preempted. Callers hold the model's lifecycle lock and call
+    /// [`Self::cancel_preemption`] if the stop fails.
+    pub(crate) fn begin_preemption(&self, model_id: u32, preempted: Preempted) {
+        if let Some(entry) = self.entries.write().get_mut(&model_id) {
+            entry.preemption_pending = Some(preempted);
+        }
+    }
+
+    /// Withdraw [`Self::begin_preemption`] after a stop that did not happen.
+    pub(crate) fn cancel_preemption(&self, model_id: u32) {
+        if let Some(entry) = self.entries.write().get_mut(&model_id) {
+            entry.preemption_pending = None;
+        }
+    }
+
+    /// The model that this model is stopped for, or is being drained for
+    /// right now. `None` for every other model, loaded or not.
+    pub fn preempted_by(&self, model_id: u32) -> Option<u32> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .and_then(ModelEntry::preemption)
+            .map(|preempted| preempted.by_model)
+    }
+
+    /// Forget that the model is stopped for a higher weight, so it stays
+    /// down until it is started explicitly. Returns whether it was marked.
+    pub fn clear_preempted(&self, model_id: u32) -> bool {
+        self.entries
+            .write()
+            .get_mut(&model_id)
+            .is_some_and(|entry| entry.preempted.take().is_some())
+    }
+
+    /// Every model that is stopped for a higher weight, with why.
+    pub(crate) fn preempted_models(&self) -> Vec<(u32, Preempted)> {
+        let mut models = self
+            .entries
+            .read()
+            .iter()
+            .filter(|(_, entry)| entry.pool.is_none())
+            .filter_map(|(model_id, entry)| Some((*model_id, entry.preemption()?.clone())))
+            .collect::<Vec<_>>();
+        models.sort_by_key(|(model_id, _)| *model_id);
+        models
+    }
+
     /// Whether the model is stopped because it was idle.
     pub fn is_idle_unloaded(&self, model_id: u32) -> bool {
         self.entries
@@ -277,13 +368,15 @@ impl ModelManager {
             .is_some_and(ModelEntry::reloads_on_request)
     }
 
-    /// Whether a request for this model can be served: it is loaded, or it
-    /// was stopped for being idle and reloads on request.
+    /// Whether a request for this model can be taken: it is loaded, it was
+    /// stopped for being idle and reloads on request, or it is stopped for a
+    /// higher weight and loads again by itself (its requests are answered
+    /// with that reason until then).
     pub fn can_serve(&self, model_id: u32) -> bool {
         self.entries
             .read()
             .get(&model_id)
-            .is_some_and(|entry| entry.pool.is_some() || entry.reloads_on_request())
+            .is_some_and(ModelEntry::takes_requests)
     }
 
     /// IDs of every model for which [`Self::can_serve`] holds.
@@ -291,7 +384,7 @@ impl ModelManager {
         self.entries
             .read()
             .iter()
-            .filter(|(_, entry)| entry.pool.is_some() || entry.reloads_on_request())
+            .filter(|(_, entry)| entry.takes_requests())
             .map(|(model_id, _)| *model_id)
             .collect()
     }
@@ -435,6 +528,8 @@ impl ModelManager {
         entry.activity = Some(ModelActivity::new());
         entry.idle_unloaded = None;
         entry.idle_unload_pending = false;
+        entry.preempted = None;
+        entry.preemption_pending = None;
         entry.load_error = None;
     }
 
@@ -547,8 +642,10 @@ impl ModelManager {
         let mut entries = self.entries.write();
         let entry = entries.entry(model_id).or_insert_with(ModelEntry::empty);
         // Only a stop the idle unloader announced leaves the model
-        // idle-unloaded; every other stop or removal clears that state.
+        // idle-unloaded, and only the stop that ends a drain leaves it
+        // preempted; every other stop or removal clears that state.
         let stopped_for_idle = std::mem::take(&mut entry.idle_unload_pending) && !clear_path;
+        entry.preempted = entry.preemption_pending.take().filter(|_| !clear_path);
         if clear_path {
             // The identity is gone: drop everything a later model reusing
             // this ID must not inherit.
@@ -767,6 +864,74 @@ mod tests {
         assert!(!manager.can_serve(3));
         assert!(manager.load_options(3).is_none());
         assert_eq!(manager.idle_timeout(3), None);
+    }
+
+    #[test]
+    fn a_preemption_is_kept_until_the_model_loads_or_is_stopped_by_hand() {
+        let registry = Arc::new(ModelRegistry::new());
+        let manager = ModelManager::new(registry);
+        let preempted = Preempted {
+            by_model: 9,
+            held: vec![(MemoryDomain::Cuda { device_id: 0 }, 1 << 30)],
+        };
+        let load = |manager: &ModelManager| {
+            manager.install_loaded(
+                7,
+                PathBuf::from("/tmp/model.aimod"),
+                Arc::new(ReplicaPool::new()),
+                Vec::new(),
+            );
+        };
+        load(&manager);
+        assert_eq!(manager.preempted_by(7), None);
+
+        // While it drains, requests are already answered with the reason.
+        manager.begin_preemption(7, preempted.clone());
+        assert_eq!(manager.preempted_by(7), Some(9));
+        assert!(manager.preempted_models().is_empty());
+        manager.cancel_preemption(7);
+        assert_eq!(manager.preempted_by(7), None);
+
+        // The stop that ends the drain leaves it preempted: not loaded, and
+        // still a model that takes requests.
+        manager.begin_preemption(7, preempted.clone());
+        manager.stop_runtime(7);
+        assert!(!manager.contains_pool(7));
+        assert_eq!(manager.preempted_by(7), Some(9));
+        assert_eq!(manager.preempted_models(), [(7, preempted.clone())]);
+        assert!(manager.can_serve(7));
+        assert_eq!(manager.servable_model_ids(), [7]);
+        assert!(!manager.reloads_on_request(7));
+
+        // A load clears it.
+        load(&manager);
+        assert_eq!(manager.preempted_by(7), None);
+        assert!(manager.preempted_models().is_empty());
+
+        // So does a stop by hand, which keeps the model down.
+        manager.begin_preemption(7, preempted.clone());
+        manager.stop_runtime(7);
+        assert!(manager.clear_preempted(7));
+        assert!(!manager.clear_preempted(7));
+        assert_eq!(manager.preempted_by(7), None);
+        assert!(!manager.can_serve(7));
+
+        // And a removal that comes while the model drains.
+        load(&manager);
+        manager.begin_preemption(7, preempted);
+        manager.remove(7);
+        assert_eq!(manager.preempted_by(7), None);
+        assert!(manager.preempted_models().is_empty());
+    }
+
+    #[test]
+    fn busy_models_are_preempted_unless_the_grace_period_is_off() {
+        assert!(MemoryReclaimConfig::default().policy().drain_busy);
+        let off = MemoryReclaimConfig {
+            preempt_grace: None,
+            ..MemoryReclaimConfig::default()
+        };
+        assert!(!off.policy().drain_busy);
     }
 
     #[tokio::test]

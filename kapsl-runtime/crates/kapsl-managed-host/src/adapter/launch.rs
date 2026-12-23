@@ -1,21 +1,60 @@
 //! How the adapter of one replica is started: the first time, and again
 //! after it failed.
 
+use super::elastic_memory::ElasticPolicy;
 use super::gauges::ReplicaGauges;
 use super::kv::KvLink;
 use super::kv_resize::ResizePolicy;
+use super::launcher::AdapterLauncher;
 use super::process::AdapterProcessSpec;
 use super::session::AdapterSession;
 use kapsl_engine_core::runtime::kv::{ManagedKvReadinessFence, ProvisionalKvLauncherPermit};
+use kapsl_engine_core::runtime::memory::{
+    KvGrowthDemand, MemoryAuthority, MemoryDomain, MemoryOwner,
+};
 use kapsl_managed_abi::{Initialize, InstanceIdentity};
 use kapsl_pack_manifest::PackManifest;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Where the replicas of a host report memory that could not grow for lack
+/// of room on its devices: the runtime's reclaim task, once it listens.
+#[derive(Default)]
+pub(crate) struct GrowthReports {
+    sender: Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
+}
+
+impl GrowthReports {
+    /// Send refused growth to the runtime's reclaim task from now on.
+    pub(crate) fn install(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
+        *self.sender.lock() = Some(sender);
+    }
+
+    /// Memory of `model_id` has to grow for waiting work, and its devices
+    /// lack `bytes`. Tell the reclaim task. This never blocks: a full
+    /// channel drops the report, and the replica's supervisor repeats it
+    /// while the demand lasts.
+    pub(crate) fn refused(&self, model_id: u32, bytes: Vec<(MemoryDomain, usize)>) {
+        if let Some(sender) = self.sender.lock().clone() {
+            let _ = sender.try_send(KvGrowthDemand { model_id, bytes });
+        }
+    }
+}
+
+/// What the elastic memory of a replica's model is charged to.
+pub(crate) struct ElasticLaunch {
+    pub(crate) authority: Arc<MemoryAuthority>,
+    pub(crate) owner: MemoryOwner,
+    /// When the engine resizes it.
+    pub(crate) policy: ElasticPolicy,
+}
+
 /// Everything a start of a replica's adapter needs. Every start of the
 /// replica uses the same pack, devices, model package and settings.
 pub(crate) struct Launch {
+    /// Starts the adapter where it runs.
+    pub(crate) launcher: Arc<dyn AdapterLauncher>,
     pub(crate) spec: AdapterProcessSpec,
     /// The pack's signed manifest, which the adapter has to describe.
     pub(crate) manifest: PackManifest,
@@ -39,8 +78,15 @@ pub(crate) struct Launch {
     /// the replica's backend. It lasts over the replica's restarts.
     pub(crate) kv_fence: Option<Arc<ManagedKvReadinessFence>>,
     /// When the engine resizes the KV pool of the replica's backend: the
-    /// package's thresholds, or the defaults.
-    pub(super) resize_policy: ResizePolicy,
+    /// package's thresholds, or the defaults. `None` when the package
+    /// turned live resize off: the pool keeps the size it registered with.
+    pub(super) resize_policy: Option<ResizePolicy>,
+    /// Where the replica reports memory that could not grow for lack of
+    /// room.
+    pub(crate) growth: Arc<GrowthReports>,
+    /// What the elastic memory of the replica's model is charged to, for a
+    /// pack that has elastic memory.
+    pub(crate) elastic: Option<ElasticLaunch>,
     /// The series of the replica, under the backend of its pack.
     pub(crate) gauges: ReplicaGauges,
 }
@@ -56,6 +102,13 @@ impl Launch {
     /// further KV memory ahead of a registration.
     pub(crate) fn end_kv_launcher(&self) {
         self.kv_launcher.lock().take();
+    }
+
+    /// The memory the engine's KV control plane last refused the replica's
+    /// backend for lack of, per memory domain. Handed out once, and gone
+    /// with the announcement once the replica is stopped or given up.
+    pub(crate) fn take_refused_kv_grant(&self) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.kv_launcher.lock().as_ref()?.take_refused_grant()
     }
 
     /// Retire the KV participants the replica's backend registered. Only
@@ -88,7 +141,13 @@ impl Launch {
             model_id: self.model_id,
             replica_id: self.replica_id,
         };
-        let session = AdapterSession::start(&self.spec, owner, &self.manifest)?;
+        let session = AdapterSession::start(
+            &*self.launcher,
+            &self.spec,
+            owner,
+            &self.manifest,
+            self.elastic.is_some(),
+        )?;
         if let Err(error) = session.initialize(self.initialize.clone()) {
             session.stop();
             return Err(error);

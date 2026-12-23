@@ -13,8 +13,8 @@ use kapsl_engine_core::runtime::kv::{
     ExternalKvCoordinator, ManagedKvDeviceSnapshot, ManagedKvReadinessFence,
     ManagedOpaqueKvSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
 };
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, LiveResize, MemoryDomain};
-use parking_lot::{Mutex, RwLock};
+use kapsl_engine_core::runtime::memory::LiveResize;
+use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,9 +26,6 @@ pub(crate) struct KvLink {
     control_endpoint: String,
     lease_ttl_ms: u64,
     coordinator: RwLock<Option<Arc<ExternalKvCoordinator>>>,
-    /// Where a pool that could not grow is reported, once the runtime
-    /// listens.
-    growth_demand: Mutex<Option<tokio::sync::mpsc::Sender<KvGrowthDemand>>>,
 }
 
 impl KvLink {
@@ -37,7 +34,6 @@ impl KvLink {
             control_endpoint: format!("unix://{}", absolute_path(control_socket)?.display()),
             lease_ttl_ms,
             coordinator: RwLock::new(None),
-            growth_demand: Mutex::new(None),
         })
     }
 
@@ -97,21 +93,6 @@ impl KvLink {
 
     pub(crate) fn coordinator(&self) -> Option<Arc<ExternalKvCoordinator>> {
         self.coordinator.read().clone()
-    }
-
-    /// Send refused KV growth to the runtime's reclaim task from now on.
-    pub(crate) fn install_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
-        *self.growth_demand.lock() = Some(sender);
-    }
-
-    /// A pool of `model_id` has to grow for a waiting reservation, and its
-    /// devices lack `bytes`. Tell the reclaim task. This never blocks: a
-    /// full channel drops the report, and the replica's supervisor repeats
-    /// it while the demand lasts.
-    pub(crate) fn report_growth_refused(&self, model_id: u32, bytes: Vec<(MemoryDomain, usize)>) {
-        if let Some(sender) = self.growth_demand.lock().clone() {
-            let _ = sender.try_send(KvGrowthDemand { model_id, bytes });
-        }
     }
 
     /// Put what the backend registered under `participant_base` holds into
@@ -290,6 +271,37 @@ mod tests {
         assert_eq!(metrics.kv_cache_bytes_used, 2048);
         assert_eq!(metrics.kv_cache_sequences, 2);
         assert_eq!(metrics.memory_usage, 1000);
+    }
+
+    /// The runner of a pack that brings a library reads the connection
+    /// with the engine's own reader. It reads back what the host writes.
+    #[cfg(unix)]
+    #[test]
+    fn the_runner_reads_back_the_connection_the_host_writes() {
+        use kapsl_engine_core::runtime::kv::EngineKvConnection;
+        use kapsl_engine_core::runtime::memory::KvLiveResize;
+        use std::time::Duration;
+
+        let link = KvLink::new(Path::new("/run/kapsl/kv.sock"), 30_000).unwrap();
+        let resized = KvLiveResize {
+            maximum_concurrency: Some(8),
+            grow_utilization_percent: 90,
+            shrink_utilization_percent: 10,
+            shrink_idle: Duration::from_secs(120),
+        };
+        for live_resize in [LiveResize::Unset, LiveResize::Off, LiveResize::On(resized)] {
+            let sent = link.connection("kapsl-chat-1-0", 4, &live_resize);
+            assert_eq!(
+                EngineKvConnection::parse(&sent),
+                Ok(EngineKvConnection {
+                    control_endpoint: "unix:///run/kapsl/kv.sock".to_string(),
+                    participant_base: "kapsl-chat-1-0".to_string(),
+                    lease_ttl: Duration::from_secs(30),
+                    live_resize,
+                }),
+                "{sent}"
+            );
+        }
     }
 
     #[test]

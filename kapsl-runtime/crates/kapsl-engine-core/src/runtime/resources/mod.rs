@@ -3,10 +3,11 @@
 use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
-use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
+use crate::runtime::memory::{
+    ElasticKvPools, MemoryAuthority, MemoryDomain, MemoryOwner, PriorityArbiter,
+};
 use crate::runtime::model::BackendPacks;
 use kapsl_hal::device::DeviceInfo;
-use kapsl_pack_manifest::ExecutionMode;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicU8;
@@ -17,12 +18,14 @@ mod cuda_versions;
 mod gpu_sampler;
 mod monitor;
 mod pack_hosts;
+mod replica_lifecycle;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
 pub use monitor::*;
 pub use pack_hosts::*;
+pub use replica_lifecycle::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
 pub struct ResourcePressure {
@@ -214,18 +217,27 @@ impl RuntimeResources {
         Ok(())
     }
 
-    /// The host that runs packs of `mode`, if the process installed one.
-    pub fn pack_host(&self, mode: ExecutionMode) -> Option<Arc<dyn PackHost>> {
+    /// The host that runs replicas in `placement`, if the process installed
+    /// one.
+    pub fn pack_host_in(&self, placement: Placement) -> Option<Arc<dyn PackHost>> {
         self.pack_hosts
             .read()
             .iter()
-            .find(|host| host.execution_mode() == mode)
+            .find(|host| host.runs_in(placement))
             .cloned()
     }
 
     /// Every installed pack host, in installation order.
     pub fn pack_hosts(&self) -> Vec<Arc<dyn PackHost>> {
         self.pack_hosts.read().clone()
+    }
+
+    /// The lifecycle of each replica of the model, across every pack host.
+    pub fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.pack_hosts()
+            .into_iter()
+            .flat_map(|host| host.replica_lifecycles(model_id))
+            .collect()
     }
 
     /// The ledger owner each out-of-process replica's KV pool is charged to,
@@ -236,6 +248,18 @@ impl RuntimeResources {
             owners.extend(host.external_kv_owners());
         }
         owners
+    }
+
+    /// The KV memory the backend of a replica was last refused, from the
+    /// host of its pack. See [`PackHost::take_refused_kv_grant`].
+    pub(crate) fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.pack_hosts()
+            .into_iter()
+            .find_map(|host| host.take_refused_kv_grant(model_id, replica_id))
     }
 
     #[cfg(feature = "gpu-device-pool")]

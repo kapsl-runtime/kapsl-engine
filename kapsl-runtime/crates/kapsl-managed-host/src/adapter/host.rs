@@ -1,25 +1,32 @@
 //! The host of managed backend packs: it starts the adapter of each replica
 //! and gives the runtime an engine that talks to it.
 
+use super::elastic_memory::ElasticPolicy;
 use super::engine::ManagedPackEngine;
 use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
 use super::kv_resize::ResizePolicy;
-use super::launch::Launch;
-use super::process::{AdapterProcessSpec, STOP_GRACE};
+use super::launch::{ElasticLaunch, GrowthReports, Launch};
+use super::launcher::AdapterLauncher;
+use super::lifecycle::{ManagedLifecycle, Replicas};
+use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
 use super::replica::ManagedReplica;
 use super::supervisor::Supervision;
 use crate::kv_pool::{kv_trim_candidate, trim_kv_pool};
 use crate::KV_DEMAND_SUPERVISION_GAP;
 use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::kv::{ExternalKvCoordinator, ProvisionalKvLauncher};
-use kapsl_engine_core::runtime::memory::{KvGrowthDemand, KvTrimCandidate, MemoryOwner};
-use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_engine_core::runtime::memory::{
+    KvGrowthDemand, KvTrimCandidate, LiveResize, MemoryDomain, MemoryOwner,
+};
+use kapsl_engine_core::runtime::resources::{
+    PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources, TearDown,
+};
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
-use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
+use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode, PackManifest};
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
@@ -33,7 +40,8 @@ use std::time::Duration;
 pub struct ManagedPackHost {
     /// Each replica gets a directory of its own below this one.
     runtime_root: PathBuf,
-    replicas: Arc<Mutex<HashMap<u32, Vec<Weak<ManagedReplica>>>>>,
+    launcher: Arc<dyn AdapterLauncher>,
+    replicas: Replicas,
     /// Counts adapter starts, so that no two processes share an instance id.
     starts: Arc<AtomicU64>,
     supervision: Supervision,
@@ -42,6 +50,17 @@ pub struct ManagedPackHost {
     /// Wakes the supervisors of the host's replicas when the KV control
     /// plane turns a reservation away for lack of mapped memory.
     kv_demand_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Where the host's replicas report memory that could not grow.
+    growth: Arc<GrowthReports>,
+    /// How the elastic memory of a pack is resized, for a pack that has
+    /// elastic memory.
+    elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
+}
+
+/// Whether the pack's signed manifest declares elastic memory. The manifest
+/// format this engine reads has no such capability, so no pack does yet.
+fn declares_elastic_memory(_manifest: &PackManifest) -> Option<ElasticPolicy> {
+    None
 }
 
 impl Drop for ManagedPackHost {
@@ -67,7 +86,13 @@ impl ManagedPackHost {
     /// This host is not connected to a KV control plane, so it refuses a
     /// pack whose backend takes its KV memory from the engine.
     pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
-        Self::build(state_dir, None, Supervision::default()).map(|prepared| prepared.host)
+        Self::build(
+            state_dir,
+            None,
+            Supervision::default(),
+            declares_elastic_memory,
+        )
+        .map(|prepared| prepared.host)
     }
 
     /// A host whose backends can take their KV memory from the engine.
@@ -84,15 +109,18 @@ impl ManagedPackHost {
             state_dir,
             Some((requested_control_socket, lease_ttl_ms)),
             Supervision::default(),
+            declares_elastic_memory,
         )
     }
 
     /// `kv` is the requested control socket and the lease time of a host
-    /// that is connected to the KV control plane.
+    /// that is connected to the KV control plane. `elastic_memory` says
+    /// which packs have elastic memory, and when it is resized.
     pub(crate) fn build(
         state_dir: Option<&Path>,
         kv: Option<(Option<&Path>, u64)>,
         supervision: Supervision,
+        elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
     ) -> Result<PreparedManagedPackHost, String> {
         let process = std::process::id();
         let runtime_root = match state_dir {
@@ -113,11 +141,14 @@ impl ManagedPackHost {
         };
         let host = Arc::new(Self {
             runtime_root,
+            launcher: Arc::new(ProcessLauncher),
             replicas: Arc::default(),
             starts: Arc::default(),
             supervision,
             kv,
             kv_demand_watch: Mutex::new(None),
+            growth: Arc::default(),
+            elastic_memory,
         });
         Ok(PreparedManagedPackHost {
             host,
@@ -190,6 +221,22 @@ impl ManagedPackHost {
         of_model.retain(|candidate| candidate.strong_count() > 0);
         of_model.push(Arc::downgrade(replica));
     }
+
+    /// The lifecycle of each replica the host knows: of `model_id`, or of
+    /// every model. A replica that was stopped and could not be proven gone
+    /// is among them, so that it can be stopped again.
+    fn lifecycles(&self, model_id: Option<u32>) -> Vec<ManagedLifecycle> {
+        self.replicas
+            .lock()
+            .iter()
+            .filter(|(model, _)| model_id.is_none_or(|wanted| wanted == **model))
+            .flat_map(|(_, of_model)| of_model.iter().filter_map(Weak::upgrade))
+            .map(|replica| ManagedLifecycle {
+                replica,
+                replicas: Arc::clone(&self.replicas),
+            })
+            .collect()
+    }
 }
 
 /// A directory only the engine's user can enter: it holds the adapter's log
@@ -256,14 +303,22 @@ impl PackHost for ManagedPackHost {
     /// Start the pack's adapter for the replica, check it against the signed
     /// manifest and initialize it. The model is planned, admitted and loaded
     /// through the engine this returns.
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
-        _resources: &RuntimeResources,
+        resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
     ) -> Result<Box<dyn Engine>, String> {
         let manifest = &replica.pack.manifest;
         let pack = format!("{}/{}", manifest.backend, manifest.profile);
-        if manifest.execution_mode != ExecutionMode::Managed
+        // A managed pack brings its adapter. A pack that brings a library
+        // is served by this engine's own executable, started as its runner.
+        let library = manifest.execution_mode == ExecutionMode::Native
+            && manifest.adapter_abi == AdapterAbi::KapslBackendV1;
+        if library {
+            crate::runner::library_pack_descriptor(manifest).map_err(|reason| {
+                format!("backend pack {pack} cannot run in a process of its own: {reason}")
+            })?;
+        } else if manifest.execution_mode != ExecutionMode::Managed
             || manifest.adapter_abi != AdapterAbi::KapslManagedV1
         {
             return Err(format!(
@@ -306,8 +361,22 @@ impl PackHost for ManagedPackHost {
             .runtime_root
             .join(format!("model-{model_id}-replica-{replica_id}"));
         private_directory(&directory)?;
+        let (entrypoint, arguments) = if library {
+            // The runner starts in the replica's directory, and reads the
+            // manifest this engine verified from there.
+            let failed = |reason: String| format!("backend pack {pack}: {reason}");
+            let signed = directory.join(crate::runner::PACK_MANIFEST_FILE);
+            crate::runner::write_pack_manifest(&signed, manifest).map_err(&failed)?;
+            let engine = std::env::current_exe()
+                .map_err(|error| failed(format!("find this engine's executable: {error}")))?;
+            let root = crate::absolute_path(&replica.pack.root).map_err(&failed)?;
+            (engine, crate::runner::runner_arguments(&root, &signed))
+        } else {
+            (replica.pack.root.join(&manifest.entrypoint), Vec::new())
+        };
         let spec = AdapterProcessSpec {
-            entrypoint: replica.pack.root.join(&manifest.entrypoint),
+            entrypoint,
+            arguments,
             log_path: directory.join("adapter.log"),
             working_dir: directory,
             environment: Vec::new(),
@@ -332,6 +401,13 @@ impl PackHost for ManagedPackHost {
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
         };
+        // What a grant allows above the model's plan is charged to the
+        // replica, next to the lease of its plan.
+        let elastic = (self.elastic_memory)(manifest).map(|policy| ElasticLaunch {
+            authority: Arc::clone(resources.memory()),
+            owner: MemoryOwner::new(model_id, replica_id),
+            policy,
+        });
         let gauges = ReplicaGauges::new(
             replica.metrics.clone(),
             &manifest.backend,
@@ -339,6 +415,7 @@ impl PackHost for ManagedPackHost {
             replica_id,
         );
         let launch = Launch {
+            launcher: Arc::clone(&self.launcher),
             spec,
             manifest: manifest.clone(),
             initialize: Initialize {
@@ -347,7 +424,7 @@ impl PackHost for ManagedPackHost {
                 pack_version: manifest.pack_version.clone(),
                 devices,
                 manifest: model_manifest,
-                options: replica.settings.for_the_pack().into_iter().collect(),
+                options: replica.settings.as_object().clone().into_iter().collect(),
                 kv_connection: kv.as_ref().map(|kv| {
                     kv.connection(
                         &participant_base,
@@ -355,6 +432,7 @@ impl PackHost for ManagedPackHost {
                         &replica.kv.live_resize,
                     )
                 }),
+                elastic_memory: elastic.is_some(),
             },
             model_id,
             replica_id,
@@ -363,12 +441,17 @@ impl PackHost for ManagedPackHost {
             kv,
             kv_launcher: Mutex::new(kv_launcher),
             kv_fence,
-            resize_policy: replica
-                .kv
-                .live_resize
-                .on()
-                .map(ResizePolicy::from)
-                .unwrap_or_default(),
+            // A backend that keeps its pool for itself when live resize is
+            // off registers one the engine cannot resize. The runner of a
+            // library registers a resizable pool either way, so the policy
+            // says it.
+            resize_policy: match replica.kv.live_resize {
+                LiveResize::Off => None,
+                LiveResize::On(live_resize) => Some(ResizePolicy::from(&live_resize)),
+                LiveResize::Unset => Some(ResizePolicy::default()),
+            },
+            growth: Arc::clone(&self.growth),
+            elastic,
             gauges,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
@@ -389,15 +472,22 @@ impl PackHost for ManagedPackHost {
     }
 
     fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
-        if let Some(kv) = &self.kv {
-            kv.install_growth_demand(sender);
-        }
+        self.growth.install(sender);
     }
 
-    /// Whether a pool of the model can still grow in place: the engine can
-    /// resize it, and it is below its maximum or growing. Then more load
-    /// is no reason yet for another replica.
+    /// Whether memory of the model can still grow in place: a KV pool the
+    /// engine can resize that is below its maximum or growing, or an elastic
+    /// allocation below its largest step. Then more load is no reason yet
+    /// for another replica.
     fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
+        let elastic = self
+            .live_replicas()
+            .into_iter()
+            .filter(|replica| replica.model_id() == model_id)
+            .any(|replica| replica.elastic_memory_has_headroom());
+        if elastic {
+            return true;
+        }
         let Some(coordinator) = self.coordinator() else {
             return false;
         };
@@ -436,27 +526,56 @@ impl PackHost for ManagedPackHost {
     /// now, each with the floor it may be trimmed to. A pool qualifies
     /// when the coordinator can resize it and its backend holds no
     /// sequence: only then is its tail known to be free.
+    ///
+    /// A replica with elastic memory offers, the same way, what its waiting
+    /// work does not need.
     fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
-        let Some(coordinator) = self.coordinator() else {
-            return Vec::new();
+        let mut candidates: Vec<_> = match self.coordinator() {
+            Some(coordinator) => self
+                .kv_replicas()
+                .into_iter()
+                .filter(|replica| replica.model_id() == model_id)
+                .filter_map(|replica| {
+                    let base = replica.participant_base();
+                    let resize = coordinator.managed_resize_snapshot(base).ok()??;
+                    let devices = coordinator.managed_kv_snapshot(base).ok()?;
+                    let candidate = kv_trim_candidate(base, &resize, &devices)?;
+                    Some((replica.replica_id(), candidate))
+                })
+                .collect(),
+            None => Vec::new(),
         };
-        self.kv_replicas()
-            .into_iter()
-            .filter(|replica| replica.model_id() == model_id)
-            .filter_map(|replica| {
-                let base = replica.participant_base();
-                let resize = coordinator.managed_resize_snapshot(base).ok()??;
-                let devices = coordinator.managed_kv_snapshot(base).ok()?;
-                let candidate = kv_trim_candidate(base, &resize, &devices)?;
-                Some((replica.replica_id(), candidate))
-            })
-            .collect()
+        candidates.extend(
+            self.live_replicas()
+                .into_iter()
+                .filter(|replica| replica.model_id() == model_id)
+                .filter_map(|replica| {
+                    Some((replica.replica_id(), replica.elastic_trim_candidate()?))
+                }),
+        );
+        candidates
     }
 
     fn has_kv_participant(&self, participant_id: &str) -> bool {
+        self.live_replicas().iter().any(|replica| {
+            (replica.takes_kv() && replica.participant_base() == participant_id)
+                || replica.elastic_charges().owns(participant_id)
+        })
+    }
+
+    /// What the KV control plane last refused the backend of the replica.
+    /// The runtime asks after a load of the replica failed and before it
+    /// stops the replica, which ends the backend's announcement.
+    fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
         self.kv_replicas()
-            .iter()
-            .any(|replica| replica.participant_base() == participant_id)
+            .into_iter()
+            .find(|replica| (replica.model_id(), replica.replica_id()) == (model_id, replica_id))?
+            .launch()
+            .take_refused_kv_grant()
     }
 
     /// Shrink the pool of one replica's backend to `target_block_count`
@@ -469,6 +588,20 @@ impl PackHost for ManagedPackHost {
         target_block_count: u64,
         timeout: Duration,
     ) -> Result<u64, String> {
+        // An elastic allocation is trimmed by the adapter that holds it,
+        // within the deadline of a resize.
+        let elastic = self
+            .live_replicas()
+            .into_iter()
+            .find(|replica| replica.elastic_charges().owns(participant_id));
+        if let Some(replica) = elastic {
+            let participant_id = participant_id.to_string();
+            return tokio::task::spawn_blocking(move || {
+                replica.trim_elastic_memory(&participant_id, target_block_count)
+            })
+            .await
+            .map_err(|error| format!("the trim of elastic memory did not finish: {error}"))?;
+        }
         let coordinator = self.coordinator().ok_or_else(|| {
             "the host of managed packs has no KV coordinator installed".to_string()
         })?;
@@ -490,46 +623,22 @@ impl PackHost for ManagedPackHost {
         }
     }
 
-    /// Stop the adapters of a model's replicas at the lifecycle boundary,
+    /// The runtime stops the adapters of a model's replicas through these,
     /// without waiting for the scheduler to drop their engines.
-    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
-        let replicas = self
-            .replicas
-            .lock()
-            .remove(&model_id)
-            .unwrap_or_default()
+    fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.lifecycles(Some(model_id))
             .into_iter()
-            .filter_map(|replica| replica.upgrade())
-            .collect::<Vec<_>>();
-        let still_running = replicas
-            .iter()
-            .filter(|replica| !replica.stop())
-            .map(|replica| replica.label().to_string())
-            .collect::<Vec<_>>();
-        if still_running.is_empty() {
-            return Ok(replicas.len());
-        }
-        // They stay known, so a later stop can try again.
-        self.replicas
-            .lock()
-            .entry(model_id)
-            .or_default()
-            .extend(replicas.iter().map(Arc::downgrade));
-        Err(format!(
-            "{} could not be stopped completely: a process of its adapter may be alive, or its \
-             KV participants are not retired",
-            still_running.join(", ")
-        ))
+            .map(|lifecycle| Arc::new(lifecycle) as Arc<dyn ReplicaLifecycle>)
+            .collect()
     }
 
     fn shutdown_all(&self) -> Result<usize, String> {
-        let model_ids = self.replicas.lock().keys().copied().collect::<Vec<_>>();
         let mut stopped = 0_usize;
         let mut failures = Vec::new();
-        for model_id in model_ids {
-            match self.shutdown_model(model_id) {
-                Ok(count) => stopped = stopped.saturating_add(count),
-                Err(error) => failures.push(error),
+        for lifecycle in self.lifecycles(None) {
+            match lifecycle.tear_down() {
+                TearDown::Proven => stopped = stopped.saturating_add(1),
+                TearDown::Unproven(reason) => failures.push(reason),
             }
         }
         if failures.is_empty() {

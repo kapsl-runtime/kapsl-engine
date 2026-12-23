@@ -81,6 +81,7 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "tp_degree": 1,
   "idle_unload_seconds": 600,
   "serving_backend": "vllm",
+  "placement": "process",
   "pack_settings": {}
 }
 ```
@@ -96,23 +97,37 @@ loaded package that is the extracted model file, which has no manifest.
 
 The request returns `202` once the load is queued. With `?wait=true` it waits:
 `200` when the model is active, `409` with `"reason": "memory_admission"` (and
-the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
-is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
-idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
+the `requested` bytes per domain, plus `held_by`: the models that hold that
+memory, each with its `priority_weight` and whether it is `busy`) or
+`"reason": "device_unavailable"` when it is refused, `500` when the load
+fails. `idle_unload_seconds` sets this model's idle timeout
+([Idle model unloading](configuration.md#idle-model-unloading)).
 `serving_backend` (`auto`, or a backend by the ID or an alias of its pack,
 such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load instead
 of the package's `metadata.serving.backend`. A value that cannot be a backend
 ID is `400`; a backend no pack declares, or one the model cannot use, fails
 the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`placement` (`native`, `process` or `container`) says where the backend of
+this load runs, instead of the package's `metadata.serving.placement`
+([Where a backend runs](configuration.md#where-a-backend-runs)). A value that
+is no placement is `400`; one the pack cannot run in fails the load.
 `pack_settings` is an object of settings for the backend pack that serves the
 load, on top of the package's; a `null` value removes a setting. A load that
 no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
-backend pack that serves a loaded model (`backend`, `profile`, `version`,
-`execution_mode`); it is `null` for a model that is not loaded. A model
+`idle_unloaded: true` and `reloads_on_request`. A model that is stopped for one
+of a higher priority weight, or is still finishing its requests before that
+stop, has `preempted_by` with that model's ID
+([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
+`backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
+`execution_mode`); it is `null` for a model that is not loaded. `replica`
+says where the backend of that replica runs (`placement`: `native`, `process`
+or `container`, see [Where a backend runs](configuration.md#where-a-backend-runs))
+and where the replica is in its life (`stage`: `starting`, `ready`,
+`restarting`, `idle`, `stopping`, `gone` or `failed`, with the `reason` when
+it is restarting or failed); it is `null` for a model that is not loaded. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).

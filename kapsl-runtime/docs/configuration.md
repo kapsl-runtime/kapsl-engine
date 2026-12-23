@@ -24,9 +24,10 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
 | `--serving-backend <B>` | package's | Backend for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
+| `--placement <P>` | pack's | Where the backends of those models run: `native`, `process` or `container`. See [Where a backend runs](#where-a-backend-runs). |
 | `--idle-unload-seconds`, `--idle-unload-model`, `--idle-reload` | off | See [Idle model unloading](#idle-model-unloading). |
 | `--fail-fast` | off | See [When a startup model does not load](#when-a-startup-model-does-not-load). |
-| `--reclaim-idle-floor-seconds`, `--reclaim-on-pressure` | `300`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
+| `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 
@@ -101,6 +102,11 @@ Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 `kapsl run a.aimod b.aimod c.aimod` loads every package before it serves. If
 one fails, for example because it does not fit in GPU memory beside the
 others, Kapsl logs the reason and serves the models that did load.
+
+A model that was refused for memory gets one more load first, after the
+others have loaded. For that load the loaded models give back the KV memory
+they hold and do not use, as their idle KV pools do by themselves a little
+later. No model is stopped for another at startup.
 
 The failed model stays in `GET /api/models` with `"status": "inactive"` and
 the reason in `load_error`. It keeps its model ID, so you can load it later
@@ -263,6 +269,9 @@ memory:
 - Idle models of a lower weight may be unloaded.
 - Idle models of weight W may be unloaded once idle for
   `--reclaim-idle-floor-seconds` (default 300; `0` allows only lower weights).
+- For a model load, models of a lower weight that are serving may be stopped
+  after all of the above: see
+  [Stopping a model that is serving](#stopping-a-model-that-is-serving).
 - Models of a higher weight are never touched.
 
 A model is idle when no request runs or waits on it. Every lower-weight option
@@ -274,7 +283,39 @@ running load, stop, swap, or scale operation are skipped. An unloaded model is
 marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
 `--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
 prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
-at most once a minute.
+at most once a minute. When a load cannot fit, the log line names the models
+that hold the memory, each with its weight and whether it is serving. So do
+the `409` reply of `POST /api/models/start` (in `error`, and as a `held_by`
+list of `model_id`, `priority_weight`, `busy`, `domain` and `bytes`) and the
+result line of `kapsl add-model`.
+
+#### Stopping a model that is serving
+
+A model load may also take the memory of a model with a lower weight that is
+serving requests. Kapsl does this last, when the idle KV memory and the idle
+models do not free enough, and only if the load fits afterwards.
+
+- The model takes no new requests. They get HTTP 503 with `Retry-After` and
+  the reason `model_preempted`.
+- Requests that run or wait in its queue get `--preempt-grace-seconds`
+  (default 30; also `KAPSL_PREEMPT_GRACE_SECONDS`) to finish. What still runs
+  then is cancelled: a request fails with HTTP 429 and the same message, and
+  a stream ends with an error.
+- The model is stopped with all its replicas, and the load that waited goes
+  on.
+- No request loads the stopped model again, also with `--idle-reload`: a
+  lower weight cannot take the memory back. Kapsl looks every 15 seconds and
+  loads it again once the memory it held is free, for example after the other
+  model is stopped. Starting or stopping it yourself ends that.
+- `kapsl list` shows the model as `draining for N` while its requests finish
+  and as `preempted by N` once it is stopped, where N is the model that took
+  the memory. `GET /api/models` reports `preempted_by: N` in both states.
+
+Models of the same or a higher weight are never stopped this way, and KV
+growth and memory pressure never stop a model that is serving. Every model
+has weight 1 unless you set weights, so this happens only between models you
+gave different weights. `--preempt-grace-seconds 0` turns it off: a load then
+fails when the idle models do not free enough.
 
 #### Under memory pressure
 
@@ -355,17 +396,17 @@ pool with the pack's `memory` estimate: its accelerator bytes, the model's
 weights and their workspace. Embedded ONNX Runtime without the opt-in keeps
 its own arena.
 
-Only a pooled model is admitted to the pool, with a guarantee: up to a
-quarter of the pool, unless `KAPSL_GPU_PACK_GUARANTEED_BYTES` sets it for the
-model's backend pack. `KAPSL_GPU_PACK_MAX_BYTES` caps what the pack's models
-may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
+Only a pooled model is admitted to the pool, with a guarantee: the bytes its
+load plans to take from the pool, at most a quarter of the pool and only as
+much as is not already guaranteed to other models.
+`KAPSL_GPU_PACK_GUARANTEED_BYTES` sets the guarantee for the models of a
+backend pack instead; `0` gives them none. `KAPSL_GPU_PACK_MAX_BYTES` caps
+what the pack's models may hold. Both are lists of `<pack id>=<bytes>` with optional `k`, `m` or `g`
 suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
 them for device `N`, and a pack the device's list does not name takes the
 value of the list for every device. The 0.3.2 settings
-`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` still apply to a pack
-the new lists do not name (ONNX to `onnx`, GGUF to `llama-cpp`, NATIVE to
-every other pack), with a warning; the release after 0.3.3 stops reading
-them. Models on managed packs such as vLLM and SGLang, and isolated
+`KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` are not read since
+0.3.4; Kapsl warns at startup when one is set. Models on managed packs such as vLLM and SGLang, and isolated
 workers, reserve their memory on the device but hold no share of the pool, so
 they do not shrink what pooled models can use.
 
@@ -374,7 +415,7 @@ they do not shrink what pooled models can use.
 | `KAPSL_GPU_DEVICE_POOL_MODE[_N]` | `auto`, `fixed`, or `off`; a per-device value wins. Omitted: `auto` in the CUDA release build, `fixed` when bytes are given, `off` in other builds. |
 | `KAPSL_GPU_DEVICE_POOL_BYTES[_N]` | Exact fixed pool size, with optional `k`, `m`, or `g` suffix. Never resized. |
 | `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_N]` | Reserve for automatic mode; same suffixes, `0` allowed, never reduced. |
-| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`. |
+| `KAPSL_GPU_PACK_GUARANTEED_BYTES[_N]` | Pool guarantee per backend pack, as `<pack id>=<bytes>,...`; `0` allowed. Default: what the model's load plans, at most a quarter of the pool. |
 | `KAPSL_GPU_PACK_MAX_BYTES[_N]` | Most of the pool per backend pack, written the same way. |
 | `CUDA_DEVICE_MEMORY_LIMIT[_N]` | Strict process/device VRAM cap used by automatic sizing (also set by HAMi). A malformed value fails startup. |
 | `KAPSL_GPU_MEMORY_LIMIT_MB` | Process VRAM cap in MiB when no CUDA-specific cap is set. |
@@ -419,9 +460,10 @@ metadata:
 
 `metadata.serving.kv` holds the settings of Kapsl's own KV memory, so the key
 does not name a backend.
-`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write it, is
-still read in this release, with a warning; a package that turns it on there
-and also sets this key is refused. The same key works for the
+Since 0.3.4 only this key turns it on. `live_resize` in a backend's own
+section (`metadata.serving.llama_cpp.live_resize`, as 0.3.2 packages write
+it) is a setting of the pack like any other, and a pack that does not know it
+refuses the load and names it. The same key works for the
 [vLLM](#live-resizing) and [SGLang](#elastic-sglang-kv-pool) packs. With an
 elastic pool:
 
@@ -467,6 +509,46 @@ or an alias of its signed pack, such as `llama-cpp`, `vllm` or `sglang`;
 `--pack-setting <key>=<value>` (or `pack_settings` in the start API) then sets
 that pack's settings for the load on top of the package's
 `metadata.serving.<backend id>`.
+
+### Where a backend runs
+
+A backend runs in one of three places:
+
+| Placement | The backend runs |
+| --- | --- |
+| `native` | inside the engine process, as a library the engine loads |
+| `process` | in a process of its own, which the engine starts, supervises and stops |
+| `container` | in a container, which the engine starts, supervises and stops |
+
+Without a setting, a backend runs where its pack is made to run: a pack that
+brings a library (llama.cpp, ONNX Runtime) inside the engine, and a pack that
+brings its own program (vLLM, SGLang) in a process. The package field
+`metadata.serving.placement` asks for another placement:
+
+```yaml
+metadata:
+  serving:
+    backend: onnx
+    placement: process
+```
+
+`--placement` on `kapsl run` and `kapsl add-model` (or `placement` in
+`POST /api/models/start`) asks for that load, in place of the package.
+
+A model is served the same way in every placement. Not every pack runs in
+every placement, and a load that asks for one its pack cannot run in is
+refused with the reason:
+
+- A pack that brings its own program does not run inside the engine.
+- A pack that brings a library runs in a process only when it keeps its
+  memory to itself, as the `cpu` profiles of the llama.cpp and ONNX packs do.
+  A pack that takes its KV memory or its device memory from the engine (their
+  CUDA profiles) runs inside the engine only. A request or an answer that
+  crosses to the process holds about 6 MB of tensor data at most.
+- No pack runs in a container yet.
+
+`KAPSL_LLM_ISOLATE_PROCESS` and `metadata.llm.isolate_process_strict` still
+start an isolated worker for a load that names no placement.
 
 ### vLLM
 
@@ -695,8 +777,7 @@ metadata:
         shrink_idle_seconds: 60         # default 60, at most 3600
 ```
 
-`live_resize: true` uses the defaults, and `sglang.live_resize`, as 0.3.2
-packages write it, is still read in this release, with a warning. In this mode:
+`live_resize: true` uses the defaults. In this mode:
 
 - Load admits only weights and workspace. Before each start Kapsl reserves a
   grant for the smallest pool (one full context plus SGLang's padding token)

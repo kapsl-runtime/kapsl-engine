@@ -2,9 +2,10 @@ use crate::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::config::DeviceUnavailable;
-use kapsl_engine_core::runtime::memory::MemoryAdmissionFailure;
+use kapsl_engine_core::runtime::memory::{MemoryAdmissionFailure, MemoryHolder};
 use kapsl_engine_core::runtime::model::load_plan::ModelLoadOptions;
 use kapsl_engine_core::runtime::model::{BackendRequest, ModelRuntime, SettingOverride};
+use kapsl_engine_core::runtime::resources::Placement;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,10 +15,13 @@ use warp::Filter;
 /// Final result of an asynchronous model load, reported to `?wait=true` callers.
 enum ModelLoadOutcome {
     Active,
-    /// Rejected by the memory authority. `requested` is (domain, bytes) per domain.
+    /// Rejected by the memory authority. `requested` is (domain, bytes) per
+    /// domain; `held_by` is the models that hold that memory, when releasing
+    /// what the load may take did not make room.
     Denied {
         message: String,
         requested: Vec<(String, usize)>,
+        held_by: Vec<MemoryHolder>,
     },
     /// The model names a CUDA device this process cannot use.
     DeviceUnavailable {
@@ -45,6 +49,7 @@ impl ModelLoadOutcome {
                     .iter()
                     .map(|(domain, bytes)| (domain.to_string(), *bytes))
                     .collect(),
+                held_by: failure.holders().to_vec(),
             },
             None => Self::Failed {
                 message: error.to_string(),
@@ -64,7 +69,11 @@ impl ModelLoadOutcome {
                     "status": "active",
                 }),
             ),
-            Self::Denied { message, requested } => (
+            Self::Denied {
+                message,
+                requested,
+                held_by,
+            } => (
                 StatusCode::CONFLICT,
                 serde_json::json!({
                     "error": message,
@@ -74,6 +83,16 @@ impl ModelLoadOutcome {
                     "requested": requested
                         .into_iter()
                         .map(|(domain, bytes)| serde_json::json!({"domain": domain, "bytes": bytes}))
+                        .collect::<Vec<_>>(),
+                    "held_by": held_by
+                        .into_iter()
+                        .map(|holder| serde_json::json!({
+                            "model_id": holder.model_id,
+                            "priority_weight": holder.priority_weight,
+                            "busy": holder.busy,
+                            "domain": holder.domain.to_string(),
+                            "bytes": holder.bytes,
+                        }))
                         .collect::<Vec<_>>(),
                 }),
             ),
@@ -127,6 +146,10 @@ pub(crate) fn build_model_lifecycle_routes(
         /// or another backend by pack id or alias. Omitted means the package
         /// decides.
         serving_backend: Option<BackendRequest>,
+        /// Where the backend of this model runs, in place of the package's
+        /// `metadata.serving.placement`: `native`, `process` or `container`.
+        /// Omitted means the package decides, and then the pack.
+        placement: Option<Placement>,
         /// Settings for the backend pack that serves this model, on top of
         /// the ones the package holds for it. `null` removes a setting.
         #[serde(default)]
@@ -256,6 +279,7 @@ pub(crate) fn build_model_lifecycle_routes(
                     req.topology,
                     req.tp_degree,
                     req.serving_backend,
+                    req.placement,
                     pack_settings,
                 );
                 log::info!(
@@ -441,6 +465,21 @@ pub(crate) fn build_model_lifecycle_routes(
                         warp::reply::json(&SuccessResponse {
                             message: format!(
                                 "Model {} was already stopped for being idle; it will stay stopped until started",
+                                model_id
+                            ),
+                        }),
+                        StatusCode::OK,
+                    );
+                }
+
+                // The same for a model that is stopped for one of a higher
+                // priority weight: without this it is loaded again as soon
+                // as there is room.
+                if models.clear_preempted(model_id) {
+                    return warp::reply::with_status(
+                        warp::reply::json(&SuccessResponse {
+                            message: format!(
+                                "Model {} was already stopped for a model with a higher priority weight; it will stay stopped until started",
                                 model_id
                             ),
                         }),

@@ -6,6 +6,7 @@
 //! the adapter takes the current one for the length of one call.
 
 use super::channel::ChannelError;
+use super::elastic_memory::{ControlFailure, ElasticCharges, ElasticControl, ElasticMemory};
 use super::gauges::{Relay, ReplicaGauges};
 use super::launch::Launch;
 use super::session::AdapterSession;
@@ -15,7 +16,9 @@ use kapsl_engine_api::{
     MemoryReport,
 };
 use kapsl_engine_core::runtime::kv::ManagedParticipantState;
-use kapsl_managed_abi::{Admission, Capabilities};
+use kapsl_engine_core::runtime::memory::KvTrimCandidate;
+use kapsl_engine_core::runtime::resources::LifecycleStage;
+use kapsl_managed_abi::{Admission, Capabilities, ElasticAllocation, ErrorCode};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,9 +103,14 @@ pub(super) struct ReplicaState {
     /// The loaded model's standing with the KV control plane, for a replica
     /// whose backend may register there.
     pub(super) kv_gate: Option<KvGate>,
-    /// Adapters that were started and never served, and whose process
-    /// groups could not be proven gone.
+    /// Adapters that were started and never served, and that could not be
+    /// proven gone.
     pub(super) orphans: Vec<Arc<AdapterSession>>,
+    /// The last stop proved that nothing of the replica is left.
+    proven_gone: bool,
+    /// The replica was stopped while its model serves nothing, to serve
+    /// again later.
+    idled: bool,
 }
 
 /// The requests the adapter is working on, and when each was told to stop.
@@ -156,6 +164,44 @@ impl ModelReports {
     }
 }
 
+/// The adapter of a replica, as the replica's elastic memory talks to it.
+pub(super) struct AdapterControl<'a> {
+    replica: &'a ManagedReplica,
+    session: &'a AdapterSession,
+}
+
+impl ElasticControl for AdapterControl<'_> {
+    fn memory_demand(&self) -> Result<Vec<ElasticAllocation>, String> {
+        self.session
+            .memory_demand()
+            .map_err(|error| error.to_string())
+    }
+
+    fn resize_memory(&self, limits: MemoryReport) -> Result<MemoryReport, ControlFailure> {
+        let admission = self.replica.grant(self.session, Vec::new(), limits);
+        let answer = self.session.resize_memory(admission);
+        if let Ok(held) = &answer {
+            // What the adapter holds under its new grant is its live memory.
+            let mut state = self.replica.state.lock();
+            if matches!(state.phase, Phase::Running) && state.loaded.is_some() {
+                state.actual = Sampled::now(held.clone());
+            }
+        }
+        answer.map_err(|error| {
+            let reason = format!("{}: {error}", self.replica.label());
+            match error {
+                // The grant was not sent, or the adapter answered that it
+                // cannot follow it: it holds what it held.
+                ChannelError::Invalid(_) => ControlFailure::Refused(reason),
+                ChannelError::Failed(failure) if failure.code == ErrorCode::ResourceExhausted => {
+                    ControlFailure::Refused(reason)
+                }
+                _ => ControlFailure::Lost(reason),
+            }
+        })
+    }
+}
+
 /// One replica of a model on a managed pack. The replica's engine, the pack
 /// host and the replica's supervisor share it.
 pub(crate) struct ManagedReplica {
@@ -176,6 +222,11 @@ pub(crate) struct ManagedReplica {
     /// The KV control plane turned a reservation away for lack of mapped
     /// memory, and the supervisor has not read the replica's pool since.
     kv_demand: AtomicBool,
+    /// The elastic allocations of the replica's model, for a pack that has
+    /// elastic memory. A resize holds the lock until the adapter answered,
+    /// so the replica's reports read `elastic_charges`.
+    elastic: Option<Mutex<ElasticMemory>>,
+    elastic_charges: ElasticCharges,
     watch: Mutex<Option<Watch>>,
 }
 
@@ -187,6 +238,18 @@ impl ManagedReplica {
         let session = Arc::new(launch.start()?);
         let capabilities = session.descriptor().capabilities.clone();
         let slot = (!capabilities.concurrent_inference).then(|| Arc::new(Semaphore::new(1)));
+        let elastic = launch.elastic.as_ref().map(|elastic| {
+            ElasticMemory::new(
+                Arc::clone(&elastic.authority),
+                elastic.owner,
+                launch.participant_base.clone(),
+                elastic.policy,
+            )
+        });
+        let elastic_charges = elastic
+            .as_ref()
+            .map(ElasticMemory::charges)
+            .unwrap_or_default();
         let replica = Arc::new(Self {
             launch,
             capabilities,
@@ -203,6 +266,8 @@ impl ManagedReplica {
                 kv: None,
                 kv_gate: None,
                 orphans: Vec::new(),
+                proven_gone: false,
+                idled: false,
             }),
             slot,
             in_flight: Arc::default(),
@@ -210,6 +275,8 @@ impl ManagedReplica {
             next_grant: AtomicU64::new(1),
             generation: AtomicU64::new(0),
             kv_demand: AtomicBool::new(false),
+            elastic: elastic.map(Mutex::new),
+            elastic_charges,
             watch: Mutex::new(None),
         });
         replica.gauges().set_generation(0);
@@ -242,6 +309,28 @@ impl ManagedReplica {
 
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(self.state.lock().phase, Phase::Stopped)
+    }
+
+    /// Where the replica is in its life.
+    pub(crate) fn stage(&self) -> LifecycleStage {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Running if state.loaded.is_some() => LifecycleStage::Ready,
+            Phase::Running => LifecycleStage::Starting,
+            Phase::Restarting(reason) => LifecycleStage::Restarting(reason.clone()),
+            Phase::Failed(reason) => LifecycleStage::Failed(reason.clone()),
+            Phase::Stopped if !state.proven_gone => LifecycleStage::Stopping,
+            Phase::Stopped if state.idled => LifecycleStage::Idle,
+            Phase::Stopped => LifecycleStage::Gone,
+        }
+    }
+
+    /// Stop the replica as [`Self::stop`] does, and remember whether it was
+    /// idled, to serve again later, or torn down.
+    pub(crate) fn end(&self, idle: bool) -> bool {
+        let gone = self.stop();
+        self.state.lock().idled = idle && gone;
+        gone
     }
 
     /// Whether the replica's backend may register with the engine's KV
@@ -286,6 +375,99 @@ impl ManagedReplica {
 
     pub(super) fn launch(&self) -> &Launch {
         &self.launch
+    }
+
+    /// The elastic allocations of the replica's model, for a pack that has
+    /// elastic memory.
+    pub(super) fn elastic(&self) -> Option<&Mutex<ElasticMemory>> {
+        self.elastic.as_ref()
+    }
+
+    /// What the elastic leases of the replica pay for.
+    pub(crate) fn elastic_charges(&self) -> &ElasticCharges {
+        &self.elastic_charges
+    }
+
+    /// `session`, as the replica's elastic memory talks to it.
+    pub(super) fn elastic_control<'a>(&'a self, session: &'a AdapterSession) -> AdapterControl<'a> {
+        AdapterControl {
+            replica: self,
+            session,
+        }
+    }
+
+    /// Free what is charged for the model's elastic memory. Only once the
+    /// adapter that held it is proven gone.
+    pub(super) fn reset_elastic_memory(&self) {
+        if let Some(elastic) = &self.elastic {
+            elastic.lock().reset();
+        }
+    }
+
+    /// Whether an elastic allocation of the model can still grow in place.
+    /// One that is being resized counts.
+    pub(crate) fn elastic_memory_has_headroom(&self) -> bool {
+        match &self.elastic {
+            Some(elastic) => elastic
+                .try_lock()
+                .map_or(true, |elastic| elastic.has_headroom()),
+            None => false,
+        }
+    }
+
+    /// The elastic allocation of the model that can give the most memory
+    /// back right now, as the reclaim planner sees a KV pool. None while a
+    /// resize is under way.
+    pub(crate) fn elastic_trim_candidate(&self) -> Option<KvTrimCandidate> {
+        {
+            let state = self.state.lock();
+            if !matches!(state.phase, Phase::Running) || state.loaded.is_none() {
+                return None;
+            }
+        }
+        let elastic = self.elastic.as_ref()?.try_lock()?;
+        elastic.trim_candidate(Instant::now())
+    }
+
+    /// Shrink the elastic allocation the reclaim planner knows as
+    /// `participant_id` to the smallest step of at least
+    /// `target_block_count` blocks, and wait until the adapter answered
+    /// that the memory is free. Returns the block count reached.
+    pub(crate) fn trim_elastic_memory(
+        &self,
+        participant_id: &str,
+        target_block_count: u64,
+    ) -> Result<u64, String> {
+        let Some(elastic) = &self.elastic else {
+            return Err(format!("{} has no elastic memory", self.label()));
+        };
+        let (session, planned) = {
+            let state = self.state.lock();
+            if let Some(reason) = self.unavailable(&state.phase) {
+                return Err(reason);
+            }
+            if state.loaded.is_none() {
+                return Err(format!("{} serves no model", self.label()));
+            }
+            (self.current(), state.planned.clone().unwrap_or_default())
+        };
+        let mut elastic = elastic.lock();
+        let trimmed = elastic.trim(
+            &self.elastic_control(&session),
+            &planned,
+            participant_id,
+            target_block_count,
+            Instant::now(),
+        );
+        let lost = elastic.lost().is_some();
+        drop(elastic);
+        if lost {
+            // The adapter gave no usable answer: the supervisor replaces it.
+            if let Some(watch) = &*self.watch.lock() {
+                watch.wake();
+            }
+        }
+        trimmed
     }
 
     pub(super) fn gauges(&self) -> &ReplicaGauges {
@@ -483,9 +665,9 @@ impl ManagedReplica {
     }
 
     /// Stop the replica for good: unload the model, shut the adapter down
-    /// and stop its process group.
+    /// and stop everything it started.
     ///
-    /// Returns whether every process group of the replica is proven gone
+    /// Returns whether every adapter of the replica is proven gone
     /// and what its backend registered with the engine's KV control plane is
     /// retired; only then is the replica's memory known to be free. Stopping
     /// a stopped replica tries again what did not succeed before.
@@ -529,20 +711,24 @@ impl ManagedReplica {
                 state.actual = Sampled::never(MemoryReport::default());
             }
         }
-        if !gone {
-            // A process may still import the KV memory.
-            return false;
+        if gone {
+            self.reset_elastic_memory();
         }
-        match self.launch.retire_kv() {
-            Ok(()) => true,
-            Err(error) => {
-                log::error!(
-                    "the KV participants of {} could not be retired: {error}",
-                    self.label()
-                );
-                false
-            }
-        }
+        // While a process may still import the KV memory, its participants
+        // are not retired.
+        let gone = gone
+            && match self.launch.retire_kv() {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!(
+                        "the KV participants of {} could not be retired: {error}",
+                        self.label()
+                    );
+                    false
+                }
+            };
+        self.state.lock().proven_gone = gone;
+        gone
     }
 
     pub(super) fn planned_memory(&self, model_path: &Path) -> Result<MemoryReport, EngineError> {
@@ -586,6 +772,12 @@ impl ManagedReplica {
     /// adapter is replaced the last report stands too, because the model is
     /// loaded again into the same memory.
     pub(super) fn actual_memory(&self) -> MemoryReport {
+        // The elastic leases pay for what a grant allows above the plan.
+        self.elastic_charges.without_extra(self.reported_memory())
+    }
+
+    /// Everything the adapter says its model holds.
+    fn reported_memory(&self) -> MemoryReport {
         let session = {
             let mut state = self.state.lock();
             if state.loaded.is_none()

@@ -13,9 +13,10 @@ use crate::runtime::model::backend::IsolatedWorkerMemory;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
-    inspect_serving_manifest, resolve_package_loader, BackendRequest, PackRoute, PackRouteRefusal,
-    PackRouting, SettingOverride,
+    inspect_serving_manifest, package_placement, resolve_package_loader, BackendRequest, PackRoute,
+    PackRouteRefusal, PackRouting, SettingOverride,
 };
+use crate::runtime::resources::Placement;
 use crate::runtime::serving::{
     spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
 };
@@ -59,6 +60,10 @@ pub struct ModelLoadOptions {
     /// `metadata.serving.backend`: `auto`, or a backend by pack id or alias.
     /// `None` lets the package decide.
     pub(crate) serving_backend: Option<BackendRequest>,
+    /// Where this load asks for its replicas to run, replacing the package's
+    /// `metadata.serving.placement`. `None` lets the package decide, and
+    /// then the pack.
+    pub(crate) placement: Option<Placement>,
     /// The operator's settings for the backend pack that serves this load,
     /// on top of the ones the package holds for it.
     pub(crate) pack_settings: Vec<SettingOverride>,
@@ -70,6 +75,7 @@ impl ModelLoadOptions {
             topology: topology.into(),
             tp_degree,
             serving_backend: None,
+            placement: None,
             pack_settings: Vec::new(),
         }
     }
@@ -77,6 +83,13 @@ impl ModelLoadOptions {
     /// Ask for `backend` instead of the package's own serving backend.
     pub fn with_serving_backend(mut self, backend: Option<BackendRequest>) -> Self {
         self.serving_backend = backend;
+        self
+    }
+
+    /// Ask for the replicas to run in `placement` instead of where the
+    /// package says.
+    pub fn with_placement(mut self, placement: Option<Placement>) -> Self {
+        self.placement = placement;
         self
     }
 
@@ -94,6 +107,7 @@ impl ModelLoadOptions {
         topology: Option<String>,
         tp_degree: Option<usize>,
         serving_backend: Option<BackendRequest>,
+        placement: Option<Placement>,
         pack_settings: Vec<SettingOverride>,
     ) -> Self {
         let same_backend = serving_backend.is_none() || serving_backend == self.serving_backend;
@@ -105,6 +119,7 @@ impl ModelLoadOptions {
             topology: topology.unwrap_or(self.topology),
             tp_degree: tp_degree.unwrap_or(self.tp_degree),
             serving_backend: serving_backend.or(self.serving_backend),
+            placement: placement.or(self.placement),
             pack_settings: settings,
         }
     }
@@ -190,6 +205,9 @@ pub struct ModelLoadPlan {
     pub(super) use_pipeline_backend: bool,
     pub(super) isolate_process: bool,
     pub(super) isolate_strict: bool,
+    /// Where the load or the package asks for the replica to run. `None`
+    /// leaves it to the pack.
+    pub(super) placement: Option<Placement>,
 }
 
 impl ModelLoadPlan {
@@ -206,12 +224,28 @@ impl ModelLoadPlan {
         &self.pack
     }
 
-    /// Whether the load is on a managed backend pack that takes its KV
-    /// memory from the engine, so the runtime has to run a KV control plane
-    /// for it.
+    /// Where the replica's backend runs: where the load or the package asks,
+    /// else where its pack is made to run.
+    pub fn runs_in(&self) -> Placement {
+        self.placement
+            .unwrap_or_else(|| Placement::of_pack(self.pack.pack().execution_mode))
+    }
+
+    /// Whether the replica is served by an isolated worker: its package asks
+    /// for process isolation, its pack brings a library, and neither the
+    /// load nor the package names a placement.
+    pub(super) fn in_isolated_worker(&self) -> bool {
+        self.isolate_process
+            && self.placement.is_none()
+            && self.pack.pack().execution_mode == ExecutionMode::Native
+    }
+
+    /// Whether the replica's backend runs out of the engine process and
+    /// takes its KV memory from the engine, so the runtime has to run a KV
+    /// control plane for it. That is a managed pack that says so, or a
+    /// pack that brings a library and is placed in a process of its own.
     pub fn uses_managed_pack_kv(&self) -> bool {
-        let pack = self.pack.pack();
-        pack.execution_mode == ExecutionMode::Managed && pack.capabilities.kv_participation
+        self.runs_in() != Placement::Native && self.pack.pack().capabilities.kv_participation
     }
 
     /// Whether placement runs this model on the CPU provider: a native pack
@@ -287,6 +321,23 @@ pub(super) fn build_model_load_plan(
         )
         .into());
     }
+    // Where the replica runs: what the load asks, else what the package
+    // asks. A pack that brings a program has no library to load into the
+    // engine.
+    let placement = match options.placement {
+        Some(asked) => Some(asked),
+        None => package_placement(&loader.manifest)
+            .map_err(|error| format!("Backend selection rejected {replica}: {error}"))?,
+    };
+    if placement == Some(Placement::Native) && pack.pack().execution_mode == ExecutionMode::Managed
+    {
+        return Err(format!(
+            "Backend selection rejected {replica}: backend pack {} brings a program of its own, \
+             which cannot run inside the engine; its placement is `process` or `container`",
+            pack.pack_name()
+        )
+        .into());
+    }
     let queue_overflow_policy = resolve_queue_overflow_policy(&loader.manifest);
     log_queue_policy_caveat(queue_overflow_policy);
     let (scheduler_max_micro_batch, scheduler_queue_delay_ms) =
@@ -350,6 +401,7 @@ pub(super) fn build_model_load_plan(
         use_pipeline_backend,
         isolate_process: resolve_isolate_process(&loader.manifest),
         isolate_strict: resolve_isolate_process_strict(&loader.manifest),
+        placement,
         loader,
     })
 }
@@ -467,12 +519,16 @@ fn plan_pack_device_demand(
     let route = &plan.pack;
     let pack = route.pack();
     let governed = super::pack_replica::takes_device_pool(pack);
-    if !governed && !super::pack_replica::takes_engine_kv(pack) {
+    // A replica in a process of its own takes nothing from the pool of
+    // this process: its KV comes through the KV control plane.
+    if plan.runs_in() != Placement::Native
+        || (!governed && !super::pack_replica::takes_engine_kv(pack))
+    {
         return Ok(());
     }
     let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
     // An isolated worker plans its model as replica 0 of its own process.
-    let isolated = plan.isolate_process && pack.execution_mode == ExecutionMode::Native;
+    let isolated = plan.in_isolated_worker();
     let replica_id = if isolated { 0 } else { plan.replica_id };
     let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, replica_id) else {
         // No CUDA device to place on: the load itself says why.
@@ -785,30 +841,39 @@ mod load_options_tests {
     fn kept() -> ModelLoadOptions {
         ModelLoadOptions::new("tensor-parallel", 2)
             .with_serving_backend(Some(BackendRequest::Pack("vllm".to_string())))
+            .with_placement(Some(Placement::Process))
             .with_pack_settings(settings(&["threads=4", "batch=8"]))
     }
 
     #[test]
     fn a_request_replaces_only_the_options_it_names() {
-        let same = kept().overridden_by(None, None, None, Vec::new());
+        let same = kept().overridden_by(None, None, None, None, Vec::new());
         assert_eq!(same.topology, "tensor-parallel");
         assert_eq!(same.tp_degree, 2);
         assert_eq!(same.serving_backend, kept().serving_backend);
+        assert_eq!(same.placement, Some(Placement::Process));
         assert_eq!(same.pack_settings, kept().pack_settings);
 
-        let named = kept().overridden_by(None, Some(4), None, settings(&["threads=6"]));
+        let named = kept().overridden_by(
+            None,
+            Some(4),
+            None,
+            Some(Placement::Container),
+            settings(&["threads=6"]),
+        );
         assert_eq!(named.tp_degree, 4);
+        assert_eq!(named.placement, Some(Placement::Container));
         assert_eq!(named.pack_settings, settings(&["batch=8", "threads=6"]));
     }
 
     #[test]
     fn pack_settings_are_kept_only_for_the_same_backend() {
         let vllm = kept().serving_backend;
-        let same = kept().overridden_by(None, None, vllm, Vec::new());
+        let same = kept().overridden_by(None, None, vllm, None, Vec::new());
         assert_eq!(same.pack_settings, kept().pack_settings);
 
         let sglang = Some(BackendRequest::Pack("sglang".to_string()));
-        let other = kept().overridden_by(None, None, sglang.clone(), settings(&["batch=2"]));
+        let other = kept().overridden_by(None, None, sglang.clone(), None, settings(&["batch=2"]));
         assert_eq!(other.serving_backend, sglang);
         assert_eq!(other.pack_settings, settings(&["batch=2"]));
     }

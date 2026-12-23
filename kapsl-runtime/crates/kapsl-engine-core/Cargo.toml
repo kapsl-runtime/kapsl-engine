@@ -35,7 +35,7 @@ gpu-device-pool = [
 kapsl-core = "=0.4.1"
 # Pack manifests of backend contract v1, which backend selection reads.
 kapsl-pack-manifest = "=0.1.0"
-kapsl-hal = "=0.4.0"
+kapsl-hal = "=0.4.1"
 nvml-wrapper = "0.10"
 nvml-wrapper-sys = "0.8"
 kapsl-engine-api = "0.3.3"

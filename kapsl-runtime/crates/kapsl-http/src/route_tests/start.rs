@@ -83,6 +83,7 @@ async fn a_serving_backend_that_is_no_backend_id_is_a_bad_request() {
     for request in [
         serde_json::json!({"serving_backend": "not a backend!"}),
         serde_json::json!({"serving_backend": 7}),
+        serde_json::json!({"placement": "vm"}),
         serde_json::json!({"pack_settings": ["threads=4"]}),
     ] {
         let mut body = request.clone();

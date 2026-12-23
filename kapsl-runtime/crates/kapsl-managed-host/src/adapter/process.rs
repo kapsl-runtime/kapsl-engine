@@ -6,6 +6,7 @@
 //! and the group is the unit whose exit the engine proves before it frees
 //! the memory the replica held.
 
+use super::launcher::{AdapterLauncher, LaunchedAdapter, RunningAdapter};
 use crate::child_output::drain_child_output;
 use parking_lot::Mutex;
 use std::ffi::OsString;
@@ -31,8 +32,12 @@ const KILL_WAIT: Duration = Duration::from_secs(2);
 /// How one adapter process is started.
 #[derive(Clone, Debug)]
 pub(crate) struct AdapterProcessSpec {
-    /// The pack's executable.
+    /// The program to start: the pack's executable, or the engine's own
+    /// for a pack that brings a library.
     pub(crate) entrypoint: PathBuf,
+    /// What the program is given before the argument that names the
+    /// protocol. A pack's own executable gets nothing.
+    pub(crate) arguments: Vec<OsString>,
     /// The directory the adapter starts in, private to its replica.
     pub(crate) working_dir: PathBuf,
     /// Where the adapter's standard error is archived.
@@ -45,6 +50,20 @@ pub(crate) struct AdapterProcessSpec {
     /// How long the group gets to exit after the stop signal, before it is
     /// killed.
     pub(crate) stop_grace: Duration,
+}
+
+/// Starts adapters as processes of this system.
+pub(crate) struct ProcessLauncher;
+
+impl AdapterLauncher for ProcessLauncher {
+    fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
+        let (process, answers, commands) = AdapterProcess::spawn(spec)?;
+        Ok(LaunchedAdapter {
+            adapter: Box::new(process),
+            answers: Box::new(answers),
+            commands: Box::new(commands),
+        })
+    }
 }
 
 /// A running adapter and the processes it started.
@@ -70,6 +89,7 @@ impl AdapterProcess {
 
         let mut command = Command::new(&spec.entrypoint);
         command
+            .args(&spec.arguments)
             .arg(PROTOCOL_ARGUMENT)
             .current_dir(&spec.working_dir)
             .envs(spec.environment.iter().cloned())
@@ -111,17 +131,16 @@ impl AdapterProcess {
     pub(crate) fn id(&self) -> u32 {
         self.id
     }
+}
 
-    /// The adapter's exit status, if it has exited.
-    pub(crate) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+impl RunningAdapter for AdapterProcess {
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.child.lock().try_wait()
     }
 
-    /// Stop the adapter and every process in its group.
-    ///
-    /// Returns whether the group is proven gone. `false` means a process may
-    /// still hold the replica's memory, so the caller must not free it.
-    pub(crate) fn stop(&self) -> bool {
+    /// Stop every process in the adapter's group, and prove that the group
+    /// is gone.
+    fn stop(&self) -> bool {
         let mut child = self.child.lock();
         #[cfg(unix)]
         {

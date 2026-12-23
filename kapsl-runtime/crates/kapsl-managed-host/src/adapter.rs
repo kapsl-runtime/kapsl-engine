@@ -3,21 +3,24 @@
 //! A managed pack is an executable, the adapter, that the engine starts and
 //! talks to over `kapsl-managed-v1`. The adapter owns everything about its
 //! backend: finding its runtime, building the backend's command line and
-//! starting the backend's own processes. The engine owns the adapter's
-//! process group, its deadlines and its memory admission.
+//! starting the backend's own processes. The engine owns starting and
+//! stopping the adapter, its deadlines and its memory admission.
 //!
-//! This module knows no backend. It holds the adapter process, the
-//! connection to it, the calls the engine makes on it, one replica with
-//! the supervisor that replaces a failed adapter, the `Engine` of a replica
-//! and the host the runtime asks for such engines.
+//! This module knows no backend. It holds the launcher that starts and
+//! stops the adapter, the connection to it, the calls the engine makes on
+//! it, one replica with the supervisor that replaces a failed adapter, the
+//! `Engine` of a replica and the host the runtime asks for such engines.
 
 mod channel;
+mod elastic_memory;
 mod engine;
 mod gauges;
 mod host;
 mod kv;
 mod kv_resize;
 mod launch;
+mod launcher;
+mod lifecycle;
 mod process;
 mod replica;
 mod session;

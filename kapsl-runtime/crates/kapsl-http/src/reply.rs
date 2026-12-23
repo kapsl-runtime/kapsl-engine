@@ -27,8 +27,9 @@ pub(crate) fn status_code_for_engine_error(error: &EngineError) -> warp::http::S
 }
 
 /// HTTP status and JSON body for a request whose idle-unloaded model could
-/// not be reloaded. Memory that is in use is a temporary condition, so it is
-/// 503 with a retry hint rather than the 429 used for request shedding.
+/// not be reloaded, or whose model is stopped for one of a higher priority
+/// weight. Memory that is in use is a temporary condition, so both are 503
+/// with a retry hint rather than the 429 used for request shedding.
 pub(crate) fn idle_reload_error_reply(
     error: &IdleReloadError,
 ) -> (warp::http::StatusCode, serde_json::Value) {
@@ -41,6 +42,7 @@ pub(crate) fn idle_reload_error_reply(
             "idle_reload_memory_unavailable",
         ),
         IdleReloadError::Failed { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "idle_reload_failed"),
+        IdleReloadError::Preempted { .. } => (StatusCode::SERVICE_UNAVAILABLE, "model_preempted"),
     };
     let mut body = serde_json::json!({ "error": error.to_string(), "reason": reason });
     if let Some(seconds) = error.retry_after_seconds() {
@@ -66,10 +68,46 @@ pub(crate) fn idle_reload_error_response(error: &IdleReloadError) -> warp::reply
     response
 }
 
+/// Log a request that [`idle_reload_error_response`] answers. A model that
+/// is stopped for a higher weight refuses every request until it is back,
+/// and the reclaim log already says why, so those stay out of the warnings.
+pub(crate) fn log_refused_request(route: &str, model_id: u32, error: &IdleReloadError) {
+    if matches!(error, IdleReloadError::Preempted { .. }) {
+        log::debug!("{route} request refused for model_id={model_id}: {error}");
+    } else {
+        log::warn!("{route} request could not reload model_id={model_id}: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::status_code_for_engine_error;
+    use super::{
+        idle_reload_error_reply, idle_reload_error_response, status_code_for_engine_error,
+    };
     use kapsl_engine_api::EngineError;
+    use kapsl_engine_core::runtime::model::IdleReloadError;
+
+    #[test]
+    fn a_model_stopped_for_a_higher_weight_is_503_with_a_retry_hint() {
+        let error = IdleReloadError::Preempted {
+            message: "model 1 was stopped to make room for model 2".to_string(),
+        };
+        let (status, body) = idle_reload_error_reply(&error);
+        assert_eq!(status, warp::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "model_preempted");
+        assert_eq!(
+            body["error"],
+            "model 1 was stopped to make room for model 2"
+        );
+        assert_eq!(body["retry_after_seconds"], 15);
+
+        let response = idle_reload_error_response(&error);
+        assert_eq!(
+            response.status(),
+            warp::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(response.headers()["retry-after"], "15");
+    }
 
     #[test]
     fn test_status_code_for_engine_error_overloaded_and_timeout() {

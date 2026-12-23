@@ -1,6 +1,8 @@
 //! The host against a real adapter process: the example
 //! `managed_test_adapter`, installed as a pack in a temporary directory.
 
+use super::super::elastic_memory::ElasticPolicy;
+use super::super::launcher::{LaunchedAdapter, RunningAdapter};
 use super::*;
 use futures::StreamExt;
 use kapsl_core::Manifest;
@@ -13,19 +15,37 @@ use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing, LiveResize};
 use kapsl_engine_core::runtime::model::{
     InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
 };
+use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_kv_abi::KvCoordinator as _;
 use kapsl_managed_abi::{Capabilities, Descriptor, Method};
 use kapsl_monitor::metrics::KapslMetrics;
 use kapsl_pack_manifest::PackManifest;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod elastic;
+mod runner;
 mod runtime;
 
 const MODEL: u32 = 7;
 const REPLICA: u32 = 2;
+
+/// Tear down every replica of the model through its lifecycle, as the
+/// runtime does when it stops the model. Returns how many were torn down.
+fn tear_down_model(host: &ManagedPackHost, model_id: u32) -> Result<usize, String> {
+    let mut torn_down = 0;
+    for lifecycle in host.replica_lifecycles(model_id) {
+        match lifecycle.tear_down() {
+            TearDown::Proven => torn_down += 1,
+            TearDown::Unproven(reason) => return Err(reason),
+        }
+    }
+    Ok(torn_down)
+}
 
 /// The example Cargo builds next to the tests.
 fn adapter_binary() -> PathBuf {
@@ -102,6 +122,7 @@ fn descriptor_of(manifest: &PackManifest) -> Descriptor {
         concurrent_inference: manifest.capabilities.concurrent_inference,
         openai_wire: manifest.capabilities.openai_wire,
         kv_participation: manifest.capabilities.kv_participation,
+        elastic_memory: false,
     };
     let mut methods = vec![
         Method::Describe,
@@ -164,12 +185,12 @@ impl Fixture {
     /// defaults with these changes. The description follows the manifest
     /// unless `describe` makes it differ.
     fn with(sign: impl FnOnce(&mut PackManifest), describe: impl FnOnce(&mut Descriptor)) -> Self {
-        Self::build(sign, describe, Supervision::default(), false)
+        Self::build(sign, describe, Supervision::default(), false, |_| None)
     }
 
     /// The default pack on a host that supervises its adapters like this.
     fn supervised(supervision: Supervision) -> Self {
-        Self::build(|_| {}, |_| {}, supervision, false)
+        Self::build(|_| {}, |_| {}, supervision, false, |_| None)
     }
 
     /// A host that is connected to a KV control plane, with a pack that
@@ -180,6 +201,23 @@ impl Fixture {
             |_| {},
             supervision,
             true,
+            |_| None,
+        )
+    }
+
+    /// A pack with elastic memory on a host that knows it as one and
+    /// resizes its memory as `elastic_memory` says.
+    fn elastic(elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>) -> Self {
+        Self::build(
+            |_| {},
+            |descriptor| {
+                descriptor.capabilities.elastic_memory = true;
+                descriptor.methods.insert(Method::MemoryDemand);
+                descriptor.methods.insert(Method::ResizeMemory);
+            },
+            quick(),
+            false,
+            elastic_memory,
         )
     }
 
@@ -188,6 +226,7 @@ impl Fixture {
         describe: impl FnOnce(&mut Descriptor),
         supervision: Supervision,
         kv: bool,
+        elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
     ) -> Self {
         let mut manifest = signed_manifest();
         sign(&mut manifest);
@@ -214,6 +253,7 @@ impl Fixture {
             Some(&directory.path().join("state")),
             kv.then_some((None, 30_000)),
             supervision,
+            elastic_memory,
         )
         .unwrap()
         .host;
@@ -268,7 +308,7 @@ impl Fixture {
             })
             .collect::<Vec<_>>();
         let settings = PackSettings::for_pack(&package, &self.pack.manifest, &overrides).unwrap();
-        Arc::clone(&self.host).create_engine(
+        Arc::clone(&self.host).spin_up(
             &self.resources,
             PackReplicaRequest {
                 pack: &self.pack,
@@ -896,6 +936,21 @@ async fn a_pack_that_cannot_serve_is_refused_with_its_reason() {
         "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
          capability `batching` is false, the manifest says true"
     );
+    // No manifest this engine reads can sign elastic memory.
+    let claims_elastic_memory = Fixture::with(
+        |_| {},
+        |descriptor| {
+            descriptor.capabilities.elastic_memory = true;
+            descriptor
+                .methods
+                .extend([Method::MemoryDemand, Method::ResizeMemory]);
+        },
+    );
+    assert_eq!(
+        create_error(&claims_elastic_memory, json!({})),
+        "the adapter of fake-managed/cpu model 7 replica 2 does not match its signed manifest: \
+         capability `elastic_memory` is true, the manifest says false"
+    );
     let other_tasks = Fixture::with(
         |_| {},
         |descriptor| descriptor.tasks = vec!["generate".into()],
@@ -1100,6 +1155,83 @@ async fn a_replica_that_keeps_failing_is_given_up() {
     );
 }
 
+/// Runs adapters as processes, and says that they are not proven gone until
+/// `proven` is set.
+struct UnprovenStops {
+    proven: Arc<AtomicBool>,
+}
+
+struct UnprovenAdapter {
+    adapter: Box<dyn RunningAdapter>,
+    proven: Arc<AtomicBool>,
+}
+
+impl AdapterLauncher for UnprovenStops {
+    fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
+        let launched = ProcessLauncher.launch(spec)?;
+        Ok(LaunchedAdapter {
+            adapter: Box::new(UnprovenAdapter {
+                adapter: launched.adapter,
+                proven: Arc::clone(&self.proven),
+            }),
+            answers: launched.answers,
+            commands: launched.commands,
+        })
+    }
+}
+
+impl RunningAdapter for UnprovenAdapter {
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.adapter.try_wait()
+    }
+
+    fn stop(&self) -> bool {
+        self.adapter.stop() && self.proven.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn the_memory_of_an_adapter_stays_charged_until_it_is_proven_gone() {
+    let proven = Arc::new(AtomicBool::new(false));
+    let mut fixture = Fixture::supervised(quick());
+    Arc::get_mut(&mut fixture.host).unwrap().launcher = Arc::new(UnprovenStops {
+        proven: Arc::clone(&proven),
+    });
+    let host_bytes =
+        |engine: &dyn Engine| engine.actual_memory().bytes_for_domain(&MemoryDomain::Host);
+
+    // No adapter is started next to one that may still hold the memory.
+    let engine = fixture.serving(json!({ "exit_on_infer": true })).await;
+    assert!(engine.infer(&tensor(&[1])).is_err());
+    wait_until("the replica is given up", || {
+        health_error(&*engine).contains("failed and is not restarted")
+    });
+    let error = health_error(&*engine);
+    assert!(
+        error.ends_with("could not be proven gone, so its memory stays charged"),
+        "{error}"
+    );
+    assert_eq!(host_bytes(&*engine), 4096);
+    let log = fixture.adapter_log();
+    assert!(!log.contains("start 2"), "{log}");
+
+    // Tearing the replica down does not free it either, and can be tried
+    // again.
+    let error = tear_down_model(&fixture.host, MODEL).unwrap_err();
+    assert!(
+        error.contains("fake-managed/cpu model 7 replica 2 could not be stopped completely"),
+        "{error}"
+    );
+    let lifecycles = fixture.host.replica_lifecycles(MODEL);
+    assert_eq!(lifecycles.len(), 1);
+    assert_eq!(lifecycles[0].stage(), LifecycleStage::Stopping);
+    assert_eq!(host_bytes(&*engine), 4096);
+    proven.store(true, Ordering::SeqCst);
+    assert_eq!(tear_down_model(&fixture.host, MODEL), Ok(1));
+    assert_eq!(lifecycles[0].stage(), LifecycleStage::Gone);
+    assert!(engine.actual_memory().allocations.is_empty());
+}
+
 #[tokio::test]
 async fn stopping_a_replica_ends_the_replacement_of_its_adapter() {
     let fixture = Fixture::supervised(Supervision {
@@ -1283,6 +1415,7 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
         |_| {},
         quick(),
         false,
+        |_| None,
     );
     fixture.host.install_kv(kv_coordinator()).unwrap();
     assert_eq!(
@@ -1489,17 +1622,30 @@ async fn stopping_a_model_stops_the_adapters_of_its_replicas() {
         engine.health_check().unwrap();
     }
 
-    assert_eq!(fixture.host.shutdown_model(7), Ok(2));
+    // The runtime ends the replicas of a model through their lifecycles: it
+    // idles one that is to serve again, and tears down one that is not.
+    let lifecycles = fixture.host.replica_lifecycles(7);
+    assert_eq!(lifecycles.len(), 2);
+    for (replica_id, lifecycle) in lifecycles.iter().enumerate() {
+        assert_eq!(lifecycle.replica_id() as usize, replica_id);
+        assert_eq!(lifecycle.placement(), Placement::Process);
+        // Spun up, and no model is loaded.
+        assert_eq!(lifecycle.stage(), LifecycleStage::Starting);
+    }
+    assert_eq!(lifecycles[0].idle(), TearDown::Proven);
+    assert_eq!(lifecycles[0].stage(), LifecycleStage::Idle);
+    assert_eq!(lifecycles[1].tear_down(), TearDown::Proven);
+    assert_eq!(lifecycles[1].stage(), LifecycleStage::Gone);
     assert!(first.health_check().is_err());
     assert!(second.health_check().is_err());
     other.health_check().unwrap();
-    // Nothing of the model is left to stop.
-    assert_eq!(fixture.host.shutdown_model(7), Ok(0));
+    // Nothing of the model is left to end.
+    assert!(fixture.host.replica_lifecycles(7).is_empty());
 
     // An engine that is dropped stops its adapter itself.
     let dropped = create(9, 0);
     drop(dropped);
-    assert_eq!(fixture.host.shutdown_model(9), Ok(0));
+    assert!(fixture.host.replica_lifecycles(9).is_empty());
 
     assert_eq!(fixture.host.shutdown_all(), Ok(1));
     assert!(other.health_check().is_err());

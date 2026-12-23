@@ -4,7 +4,9 @@
 use crate::runtime::config::optional_env_var;
 use crate::runtime::env::COTENANCY_GUARD_ENV;
 use crate::runtime::resources::gpu_sampler::{run_blocking_with_timeout, run_command_with_timeout};
+use kapsl_hal::device::{Device, DeviceBackend};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, System};
 
@@ -14,20 +16,22 @@ use sysinfo::{Pid, System};
 /// from the KV pool's effective ceiling so kapsl throttles concurrency instead
 /// of OOMing the neighbor.
 ///
-/// Shells out to `nvidia-smi` twice: once to map each GPU's UUID to its device
-/// index (the compute-apps query reports UUID, not index), then to enumerate
-/// running compute apps. Our own PID is excluded. Returns an empty map on any
-/// failure so callers treat "no signal" as "no co-tenant" and default,
-/// single-tenant behavior is unchanged.
+/// Shells out to `nvidia-smi` once, to enumerate running compute apps. That
+/// query reports a GPU's UUID, not its index, so `uuid_to_index` (see
+/// [`gpu_uuid_index`]) bridges the two. Our own PID is excluded. Returns an
+/// empty map on any failure so callers treat "no signal" as "no co-tenant" and
+/// default, single-tenant behavior is unchanged.
 ///
 /// Caveat: under CUDA MPS every client's memory is attributed to the MPS server
 /// PID, so per-process filtering collapses. In that mode callers should fall
 /// back to device-wide `memory.used` minus kapsl's own known block bytes.
 ///
-/// Blocking: each `nvidia-smi` call is bounded by `smi_timeout`, and callers
+/// Blocking: the `nvidia-smi` call is bounded by `smi_timeout`, and callers
 /// run it via [`sample_foreign_vram_async`].
-pub(super) fn sample_foreign_vram(smi_timeout: Duration) -> HashMap<usize, usize> {
-    let uuid_to_index = query_gpu_uuid_index(smi_timeout);
+pub(super) fn sample_foreign_vram(
+    uuid_to_index: &HashMap<String, usize>,
+    smi_timeout: Duration,
+) -> HashMap<usize, usize> {
     if uuid_to_index.is_empty() {
         return HashMap::new();
     }
@@ -59,7 +63,7 @@ pub(super) fn sample_foreign_vram(smi_timeout: Duration) -> HashMap<usize, usize
     }
     let own_pid = std::process::id();
     let mut parent_of = sysinfo_parent_lookup();
-    aggregate_foreign_vram(&stdout, &uuid_to_index, |pid| {
+    aggregate_foreign_vram(&stdout, uuid_to_index, |pid| {
         is_own_process(pid, own_pid, &mut parent_of)
     })
 }
@@ -128,42 +132,35 @@ pub(super) fn compute_apps_show_mps(stdout: &str) -> bool {
     })
 }
 
-/// Map each GPU's UUID to its device index. The compute-apps query reports a
-/// UUID rather than the index the rest of the runtime keys on, so this bridges
-/// the two. Empty on any failure.
-fn query_gpu_uuid_index(smi_timeout: Duration) -> HashMap<String, usize> {
-    run_command_with_timeout(
-        "nvidia-smi",
-        &["--query-gpu=uuid,index", "--format=csv,noheader,nounits"],
-        smi_timeout,
-    )
-    .map(|stdout| parse_uuid_index(&stdout))
-    .unwrap_or_default()
+/// Map each CUDA device's UUID to its device index, from the inventory
+/// `kapsl-hal` probed at startup. The compute-apps query reports a UUID rather
+/// than the index the rest of the runtime keys on, so this bridges the two. A
+/// device whose UUID the driver did not report is left out, so its rows are
+/// skipped; with no UUID at all the probe reports nothing.
+pub(crate) fn gpu_uuid_index(devices: &[Device]) -> HashMap<String, usize> {
+    devices
+        .iter()
+        .filter(|device| device.backend == DeviceBackend::Cuda)
+        .filter_map(|device| {
+            let uuid = device.partition_id.as_deref()?.trim();
+            (!uuid.is_empty()).then(|| (uuid.to_string(), device.id))
+        })
+        .collect()
 }
 
 /// [`sample_foreign_vram`] on the blocking pool. A timeout yields an empty map,
 /// the same "no co-tenant signal" a failed probe already produced.
-pub(crate) async fn sample_foreign_vram_async(smi_timeout: Duration) -> HashMap<usize, usize> {
-    // Two sequential bounded calls.
-    run_blocking_with_timeout(smi_timeout * 2, move || sample_foreign_vram(smi_timeout))
-        .await
-        .unwrap_or_default()
-}
-
-/// Parse `nvidia-smi --query-gpu=uuid,index` CSV into a UUID→index map. Split
-/// from the command invocation so it is unit-testable without a GPU.
-pub(super) fn parse_uuid_index(stdout: &str) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for line in stdout.lines() {
-        let mut parts = line.split(',');
-        let (Some(uuid), Some(index)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if let Ok(index) = index.trim().parse::<usize>() {
-            map.insert(uuid.trim().to_string(), index);
-        }
-    }
-    map
+pub(crate) async fn sample_foreign_vram_async(
+    uuid_to_index: Arc<HashMap<String, usize>>,
+    smi_timeout: Duration,
+) -> HashMap<usize, usize> {
+    // The call is bounded by `smi_timeout`; the margin lets it report its own
+    // timeout first.
+    run_blocking_with_timeout(smi_timeout * 2, move || {
+        sample_foreign_vram(&uuid_to_index, smi_timeout)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Sum per-process VRAM by device index, excluding Kapsl's own processes
