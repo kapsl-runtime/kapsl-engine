@@ -18,6 +18,7 @@ use crate::runtime::memory::{
     MemoryAllocationClass, MemoryAuthority, MemoryClaim, MemoryDomain, MemoryLease, MemoryOwner,
     MemoryPlan,
 };
+use kapsl_engine_api::MemoryAllocation;
 use std::sync::Arc;
 
 /// What one elastic allocation of a model replica holds above its smallest
@@ -45,6 +46,23 @@ impl ElasticMemoryLease {
             row: MemoryClaim::external(domain, owner, class, allocation_id, 0),
             bytes: 0,
         }
+    }
+
+    /// An empty lease for `allocation`, a row of the memory plan of
+    /// `owner`'s backend. The row's own bytes are the model's lease's to
+    /// pay; what the allocation holds above them is charged here.
+    pub fn for_allocation(
+        authority: &Arc<MemoryAuthority>,
+        owner: MemoryOwner,
+        allocation: &MemoryAllocation,
+    ) -> Self {
+        Self::new(
+            authority,
+            owner,
+            MemoryDomain::from_backend(&allocation.domain),
+            MemoryAllocationClass::from_backend(allocation.class),
+            allocation.allocation_id.clone(),
+        )
     }
 
     pub fn owner(&self) -> MemoryOwner {

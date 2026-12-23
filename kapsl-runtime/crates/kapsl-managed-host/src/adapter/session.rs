@@ -12,7 +12,8 @@ use kapsl_engine_api::{
     MemoryReport,
 };
 use kapsl_managed_abi::{
-    Admission, Command, Descriptor, ErrorCode, Initialize, InstanceIdentity, Request, Response,
+    Admission, Command, Descriptor, ElasticAllocation, ErrorCode, Initialize, InstanceIdentity,
+    Request, Response,
 };
 use kapsl_pack_manifest::PackManifest;
 use std::collections::BTreeSet;
@@ -33,6 +34,9 @@ const UNLOAD_DEADLINE: Duration = Duration::from_secs(60);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// The reports the engine samples while the model serves.
 const REPORT_DEADLINE: Duration = Duration::from_secs(2);
+/// For a smaller grant the adapter first waits for the device work that
+/// uses the memory.
+const RESIZE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Run work that waits for the adapter. On a worker of a multi-threaded
 /// runtime the runtime is told, so its other tasks keep running.
@@ -55,11 +59,14 @@ pub(crate) struct AdapterSession {
 
 impl AdapterSession {
     /// Start the pack's adapter and check what it says it is.
+    /// `elastic_memory` is whether the pack has elastic memory: the manifest
+    /// format this engine reads cannot say so.
     pub(crate) fn start(
         launcher: &dyn AdapterLauncher,
         spec: &AdapterProcessSpec,
         owner: InstanceIdentity,
         manifest: &PackManifest,
+        elastic_memory: bool,
     ) -> Result<Self, String> {
         let label = spec.label.clone();
         let LaunchedAdapter {
@@ -85,7 +92,7 @@ impl AdapterSession {
                 ))
             }
         };
-        check_descriptor(&descriptor, manifest).map_err(|reason| {
+        check_descriptor(&descriptor, manifest, elastic_memory).map_err(|reason| {
             format!("the adapter of {label} does not match its signed manifest: {reason}")
         })?;
         Ok(Self {
@@ -227,6 +234,26 @@ impl AdapterSession {
         }
     }
 
+    /// What the elastic allocations of the loaded model hold and could use.
+    /// Only for a pack with elastic memory.
+    pub(crate) fn memory_demand(&self) -> Result<Vec<ElasticAllocation>, EngineError> {
+        match self.ask(Command::MemoryDemand, REPORT_DEADLINE)? {
+            Response::MemoryDemand { allocations } => Ok(allocations),
+            _ => Err(self.wrong_answer()),
+        }
+    }
+
+    /// Replace the model's grant. The adapter answers with the memory it
+    /// holds then, which is inside the new grant. Only for a pack with
+    /// elastic memory.
+    pub(crate) fn resize_memory(&self, admission: Admission) -> Result<MemoryReport, ChannelError> {
+        let command = Command::ResizeMemory { admission };
+        match blocking(|| self.channel.call(command, RESIZE_DEADLINE))? {
+            Response::Memory { report } => Ok(report),
+            _ => Err(ChannelError::Closed(self.wrong_answer().to_string())),
+        }
+    }
+
     pub(crate) fn metrics(&self) -> Result<EngineMetrics, EngineError> {
         match self.ask(Command::Metrics, REPORT_DEADLINE)? {
             Response::Metrics { metrics } => Ok(metrics),
@@ -339,6 +366,7 @@ impl AdapterSession {
 pub(super) fn check_descriptor(
     descriptor: &Descriptor,
     manifest: &PackManifest,
+    elastic_memory: bool,
 ) -> Result<(), String> {
     descriptor.validate()?;
     for (key, described, signed) in [
@@ -405,9 +433,13 @@ pub(super) fn check_descriptor(
             ));
         }
     }
-    // A manifest this engine reads cannot declare elastic memory.
-    if described.elastic_memory {
-        return Err("capability `elastic_memory` is true, the manifest says false".to_string());
+    // The manifest format this engine reads cannot declare elastic memory,
+    // so the host says whether the pack has it.
+    if described.elastic_memory != elastic_memory {
+        return Err(format!(
+            "capability `elastic_memory` is {}, the manifest says {elastic_memory}",
+            described.elastic_memory
+        ));
     }
     Ok(())
 }

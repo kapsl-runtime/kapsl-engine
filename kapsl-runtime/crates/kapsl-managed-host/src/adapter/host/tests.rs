@@ -1,6 +1,7 @@
 //! The host against a real adapter process: the example
 //! `managed_test_adapter`, installed as a pack in a temporary directory.
 
+use super::super::elastic_memory::ElasticPolicy;
 use super::super::launcher::{LaunchedAdapter, RunningAdapter};
 use super::*;
 use futures::StreamExt;
@@ -26,6 +27,7 @@ use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod elastic;
 mod runner;
 mod runtime;
 
@@ -183,12 +185,12 @@ impl Fixture {
     /// defaults with these changes. The description follows the manifest
     /// unless `describe` makes it differ.
     fn with(sign: impl FnOnce(&mut PackManifest), describe: impl FnOnce(&mut Descriptor)) -> Self {
-        Self::build(sign, describe, Supervision::default(), false)
+        Self::build(sign, describe, Supervision::default(), false, |_| None)
     }
 
     /// The default pack on a host that supervises its adapters like this.
     fn supervised(supervision: Supervision) -> Self {
-        Self::build(|_| {}, |_| {}, supervision, false)
+        Self::build(|_| {}, |_| {}, supervision, false, |_| None)
     }
 
     /// A host that is connected to a KV control plane, with a pack that
@@ -199,6 +201,23 @@ impl Fixture {
             |_| {},
             supervision,
             true,
+            |_| None,
+        )
+    }
+
+    /// A pack with elastic memory on a host that knows it as one and
+    /// resizes its memory as `elastic_memory` says.
+    fn elastic(elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>) -> Self {
+        Self::build(
+            |_| {},
+            |descriptor| {
+                descriptor.capabilities.elastic_memory = true;
+                descriptor.methods.insert(Method::MemoryDemand);
+                descriptor.methods.insert(Method::ResizeMemory);
+            },
+            quick(),
+            false,
+            elastic_memory,
         )
     }
 
@@ -207,6 +226,7 @@ impl Fixture {
         describe: impl FnOnce(&mut Descriptor),
         supervision: Supervision,
         kv: bool,
+        elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
     ) -> Self {
         let mut manifest = signed_manifest();
         sign(&mut manifest);
@@ -233,6 +253,7 @@ impl Fixture {
             Some(&directory.path().join("state")),
             kv.then_some((None, 30_000)),
             supervision,
+            elastic_memory,
         )
         .unwrap()
         .host;
@@ -1394,6 +1415,7 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
         |_| {},
         quick(),
         false,
+        |_| None,
     );
     fixture.host.install_kv(kv_coordinator()).unwrap();
     assert_eq!(

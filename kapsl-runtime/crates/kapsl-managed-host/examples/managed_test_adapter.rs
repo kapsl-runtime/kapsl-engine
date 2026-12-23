@@ -15,12 +15,13 @@ use kapsl_engine_api::{
 };
 use kapsl_managed_abi::{
     read_frame, write_frame, Admission, BatchingMode, BatchingPolicy, Command, Descriptor,
-    Envelope, ErrorCode, Failure, Initialize, Input, InstanceIdentity, Output, Request, Response,
-    ResultItem,
+    ElasticAllocation, Envelope, ErrorCode, Failure, Initialize, Input, InstanceIdentity, Output,
+    Request, Response, ResultItem,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,6 +46,33 @@ struct Settings {
     exit_on_infer: bool,
     /// Makes `cancel` succeed without stopping anything.
     ignore_cancel: bool,
+    /// The sizes the model's elastic workspace can have, ascending. The
+    /// model has the workspace when the engine turned elastic memory on.
+    workspace_steps: Vec<usize>,
+    /// A JSON file with the steps `required` and `wanted` of the memory
+    /// demand. Without the file both are the smallest step.
+    workspace_demand_file: Option<PathBuf>,
+    /// Makes `resize_memory` answer that it cannot follow the grant.
+    refuse_resize: bool,
+    /// Makes the process exit, without an answer, when asked to resize.
+    exit_on_resize: bool,
+}
+
+/// The allocation id of the model's elastic workspace.
+const WORKSPACE: &str = "workspace";
+
+/// What a test wrote into `workspace_demand_file`.
+#[derive(Deserialize)]
+struct WorkspaceDemand {
+    required: usize,
+    wanted: usize,
+}
+
+/// The steps the waiting work needs and the recent work could have used, if
+/// a test wrote them down.
+fn workspace_demand(settings: &Settings) -> Option<WorkspaceDemand> {
+    let written = std::fs::read(settings.workspace_demand_file.as_ref()?).ok()?;
+    serde_json::from_slice(&written).ok()
 }
 
 /// The settings of this start: the pack's settings, with those under
@@ -81,6 +109,8 @@ fn count_start() -> u64 {
 struct State {
     initialized: Option<(Settings, Initialize)>,
     loaded: bool,
+    /// The step the model's elastic workspace has. Zero without one.
+    workspace: usize,
     active: HashSet<u64>,
     cancelled: HashSet<u64>,
     peak_active: usize,
@@ -132,6 +162,25 @@ fn host_report(allocation_id: &str, class: MemoryAllocationClass, bytes: usize) 
     MemoryReport::single(allocation_id, MemoryDomain::Host, class, bytes)
 }
 
+/// What the model holds: its weights, and its elastic workspace of
+/// `workspace` bytes if it has one.
+fn model_report(settings: &Settings, workspace: usize) -> MemoryReport {
+    let mut report = host_report(
+        "weights",
+        MemoryAllocationClass::PersistentWeights,
+        Adapter::planned_bytes(settings),
+    );
+    if workspace != 0 {
+        let row = host_report(
+            WORKSPACE,
+            MemoryAllocationClass::TransientWorkspace,
+            workspace,
+        );
+        report.allocations.extend(row.allocations);
+    }
+    report
+}
+
 fn reversed(tensor: &BinaryTensorPacket) -> BinaryTensorPacket {
     let mut tensor = tensor.clone();
     tensor.data.reverse();
@@ -180,6 +229,12 @@ impl Adapter {
 
     fn planned_bytes(settings: &Settings) -> usize {
         settings.planned_bytes.unwrap_or(4096)
+    }
+
+    /// The smallest step of the model's elastic workspace. Zero for a model
+    /// without one.
+    fn smallest_workspace(settings: &Settings) -> usize {
+        settings.workspace_steps.first().copied().unwrap_or(0)
     }
 
     /// Work on a request in a thread of its own, so the command reader stays
@@ -240,7 +295,11 @@ impl Adapter {
                                 format!("this pack does not have that setting: {error}"),
                             )
                         })
-                        .map(|settings| {
+                        .map(|mut settings| {
+                            if !config.elastic_memory {
+                                // The model then has no elastic workspace.
+                                settings.workspace_steps.clear();
+                            }
                             state.initialized = Some((settings, config));
                             Response::Ack
                         })
@@ -251,11 +310,7 @@ impl Adapter {
             Command::PlannedMemory { .. } => out.reply(
                 id,
                 self.settings().map(|settings| Response::Memory {
-                    report: host_report(
-                        "weights",
-                        MemoryAllocationClass::PersistentWeights,
-                        Self::planned_bytes(&settings),
-                    ),
+                    report: model_report(&settings, Self::smallest_workspace(&settings)),
                 }),
             ),
             Command::Load { admission, .. } => {
@@ -263,7 +318,8 @@ impl Adapter {
                     if let Some(message) = settings.load_error {
                         return Err(failure(ErrorCode::BackendError, message));
                     }
-                    let needed = Self::planned_bytes(&settings);
+                    let workspace = Self::smallest_workspace(&settings);
+                    let needed = Self::planned_bytes(&settings) + workspace;
                     let admitted = admission.limits.bytes_for_domain(&MemoryDomain::Host);
                     if needed > admitted {
                         return Err(failure(
@@ -273,7 +329,9 @@ impl Adapter {
                             ),
                         ));
                     }
-                    self.state.lock().unwrap().loaded = true;
+                    let mut state = self.state.lock().unwrap();
+                    state.loaded = true;
+                    state.workspace = workspace;
                     Ok(Response::Ack)
                 });
                 out.reply(id, outcome);
@@ -416,16 +474,15 @@ impl Adapter {
             }
             Command::ActualMemory => out.reply(
                 id,
-                self.settings().map(|settings| Response::Memory {
-                    report: if self.state.lock().unwrap().loaded {
-                        host_report(
-                            "weights",
-                            MemoryAllocationClass::PersistentWeights,
-                            Self::planned_bytes(&settings),
-                        )
-                    } else {
-                        MemoryReport::default()
-                    },
+                self.settings().map(|settings| {
+                    let state = self.state.lock().unwrap();
+                    Response::Memory {
+                        report: if state.loaded {
+                            model_report(&settings, state.workspace)
+                        } else {
+                            MemoryReport::default()
+                        },
+                    }
                 }),
             ),
             Command::Metrics => out.reply(
@@ -504,13 +561,67 @@ impl Adapter {
                     "this pack has no KV report of that kind",
                 )),
             ),
-            Command::MemoryDemand | Command::ResizeMemory { .. } => out.reply(
+            Command::MemoryDemand => out.reply(
                 id,
-                Err(failure(
-                    ErrorCode::Unsupported,
-                    "this pack has no elastic memory",
-                )),
+                self.settings().map(|settings| {
+                    let state = self.state.lock().unwrap();
+                    let smallest = Self::smallest_workspace(&settings);
+                    let allocations = if state.loaded && smallest != 0 {
+                        let demand = workspace_demand(&settings).unwrap_or(WorkspaceDemand {
+                            required: smallest,
+                            wanted: smallest,
+                        });
+                        vec![ElasticAllocation {
+                            allocation_id: WORKSPACE.to_string(),
+                            domain: MemoryDomain::Host,
+                            steps: settings.workspace_steps.clone(),
+                            held: state.workspace,
+                            required: demand.required,
+                            wanted: demand.wanted,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    Response::MemoryDemand { allocations }
+                }),
             ),
+            Command::ResizeMemory { admission } => {
+                let outcome = self.loaded().and_then(|settings| {
+                    if settings.exit_on_resize {
+                        std::process::exit(3);
+                    }
+                    if settings.refuse_resize {
+                        return Err(failure(
+                            ErrorCode::ResourceExhausted,
+                            "the model cannot follow the grant",
+                        ));
+                    }
+                    let granted = admission
+                        .limits
+                        .allocations
+                        .iter()
+                        .find(|row| row.allocation_id == WORKSPACE)
+                        .map_or(0, |row| row.bytes);
+                    // The model takes all its grant allows.
+                    let held = settings
+                        .workspace_steps
+                        .iter()
+                        .copied()
+                        .filter(|step| *step <= granted)
+                        .next_back();
+                    let Some(held) = held else {
+                        return Err(failure(
+                            ErrorCode::ResourceExhausted,
+                            format!("no step of the workspace fits into {granted} bytes"),
+                        ));
+                    };
+                    self.state.lock().unwrap().workspace = held;
+                    Ok(Response::Memory {
+                        report: model_report(&settings, held),
+                    })
+                });
+                out.reply(id, outcome);
+            }
             Command::Health => out.reply(
                 id,
                 self.settings().map(|settings| Response::Health {

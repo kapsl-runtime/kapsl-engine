@@ -1,11 +1,12 @@
 //! The host of managed backend packs: it starts the adapter of each replica
 //! and gives the runtime an engine that talks to it.
 
+use super::elastic_memory::ElasticPolicy;
 use super::engine::ManagedPackEngine;
 use super::gauges::ReplicaGauges;
 use super::kv::{participant_base, KvLink};
 use super::kv_resize::ResizePolicy;
-use super::launch::Launch;
+use super::launch::{ElasticLaunch, GrowthReports, Launch};
 use super::launcher::AdapterLauncher;
 use super::lifecycle::{ManagedLifecycle, Replicas};
 use super::process::{AdapterProcessSpec, ProcessLauncher, STOP_GRACE};
@@ -23,7 +24,7 @@ use kapsl_engine_core::runtime::resources::{
 };
 use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
-use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode};
+use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, ExecutionMode, PackManifest};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,17 @@ pub struct ManagedPackHost {
     /// Wakes the supervisors of the host's replicas when the KV control
     /// plane turns a reservation away for lack of mapped memory.
     kv_demand_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Where the host's replicas report memory that could not grow.
+    growth: Arc<GrowthReports>,
+    /// How the elastic memory of a pack is resized, for a pack that has
+    /// elastic memory.
+    elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
+}
+
+/// Whether the pack's signed manifest declares elastic memory. The manifest
+/// format this engine reads has no such capability, so no pack does yet.
+fn declares_elastic_memory(_manifest: &PackManifest) -> Option<ElasticPolicy> {
+    None
 }
 
 impl Drop for ManagedPackHost {
@@ -74,7 +86,13 @@ impl ManagedPackHost {
     /// This host is not connected to a KV control plane, so it refuses a
     /// pack whose backend takes its KV memory from the engine.
     pub fn new(state_dir: Option<&Path>) -> Result<Arc<Self>, String> {
-        Self::build(state_dir, None, Supervision::default()).map(|prepared| prepared.host)
+        Self::build(
+            state_dir,
+            None,
+            Supervision::default(),
+            declares_elastic_memory,
+        )
+        .map(|prepared| prepared.host)
     }
 
     /// A host whose backends can take their KV memory from the engine.
@@ -91,15 +109,18 @@ impl ManagedPackHost {
             state_dir,
             Some((requested_control_socket, lease_ttl_ms)),
             Supervision::default(),
+            declares_elastic_memory,
         )
     }
 
     /// `kv` is the requested control socket and the lease time of a host
-    /// that is connected to the KV control plane.
+    /// that is connected to the KV control plane. `elastic_memory` says
+    /// which packs have elastic memory, and when it is resized.
     pub(crate) fn build(
         state_dir: Option<&Path>,
         kv: Option<(Option<&Path>, u64)>,
         supervision: Supervision,
+        elastic_memory: fn(&PackManifest) -> Option<ElasticPolicy>,
     ) -> Result<PreparedManagedPackHost, String> {
         let process = std::process::id();
         let runtime_root = match state_dir {
@@ -126,6 +147,8 @@ impl ManagedPackHost {
             supervision,
             kv,
             kv_demand_watch: Mutex::new(None),
+            growth: Arc::default(),
+            elastic_memory,
         });
         Ok(PreparedManagedPackHost {
             host,
@@ -282,7 +305,7 @@ impl PackHost for ManagedPackHost {
     /// through the engine this returns.
     fn spin_up(
         self: Arc<Self>,
-        _resources: &RuntimeResources,
+        resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
     ) -> Result<Box<dyn Engine>, String> {
         let manifest = &replica.pack.manifest;
@@ -378,6 +401,13 @@ impl PackHost for ManagedPackHost {
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
         };
+        // What a grant allows above the model's plan is charged to the
+        // replica, next to the lease of its plan.
+        let elastic = (self.elastic_memory)(manifest).map(|policy| ElasticLaunch {
+            authority: Arc::clone(resources.memory()),
+            owner: MemoryOwner::new(model_id, replica_id),
+            policy,
+        });
         let gauges = ReplicaGauges::new(
             replica.metrics.clone(),
             &manifest.backend,
@@ -402,8 +432,7 @@ impl PackHost for ManagedPackHost {
                         &replica.kv.live_resize,
                     )
                 }),
-                // No pack of this engine can declare elastic memory yet.
-                elastic_memory: false,
+                elastic_memory: elastic.is_some(),
             },
             model_id,
             replica_id,
@@ -421,6 +450,8 @@ impl PackHost for ManagedPackHost {
                 LiveResize::On(live_resize) => Some(ResizePolicy::from(&live_resize)),
                 LiveResize::Unset => Some(ResizePolicy::default()),
             },
+            growth: Arc::clone(&self.growth),
+            elastic,
             gauges,
         };
         let replica = ManagedReplica::start(launch, self.supervision)?;
@@ -441,15 +472,22 @@ impl PackHost for ManagedPackHost {
     }
 
     fn install_kv_growth_demand(&self, sender: tokio::sync::mpsc::Sender<KvGrowthDemand>) {
-        if let Some(kv) = &self.kv {
-            kv.install_growth_demand(sender);
-        }
+        self.growth.install(sender);
     }
 
-    /// Whether a pool of the model can still grow in place: the engine can
-    /// resize it, and it is below its maximum or growing. Then more load
-    /// is no reason yet for another replica.
+    /// Whether memory of the model can still grow in place: a KV pool the
+    /// engine can resize that is below its maximum or growing, or an elastic
+    /// allocation below its largest step. Then more load is no reason yet
+    /// for another replica.
     fn model_has_live_resize_headroom(&self, model_id: u32) -> bool {
+        let elastic = self
+            .live_replicas()
+            .into_iter()
+            .filter(|replica| replica.model_id() == model_id)
+            .any(|replica| replica.elastic_memory_has_headroom());
+        if elastic {
+            return true;
+        }
         let Some(coordinator) = self.coordinator() else {
             return false;
         };
@@ -488,27 +526,41 @@ impl PackHost for ManagedPackHost {
     /// now, each with the floor it may be trimmed to. A pool qualifies
     /// when the coordinator can resize it and its backend holds no
     /// sequence: only then is its tail known to be free.
+    ///
+    /// A replica with elastic memory offers, the same way, what its waiting
+    /// work does not need.
     fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
-        let Some(coordinator) = self.coordinator() else {
-            return Vec::new();
+        let mut candidates: Vec<_> = match self.coordinator() {
+            Some(coordinator) => self
+                .kv_replicas()
+                .into_iter()
+                .filter(|replica| replica.model_id() == model_id)
+                .filter_map(|replica| {
+                    let base = replica.participant_base();
+                    let resize = coordinator.managed_resize_snapshot(base).ok()??;
+                    let devices = coordinator.managed_kv_snapshot(base).ok()?;
+                    let candidate = kv_trim_candidate(base, &resize, &devices)?;
+                    Some((replica.replica_id(), candidate))
+                })
+                .collect(),
+            None => Vec::new(),
         };
-        self.kv_replicas()
-            .into_iter()
-            .filter(|replica| replica.model_id() == model_id)
-            .filter_map(|replica| {
-                let base = replica.participant_base();
-                let resize = coordinator.managed_resize_snapshot(base).ok()??;
-                let devices = coordinator.managed_kv_snapshot(base).ok()?;
-                let candidate = kv_trim_candidate(base, &resize, &devices)?;
-                Some((replica.replica_id(), candidate))
-            })
-            .collect()
+        candidates.extend(
+            self.live_replicas()
+                .into_iter()
+                .filter(|replica| replica.model_id() == model_id)
+                .filter_map(|replica| {
+                    Some((replica.replica_id(), replica.elastic_trim_candidate()?))
+                }),
+        );
+        candidates
     }
 
     fn has_kv_participant(&self, participant_id: &str) -> bool {
-        self.kv_replicas()
-            .iter()
-            .any(|replica| replica.participant_base() == participant_id)
+        self.live_replicas().iter().any(|replica| {
+            (replica.takes_kv() && replica.participant_base() == participant_id)
+                || replica.elastic_charges().owns(participant_id)
+        })
     }
 
     /// What the KV control plane last refused the backend of the replica.
@@ -536,6 +588,20 @@ impl PackHost for ManagedPackHost {
         target_block_count: u64,
         timeout: Duration,
     ) -> Result<u64, String> {
+        // An elastic allocation is trimmed by the adapter that holds it,
+        // within the deadline of a resize.
+        let elastic = self
+            .live_replicas()
+            .into_iter()
+            .find(|replica| replica.elastic_charges().owns(participant_id));
+        if let Some(replica) = elastic {
+            let participant_id = participant_id.to_string();
+            return tokio::task::spawn_blocking(move || {
+                replica.trim_elastic_memory(&participant_id, target_block_count)
+            })
+            .await
+            .map_err(|error| format!("the trim of elastic memory did not finish: {error}"))?;
+        }
         let coordinator = self.coordinator().ok_or_else(|| {
             "the host of managed packs has no KV coordinator installed".to_string()
         })?;
