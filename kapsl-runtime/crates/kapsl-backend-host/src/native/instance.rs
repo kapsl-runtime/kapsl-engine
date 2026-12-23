@@ -10,6 +10,7 @@ use crate::native::{
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::{CancellationToken, EngineError};
+use kapsl_engine_core::blocking::blocking;
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::ffi::c_void;
@@ -239,6 +240,37 @@ impl NativePackInstance {
     /// requests after another instead of side by side.
     pub(super) fn report_guard(&self) -> NativeCallGuard<'_> {
         self.inference_guard()
+    }
+
+    /// The report guard, unless a call holds the pack: a request that runs
+    /// in a pack without concurrent inference, or a lifecycle call.
+    pub(super) fn try_report_guard(&self) -> Option<NativeCallGuard<'_>> {
+        if self.pack.api.capabilities & KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE == 0 {
+            return self.try_exclusive_guard();
+        }
+        let read = match self.call_lock.try_read() {
+            Ok(read) => read,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(NativeCallGuard {
+            _read: Some(read),
+            _write: None,
+        })
+    }
+
+    /// The report guard for a report that must be answered now. Reports are
+    /// asked from the async runtime; a wait for the pack happens off its
+    /// worker, so the runtime's other tasks keep running (engine #571).
+    pub(super) fn wait_report_guard(&self) -> NativeCallGuard<'_> {
+        self.try_report_guard()
+            .unwrap_or_else(|| blocking(|| self.report_guard()))
+    }
+
+    /// The exclusive guard, waiting for it off the async runtime's worker.
+    pub(super) fn wait_exclusive_guard(&self) -> NativeCallGuard<'_> {
+        self.try_exclusive_guard()
+            .unwrap_or_else(|| blocking(|| self.exclusive_guard()))
     }
 
     pub(super) fn exclusive_guard(&self) -> NativeCallGuard<'_> {

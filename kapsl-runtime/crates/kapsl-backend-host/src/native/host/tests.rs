@@ -155,7 +155,7 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
         settings.as_object(),
     )
     .unwrap();
-    let engine = NativePackedEngine { instance };
+    let engine = NativePackedEngine::new(instance);
     let received: serde_json::Value = engine
         .instance
         .call_json_report(engine.instance.pack.api.model_info.unwrap())
@@ -256,7 +256,7 @@ fn registered_replica(
         &serde_json::Map::new(),
     )
     .unwrap();
-    let engine = NativePackedEngine { instance };
+    let engine = NativePackedEngine::new(instance);
     host.register(9, 1, &engine.instance);
     let mut lifecycles = host.replica_lifecycles(9);
     assert_eq!(lifecycles.len(), 1);
