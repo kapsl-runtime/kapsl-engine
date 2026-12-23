@@ -78,8 +78,9 @@ pub(crate) struct Launch {
     /// the replica's backend. It lasts over the replica's restarts.
     pub(crate) kv_fence: Option<Arc<ManagedKvReadinessFence>>,
     /// When the engine resizes the KV pool of the replica's backend: the
-    /// package's thresholds, or the defaults.
-    pub(super) resize_policy: ResizePolicy,
+    /// package's thresholds, or the defaults. `None` when the package
+    /// turned live resize off: the pool keeps the size it registered with.
+    pub(super) resize_policy: Option<ResizePolicy>,
     /// Where the replica reports memory that could not grow for lack of
     /// room.
     pub(crate) growth: Arc<GrowthReports>,

@@ -65,6 +65,10 @@ pub(crate) enum KapslCommand {
     Try(TryCommandArgs),
     /// Stop, unload, and unregister a model from a running Kapsl Engine
     RemoveModel(RemoveModelCommandArgs),
+    /// Serve a backend pack's library to the engine that started this
+    /// process (internal)
+    #[command(hide = true)]
+    PackRunner(PackRunnerCommandArgs),
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@
 # two pack routes: the baseline with installed packs only
 # (KAPSL_LAZY_BACKENDS=0), the candidate with the default activation. Both
 # must activate the pack and return identical tensors; the performance mode
-# also compares their throughput, latency, memory and startup.
+# also compares their throughput, latency, memory and startup. The smoke mode
+# then serves the model once more with the pack in a process of its own
+# (`--placement process`), which must answer with the same bytes.
 set -euo pipefail
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
@@ -473,6 +475,16 @@ if failures:
     raise SystemExit("; ".join(failures))
 PY
   certification_status=$smoke_validation_status
+
+  # One pack, two placements: inside the engine, then in a process of its own.
+  placement_status=0
+  PYTHONDONTWRITEBYTECODE=1 "$python_bin" "$repo_root/.github/scripts/smoke-pack-placement.py" \
+    --config "$config_path" \
+    --output-dir "$evidence_dir" || placement_status=$?
+  rm -f "$evidence_dir/kapsl.sock"
+  if [ "$certification_status" = 0 ]; then
+    certification_status=$placement_status
+  fi
 fi
 
 "$python_bin" - \

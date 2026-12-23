@@ -1,12 +1,22 @@
 //! The host of native packs: it loads each pack's library once and builds
 //! engines on it.
 
+#[cfg(unix)]
+use crate::native::imported_kv::{CurrentImportedPool, ImportedKvEngine};
 use crate::native::kv_native::NativeKvHost;
-use crate::native::{load_native_backend_pack, native_pack_engine, ActiveNativePack};
+use crate::native::lifecycle::NativeReplica;
+use crate::native::{
+    load_native_backend_pack, native_pack_engine, ActiveNativePack, NativePackInstance,
+    NativePackedEngine,
+};
 use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
+#[cfg(unix)]
+use kapsl_engine_core::runtime::kv::EngineKvConnection;
 use kapsl_engine_core::runtime::model::InstalledPack;
-use kapsl_engine_core::runtime::resources::{PackHost, PackReplicaRequest, RuntimeResources};
+use kapsl_engine_core::runtime::resources::{
+    PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources,
+};
 use kapsl_pack_manifest::{ExecutionMode, KvMode, PackManifest, BACKEND_DEVICE_ALLOCATION};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -92,6 +102,8 @@ impl From<&PackManifest> for NativePackManifest {
 #[derive(Default)]
 pub struct NativePackHost {
     active: Mutex<Vec<Arc<ActiveNativePack>>>,
+    /// The replicas the host spun up whose engines the runtime still holds.
+    replicas: Mutex<Vec<Arc<NativeReplica>>>,
 }
 
 impl NativePackHost {
@@ -148,33 +160,30 @@ impl NativePackHost {
         }
         self.activate(&NativePackManifest::from(manifest), &pack.root)
     }
-}
 
-/// The replicas of a native pack are engines inside the process. The model
-/// runtime owns them, so the host keeps the port's defaults for KV memory
-/// and shutdown.
-impl PackHost for NativePackHost {
-    fn execution_mode(&self) -> ExecutionMode {
-        ExecutionMode::Native
+    /// Keep the lifecycle of a replica the host spun up, for as long as the
+    /// runtime holds the replica's engine.
+    fn register(&self, model_id: u32, replica_id: u32, instance: &Arc<NativePackInstance>) {
+        let mut replicas = self
+            .replicas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        replicas.retain(|replica| replica.is_alive());
+        replicas.push(Arc::new(NativeReplica::new(model_id, replica_id, instance)));
     }
 
-    fn create_engine(
-        self: Arc<Self>,
+    /// The engine of `replica` on `device_id`, whose engine-owned KV
+    /// pools, if the pack takes any, come from `kv`.
+    fn build(
+        &self,
         resources: &RuntimeResources,
-        replica: PackReplicaRequest<'_>,
-    ) -> Result<Box<dyn Engine>, String> {
-        let &[device_id] = replica.device_ids else {
-            return Err(format!(
-                "native backend pack {}/{} runs a replica on one device, and {} were given",
-                replica.pack.manifest.backend,
-                replica.pack.manifest.profile,
-                replica.device_ids.len()
-            ));
-        };
+        replica: &PackReplicaRequest<'_>,
+        device_id: usize,
+        kv: Option<NativeKvHost>,
+    ) -> Result<NativePackedEngine, String> {
         let pack = self.activate_installed(replica.pack)?;
         let settings = replica.settings.as_object().clone();
-        let kv = engine_kv(resources, &replica, device_id)?;
-        native_pack_engine(
+        let engine = native_pack_engine(
             pack,
             replica.manifest,
             resources,
@@ -183,7 +192,82 @@ impl PackHost for NativePackHost {
             replica.replica_id,
             &settings,
             kv,
-        )
+        )?;
+        self.register(replica.model_id, replica.replica_id, &engine.instance);
+        Ok(engine)
+    }
+
+    /// Spin up a replica in a process the engine started for this pack,
+    /// whose KV memory the engine owns: the replica's pools take their
+    /// memory from the engine through its KV control plane at
+    /// `connection`, as the pools of vLLM and SGLang do.
+    #[cfg(unix)]
+    pub fn spin_up_on_engine_kv(
+        self: Arc<Self>,
+        resources: &RuntimeResources,
+        replica: PackReplicaRequest<'_>,
+        connection: EngineKvConnection,
+    ) -> Result<Box<dyn Engine>, String> {
+        let device_id = single_device(&replica)?;
+        let manifest = &replica.pack.manifest;
+        if manifest.kv_mode != Some(KvMode::SharedPool) {
+            return Err(format!(
+                "backend pack {}/{} keeps its own KV memory, so the engine has none to hand over",
+                manifest.backend, manifest.profile
+            ));
+        }
+        let current = Arc::new(CurrentImportedPool::default());
+        let kv = imported_kv(
+            resources,
+            &replica,
+            device_id,
+            connection,
+            Arc::clone(&current),
+        )?;
+        let engine = self.build(resources, &replica, device_id, Some(kv))?;
+        Ok(Box::new(ImportedKvEngine::new(Box::new(engine), current)))
+    }
+}
+
+/// The replicas of a native pack are engines inside the process. The model
+/// runtime owns them, so the host keeps the port's defaults for KV memory
+/// and for the shutdown of the process.
+impl PackHost for NativePackHost {
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Native
+    }
+
+    fn spin_up(
+        self: Arc<Self>,
+        resources: &RuntimeResources,
+        replica: PackReplicaRequest<'_>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let device_id = single_device(&replica)?;
+        let kv = engine_kv(resources, &replica, device_id)?;
+        Ok(Box::new(self.build(resources, &replica, device_id, kv)?))
+    }
+
+    fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.replicas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|replica| replica.model_id == model_id && replica.is_alive())
+            .map(|replica| Arc::clone(replica) as Arc<dyn ReplicaLifecycle>)
+            .collect()
+    }
+}
+
+/// The one device a native replica runs on.
+fn single_device(replica: &PackReplicaRequest<'_>) -> Result<usize, String> {
+    match replica.device_ids {
+        &[device_id] => Ok(device_id),
+        devices => Err(format!(
+            "native backend pack {}/{} runs a replica on one device, and {} were given",
+            replica.pack.manifest.backend,
+            replica.pack.manifest.profile,
+            devices.len()
+        )),
     }
 }
 
@@ -244,6 +328,60 @@ fn engine_kv(
     #[cfg(not(feature = "gpu-device-pool"))]
     {
         let _ = (resources, device_id);
+        Err(format!(
+            "backend pack {}/{} takes its KV memory from the engine, but this runtime was built without GPU pool authority",
+            manifest.backend, manifest.profile
+        ))
+    }
+}
+
+/// The KV pools of a replica in a process of its own: their memory comes
+/// from the engine that started the process, which `connection` names.
+/// The pools register as the pack's backend, with the package's name and
+/// version as the model's fingerprint.
+#[cfg(unix)]
+fn imported_kv(
+    resources: &RuntimeResources,
+    replica: &PackReplicaRequest<'_>,
+    device_id: usize,
+    connection: EngineKvConnection,
+    current: Arc<CurrentImportedPool>,
+) -> Result<NativeKvHost, String> {
+    let manifest = &replica.pack.manifest;
+    #[cfg(feature = "gpu-device-pool")]
+    {
+        use crate::kv_pool::{ImportedKvSpec, KvPoolHost};
+        use kapsl_kv_abi::KvAdapterProfile;
+
+        // The device's stream only: this process sets no arena aside.
+        let device = Arc::clone(resources.memory().gpu_device_pool(device_id)?.device());
+        let spec = ImportedKvSpec {
+            connection,
+            backend: manifest.backend.clone(),
+            profile: KvAdapterProfile {
+                adapter_id: "kapsl-kv-native".to_string(),
+                adapter_version: "1".to_string(),
+                backend_version: manifest.pack_version.clone(),
+                profile_id: manifest.profile.clone(),
+            },
+            model_fingerprint: format!(
+                "kapsl-package:{}@{}",
+                replica.manifest.project_name, replica.manifest.version
+            ),
+            current,
+        };
+        let pools = KvPoolHost::imported(
+            device,
+            spec,
+            device_id,
+            replica.model_id,
+            replica.replica_id,
+        );
+        NativeKvHost::new(Box::new(pools))
+    }
+    #[cfg(not(feature = "gpu-device-pool"))]
+    {
+        let _ = (resources, device_id, connection, current);
         Err(format!(
             "backend pack {}/{} takes its KV memory from the engine, but this runtime was built without GPU pool authority",
             manifest.backend, manifest.profile

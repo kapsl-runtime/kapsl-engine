@@ -7,6 +7,7 @@ use crate::native::{pack_capabilities_from_abi, NativePackInstance, NativePacked
 use crate::{current_platform, SignedBackendPacks};
 use kapsl_core::Manifest;
 use kapsl_engine_core::runtime::model::{PackSettings, SettingOverride};
+use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement, TearDown};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_monitor::metrics::KapslMetrics;
 use serde_json::json;
@@ -191,7 +192,7 @@ fn the_host_builds_engines_for_native_packs_on_one_device() {
     assert_eq!(host.execution_mode(), ExecutionMode::Native);
     let create = |pack: &InstalledPack, device_ids: &[usize]| {
         Arc::clone(&host)
-            .create_engine(
+            .spin_up(
                 &resources,
                 PackReplicaRequest {
                     pack,
@@ -235,4 +236,94 @@ fn the_host_builds_engines_for_native_packs_on_one_device() {
     let error = create(&installed, &[0]);
     assert!(error.contains("requires governed device memory"), "{error}");
     assert!(active(&host, &installed).is_some());
+}
+
+/// A replica of `mode` on the test adapter, registered with `host` as the
+/// host registers the replicas it spins up.
+fn registered_replica(
+    host: &NativePackHost,
+    pool: &Arc<FakePool>,
+    mode: &str,
+) -> (NativePackedEngine, Arc<dyn ReplicaLifecycle>) {
+    let pack = host.activate_installed(&installed_pack()).unwrap();
+    let instance = NativePackInstance::initialize_with_host(
+        pack,
+        &model(mode),
+        pool.host(9, 1, 2048),
+        0,
+        9,
+        1,
+        &serde_json::Map::new(),
+    )
+    .unwrap();
+    let engine = NativePackedEngine { instance };
+    host.register(9, 1, &engine.instance);
+    let mut lifecycles = host.replica_lifecycles(9);
+    assert_eq!(lifecycles.len(), 1);
+    (engine, lifecycles.remove(0))
+}
+
+#[tokio::test]
+async fn the_host_keeps_the_lifecycle_of_a_replica_while_its_engine_lives() {
+    let host = NativePackHost::new();
+    let pool = Arc::new(FakePool::default());
+    let (mut engine, lifecycle) = registered_replica(&host, &pool, "normal");
+    assert!(host.replica_lifecycles(8).is_empty());
+    assert_eq!(lifecycle.replica_id(), 1);
+    assert_eq!(lifecycle.placement(), Placement::Native);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Starting);
+
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert_eq!(lifecycle.stage(), LifecycleStage::Ready);
+
+    // While a call into the pack runs, the model stays loaded. The engine
+    // unloads it when the runtime drops it.
+    let call = engine.instance.inference_guard();
+    assert_eq!(lifecycle.idle(), TearDown::Proven);
+    drop(call);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Ready);
+
+    // Idling unloads the model, and the same replica can load it again.
+    assert_eq!(lifecycle.idle(), TearDown::Proven);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Idle);
+    assert_eq!(pool.bytes((9, 1)), 0);
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert_eq!(lifecycle.stage(), LifecycleStage::Ready);
+
+    assert_eq!(lifecycle.tear_down(), TearDown::Proven);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Gone);
+    assert_eq!(pool.bytes((9, 1)), 0);
+    // Ending a replica that is gone changes nothing.
+    assert_eq!(lifecycle.tear_down(), TearDown::Proven);
+
+    // The host forgets a replica whose engine the runtime dropped.
+    drop(engine);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Gone);
+    assert_eq!(lifecycle.tear_down(), TearDown::Proven);
+    assert!(host.replica_lifecycles(9).is_empty());
+}
+
+#[tokio::test]
+async fn a_model_the_pack_cannot_unload_is_not_proven_gone() {
+    let host = NativePackHost::new();
+    let pool = Arc::new(FakePool::default());
+    let (mut engine, lifecycle) = registered_replica(&host, &pool, "leak-unload");
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+
+    pool.fail_sync(true);
+    let TearDown::Unproven(reason) = lifecycle.tear_down() else {
+        panic!("the unload failed, so the replica is not proven gone");
+    };
+    assert!(
+        reason.starts_with("its model could not be unloaded: "),
+        "{reason}"
+    );
+    assert!(matches!(lifecycle.stage(), LifecycleStage::Failed(_)));
+
+    // The teardown can be tried again.
+    pool.fail_sync(false);
+    assert_eq!(lifecycle.tear_down(), TearDown::Proven);
+    assert_eq!(lifecycle.stage(), LifecycleStage::Gone);
+    drop(engine);
+    assert_eq!(pool.bytes((9, 1)), 0);
 }

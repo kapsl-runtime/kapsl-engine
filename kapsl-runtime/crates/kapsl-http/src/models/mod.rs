@@ -56,6 +56,10 @@ pub(crate) fn build_model_routes(config: ModelRoutesConfig) -> ModelRoutes {
         models: models.clone(),
         shared_metrics: shared_metrics_clone.clone(),
         telemetry,
+        replica_state: {
+            let runtime = model_runtime.clone();
+            Arc::new(move |model_id, replica_id| runtime.replica_state(model_id, replica_id))
+        },
     });
 
     let lifecycle_routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {

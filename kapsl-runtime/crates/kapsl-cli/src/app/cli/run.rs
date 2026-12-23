@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::ValueEnum;
+use kapsl_engine_core::runtime::resources::Placement;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Run Options")]
@@ -145,6 +146,15 @@ pub(crate) struct Args {
     /// later with `kapsl add-model` or POST /api/models/start take their own.
     #[arg(long, value_name = "BACKEND", value_parser = super::ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<super::ServingBackendArg>,
+
+    /// Where the backends of the models given here run, in place of the
+    /// package's metadata.serving.placement: native (inside the engine),
+    /// process (a process of its own) or container. Without either, a
+    /// backend runs where its pack is made to run. A pack that brings its
+    /// own program does not run inside the engine, and a pack that takes its
+    /// memory from the engine does not run outside it.
+    #[arg(long, value_name = "PLACEMENT", value_parser = Placement::parse)]
+    pub(crate) placement: Option<Placement>,
 
     /// Set one setting of the backend pack that serves the models given
     /// here, on top of the package's metadata.serving.<backend id>. A JSON

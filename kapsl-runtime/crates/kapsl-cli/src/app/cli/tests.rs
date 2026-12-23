@@ -319,6 +319,53 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
     assert!(body.get("pack_settings").is_none());
 }
 
+#[test]
+fn run_and_add_model_take_a_placement_for_the_load() {
+    use kapsl_engine_core::runtime::resources::Placement;
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod", "--placement", "process"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.placement, Some(Placement::Process));
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.placement, None);
+
+    let error = Cli::try_parse_from(["kapsl", "run", "a.aimod", "--placement", "vm"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("`vm` is not a placement: expected `native`, `process` or `container`"),
+        "{error}"
+    );
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "add-model",
+        "--model",
+        "llm.aimod",
+        "--placement",
+        "container",
+    ])
+    .unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert_eq!(body["placement"], "container");
+
+    let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert!(body.get("placement").is_none());
+}
+
 /// Any backend can be asked for by the id of its pack, with settings for
 /// that pack. The engine does not know the ids: a pack manifest declares
 /// them.

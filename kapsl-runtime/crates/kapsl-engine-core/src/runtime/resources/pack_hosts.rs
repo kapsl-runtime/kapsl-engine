@@ -15,7 +15,9 @@ use crate::runtime::memory::{
     KvGrowthDemand, KvServing, KvTrimCandidate, MemoryDomain, MemoryOwner,
 };
 use crate::runtime::model::{InstalledPack, PackSettings};
-use crate::runtime::resources::RuntimeResources;
+#[cfg(test)]
+use crate::runtime::resources::{LifecycleStage, TearDown};
+use crate::runtime::resources::{Placement, ReplicaLifecycle, RuntimeResources};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_api::Engine;
 use kapsl_monitor::metrics::KapslMetrics;
@@ -47,21 +49,28 @@ pub struct PackReplicaRequest<'a> {
 
 /// The host of every pack of one execution mode in this engine.
 ///
-/// Only [`Self::execution_mode`] and [`Self::create_engine`] are required.
-/// The other methods are for a host whose replicas live outside the engine
-/// process: they hold KV memory the engine has to account for and reclaim,
-/// and they are processes the engine has to stop. A host whose replicas are
-/// engines inside the process keeps the defaults, because the model runtime
-/// already owns those engines.
+/// Only [`Self::execution_mode`] and [`Self::spin_up`] are required. A host
+/// answers [`Self::replica_lifecycles`] for the replicas it spun up, so that
+/// the runtime can idle them and tear them down. The other methods are for a
+/// host whose replicas live outside the engine process: they hold KV memory
+/// the engine has to account for and reclaim. A host whose replicas are
+/// engines inside the process keeps those defaults.
 #[async_trait::async_trait]
 pub trait PackHost: Send + Sync {
     /// The execution mode of the packs this host runs. At most one host is
     /// installed per mode.
     fn execution_mode(&self) -> ExecutionMode;
 
-    /// Build the engine of one replica on its pack. The model is not loaded
-    /// until the engine is.
-    fn create_engine(
+    /// Whether this host runs replicas in `placement`. A host runs them
+    /// where the packs of its mode are made to run, unless it says
+    /// otherwise.
+    fn runs_in(&self, placement: Placement) -> bool {
+        placement == Placement::of_pack(self.execution_mode())
+    }
+
+    /// Spin up one replica on its pack: start what its backend runs in and
+    /// build its engine. The model is not loaded until the engine is.
+    fn spin_up(
         self: Arc<Self>,
         resources: &RuntimeResources,
         replica: PackReplicaRequest<'_>,
@@ -132,10 +141,11 @@ pub trait PackHost: Send + Sync {
     /// Publish the host's KV gauges, if it has any.
     fn refresh_kv_gauges(&self) {}
 
-    /// Stop the model's replicas and prove that they are gone. Returns how
-    /// many the host stopped.
-    fn shutdown_model(&self, _model_id: u32) -> Result<usize, String> {
-        Ok(0)
+    /// The lifecycle of each replica of the model that this host spun up
+    /// and that is not gone. The runtime idles and tears down the model's
+    /// replicas through them.
+    fn replica_lifecycles(&self, _model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        Vec::new()
     }
 
     /// Stop every replica before the core runtime exits. Returns how many
@@ -160,9 +170,54 @@ pub(crate) struct ScriptedPackHost {
     pub(crate) trim_candidates: Vec<(u32, u32, KvTrimCandidate)>,
     /// The KV grants the control plane refused, each handed out once.
     pub(crate) refused_kv_grants: std::sync::Mutex<Vec<RefusedKvGrant>>,
-    /// When set, stopping a model fails with this message.
-    pub(crate) shutdown_error: std::sync::Mutex<Option<String>>,
-    pub(crate) calls: std::sync::Mutex<Vec<String>>,
+    /// When set, idling or tearing down a replica fails with this message.
+    pub(crate) tear_down_error: Arc<std::sync::Mutex<Option<String>>>,
+    pub(crate) calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// The one replica a scripted host answers for each model.
+#[cfg(test)]
+struct ScriptedLifecycle {
+    model_id: u32,
+    tear_down_error: Arc<std::sync::Mutex<Option<String>>>,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(test)]
+impl ScriptedLifecycle {
+    fn end(&self, call: &str) -> TearDown {
+        if let Some(error) = self.tear_down_error.lock().unwrap().clone() {
+            return TearDown::Unproven(error);
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{call} model {}", self.model_id));
+        TearDown::Proven
+    }
+}
+
+#[cfg(test)]
+impl ReplicaLifecycle for ScriptedLifecycle {
+    fn replica_id(&self) -> u32 {
+        0
+    }
+
+    fn placement(&self) -> Placement {
+        Placement::Process
+    }
+
+    fn stage(&self) -> LifecycleStage {
+        LifecycleStage::Ready
+    }
+
+    fn idle(&self) -> TearDown {
+        self.end("idle")
+    }
+
+    fn tear_down(&self) -> TearDown {
+        self.end("tear down")
+    }
 }
 
 #[cfg(test)]
@@ -183,7 +238,7 @@ impl PackHost for ScriptedPackHost {
         ExecutionMode::Managed
     }
 
-    fn create_engine(
+    fn spin_up(
         self: Arc<Self>,
         _resources: &RuntimeResources,
         _replica: PackReplicaRequest<'_>,
@@ -231,12 +286,12 @@ impl PackHost for ScriptedPackHost {
         Ok(target_block_count)
     }
 
-    fn shutdown_model(&self, model_id: u32) -> Result<usize, String> {
-        if let Some(error) = self.shutdown_error.lock().unwrap().clone() {
-            return Err(error);
-        }
-        self.record(format!("stop model {model_id}"));
-        Ok(1)
+    fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        vec![Arc::new(ScriptedLifecycle {
+            model_id,
+            tear_down_error: Arc::clone(&self.tear_down_error),
+            calls: Arc::clone(&self.calls),
+        })]
     }
 }
 
@@ -255,7 +310,7 @@ mod tests {
             self.0
         }
 
-        fn create_engine(
+        fn spin_up(
             self: Arc<Self>,
             _resources: &RuntimeResources,
             _replica: PackReplicaRequest<'_>,
@@ -282,7 +337,7 @@ mod tests {
     #[test]
     fn one_host_is_installed_per_execution_mode() {
         let resources = resources();
-        assert!(resources.pack_host(ExecutionMode::Native).is_none());
+        assert!(resources.pack_host_in(Placement::Native).is_none());
 
         let install = |mode| resources.install_pack_host(Arc::new(ModeOnly(mode)));
         install(ExecutionMode::Native).unwrap();
@@ -298,8 +353,15 @@ mod tests {
             .map(|host| host.execution_mode())
             .collect();
         assert_eq!(modes, [ExecutionMode::Native, ExecutionMode::Managed]);
-        let managed = resources.pack_host(ExecutionMode::Managed).unwrap();
-        assert_eq!(managed.execution_mode(), ExecutionMode::Managed);
+        // A host runs replicas where the packs of its mode are made to run.
+        let host_in = |placement| {
+            resources
+                .pack_host_in(placement)
+                .map(|host| host.execution_mode())
+        };
+        assert_eq!(host_in(Placement::Native), Some(ExecutionMode::Native));
+        assert_eq!(host_in(Placement::Process), Some(ExecutionMode::Managed));
+        assert_eq!(host_in(Placement::Container), None);
     }
 
     #[test]
@@ -346,7 +408,7 @@ mod tests {
                 .unwrap_err(),
             "the host of native packs has no KV participant `replica-1`"
         );
-        assert_eq!(host.shutdown_model(1), Ok(0));
+        assert!(host.replica_lifecycles(1).is_empty());
         assert_eq!(host.shutdown_all(), Ok(0));
     }
 }

@@ -127,7 +127,7 @@ class PublishedSdkTests(TestCase):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
@@ -916,12 +916,34 @@ class CpuSmokeWorkflowTests(TestCase):
             ".github/ort-integration.lock", ".github/ort-cpu-parity.lock.json",
             ".github/licenses/ONNX-RUNTIME-LICENSE",
             ".github/scripts/certify-ort-cpu-parity.sh",
+            ".github/scripts/smoke-pack-placement.py",
             ".github/scripts/generate-backend-index.py",
             ".github/scripts/package-ort-cpu-backend.sh",
             ".github/scripts/verify-ort-integration-checkout.sh",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.matches(path))
+
+    def test_the_pr_smoke_also_serves_the_model_from_a_process_of_its_own(self):
+        certifier = (ROOT / ".github/scripts/certify-ort-cpu-parity.sh").read_text()
+        smoke_mode = certifier.rindex('if [ "$conformance_mode" = "smoke" ]; then')
+        placement = certifier.index('"$repo_root/.github/scripts/smoke-pack-placement.py"')
+        # Only on pull requests, after the parity harness, with its configuration.
+        self.assertLess(certifier.index('"$parity_harness" certify'), smoke_mode)
+        self.assertLess(smoke_mode, placement)
+        self.assertIn('    --config "$config_path" \\\n    --output-dir "$evidence_dir" || placement_status=$?',
+                      certifier[placement:])
+        # A failed parity check is not replaced by a passing placement check.
+        self.assertIn('  if [ "$certification_status" = 0 ]; then\n    certification_status=$placement_status\n  fi',
+                      certifier[placement:])
+        smoke = (ROOT / ".github/scripts/smoke-pack-placement.py").read_text()
+        self.assertIn('("default", None, "native", 0),', smoke)
+        self.assertIn('("process", "process", "process", 1),', smoke)
+        triggers, steps = workflow("installer-smoke").split("\njobs:\n", 1)
+        for path in ("smoke-pack-placement.py", "test_smoke_pack_placement.py"):
+            self.assertIn(f'      - ".github/scripts/{path}"', triggers)
+            self.assertIn(f"python3 -m py_compile .github/scripts/{path}", steps)
+        self.assertIn("run: python3 .github/scripts/test_smoke_pack_placement.py", steps)
 
     def test_ci_authentication_and_test_only_changes_do_not_compile_ort(self):
         for path in (

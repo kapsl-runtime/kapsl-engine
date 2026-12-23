@@ -258,13 +258,11 @@ impl ManagedReplica {
         let Some(coordinator) = kv.coordinator() else {
             return Ok(());
         };
-        let resized = kv_resize::step(
-            &*coordinator,
-            self.participant_base(),
-            &self.launch().resize_policy,
-            watch,
-        )
-        .map_err(|error| format!("the live resize of its backend's KV pool failed: {error}"))?;
+        let Some(policy) = &self.launch().resize_policy else {
+            return Ok(());
+        };
+        let resized = kv_resize::step(&*coordinator, self.participant_base(), policy, watch)
+            .map_err(|error| format!("the live resize of its backend's KV pool failed: {error}"))?;
         match resized {
             Resize::Nothing => {}
             Resize::Started { generation, target } => {
