@@ -541,6 +541,136 @@ pub(crate) fn log_queue_policy_caveat(policy: kapsl_scheduler::QueueOverflowPoli
     }
 }
 
+/// The start gate of a model (issue #575): `asked_wait` from the load
+/// (`--max-queue-wait-seconds`, or the start API), else the package's
+/// `metadata.scheduler.max_queue_wait_seconds`; with the package's
+/// `metadata.scheduler.max_in_flight`. `None` when neither sets a wait, or
+/// the wait is 0: no gate.
+pub(crate) fn resolve_start_gate(
+    manifest: &Manifest,
+    asked_wait: Option<std::time::Duration>,
+) -> Result<Option<crate::runtime::serving::StartGateSettings>, String> {
+    let scheduler = manifest
+        .metadata
+        .as_ref()
+        .and_then(|meta| yaml_lookup(meta, &["scheduler"]));
+    let key = |name: &str| scheduler.and_then(|scheduler| yaml_lookup(scheduler, &[name]));
+    let package_wait = key("max_queue_wait_seconds")
+        .map(|value| {
+            value
+                .as_f64()
+                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "metadata.scheduler.max_queue_wait_seconds must be a number of seconds, \
+                         0 or more; it is {value:?}"
+                    )
+                })
+        })
+        .transpose()?;
+    let max_in_flight = key("max_in_flight")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count > 0)
+                .ok_or_else(|| {
+                    format!("metadata.scheduler.max_in_flight must be a whole number above 0; it is {value:?}")
+                })
+        })
+        .transpose()?;
+    Ok(asked_wait
+        .or(package_wait)
+        .filter(|wait| !wait.is_zero())
+        .map(|max_wait| crate::runtime::serving::StartGateSettings {
+            max_wait,
+            max_in_flight,
+        }))
+}
+
+#[cfg(test)]
+mod start_gate_tests {
+    use super::resolve_start_gate;
+    use crate::runtime::serving::StartGateSettings;
+    use std::time::Duration;
+
+    fn manifest(metadata: Option<&str>) -> kapsl_core::Manifest {
+        kapsl_core::Manifest {
+            project_name: "chat".to_string(),
+            framework: "llm".to_string(),
+            version: "1.0.0".to_string(),
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            format: Some("safetensors".to_string()),
+            model_type: Some("causal-lm".to_string()),
+            task: Some("generate".to_string()),
+            model_file: "model".to_string(),
+            metadata: metadata.map(|yaml| serde_yaml::from_str(yaml).expect("valid metadata")),
+            hardware_requirements: kapsl_core::HardwareRequirements::default(),
+            cron_jobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn no_gate_unless_the_load_or_the_package_sets_a_wait() {
+        assert_eq!(resolve_start_gate(&manifest(None), None), Ok(None));
+        let in_flight_only = manifest(Some("scheduler:\n  max_in_flight: 8\n"));
+        assert_eq!(resolve_start_gate(&in_flight_only, None), Ok(None));
+    }
+
+    #[test]
+    fn the_load_replaces_the_packages_wait_and_zero_turns_it_off() {
+        let package = manifest(Some(
+            "scheduler:\n  max_queue_wait_seconds: 2.5\n  max_in_flight: 8\n",
+        ));
+        assert_eq!(
+            resolve_start_gate(&package, None),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_millis(2500),
+                max_in_flight: Some(8),
+            }))
+        );
+        assert_eq!(
+            resolve_start_gate(&package, Some(Duration::from_secs(10))),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_secs(10),
+                max_in_flight: Some(8),
+            }))
+        );
+        assert_eq!(resolve_start_gate(&package, Some(Duration::ZERO)), Ok(None));
+        assert_eq!(
+            resolve_start_gate(&manifest(None), Some(Duration::from_secs(3))),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_secs(3),
+                max_in_flight: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_wrong_package_value_fails_the_load() {
+        for yaml in [
+            "scheduler:\n  max_queue_wait_seconds: -1\n",
+            "scheduler:\n  max_queue_wait_seconds: soon\n",
+        ] {
+            let error = resolve_start_gate(&manifest(Some(yaml)), None).unwrap_err();
+            assert!(
+                error.contains("max_queue_wait_seconds must be a number"),
+                "{error}"
+            );
+        }
+        for yaml in [
+            "scheduler:\n  max_queue_wait_seconds: 5\n  max_in_flight: 0\n",
+            "scheduler:\n  max_queue_wait_seconds: 5\n  max_in_flight: 2.5\n",
+        ] {
+            let error = resolve_start_gate(&manifest(Some(yaml)), None).unwrap_err();
+            assert!(
+                error.contains("max_in_flight must be a whole number"),
+                "{error}"
+            );
+        }
+    }
+}
+
 pub struct EffectiveTopologyChoice {
     pub mesh_topology: kapsl_hal::device_mesh::MeshTopology,
     pub worker_topology: &'static str,

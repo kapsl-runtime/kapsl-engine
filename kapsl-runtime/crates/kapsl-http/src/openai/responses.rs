@@ -8,7 +8,7 @@
 use super::types::*;
 use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
-use crate::reply::{reply_into_response, status_code_for_engine_error};
+use crate::reply::{reply_into_response, status_code_for_engine_error, with_retry_after};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use futures::StreamExt;
@@ -416,7 +416,10 @@ async fn handle_response(
                     error
                 );
             }
-            openai_error(status, error.to_string(), "server_error")
+            with_retry_after(
+                openai_error(status, error.to_string(), "server_error"),
+                &error,
+            )
         }
     }
 }
@@ -669,7 +672,10 @@ async fn stream_response(args: StreamResponseArgs) -> warp::reply::Response {
                 status.as_u16(),
                 error
             );
-            return openai_error(status, error.to_string(), "server_error");
+            return with_retry_after(
+                openai_error(status, error.to_string(), "server_error"),
+                &error,
+            );
         }
     };
 

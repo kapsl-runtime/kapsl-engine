@@ -164,6 +164,15 @@ pub(crate) struct Args {
     #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
     pub(crate) pack_setting: Vec<kapsl_engine_core::runtime::model::SettingOverride>,
 
+    /// Load shedding for the models given here: run only as many requests
+    /// of a model at once as its backend serves together, and refuse one
+    /// that waits longer than this many seconds for its turn, with HTTP 503
+    /// and Retry-After. Replaces the package's
+    /// metadata.scheduler.max_queue_wait_seconds; 0 turns it off. Off by
+    /// default: requests wait until they are served.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_queue_wait_seconds)]
+    pub(crate) max_queue_wait_seconds: Option<std::time::Duration>,
+
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the
     /// same GPU can use it. Off by default; 0 also turns it off. A stopped
@@ -301,6 +310,16 @@ pub(crate) struct Args {
     /// Also configurable via KAPSL_LLM_KV_COMPRESSION_BITS.
     #[arg(long, value_name = "BITS")]
     pub(crate) kv_compression_bits: Option<u8>,
+}
+
+/// `--max-queue-wait-seconds`: a number of seconds, fractions allowed.
+pub(crate) fn parse_queue_wait_seconds(value: &str) -> Result<std::time::Duration, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(|| format!("`{value}` is not a number of seconds, 0 or more"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

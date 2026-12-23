@@ -73,7 +73,9 @@ The `model` field accepts, in order:
 Replicas share a name with their primary; the primary is chosen. If nothing
 matches, the error lists the models that are loaded. A model stopped for being
 idle is reloaded first when `--idle-reload` is on; if its memory is in use the
-request fails with `503` and a `Retry-After` header.
+request fails with `503` and a `Retry-After` header. A model with a maximum
+queue wait answers a request that cannot start in time the same way (see
+[Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)).
 
 ## Request priority
 

@@ -61,6 +61,13 @@ pub(crate) struct AddModelCommandArgs {
     /// the pack manifests takes them.
     #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
     pub(crate) pack_setting: Vec<SettingOverride>,
+
+    /// Load shedding for the new model(s): refuse a request that waits
+    /// longer than this many seconds for its turn, with HTTP 503 and
+    /// Retry-After, in place of the package's
+    /// metadata.scheduler.max_queue_wait_seconds; 0 turns it off.
+    #[arg(long, value_name = "SECONDS", value_parser = crate::app::cli::run::parse_queue_wait_seconds)]
+    pub(crate) max_queue_wait_seconds: Option<std::time::Duration>,
 }
 
 impl AddModelCommandArgs {
@@ -79,6 +86,9 @@ impl AddModelCommandArgs {
         }
         if let Some(placement) = self.placement {
             payload["placement"] = placement.as_str().into();
+        }
+        if let Some(wait) = self.max_queue_wait_seconds {
+            payload["max_queue_wait_seconds"] = wait.as_secs_f64().into();
         }
         if !self.pack_setting.is_empty() {
             // A key given twice keeps its last value, as the runtime applies

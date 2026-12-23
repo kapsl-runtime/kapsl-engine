@@ -8,7 +8,7 @@ use crate::rag_service::{
 };
 use crate::reply::{
     idle_reload_error_response, log_refused_request, reply_into_response,
-    status_code_for_engine_error,
+    status_code_for_engine_error, with_retry_after,
 };
 use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_engine_api::InferenceRequest;
@@ -94,22 +94,22 @@ pub(crate) fn build_model_infer_route(
                                 Ok(options) => options,
                                 Err(RagAugmentError::BadRequest(error)) => {
                                     return Ok::<_, warp::Rejection>(
-                                        warp::reply::with_status(
+                                        reply_into_response(warp::reply::with_status(
                                             warp::reply::json(
                                                 &serde_json::json!({ "error": error }),
                                             ),
                                             StatusCode::BAD_REQUEST,
-                                        ),
+                                        )),
                                     );
                                 }
                                 Err(RagAugmentError::Internal(error)) => {
                                     return Ok::<_, warp::Rejection>(
-                                        warp::reply::with_status(
+                                        reply_into_response(warp::reply::with_status(
                                             warp::reply::json(
                                                 &serde_json::json!({ "error": error }),
                                             ),
                                             StatusCode::INTERNAL_SERVER_ERROR,
-                                        ),
+                                        )),
                                     );
                                 }
                             };
@@ -126,12 +126,12 @@ pub(crate) fn build_model_infer_route(
                                             error
                                         );
                                         return Ok::<_, warp::Rejection>(
-                                            warp::reply::with_status(
+                                            reply_into_response(warp::reply::with_status(
                                                 warp::reply::json(&serde_json::json!({
                                                     "error": format!("Invalid infer payload: {}", error)
                                                 })),
                                                 StatusCode::BAD_REQUEST,
-                                            ),
+                                            )),
                                         );
                                     }
                                 };
@@ -141,22 +141,22 @@ pub(crate) fn build_model_infer_route(
                                 Ok(options) => options,
                                 Err(RagAugmentError::BadRequest(error)) => {
                                     return Ok::<_, warp::Rejection>(
-                                        warp::reply::with_status(
+                                        reply_into_response(warp::reply::with_status(
                                             warp::reply::json(
                                                 &serde_json::json!({ "error": error }),
                                             ),
                                             StatusCode::BAD_REQUEST,
-                                        ),
+                                        )),
                                     );
                                 }
                                 Err(RagAugmentError::Internal(error)) => {
                                     return Ok::<_, warp::Rejection>(
-                                        warp::reply::with_status(
+                                        reply_into_response(warp::reply::with_status(
                                             warp::reply::json(
                                                 &serde_json::json!({ "error": error }),
                                             ),
                                             StatusCode::INTERNAL_SERVER_ERROR,
-                                        ),
+                                        )),
                                     );
                                 }
                             };
@@ -196,12 +196,12 @@ pub(crate) fn build_model_infer_route(
                                         error_message
                                     };
                                     return Ok::<_, warp::Rejection>(
-                                        warp::reply::with_status(
+                                        reply_into_response(warp::reply::with_status(
                                             warp::reply::json(&serde_json::json!({
                                                 "error": client_error
                                             })),
                                             status,
-                                        ),
+                                        )),
                                     );
                                 }
                             };
@@ -214,12 +214,12 @@ pub(crate) fn build_model_infer_route(
                                 &request,
                                 &model_info,
                             ) {
-                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                return Ok::<_, warp::Rejection>(reply_into_response(warp::reply::with_status(
                                     warp::reply::json(
                                         &serde_json::json!({ "error": format!("Media tensor validation failed: {}", error) }),
                                     ),
                                     StatusCode::BAD_REQUEST,
-                                ));
+                                )));
                             }
                         }
                     }
@@ -239,20 +239,20 @@ pub(crate) fn build_model_infer_route(
                                 }
                             }
                             Err(RagAugmentError::BadRequest(error)) => {
-                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                return Ok::<_, warp::Rejection>(reply_into_response(warp::reply::with_status(
                                     warp::reply::json(
                                         &serde_json::json!({ "error": error }),
                                     ),
                                     StatusCode::BAD_REQUEST,
-                                ));
+                                )));
                             }
                             Err(RagAugmentError::Internal(error)) => {
-                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                return Ok::<_, warp::Rejection>(reply_into_response(warp::reply::with_status(
                                     warp::reply::json(
                                         &serde_json::json!({ "error": error }),
                                     ),
                                     StatusCode::INTERNAL_SERVER_ERROR,
-                                ));
+                                )));
                             }
                         }
                     }
@@ -276,10 +276,10 @@ pub(crate) fn build_model_infer_route(
                         .await;
 
                     match infer_result {
-                        Ok(output) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        Ok(output) => Ok::<_, warp::Rejection>(reply_into_response(warp::reply::with_status(
                             warp::reply::json(&output),
                             StatusCode::OK,
-                        )),
+                        ))),
                         Err(e) => {
                             let status = status_code_for_engine_error(&e);
                             if status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -301,21 +301,24 @@ pub(crate) fn build_model_infer_route(
                                     e
                                 );
                             }
-                            Ok(warp::reply::with_status(
-                                warp::reply::json(&serde_json::json!({ "error": e.to_string() })),
-                                status,
+                            Ok(with_retry_after(
+                                reply_into_response(warp::reply::with_status(
+                                    warp::reply::json(&serde_json::json!({ "error": e.to_string() })),
+                                    status,
+                                )),
+                                &e,
                             ))
                         }
                     }
                 }
                 None => {
                     log::warn!("Infer request received for unknown model_id={}", model_id);
-                    Ok(warp::reply::with_status(
+                    Ok(reply_into_response(warp::reply::with_status(
                         warp::reply::json(
                             &serde_json::json!({ "error": format!("Model {} not found", model_id) }),
                         ),
                         StatusCode::NOT_FOUND,
-                    ))
+                    )))
                 }
             }
             }

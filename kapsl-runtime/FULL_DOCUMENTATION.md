@@ -114,6 +114,7 @@ Key run flags:
 - `--scheduler-queue-size` (default `256`).
 - `--scheduler-max-micro-batch` (default `4`).
 - `--scheduler-queue-delay-ms` (default `2`).
+- `--max-queue-wait-seconds <SECONDS>` (default off): load shedding. A model runs only as many requests at once as its backend serves together, and a request that waits longer than this for its turn is refused with `503` and `Retry-After`. Replaces the package's `metadata.scheduler.max_queue_wait_seconds`; `0` turns it off. See [Load shedding](docs/configuration.md#load-shedding).
 - `--performance-profile <auto|standard|balanced|throughput|latency>` (default `auto`).
 - `--topology` and `--tp-degree` for parallel topology hints.
 - `--state-dir <PATH>`: root directory for runtime state (rag-data, extensions, extensions-config, auth-store.json). Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH` when set.
@@ -150,7 +151,7 @@ The scheduler uses an internal `WorkQueue` per GPU worker with a fixed capacity 
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest queued request is evicted (and receives an overload error); the new request is enqueued. |
 
-The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
+The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. To refuse requests that wait too long rather than queue them, use `--max-queue-wait-seconds` ([Load shedding](docs/configuration.md#load-shedding)): a refused request gets `503` with `Retry-After`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
 
 Performance profile tuning (applies only when related flags are not explicitly passed):
 

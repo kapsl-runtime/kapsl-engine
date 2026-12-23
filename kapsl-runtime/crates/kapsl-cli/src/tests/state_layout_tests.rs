@@ -38,6 +38,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         serving_backend: None,
         placement: None,
         pack_setting: Vec::new(),
+        max_queue_wait_seconds: None,
         idle_unload_seconds: None,
         idle_unload_model: Vec::new(),
         idle_reload: false,

@@ -218,6 +218,14 @@ turns media payloads off.
 Server-Sent Events: one `data: {"text": "<token>", "shape": [...], "dtype": "..."}`
 event per generated token, then `data: [DONE]`.
 
+### Busy models
+
+A model with a maximum queue wait (`--max-queue-wait-seconds`, see
+[Load shedding](configuration.md#load-shedding)) refuses a request that does not
+start within it: `503` with a `Retry-After` header, on these routes and the
+OpenAI ones. Other overload refusals stay `429`. `POST /api/models/start` takes
+`max_queue_wait_seconds` for the model it starts; `0` turns the wait off.
+
 ## RAG query
 
 ```json
