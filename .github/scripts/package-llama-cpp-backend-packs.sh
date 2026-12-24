@@ -68,7 +68,7 @@ case "$platform" in
     ;;
   *)
     library_name="libkapsl_backend_llama_cpp.so"
-    required_commands=(cargo file ldd nm patchelf "$python_bin" tar)
+    required_commands=(cargo file ldd nm patchelf "$python_bin" readelf tar)
     ;;
 esac
 entrypoint="lib/$library_name"
@@ -457,12 +457,25 @@ package_profile() {
     \( -name 'libgomp.so*' -o -name 'libatomic.so*' -o -name 'libquadmath.so*' \) \
     -print -quit)"
   if [ -n "$gcc_runtime" ]; then
-    gcc_license="${KAPSL_GCC_RUNTIME_LICENSE_FILE:-/usr/share/doc/libgomp1/copyright}"
-    if [ ! -f "$gcc_license" ]; then
+    gcc_license="${KAPSL_GCC_RUNTIME_LICENSE_FILE:-}"
+    gcc_licenses=/usr/share/licenses/gcc
+    if [ -n "$gcc_license" ] || [ -f /usr/share/doc/libgomp1/copyright ]; then
+      # Debian and Ubuntu ship one notice for the runtime.
+      gcc_license="${gcc_license:-/usr/share/doc/libgomp1/copyright}"
+      if [ ! -f "$gcc_license" ]; then
+        echo "Missing GCC runtime redistribution notice for $gcc_runtime." >&2
+        exit 1
+      fi
+      cp "$gcc_license" "$root/licenses/GCC-RUNTIME-COPYRIGHT"
+    elif [ -f "$gcc_licenses/COPYING.RUNTIME" ] && [ -f "$gcc_licenses/COPYING3" ]; then
+      # The RHEL family ships GCC's own texts: the runtime library exception
+      # and the GPL it is an exception to.
+      cat "$gcc_licenses/COPYING.RUNTIME" "$gcc_licenses/COPYING3" \
+        > "$root/licenses/GCC-RUNTIME-COPYRIGHT"
+    else
       echo "Missing GCC runtime redistribution notice for $gcc_runtime." >&2
       exit 1
     fi
-    cp "$gcc_license" "$root/licenses/GCC-RUNTIME-COPYRIGHT"
   fi
   if [ "$accelerator" = "cuda" ]; then
     nvidia_license="${KAPSL_NVIDIA_LICENSE_FILE:-}"
@@ -484,6 +497,9 @@ package_profile() {
         patchelf --set-rpath '$ORIGIN' "$elf"
       fi
     done < <(find "$root/lib" -maxdepth 1 -type f -print0 | sort -z)
+    # Everything the pack brings must load on the oldest Linux Kapsl
+    # supports, not only on the host that built it (engine #574).
+    "$python_bin" .github/scripts/check-linux-abi-ceiling.py "$root"
   fi
   # arm64 macOS loads only signed code. The linker's ad-hoc signature does for
   # an unsigned kapsl; the release kapsl runs with the hardened runtime and

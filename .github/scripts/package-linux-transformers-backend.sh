@@ -165,6 +165,10 @@ unpinned = sorted(
 if unpinned:
     raise SystemExit(f"{sys.argv[1]} does not pin: {', '.join(unpinned)}")
 PY
+# The host that starts the pack runs this Python and installs these wheels
+# with its own pip, and it may be older than this build host (#574).
+python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"
+python3 .github/scripts/check-linux-abi-ceiling.py --wheels "$payload/wheels"
 
 rm -f "$python_archive"
 

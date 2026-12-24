@@ -22,6 +22,8 @@ if ! grep -aFq 'cuMemAddressReserve' "$binary"; then
   echo "CUDA runtime binary has no CUDA driver bindings; was it built with --features cuda?" >&2
   exit 1
 fi
+# The engine must load on the oldest Linux Kapsl supports (engine #574).
+python3 "$(dirname "${BASH_SOURCE[0]}")/check-linux-abi-ceiling.py" "$binary"
 
 # llama.cpp and ONNX Runtime, and the CUDA libraries they need, come from
 # signed backend packs, so the archive holds the runtime alone. It keeps its
