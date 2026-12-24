@@ -284,8 +284,7 @@ pub(super) fn build_model_load_plan(
         )
     })?;
     let replica = format!("model {base_model_id} replica {replica_id}");
-    let preflight_pack =
-        resolve_load_backend(&policy_manifest, base_model_id, options, packs, &replica)?;
+    let preflight_pack = resolve_load_backend(&policy_manifest, options, packs, &replica)?;
     let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
@@ -309,7 +308,6 @@ pub(super) fn build_model_load_plan(
     let model_file_path = loader.get_model_path();
     let pack = resolve_load_backend(
         &loader.manifest,
-        base_model_id,
         options,
         packs,
         &format!("{replica} after package load"),
@@ -406,11 +404,10 @@ pub(super) fn build_model_load_plan(
     })
 }
 
-/// Choose the backend pack that serves the model of `manifest`. `model_id`
-/// is the model it is for; `replica` names the load in the refusal.
+/// Choose the backend pack that serves the model of `manifest`. `replica`
+/// names the load in the refusal.
 fn resolve_load_backend(
     manifest: &Manifest,
-    model_id: u32,
     options: &ModelLoadOptions,
     packs: Option<&PackRouting>,
     replica: &str,
@@ -425,7 +422,6 @@ fn resolve_load_backend(
     packs
         .route_load(
             manifest,
-            Some(model_id),
             options.serving_backend.as_ref(),
             &options.pack_settings,
         )
@@ -585,8 +581,19 @@ fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
         .get(ONNX_TUNING_SETTING)
         .and_then(|tuning| tuning.get("peak_concurrency_hint"))
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
+        .unwrap_or_else(onnx_default_sessions);
     estimate.max(onnx_pool_demand_bytes(model_bytes, sessions))
+}
+
+/// The sessions the ONNX pack keeps for a model whose `onnx_tuning` names
+/// no `peak_concurrency_hint`: one per logical core, at most four. That is
+/// the pack's own default (kapsl-runtime/kapsl-integrations#111). Kapsl
+/// 0.3.3 sent that count itself, with the default `--batch-size`, from the
+/// automatic ONNX settings of `kapsl run`.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn onnx_default_sessions() -> u64 {
+    const MOST: usize = 4;
+    crate::runtime::config::logical_cpu_cores().min(MOST) as u64
 }
 
 /// The ONNX pack's setting that holds its ONNX Runtime session settings.
@@ -601,7 +608,7 @@ const ONNX_POOL_WORKSPACE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
 /// What Kapsl 0.3.2 planned in the device pool for an ONNX model on a GPU:
 /// the weights and a workspace of half the weights, at least 256 MiB, for
 /// each session the model may run at once (`onnx_tuning`'s
-/// `peak_concurrency_hint`, which `kapsl run` sets to 4 by default).
+/// `peak_concurrency_hint`, else [`onnx_default_sessions`]).
 ///
 /// The ONNX pack estimates one workspace of a quarter of the weights. For
 /// four ONNX models that sized a 3.8 GB pool, in which one model's weights

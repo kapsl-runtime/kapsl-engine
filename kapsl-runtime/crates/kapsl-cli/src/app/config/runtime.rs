@@ -100,7 +100,6 @@ impl ResolvedRuntimeConfig {
             )
             .into());
         }
-        self.model_loading.warn_deprecated();
         super::removed_settings::warn_about_removed_variables();
         self.transport.validate_tcp_exposure()?;
         #[cfg(feature = "grpc-server")]
@@ -255,8 +254,7 @@ pub(crate) fn resolve_runtime_config(
         lease_ttl_ms: args.kv_control_lease_ttl_ms,
         shared_pool_profiles: args.kv_shared_pool_profile.clone(),
     };
-    let model_loading = ModelLoadingConfig::from_args(&args)
-        .map_err(|error| format!("Invalid model loading configuration: {error}"))?;
+    let model_loading = ModelLoadingConfig::from_args(&args);
     let idle_unload = IdleUnloadConfig {
         default_timeout: resolve_idle_unload(
             args.idle_unload_seconds,
