@@ -135,7 +135,11 @@ pub(super) async fn load_pack_replica(
         plan.scheduler_queue_delay_ms,
         None,
     )
-    .with_queue_overflow_policy(plan.queue_overflow_policy);
+    .with_queue_overflow_policy(plan.queue_overflow_policy)
+    .with_observer(super::backend::queue_wait_observer(
+        plan.base_model_id,
+        shared_metrics,
+    ));
     log::info!(
         "✓ Loaded model {} replica {} on backend pack {name} version {}",
         plan.base_model_id,

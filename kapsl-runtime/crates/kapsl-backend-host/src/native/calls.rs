@@ -2,9 +2,9 @@
 
 use crate::native::{
     copy_batch_results, copy_single_result, native_bridge_runtime, native_stream_chunk,
-    read_ffi_error, report_generation, status_engine_error, take_owned_buffer, NativePackInstance,
-    NativeStreamCallbackContext, NativeStreamDropGuard, NativeStreamReceiver, RequestBridge,
-    ResultReleaseGuard, NATIVE_STREAM_BUFFER_CHUNKS,
+    read_ffi_error, report_generation, status_engine_error, take_owned_buffer, NativeCallGuard,
+    NativePackInstance, NativeStreamCallbackContext, NativeStreamDropGuard, NativeStreamReceiver,
+    RequestBridge, ResultReleaseGuard, NATIVE_STREAM_BUFFER_CHUNKS,
 };
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
@@ -24,7 +24,7 @@ impl NativePackInstance {
         let path = path.to_str().ok_or_else(|| {
             EngineError::invalid_input(format!("model path is not UTF-8: {}", path.display()))
         })?;
-        let _guard = self.exclusive_guard();
+        let _guard = self.wait_exclusive_guard();
         let mut output = KapslOwnedBuffer::empty();
         let mut error = KapslOwnedBuffer::empty();
         // SAFETY: the handle is live and path bytes remain borrowed through the call.
@@ -43,7 +43,25 @@ impl NativePackInstance {
         &self,
         function: KapslBackendJsonReportFn,
     ) -> Result<T, EngineError> {
-        let _guard = self.report_guard();
+        let guard = self.wait_report_guard();
+        self.call_json_report_guarded(function, guard)
+    }
+
+    /// The report, or `None` when a call holds the pack and the report would
+    /// have to wait for it.
+    pub(super) fn try_call_json_report<T: DeserializeOwned>(
+        &self,
+        function: KapslBackendJsonReportFn,
+    ) -> Option<Result<T, EngineError>> {
+        let guard = self.try_report_guard()?;
+        Some(self.call_json_report_guarded(function, guard))
+    }
+
+    fn call_json_report_guarded<T: DeserializeOwned>(
+        &self,
+        function: KapslBackendJsonReportFn,
+        _guard: NativeCallGuard<'_>,
+    ) -> Result<T, EngineError> {
         let mut output = KapslOwnedBuffer::empty();
         let mut error = KapslOwnedBuffer::empty();
         // SAFETY: the handle remains live for the synchronous call.
@@ -62,7 +80,7 @@ impl NativePackInstance {
         let mut bridge = RequestBridge::new(request)?;
         let wire = bridge.wire(request_id);
         timing.mark("request_conversion");
-        let _guard = self.report_guard();
+        let _guard = self.wait_report_guard();
         timing.mark("call_lock");
         let mut output = KapslOwnedBuffer::empty();
         let mut error = KapslOwnedBuffer::empty();
