@@ -308,7 +308,7 @@ mod tests {
 
     fn set_policy(manifest: &mut Manifest, backend: &str) {
         manifest.metadata = Some(
-            serde_yaml::from_str(&format!("serving:\n  backend: {backend}\n"))
+            yaml_serde::from_str(&format!("serving:\n  backend: {backend}\n"))
                 .expect("policy metadata"),
         );
     }
@@ -338,7 +338,7 @@ mod tests {
         );
         fake.model_type = Some("fake-echo".to_string());
         fake.metadata = Some(
-            serde_yaml::from_str("serving:\n  backend: fake-native\n  backend_pack: other\n")
+            yaml_serde::from_str("serving:\n  backend: fake-native\n  backend_pack: other\n")
                 .unwrap(),
         );
         let error = validate_package(&fake).unwrap_err();

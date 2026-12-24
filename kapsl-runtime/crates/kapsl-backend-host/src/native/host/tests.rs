@@ -138,7 +138,7 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
 
     let mut package = model("normal");
     package.metadata = Some(
-        serde_yaml::from_str("serving:\n  fake:\n    strategy: paged\n    window: 2\n").unwrap(),
+        yaml_serde::from_str("serving:\n  fake:\n    strategy: paged\n    window: 2\n").unwrap(),
     );
     let overrides = ["window=4".parse::<SettingOverride>().unwrap()];
     let settings = PackSettings::for_pack(&package, &installed.manifest, &overrides).unwrap();

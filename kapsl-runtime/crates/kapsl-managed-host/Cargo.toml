@@ -17,9 +17,9 @@ gpu-device-pool = ["kapsl-engine-core/gpu-device-pool"]
 
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
-kapsl-core = "=0.4.1"
+kapsl-core = "=0.5.0"
 kapsl-engine-api = "0.3.3"
-kapsl-monitor = "0.4.0"
+kapsl-monitor = "0.5.0"
 kapsl-kv-abi = "0.6.4"
 # The protocol a managed pack's adapter speaks.
 kapsl-managed-abi = "=0.2.0"

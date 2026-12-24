@@ -192,7 +192,7 @@ fn declared(manifest: &Manifest, pack: &PackManifest) -> Result<Map<String, Valu
     let Some(serving) = serving_metadata(manifest)? else {
         return Ok(Map::new());
     };
-    let mut found: Option<(&str, &serde_yaml::Value)> = None;
+    let mut found: Option<(&str, &yaml_serde::Value)> = None;
     for name in pack.names() {
         if ENGINE_KEYS.contains(&name) {
             continue;

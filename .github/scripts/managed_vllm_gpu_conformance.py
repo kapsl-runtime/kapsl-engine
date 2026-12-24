@@ -26,19 +26,21 @@ from typing import Any, Callable
 
 
 MEMORY_METRICS = {
-    "requested_bytes": "kapsl_managed_vllm_kv_requested_bytes",
-    "granted_bytes": "kapsl_managed_vllm_kv_granted_bytes",
-    "minimum_bytes": "kapsl_managed_vllm_kv_minimum_bytes",
-    "backing_bytes": "kapsl_managed_vllm_kv_backing_bytes",
-    "total_blocks": "kapsl_managed_vllm_kv_blocks_total",
-    "allocated_blocks": "kapsl_managed_vllm_kv_blocks_allocated",
-    "active_blocks": "kapsl_managed_vllm_kv_blocks_active",
-    "idle_blocks": "kapsl_managed_vllm_kv_blocks_idle",
-    "quarantine_bytes": "kapsl_managed_vllm_kv_quarantine_bytes",
+    "requested_bytes": "kapsl_managed_backend_kv_requested_bytes",
+    "granted_bytes": "kapsl_managed_backend_kv_granted_bytes",
+    "minimum_bytes": "kapsl_managed_backend_kv_minimum_bytes",
+    "backing_bytes": "kapsl_managed_backend_kv_backing_bytes",
+    "total_blocks": "kapsl_managed_backend_kv_blocks_total",
+    "allocated_blocks": "kapsl_managed_backend_kv_blocks_allocated",
+    "active_blocks": "kapsl_managed_backend_kv_blocks_active",
+    "idle_blocks": "kapsl_managed_backend_kv_blocks_idle",
+    "quarantine_bytes": "kapsl_managed_backend_kv_quarantine_bytes",
 }
-GENERATION_METRIC = "kapsl_managed_vllm_restart_generation"
-CANCELLATION_METRIC = "kapsl_managed_vllm_bridge_cancellations_total"
-WIRE_REQUEST_METRIC = "kapsl_managed_vllm_bridge_requests_total"
+GENERATION_METRIC = "kapsl_managed_backend_restart_generation"
+CANCELLATION_METRIC = "kapsl_managed_backend_bridge_cancellations_total"
+WIRE_REQUEST_METRIC = "kapsl_managed_backend_bridge_requests_total"
+# The engine exports every managed backend under one name, with a `backend` label.
+VLLM_BACKEND_LABELS = {"backend": "vllm"}
 VLLM_PREFIX_CACHE_QUERY_METRIC = "vllm:prefix_cache_queries_total"
 VLLM_PREFIX_CACHE_HIT_METRIC = "vllm:prefix_cache_hits_total"
 _LABEL_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:\\.|[^"\\])*)"')
@@ -154,7 +156,7 @@ def collect_memory_snapshot(metrics_url: str, model: str) -> MemorySnapshot:
         field: _metric_integer_map(
             metrics,
             metric,
-            labels={"model": model},
+            labels={**VLLM_BACKEND_LABELS, "model": model},
             key_labels=("replica", "device"),
         )
         for field, metric in MEMORY_METRICS.items()
@@ -170,7 +172,7 @@ def collect_memory_snapshot(metrics_url: str, model: str) -> MemorySnapshot:
     generations = _metric_integer_map(
         metrics,
         GENERATION_METRIC,
-        labels={"model": model},
+        labels={**VLLM_BACKEND_LABELS, "model": model},
         key_labels=("replica",),
     )
     expected_replicas = {(key[0],) for key in ordered_keys}
@@ -699,6 +701,7 @@ def _bridge_counter(metrics_url: str, name: str) -> int:
         sample
         for sample in metrics.get(name, [])
         if sample.labels.get("mode") == "wire"
+        and sample.labels.get("backend") == VLLM_BACKEND_LABELS["backend"]
     ]
     if not samples:
         return 0

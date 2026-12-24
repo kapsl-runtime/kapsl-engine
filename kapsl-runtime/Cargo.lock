@@ -2333,13 +2333,13 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
- "serde_yaml",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "ureq",
  "warp",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2358,9 +2358,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-backend-abi"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4aa2d8fb6905c6ad62672b36aef35ac536087ae2a0af6a2722802a74eb827c5"
+checksum = "4a78d1026d6b1c4f466ed2f507a7cea849651f31f13f1f2be38ea856a91ba1c4"
 
 [[package]]
 name = "kapsl-backend-host"
@@ -2390,11 +2390,11 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2417,9 +2417,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-core"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a01d5288362bb3141c4ecd000162dbe00c77edfbce55db08ee31b35a4fde2391"
+checksum = "8d43d272654c62db4c7c7b7e12b26e40a6f91b358f83420965777702ebf5df39"
 dependencies = [
  "flate2",
  "fs2",
@@ -2429,11 +2429,11 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror 1.0.69",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2480,12 +2480,12 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "serde_yaml",
  "sysinfo",
  "tar",
  "tempfile",
  "tokio",
  "ureq",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2581,9 +2581,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36b99b6c0ba9c13b8a4056756b837107ffd5644c6e6919574cad9989ac8784ba"
+checksum = "7e36321c62a1b99477073ad4e660c3274a56f5eef2641ece1a381dc521c47a3f"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2659,9 +2659,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-monitor"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca4c0bdb6a79397fe4b210debcf0d8b6fd89358e2b43548059636227b9251812"
+checksum = "77b472b8502c8474c2527dcfe2ed2aa417d3b4a0f34193f36657c551123de5e2"
 dependencies = [
  "async-trait",
  "futures",
@@ -2701,10 +2701,10 @@ dependencies = [
  "rand 0.8.7",
  "serde",
  "serde_json",
- "serde_yaml",
  "tar",
  "tempfile",
  "ureq",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2743,9 +2743,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-scheduler"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5861fd465b1d53bcb4e8fd8d1b3cfcab26529603944fb88d631374038223b2"
+checksum = "1a5127171d2ac5c6592b54be6ff3965a19d0c23538fe8b547a13c6a9b3f9f917"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2837,6 +2837,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "linux-raw-sys"
@@ -4377,19 +4383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5249,12 +5242,6 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
@@ -6375,6 +6362,19 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
 ]
 
 [[package]]

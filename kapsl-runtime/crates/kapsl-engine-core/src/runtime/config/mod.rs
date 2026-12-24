@@ -37,13 +37,13 @@ pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
 }
 
 pub(crate) fn yaml_lookup<'a>(
-    value: &'a serde_yaml::Value,
+    value: &'a yaml_serde::Value,
     path: &[&str],
-) -> Option<&'a serde_yaml::Value> {
+) -> Option<&'a yaml_serde::Value> {
     let mut current = value;
     for key in path {
         let mapping = match current {
-            serde_yaml::Value::Mapping(mapping) => mapping,
+            yaml_serde::Value::Mapping(mapping) => mapping,
             _ => return None,
         };
         current = mapping.get(*key)?;
@@ -51,10 +51,10 @@ pub(crate) fn yaml_lookup<'a>(
     Some(current)
 }
 
-pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
+pub(crate) fn yaml_bool(value: &yaml_serde::Value) -> Option<bool> {
     match value {
-        serde_yaml::Value::Bool(val) => Some(*val),
-        serde_yaml::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+        yaml_serde::Value::Bool(val) => Some(*val),
+        yaml_serde::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(true),
             "0" | "false" | "no" | "off" => Some(false),
             _ => None,
@@ -63,10 +63,10 @@ pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
     }
 }
 
-pub(crate) fn yaml_u32(value: &serde_yaml::Value) -> Option<u32> {
+pub(crate) fn yaml_u32(value: &yaml_serde::Value) -> Option<u32> {
     match value {
-        serde_yaml::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
-        serde_yaml::Value::String(text) => text.trim().parse::<u32>().ok(),
+        yaml_serde::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
+        yaml_serde::Value::String(text) => text.trim().parse::<u32>().ok(),
         _ => None,
     }
 }
@@ -241,7 +241,7 @@ pub fn manifest_llm_pipeline_stages(manifest: &Manifest) -> Option<Vec<String>> 
     let meta = manifest.metadata.as_ref()?;
     let value = yaml_lookup(meta, &["llm", "pipeline", "stages"])?;
     match value {
-        serde_yaml::Value::Sequence(items) => {
+        yaml_serde::Value::Sequence(items) => {
             let stages: Vec<String> = items
                 .iter()
                 .filter_map(|item| item.as_str().map(|s| s.to_string()))

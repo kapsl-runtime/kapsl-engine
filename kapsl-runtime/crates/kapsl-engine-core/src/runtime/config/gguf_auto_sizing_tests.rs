@@ -33,7 +33,7 @@ fn test_manifest(framework: &str) -> Manifest {
 
 fn test_manifest_with_llm_metadata(metadata: &str) -> Manifest {
     let mut manifest = test_manifest("llm");
-    manifest.metadata = Some(serde_yaml::from_str(metadata).expect("valid metadata"));
+    manifest.metadata = Some(yaml_serde::from_str(metadata).expect("valid metadata"));
     manifest
 }
 
