@@ -384,7 +384,7 @@ fn native_pack_engine(
         settings,
         kv,
     )?;
-    Ok(NativePackedEngine { instance })
+    Ok(NativePackedEngine::new(instance))
 }
 
 #[cfg(test)]

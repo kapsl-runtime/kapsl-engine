@@ -21,7 +21,6 @@ use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::Duration;
-use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Describe, initialize, cancel and the plan of one request: the adapter
 /// answers them from what it already knows.
@@ -38,16 +37,9 @@ const REPORT_DEADLINE: Duration = Duration::from_secs(2);
 /// uses the memory.
 const RESIZE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Run work that waits for the adapter. On a worker of a multi-threaded
-/// runtime the runtime is told, so its other tasks keep running.
-pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    match Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(work)
-        }
-        _ => work(),
-    }
-}
+// Work that waits for the adapter runs through this, so the runtime keeps
+// its other tasks running.
+pub(crate) use kapsl_engine_core::blocking::blocking;
 
 /// A running adapter that described itself as its signed manifest does.
 pub(crate) struct AdapterSession {

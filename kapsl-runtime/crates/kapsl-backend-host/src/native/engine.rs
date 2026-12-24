@@ -8,13 +8,56 @@ use kapsl_engine_api::{
     EngineModelInfo, EngineStream, InferenceRequest, KvBackendCapabilities, KvTopology,
     MemoryReport,
 };
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub(super) struct NativePackedEngine {
     pub(super) instance: Arc<NativePackInstance>,
+    reports: Reports,
+}
+
+/// What the pack last reported while its model is loaded.
+///
+/// The runtime asks for reports from its async workers: the scheduler reads
+/// the metrics, the memory and the batching policy before it hands each
+/// request over, and the HTTP routes read the model's description. A pack
+/// without concurrent inference cannot answer while a request runs, and no
+/// pack answers while a lifecycle call runs, so a report that waited for the
+/// pack held up the worker it ran on (engine #571). The batching policy and
+/// the description are read once after the load. The metrics and the memory
+/// are asked again whenever the pack is free, and the last answer stands
+/// while it is busy.
+#[derive(Default)]
+struct Reports {
+    batching: Mutex<Option<BatchingPolicy>>,
+    model_info: Mutex<Option<Option<EngineModelInfo>>>,
+    metrics: Mutex<Option<EngineMetrics>>,
+    actual_memory: Mutex<Option<MemoryReport>>,
+}
+
+impl Reports {
+    fn clear(&self) {
+        *lock(&self.batching) = None;
+        *lock(&self.model_info) = None;
+        *lock(&self.metrics) = None;
+        *lock(&self.actual_memory) = None;
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl NativePackedEngine {
+    pub(super) fn new(instance: Arc<NativePackInstance>) -> Self {
+        Self {
+            instance,
+            reports: Reports::default(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -54,70 +97,20 @@ impl Engine for NativePackedEngine {
     }
 
     async fn load(&mut self, model_path: &Path) -> Result<(), EngineError> {
-        let path = model_path.to_str().ok_or_else(|| {
-            EngineError::invalid_input(format!("model path is not UTF-8: {}", model_path.display()))
-        })?;
-        let _guard = self.instance.exclusive_guard();
-        let _cancel_pause = self.instance.cancel_target.pause();
-        if self.instance.loaded.load(Ordering::Acquire)
-            || self.instance.cleanup_required.load(Ordering::Acquire)
-        {
-            return Err(EngineError::backend(
-                "native backend must unload successfully before loading again",
-            ));
-        }
-        let allocation_call = self
-            .instance
-            .host
-            .begin_model_call()
-            .map_err(EngineError::backend)?;
-        let mut error = KapslOwnedBuffer::empty();
-        // SAFETY: path bytes remain valid through this synchronous call.
-        let status = unsafe {
-            self.instance
-                .pack
-                .api
-                .load_model
-                .expect("validated load function")(
-                self.instance.handle,
-                KapslSlice::from_bytes(path.as_bytes()),
-                &mut error,
-            )
-        };
-        drop(allocation_call);
-        if status == KAPSL_STATUS_OK {
-            self.instance.loaded.store(true, Ordering::Release);
-            if !error.ptr.is_null() {
-                let _ = take_owned_buffer(&self.instance.pack.api, error, "unexpected load error");
-            }
-            Ok(())
-        } else {
-            let load_error = status_engine_error(
-                status,
-                read_ffi_error(&self.instance.pack.api, status, error),
-            );
-            self.instance
-                .cleanup_required
-                .store(true, Ordering::Release);
-            if let Err(cleanup_error) = self.instance.unload_locked() {
-                return Err(EngineError::backend(format!(
-                    "{load_error}; native load cleanup failed: {cleanup_error}"
-                )));
-            }
-            Err(load_error)
-        }
+        self.load_model(model_path)?;
+        self.read_reports();
+        Ok(())
     }
 
     fn actual_memory(&self) -> MemoryReport {
-        let report = self
+        let function = self
             .instance
-            .call_json_report(
-                self.instance
-                    .pack
-                    .api
-                    .actual_memory
-                    .expect("validated actual-memory function"),
-            )
+            .pack
+            .api
+            .actual_memory
+            .expect("validated actual-memory function");
+        let report = self
+            .sampled(&self.reports.actual_memory, function)
             .unwrap_or_else(|error| {
                 log::error!("native backend actual-memory report failed: {error}");
                 MemoryReport::default()
@@ -173,18 +166,18 @@ impl Engine for NativePackedEngine {
         if let Err(error) = self.instance.unload() {
             log::error!("native backend unload failed: {error}");
         }
+        self.reports.clear();
     }
 
     fn metrics(&self) -> EngineMetrics {
-        let mut metrics = self
+        let function = self
             .instance
-            .call_json_report(
-                self.instance
-                    .pack
-                    .api
-                    .metrics
-                    .expect("validated metrics function"),
-            )
+            .pack
+            .api
+            .metrics
+            .expect("validated metrics function");
+        let mut metrics = self
+            .sampled(&self.reports.metrics, function)
             .unwrap_or_else(|error| {
                 log::error!("native backend metrics failed: {error}");
                 EngineMetrics::new()
@@ -204,11 +197,15 @@ impl Engine for NativePackedEngine {
     }
 
     fn model_info(&self) -> Option<EngineModelInfo> {
-        self.instance
-            .pack
-            .api
-            .model_info
-            .and_then(|function| self.instance.call_json_report(function).ok())
+        let kept = lock(&self.reports.model_info).clone();
+        if let Some(info) = kept {
+            return info;
+        }
+        let info = self.read_model_info().ok()?;
+        if self.instance.loaded.load(Ordering::Acquire) {
+            *lock(&self.reports.model_info) = Some(info.clone());
+        }
+        info
     }
 
     fn health_check(&self) -> Result<(), EngineError> {
@@ -239,24 +236,136 @@ impl Engine for NativePackedEngine {
 }
 
 impl NativePackedEngine {
+    fn load_model(&mut self, model_path: &Path) -> Result<(), EngineError> {
+        let path = model_path.to_str().ok_or_else(|| {
+            EngineError::invalid_input(format!("model path is not UTF-8: {}", model_path.display()))
+        })?;
+        let _guard = self.instance.exclusive_guard();
+        let _cancel_pause = self.instance.cancel_target.pause();
+        if self.instance.loaded.load(Ordering::Acquire)
+            || self.instance.cleanup_required.load(Ordering::Acquire)
+        {
+            return Err(EngineError::backend(
+                "native backend must unload successfully before loading again",
+            ));
+        }
+        let allocation_call = self
+            .instance
+            .host
+            .begin_model_call()
+            .map_err(EngineError::backend)?;
+        let mut error = KapslOwnedBuffer::empty();
+        // SAFETY: path bytes remain valid through this synchronous call.
+        let status = unsafe {
+            self.instance
+                .pack
+                .api
+                .load_model
+                .expect("validated load function")(
+                self.instance.handle,
+                KapslSlice::from_bytes(path.as_bytes()),
+                &mut error,
+            )
+        };
+        drop(allocation_call);
+        if status == KAPSL_STATUS_OK {
+            self.instance.loaded.store(true, Ordering::Release);
+            if !error.ptr.is_null() {
+                let _ = take_owned_buffer(&self.instance.pack.api, error, "unexpected load error");
+            }
+            Ok(())
+        } else {
+            let load_error = status_engine_error(
+                status,
+                read_ffi_error(&self.instance.pack.api, status, error),
+            );
+            self.instance
+                .cleanup_required
+                .store(true, Ordering::Release);
+            if let Err(cleanup_error) = self.instance.unload_locked() {
+                return Err(EngineError::backend(format!(
+                    "{load_error}; native load cleanup failed: {cleanup_error}"
+                )));
+            }
+            Err(load_error)
+        }
+    }
+
+    /// Read what the pack reports once its model is loaded, so the runtime
+    /// has an answer to every report before the first request runs.
+    fn read_reports(&self) {
+        self.reports.clear();
+        let _ = self.pack_batching_policy();
+        let _ = self.model_info();
+        // The metrics sample the memory report too.
+        let _ = self.metrics();
+    }
+
+    /// A report the runtime reads while the model serves: asked of the pack
+    /// whenever no call holds it, and otherwise the last answer, so the
+    /// caller does not wait behind a request. Only a first report waits.
+    fn sampled<T: Clone + DeserializeOwned>(
+        &self,
+        last: &Mutex<Option<T>>,
+        function: KapslBackendJsonReportFn,
+    ) -> Result<T, EngineError> {
+        let report = match self.instance.try_call_json_report::<T>(function) {
+            Some(report) => report,
+            None => {
+                let previous = lock(last).clone();
+                match previous {
+                    Some(previous) => return Ok(previous),
+                    None => self.instance.call_json_report(function),
+                }
+            }
+        };
+        if let Ok(report) = &report {
+            *lock(last) = Some(report.clone());
+        }
+        report
+    }
+
+    /// The description of the loaded model, `None` for a pack that gives none.
+    fn read_model_info(&self) -> Result<Option<EngineModelInfo>, EngineError> {
+        self.instance
+            .pack
+            .api
+            .model_info
+            .map(|function| self.instance.call_json_report(function))
+            .transpose()
+    }
+
     fn pack_batching_policy(&self) -> BatchingPolicy {
+        let kept = *lock(&self.reports.batching);
+        if let Some(policy) = kept {
+            return policy;
+        }
+        match self.read_batching_policy() {
+            Ok(policy) => {
+                if self.instance.loaded.load(Ordering::Acquire) {
+                    *lock(&self.reports.batching) = Some(policy);
+                }
+                policy
+            }
+            Err(error) => {
+                log::error!("native backend batching-policy report failed: {error}");
+                BatchingPolicy::none()
+            }
+        }
+    }
+
+    fn read_batching_policy(&self) -> Result<BatchingPolicy, EngineError> {
         let report = self.instance.call_json_report::<NativeBatchingPolicy>(
             self.instance
                 .pack
                 .api
                 .batching_policy
                 .expect("validated batching-policy function"),
-        );
-        let mut policy = report
-            .map(NativeBatchingPolicy::into_policy)
-            .unwrap_or_else(|error| {
-                log::error!("native backend batching-policy report failed: {error}");
-                BatchingPolicy::none()
-            });
+        )?;
         if self.instance.pack.api.capabilities & KAPSL_BACKEND_CAP_BATCHING == 0 {
-            policy = BatchingPolicy::none();
+            return Ok(BatchingPolicy::none());
         }
-        policy
+        Ok(report.into_policy())
     }
 }
 
