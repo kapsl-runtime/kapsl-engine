@@ -45,6 +45,14 @@ def integration_ref(lock):
     return text.strip()
 
 
+# The CUDA container each matrix component builds in. The llama.cpp packs
+# build on Rocky Linux 9, the oldest Linux they must load on: linked on Ubuntu
+# 22.04 they took its GCC 12 libstdc++ and needed GLIBCXX_3.4.30, which the
+# RHEL 9 family lacks (engine #574). `distro` names the image in cache keys.
+UBUNTU_CUDA_IMAGE = {"image": "nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04", "distro": "ubuntu2204"}
+ROCKY_CUDA_IMAGE = {"image": "nvidia/cuda:12.6.3-cudnn-devel-rockylinux9", "distro": "rockylinux9"}
+
+
 def components(stable, cache_only=False):
     result = [
         {"component": "engine", "target": "target", "profile": ""},
@@ -62,6 +70,8 @@ def components(stable, cache_only=False):
         )
         if not stable:
             result.append({"component": "ort-cpu", "target": "", "profile": ""})
+    for item in result:
+        item.update(ROCKY_CUDA_IMAGE if item["component"].startswith("llama-") else UBUNTU_CUDA_IMAGE)
     return result
 
 
