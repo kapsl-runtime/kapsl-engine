@@ -36,7 +36,7 @@ pub(crate) fn routed_pack(
     let selector = BackendSelector::new(target.clone(), manager.runtime_version())?;
     let routing = PackRouting::new(catalog.clone(), selector);
     let route = routing
-        .route_load(manifest, None, requested, &[])
+        .route_load(manifest, requested, &[])
         .map_err(|refusal| refusal.to_string())?;
     let (_, entry) = catalog.signed_entry(&route.decision.selected)?;
     Ok(RoutedPack { route, entry })

@@ -1369,35 +1369,17 @@ fn a_worker_is_given_the_settings_of_its_load_and_nothing_else() {
         .iter()
         .map(ToString::to_string)
         .collect();
-    // Every setting, and null for each other key the package or the schema
-    // names.
+    // Every setting, and null for each other key the package declares.
     let mut sorted = written.clone();
     sorted.sort();
     assert_eq!(
         sorted,
-        [
-            "cache=null",
-            "flash_attention=null",
-            "fraction=null",
-            "n_ctx=4096",
-            r#"stop=["a=b"]"#,
-        ]
+        ["flash_attention=null", "n_ctx=4096", r#"stop=["a=b"]"#]
     );
 
-    // The worker reads the same package, adds settings of its own, and ends
-    // up with the settings planned here.
-    struct WorkerDefaults;
-    impl PackSettingDefaults for WorkerDefaults {
-        fn for_pack(
-            &self,
-            _model_id: Option<u32>,
-            _pack: &PackManifest,
-            _declared: &serde_json::Map<String, Value>,
-        ) -> Vec<SettingOverride> {
-            vec!["fraction=0.5".parse().unwrap()]
-        }
-    }
+    // The worker reads the same package and ends up with the settings
+    // planned here.
     let read: Vec<SettingOverride> = written.iter().map(|text| text.parse().unwrap()).collect();
-    let worker = PackSettings::for_load(&model, &gamma, Some((&WorkerDefaults, Some(7))), &read);
+    let worker = PackSettings::for_pack(&model, &gamma, &read);
     assert_eq!(worker, Ok(settings));
 }
