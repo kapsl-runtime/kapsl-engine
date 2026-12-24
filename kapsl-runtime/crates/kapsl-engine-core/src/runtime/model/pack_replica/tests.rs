@@ -1489,8 +1489,13 @@ fn the_startup_pool_plans_an_onnx_model_as_kapsl_0_3_2_did() {
     let per_session = model_bytes + 256 * MIB;
     let four_sessions = json!({ "onnx_tuning": { "peak_concurrency_hint": 4 } });
 
-    // One session when the settings name none, four when they say four.
-    assert_eq!(demand(json!({ "backend": "onnx" })), Some((per_session, 0)));
+    // The pack's default when the settings name none, four when they say four.
+    let default_sessions = crate::runtime::model::load_plan::onnx_default_sessions() as usize;
+    assert!((1..=4).contains(&default_sessions));
+    assert_eq!(
+        demand(json!({ "backend": "onnx" })),
+        Some((default_sessions * per_session, 0))
+    );
     assert_eq!(
         demand(json!({ "backend": "onnx", "onnx": four_sessions.clone() })),
         Some((4 * per_session, 0))

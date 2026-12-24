@@ -221,71 +221,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) reclaim_on_pressure: bool,
 
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Enable ONNX Runtime memory-pattern optimisation for all ONNX models.
-    /// Pre-allocates fixed-shape output buffers to reduce per-call overhead.
-    /// Disable if your models have dynamic output shapes.
-    #[arg(long, value_name = "BOOL")]
-    pub(crate) onnx_memory_pattern: Option<bool>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Disable the ONNX Runtime CPU memory arena for all ONNX models.
-    /// The arena pre-allocates a large block and sub-allocates from it; disabling
-    /// can reduce peak RSS at the cost of more frequent allocator calls.
-    #[arg(long, value_name = "BOOL")]
-    pub(crate) onnx_disable_cpu_mem_arena: Option<bool>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Number of shape buckets for session reuse across requests with varying input sizes.
-    /// Higher values reduce recompilation but increase memory usage.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_session_buckets: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Rounding granularity (in elements) applied to non-batch dimensions when bucketing.
-    /// Larger values create fewer buckets with more padding.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_bucket_dim_granularity: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Number of leading input dimensions included in the bucket key (beyond batch).
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_bucket_max_dims: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Sessions the ONNX pack keeps for concurrent requests.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_peak_concurrency_hint: Option<u32>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Intra-op threads of each ONNX Runtime session (env: KAPSL_ORT_INTRA_OP_THREADS).
-    /// Default: ONNX Runtime's own, one thread per physical core.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_intra_op_threads: Option<usize>,
-
     /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB).
     /// Default: 256.
     #[arg(long, value_name = "MIB")]
     pub(crate) shm_size_mb: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Per-model ONNX tuning overrides. Repeat the flag for each model.
-    /// Format: `<model_id|*>:key=value[,key=value...]`
-    /// Use `*` to apply to all ONNX models.
-    /// Keys: memory_pattern, disable_cpu_mem_arena, session_buckets,
-    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency,
-    ///       intra_op_threads
-    /// Example: --onnx-model-tuning 1:memory_pattern=false,session_buckets=8
-    #[arg(long, value_name = "SPEC")]
-    pub(crate) onnx_model_tuning: Vec<String>,
 
     /// KV-cache compression bit-width for LLM models: 2, 3, or 4 bits.
     /// 3-bit reduces KV memory by ~2.7× with minimal quality loss.
