@@ -327,10 +327,9 @@ Chat Completions request before relaying it to a pack that declares
 
 Until 0.3.2 these series existed for managed vLLM only, as
 `kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
-as `kapsl_onnx_session_pool_*`. Both old names are still exported in this
-release with the same values (the first for the backend `vllm`, without the
-`backend` label) and are removed in the next one. The new session-pool series
-are `kapsl_backend_session_pool_*`, by `backend` and `model`.
+as `kapsl_onnx_session_pool_*`. 0.3.3 exported both old names as well; since
+0.3.4 only the new names exist: `kapsl_managed_backend_*{backend="vllm"}`, and
+for session pools `kapsl_backend_session_pool_*`, by `backend` and `model`.
 
 ## Package management
 

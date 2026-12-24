@@ -10,9 +10,8 @@ use crate::runtime::memory::host::{self, HostMemoryManager};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{gpu_pool, DevicePoolError};
 use crate::runtime::memory::{
-    AuthorityAccounting, KvLiveResize, LiveResize, MemoryAccountingBytes, MemoryAllocationClass,
-    MemoryClaim, MemoryDomain, MemoryDomainPolicy, MemoryRowKey, ProviderMemoryLedger,
-    ProviderMemoryLimits,
+    AuthorityAccounting, KvLiveResize, LiveResize, MemoryAccountingBytes, MemoryClaim,
+    MemoryDomain, MemoryDomainPolicy, MemoryRowKey, ProviderMemoryLedger, ProviderMemoryLimits,
 };
 #[cfg(any(feature = "gpu-device-pool", test))]
 use crate::runtime::memory::{MemoryOwner, MemoryPlan};
@@ -291,13 +290,6 @@ impl MemoryAuthority {
         Ok(authority)
     }
 
-    pub(crate) fn domain_for_device(&self, device_id: usize) -> MemoryDomain {
-        self.device_domains
-            .get(&device_id)
-            .map(|policy| policy.domain.clone())
-            .unwrap_or(MemoryDomain::Host)
-    }
-
     #[cfg(all(feature = "gpu-device-pool", any(target_os = "linux", all(test, unix))))]
     pub(crate) fn cuda_device(
         &self,
@@ -354,41 +346,6 @@ impl MemoryAuthority {
     #[cfg(not(feature = "gpu-device-pool"))]
     fn elastic_kv_by_default(&self, _pack: &str, _device_id: usize) -> bool {
         false
-    }
-
-    /// KV policy capacity for one HAL device. The authority owns the physical
-    /// budget; callers only translate these bytes into logical blocks.
-    pub(crate) fn kv_budget_bytes(&self, device_id: usize) -> usize {
-        let Some(policy) = self.device_domains.get(&device_id) else {
-            return self
-                .host
-                .budget()
-                .class_limit(MemoryAllocationClass::KvCache);
-        };
-        if matches!(policy.domain, MemoryDomain::Host) {
-            return self
-                .host
-                .budget()
-                .class_limit(MemoryAllocationClass::KvCache);
-        }
-        let ceiling = self
-            .live_ceiling
-            .lock()
-            .get(&device_id)
-            .map(|value| value.load(Ordering::Relaxed))
-            .unwrap_or(policy.budget_bytes);
-        ceiling / 2
-    }
-
-    pub(crate) fn kv_device_budgets(&self) -> Vec<(usize, usize)> {
-        let mut budgets: Vec<_> = self
-            .device_domains
-            .keys()
-            .copied()
-            .map(|device_id| (device_id, self.kv_budget_bytes(device_id)))
-            .collect();
-        budgets.sort_unstable_by_key(|(device_id, _)| *device_id);
-        budgets
     }
 
     /// Hard admission budget for a backend-declared physical domain. External

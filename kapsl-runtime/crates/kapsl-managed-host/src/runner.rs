@@ -22,11 +22,12 @@ use futures::StreamExt;
 use kapsl_engine_api::{
     CancellationToken, Engine, EngineError, EngineModelInfo, InferenceRequest, MemoryReport,
 };
+use kapsl_engine_core::runtime::resources::library_runs_in_a_process;
 use kapsl_managed_abi::{
     read_frame, write_frame, Admission, Capabilities, Command, Envelope, ErrorCode, Failure, Input,
     Method, Output, Request, Response, ResultItem,
 };
-use kapsl_pack_manifest::{AdapterAbi, ExecutionMode, KvMode, PackManifest};
+use kapsl_pack_manifest::PackManifest;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -114,44 +115,11 @@ pub fn protocol_output() -> std::io::Result<Box<dyn Write + Send>> {
 /// What the runner of a library pack says the pack is: the claims of its
 /// signed manifest, in the words of an adapter.
 ///
-/// An error says what keeps the pack inside the engine process. The
-/// engine's KV pools cross the process boundary on Linux, through its KV
-/// control plane; the device memory it lends through its allocator does
-/// not.
+/// An error says what keeps the pack inside the engine process
+/// ([`library_runs_in_a_process`]).
 pub fn library_pack_descriptor(manifest: &PackManifest) -> Result<Descriptor, String> {
-    if manifest.execution_mode != ExecutionMode::Native
-        || manifest.adapter_abi != AdapterAbi::KapslBackendV1
-    {
-        return Err("it does not bring a library".to_string());
-    }
+    library_runs_in_a_process(manifest)?;
     let signed = &manifest.capabilities;
-    let engine_kv = manifest.kv_mode == Some(KvMode::SharedPool);
-    if engine_kv != signed.kv_participation {
-        return Err(if engine_kv {
-            "it takes its KV memory from the engine without taking part in the engine's KV \
-             control plane, which hands that memory to another process"
-        } else {
-            "it takes part in the engine's KV control plane but keeps its own KV memory"
-        }
-        .to_string());
-    }
-    if engine_kv && !cfg!(target_os = "linux") {
-        return Err(
-            "it takes its KV memory from the engine, which hands it to another process only \
-             on Linux"
-                .to_string(),
-        );
-    }
-    if signed.governed_device_allocator || signed.scoped_device_allocator {
-        return Err(
-            "it takes its device memory from the engine's allocator, which reaches a pack \
-             only inside the engine process"
-                .to_string(),
-        );
-    }
-    if signed.openai_wire {
-        return Err("it takes OpenAI requests unchanged, which the runner does not pass on".into());
-    }
     let capabilities = Capabilities {
         batching: signed.batching,
         streaming: signed.streaming,

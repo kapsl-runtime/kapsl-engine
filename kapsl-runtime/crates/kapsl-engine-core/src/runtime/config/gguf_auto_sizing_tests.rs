@@ -1,5 +1,5 @@
 use crate::runtime::config::{
-    export_gguf_auto_sizing_hint, resolve_isolate_process, seal_env_auto_sizing,
+    export_gguf_auto_sizing_hint, resolve_isolate_process, seal_env_auto_sizing, test_env_lock,
     unseal_env_auto_sizing,
 };
 use crate::runtime::env::{
@@ -10,12 +10,6 @@ use kapsl_auth::now_unix_seconds;
 use kapsl_core::loader::Manifest;
 use kapsl_core::HardwareRequirements;
 use std::fs::{self, File};
-use std::sync::{Mutex, OnceLock};
-
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn test_manifest(framework: &str) -> Manifest {
     Manifest {
@@ -39,13 +33,13 @@ fn test_manifest(framework: &str) -> Manifest {
 
 fn test_manifest_with_llm_metadata(metadata: &str) -> Manifest {
     let mut manifest = test_manifest("llm");
-    manifest.metadata = Some(serde_yaml::from_str(metadata).expect("valid metadata"));
+    manifest.metadata = Some(yaml_serde::from_str(metadata).expect("valid metadata"));
     manifest
 }
 
 #[test]
 fn exports_batch_size_hint_for_gguf_models() {
-    let _guard = env_lock().lock().unwrap();
+    let _guard = test_env_lock();
     std::env::remove_var(GGUF_MAX_CONCURRENT_ENV);
     std::env::remove_var(GGUF_TARGET_CONCURRENCY_ENV);
 
@@ -63,7 +57,7 @@ fn exports_batch_size_hint_for_gguf_models() {
 
 #[test]
 fn does_not_export_batch_size_hint_for_onnx_generate_models() {
-    let _guard = env_lock().lock().unwrap();
+    let _guard = test_env_lock();
     std::env::remove_var(GGUF_MAX_CONCURRENT_ENV);
     std::env::remove_var(GGUF_TARGET_CONCURRENCY_ENV);
 
@@ -75,7 +69,7 @@ fn does_not_export_batch_size_hint_for_onnx_generate_models() {
 
 #[test]
 fn gguf_auto_sizing_respects_manual_env_values() {
-    let _guard = env_lock().lock().unwrap();
+    let _guard = test_env_lock();
     let old_prefill = std::env::var_os(GGUF_PREFILL_CHUNK_SIZE_ENV);
     let old_max = std::env::var_os(GGUF_MAX_CONCURRENT_ENV);
     let old_target = std::env::var_os(GGUF_TARGET_CONCURRENCY_ENV);
@@ -131,7 +125,7 @@ fn gguf_auto_sizing_respects_manual_env_values() {
 
 #[test]
 fn llm_isolation_metadata_is_advisory_unless_strict_or_env_forces_it() {
-    let _guard = env_lock().lock().unwrap();
+    let _guard = test_env_lock();
     let old_isolate = std::env::var_os(LLM_ISOLATE_PROCESS_ENV);
     let old_strict = std::env::var_os(LLM_ISOLATE_PROCESS_STRICT_ENV);
     std::env::remove_var(LLM_ISOLATE_PROCESS_ENV);
@@ -164,7 +158,7 @@ fn llm_isolation_metadata_is_advisory_unless_strict_or_env_forces_it() {
 
 #[test]
 fn sealed_runtime_does_not_touch_the_environment() {
-    let _guard = env_lock().lock().unwrap();
+    let _guard = test_env_lock();
     let old_prefill = std::env::var_os(GGUF_PREFILL_CHUNK_SIZE_ENV);
     let old_target = std::env::var_os(GGUF_TARGET_CONCURRENCY_ENV);
     std::env::remove_var(GGUF_PREFILL_CHUNK_SIZE_ENV);

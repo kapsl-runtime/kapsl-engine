@@ -22,8 +22,8 @@ class MixedBackendMemoryTests(unittest.TestCase):
     def fixture(self, available: int = 1024, quarantine: int = 0) -> str:
         return "\n".join(
             [
-                'kapsl_managed_vllm_kv_backing_bytes{model="vllm",replica="0",device="0"} 600',
-                f'kapsl_managed_vllm_kv_quarantine_bytes{{model="vllm",replica="0",device="0"}} {quarantine}',
+                'kapsl_managed_backend_kv_backing_bytes{backend="vllm",model="vllm",replica="0",device="0"} 600',
+                f'kapsl_managed_backend_kv_quarantine_bytes{{backend="vllm",model="vllm",replica="0",device="0"}} {quarantine}',
                 'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:7:0:persistent-weights"} 1',
                 'kapsl_gpu_device_pool_owner_admitted{device="0",owner="llama-cpp:7:0:kv-cache"} 1',
                 'kapsl_gpu_device_pool_owner_usage_bytes{device="0",owner="llama-cpp:7:0:kv-cache"} 256',
@@ -203,11 +203,11 @@ class MixedBackendMemoryTests(unittest.TestCase):
 
     def test_llama_and_vllm_must_share_a_device(self):
         metrics = self.fixture().replace(
-            'kapsl_managed_vllm_kv_backing_bytes{model="vllm",replica="0",device="0"}',
-            'kapsl_managed_vllm_kv_backing_bytes{model="vllm",replica="0",device="1"}',
+            'kapsl_managed_backend_kv_backing_bytes{backend="vllm",model="vllm",replica="0",device="0"}',
+            'kapsl_managed_backend_kv_backing_bytes{backend="vllm",model="vllm",replica="0",device="1"}',
         ).replace(
-            'kapsl_managed_vllm_kv_quarantine_bytes{model="vllm",replica="0",device="0"}',
-            'kapsl_managed_vllm_kv_quarantine_bytes{model="vllm",replica="0",device="1"}',
+            'kapsl_managed_backend_kv_quarantine_bytes{backend="vllm",model="vllm",replica="0",device="0"}',
+            'kapsl_managed_backend_kv_quarantine_bytes{backend="vllm",model="vllm",replica="0",device="1"}',
         ).replace(
             'kapsl_device_memory_available_bytes{device="0"}',
             'kapsl_device_memory_available_bytes{device="1"}',
@@ -220,8 +220,8 @@ class MixedBackendMemoryTests(unittest.TestCase):
     def test_pool_metrics_are_joined_by_device_instead_of_exposition_order(self):
         metrics = self.fixture() + "\n" + "\n".join(
             [
-                'kapsl_managed_vllm_kv_backing_bytes{model="vllm",replica="0",device="1"} 700',
-                'kapsl_managed_vllm_kv_quarantine_bytes{model="vllm",replica="0",device="1"} 0',
+                'kapsl_managed_backend_kv_backing_bytes{backend="vllm",model="vllm",replica="0",device="1"} 700',
+                'kapsl_managed_backend_kv_quarantine_bytes{backend="vllm",model="vllm",replica="0",device="1"} 0',
                 'kapsl_device_memory_available_bytes{device="1"} 2048',
                 'kapsl_gpu_device_pool_allocated_bytes{device="1"} 0',
                 'kapsl_gpu_device_pool_free_bytes{device="1"} 1',

@@ -6,12 +6,11 @@ use crate::runtime::memory::device::{
     DeviceMemoryAdmission, DeviceMemoryLease, DeviceMemorySwapAdmission, DeviceMemoryTransientLease,
 };
 use crate::runtime::memory::host::{HostMemoryLease, HostMemoryLoadAdmission, HostMemoryManager};
-use crate::runtime::memory::ArenaHold;
 use crate::runtime::memory::{
     MemoryAllocationClass, MemoryAuthority, MemoryClaim, MemoryClaimSource, MemoryDomain,
     MemoryOwner, MemoryPlan, MemoryRowKey, ProviderMemoryLease,
 };
-#[cfg(any(feature = "gpu-device-pool", test))]
+#[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_api::{
     ExternalDeviceMemory, ExternalDeviceMemoryReport, MemoryDomain as BackendMemoryDomain,
 };
@@ -24,7 +23,7 @@ use std::sync::Arc;
 mod reconcile;
 mod resize;
 
-#[cfg(any(feature = "gpu-device-pool", test))]
+#[cfg(feature = "gpu-device-pool")]
 pub(super) fn external_cuda_report_from_backend(
     report: &BackendMemoryReport,
 ) -> ExternalDeviceMemoryReport {
@@ -74,8 +73,6 @@ pub struct MemoryAdmission {
     pub(super) cuda_plan: MemoryPlan,
     #[cfg(feature = "gpu-device-pool")]
     pub(super) cuda: Vec<DeviceMemoryAdmission>,
-    /// ONNX arena claims held at their peak; moved to the lease on commit.
-    pub(super) arena_hold: Option<ArenaHold>,
     pub(super) reconciled: bool,
 }
 
@@ -86,12 +83,9 @@ impl MemoryAdmission {
             host_load.reconcile(&mut lease.host)?;
         }
 
-        // The device budget follows the held report (never below the peak plan
-        // or the observed high-water mark); `observed` keeps the real bytes.
-        let held_report = held_report(&mut self.arena_hold, actual_report);
         #[cfg(feature = "gpu-device-pool")]
         {
-            let external_cuda = external_cuda_report_from_backend(&held_report);
+            let external_cuda = external_cuda_report_from_backend(actual_report);
             for admission in &mut self.cuda {
                 admission.reconcile(&external_cuda)?;
             }
@@ -99,7 +93,7 @@ impl MemoryAdmission {
         if let Some(lease) = self.lease.as_mut() {
             lease.record_loaded_report(actual_report)?;
         }
-        reconcile_backend_claim_bytes(&mut self.cuda_plan.claims, &held_report);
+        reconcile_backend_claim_bytes(&mut self.cuda_plan.claims, actual_report);
         self.reconciled = true;
         Ok(())
     }
@@ -120,22 +114,8 @@ impl MemoryAdmission {
                 .any(|claim| claim.owner == item.owner()));
             lease.cuda.push(item);
         }
-        lease.arena_hold = self.arena_hold.take();
         lease.mark_committed();
         lease
-    }
-}
-
-/// The report to reserve device memory against: the backend's report with the
-/// held ONNX arena claims raised to their floor, or the report itself when
-/// nothing is held.
-pub(super) fn held_report(
-    hold: &mut Option<ArenaHold>,
-    report: &BackendMemoryReport,
-) -> BackendMemoryReport {
-    match hold {
-        Some(hold) => hold.hold(report),
-        None => report.clone(),
     }
 }
 
@@ -153,7 +133,6 @@ pub struct MemoryLease {
     pub(super) cuda: Vec<DeviceMemoryLease>,
     #[cfg(feature = "gpu-device-pool")]
     cuda_transient: Vec<DeviceMemoryTransientLease>,
-    pub(super) arena_hold: Option<ArenaHold>,
     pub(super) released: bool,
 }
 
@@ -188,7 +167,6 @@ impl MemoryLease {
             cuda: Vec::new(),
             #[cfg(feature = "gpu-device-pool")]
             cuda_transient: Vec::new(),
-            arena_hold: None,
             released: false,
         }
     }

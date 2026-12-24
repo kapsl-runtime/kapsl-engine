@@ -1,32 +1,24 @@
 use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
-use kapsl_core::EngineKind;
 use kapsl_engine_api::{EngineError, EngineHandle};
 use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
 use std::sync::Arc;
 
-mod isolated_worker;
 mod tracked;
 
-// The rest of `runtime::model` reaches the isolated-worker items through this
-// module, as before the split. `tracked` is used only here and in the tests.
-pub(super) use isolated_worker::*;
+// `tracked` is used only here and in the tests.
 use tracked::*;
 
 /// A backend built for one device and not yet loaded. Dropping it unloads the
 /// engine.
 pub(super) struct PreparedBackend {
     inner: Box<dyn kapsl_engine_api::Engine>,
-    /// Routes known to take nothing from the pool say so; every other route
-    /// keeps [`PoolUse::Always`], as every load did before (#443).
-    pool_use: PoolUse,
-    /// The label of a backend pack that draws from the device pool, which
-    /// its model is admitted to the pool under. `None` for the routes that
-    /// predate backend packs, which are labelled by their engine kind.
-    pool_backend: Option<PoolBackend>,
+    /// The label of the backend pack in the device pool, and when its loads
+    /// are admitted there. `None`: the backend takes nothing from the pool.
+    pool: Option<(PoolBackend, PoolUse)>,
 }
 
 /// Whether a load admits its model to the device pool, with a guarantee there
@@ -49,29 +41,26 @@ impl PreparedBackend {
     /// Mark a backend pack that uses the device pool as `pool_use` says,
     /// under `label`.
     pub(super) fn with_pack_pool(mut self, label: PoolBackend, pool_use: PoolUse) -> Self {
-        self.pool_use = pool_use;
-        self.pool_backend = Some(label);
+        self.pool = Some((label, pool_use));
         self
     }
 
-    /// Whether a load with the memory plan `planned` admits the model to the
-    /// device pool.
-    fn draws_from_pool(&self, planned: &kapsl_engine_api::MemoryReport) -> bool {
-        match self.pool_use {
+    /// The label under which a load with the memory plan `planned` admits
+    /// the model to the device pool. `None` when it does not admit it.
+    fn pool_admission(&self, planned: &kapsl_engine_api::MemoryReport) -> Option<PoolBackend> {
+        let (label, pool_use) = self.pool?;
+        let admitted = match pool_use {
             PoolUse::Never => false,
             PoolUse::AsPlanned => leaves_device_memory_to_runtime(planned),
             PoolUse::Always => true,
-        }
+        };
+        admitted.then_some(label)
     }
 }
 
 impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
     fn from(inner: Box<dyn kapsl_engine_api::Engine>) -> Self {
-        Self {
-            inner,
-            pool_use: PoolUse::Always,
-            pool_backend: None,
-        }
+        Self { inner, pool: None }
     }
 }
 
@@ -173,7 +162,6 @@ pub(super) async fn load_runtime_backend(
     resources: &Arc<RuntimeResources>,
     model_id: u32,
     replica_id: u32,
-    engine_kind: EngineKind,
     priority_weight: u32,
     load_context: &str,
 ) -> Result<Box<dyn kapsl_engine_api::Engine>, DynError> {
@@ -182,7 +170,7 @@ pub(super) async fn load_runtime_backend(
     let planned_report = backend
         .planned_memory(model_file_path)
         .map_err(|error| format!("backend memory plan failed: {error}"))?;
-    let uses_device_pool = backend.draws_from_pool(&planned_report);
+    let pool_backend = backend.pool_admission(&planned_report);
     let plan = resources.memory().model_load_plan_with_report(
         admission_domains,
         owner,
@@ -199,7 +187,7 @@ pub(super) async fn load_runtime_backend(
     let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, engine_kind, uses_device_pool, backend.pool_backend)
+        .begin_load(&plan, pool_backend)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
 
@@ -247,7 +235,6 @@ pub(super) async fn load_runtime_backend(
         lease,
         resources.clone(),
         owner,
-        engine_kind,
         priority_lease,
     )))
 }

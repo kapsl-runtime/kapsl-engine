@@ -105,7 +105,6 @@ fn release_model_and_replicas(
     }
 
     models.stop_runtime(base_model_id);
-    resources.kv().detach_engine_for_model(base_model_id);
 
     for replica in &replicas {
         if let Err(error) = models

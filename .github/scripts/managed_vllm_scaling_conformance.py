@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from managed_vllm_gpu_conformance import MEMORY_METRICS, parse_prometheus
+from managed_vllm_gpu_conformance import (
+    MEMORY_METRICS,
+    VLLM_BACKEND_LABELS,
+    parse_prometheus,
+)
 
 
 class ScalingConformanceError(RuntimeError):
@@ -77,7 +81,10 @@ def active_kv_rows(metrics_text: str, model: str) -> list[KvRow]:
     for field, metric in MEMORY_METRICS.items():
         rows: dict[tuple[int, int], int] = {}
         for sample in metrics.get(metric, []):
-            if sample.labels.get("model") != model:
+            if sample.labels.get("model") != model or any(
+                sample.labels.get(key) != value
+                for key, value in VLLM_BACKEND_LABELS.items()
+            ):
                 continue
             try:
                 raw_replica = sample.labels["replica"]

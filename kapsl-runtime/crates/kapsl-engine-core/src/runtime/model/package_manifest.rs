@@ -8,7 +8,8 @@ use crate::runtime::model::model_path::looks_like_model_file_path;
 use crate::runtime::model::{BackendRequest, BACKEND_METADATA_KEY, SERVING_METADATA_KEY};
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
-use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_core::model_contract::effective_format;
+use kapsl_core::PackageLoader;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,14 +17,20 @@ use tar::Archive;
 
 const BACKEND_PLAN_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 
-/// Validate the model format at the CLI boundary before either packaging or
-/// runtime dispatch. Released SDK versions historically treated unknown legacy
-/// frameworks as ONNX, so this guard is intentionally duplicated here until
-/// every consumer is on the fail-closed SDK resolver.
+/// Explain a package whose file no backend pack can serve: an unknown legacy
+/// framework, a PyTorch or TensorFlow weight file, or a model file that is not
+/// of the format the package resolves to.
+///
+/// Only the three file formats Kapsl packages itself are checked. A package
+/// that declares another format is for the pack of that format to check, and
+/// whether a pack serves the model type and the task is decided where a pack
+/// is chosen.
 pub fn validate_model_contract(manifest: &Manifest) -> Result<(), String> {
-    EngineKind::validate(manifest)?;
-
-    if manifest.format.is_none()
+    let declares_format = manifest
+        .format
+        .as_deref()
+        .is_some_and(|format| !format.trim().is_empty());
+    if !declares_format
         && !matches!(
             manifest.framework.trim().to_ascii_lowercase().as_str(),
             "onnx" | "llm" | "gguf" | "native" | "safetensors"
@@ -38,13 +45,23 @@ pub fn validate_model_contract(manifest: &Manifest) -> Result<(), String> {
         ));
     }
 
+    let format = effective_format(manifest);
+    if !matches!(format.as_str(), "onnx" | "gguf" | "safetensors") {
+        return Ok(());
+    }
+
     let extension = Path::new(&manifest.model_file)
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match extension.as_str() {
-        "onnx" | "gguf" | "safetensors" => Ok(()),
+        found @ ("onnx" | "gguf" | "safetensors") if found == format => Ok(()),
+        found @ ("onnx" | "gguf" | "safetensors") => Err(format!(
+            "model_file `{}` is a {found} model but the package resolves to format `{format}` \
+             (framework={:?}, format={:?}); set format/framework to `{found}`",
+            manifest.model_file, manifest.framework, manifest.format
+        )),
         "pt" | "pth" => Err(format!(
             "model_file `{}` is a PyTorch weight file, but no PyTorch serving backend is enabled. \
              Refusing to pass it to ONNX Runtime; export it to ONNX, GGUF, or a supported \
@@ -291,7 +308,7 @@ mod tests {
 
     fn set_policy(manifest: &mut Manifest, backend: &str) {
         manifest.metadata = Some(
-            serde_yaml::from_str(&format!("serving:\n  backend: {backend}\n"))
+            yaml_serde::from_str(&format!("serving:\n  backend: {backend}\n"))
                 .expect("policy metadata"),
         );
     }
@@ -321,7 +338,7 @@ mod tests {
         );
         fake.model_type = Some("fake-echo".to_string());
         fake.metadata = Some(
-            serde_yaml::from_str("serving:\n  backend: fake-native\n  backend_pack: other\n")
+            yaml_serde::from_str("serving:\n  backend: fake-native\n  backend_pack: other\n")
                 .unwrap(),
         );
         let error = validate_package(&fake).unwrap_err();
@@ -367,6 +384,36 @@ mod tests {
         let error = validate_model_contract(&mislabeled).unwrap_err();
         assert!(error.contains("PyTorch weight file"), "unexpected: {error}");
         assert!(error.contains("to ONNX Runtime"), "unexpected: {error}");
+    }
+
+    #[test]
+    fn a_model_file_of_another_format_than_the_package_is_refused() {
+        let mut mislabeled = manifest("gguf", "causal-lm", "generate");
+        mislabeled.format = None;
+        mislabeled.framework = "llm".to_string();
+        let error = validate_model_contract(&mislabeled).unwrap_err();
+        assert!(
+            error.contains("is a gguf model but the package resolves to format `onnx`"),
+            "unexpected: {error}"
+        );
+    }
+
+    #[test]
+    fn a_format_of_a_pack_is_left_to_the_pack() {
+        // Whether a pack serves it is decided where a pack is chosen; the
+        // file of such a format has no extension this check knows.
+        let mut other = manifest("kapsl-fake", "fake-echo", "generate");
+        other.model_file = "model.json".to_string();
+        assert!(validate_model_contract(&other).is_ok());
+        // A known format is still held to its file.
+        let mut onnx = manifest("onnx", "detector", "rerank");
+        assert!(validate_model_contract(&onnx).is_ok());
+        onnx.model_file = "model.json".to_string();
+        let error = validate_model_contract(&onnx).unwrap_err();
+        assert!(
+            error.contains("unsupported extension"),
+            "unexpected: {error}"
+        );
     }
 
     #[test]

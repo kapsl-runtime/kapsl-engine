@@ -126,19 +126,11 @@ Key run flags:
 - `--preempt-grace-seconds <SECONDS>` (default 30): when a model cannot load for lack of memory and the idle models do not free enough, Kapsl also stops models of a lower priority weight that are serving. Such a model takes no new requests (HTTP 503 with `Retry-After`), its running requests get this long to finish and are then cancelled, and it is loaded again when the memory is free. `0` never stops a model that is serving. Also read from `KAPSL_PREEMPT_GRACE_SECONDS`. See [Stopping a model that is serving](docs/configuration.md#stopping-a-model-that-is-serving).
 - `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
-ONNX runtime tuning flags (deprecated, removed after 0.3.3). ONNX models run on
-the `onnx` backend pack, which takes these as its `onnx_tuning` setting; set it
-in the package (`metadata.serving.onnx.onnx_tuning`) or with
-`--pack-setting 'onnx_tuning={...}'`. In 0.3.3 the flags still set it, with a
-warning. See [ONNX Runtime settings](docs/configuration.md).
-
-- `--onnx-memory-pattern <BOOL>`: enable/disable ONNX memory pattern optimization.
-- `--onnx-disable-cpu-mem-arena <BOOL>`: disable CPU memory arena allocator.
-- `--onnx-session-buckets <N>`: number of dynamic-shape session buckets.
-- `--onnx-bucket-dim-granularity <N>`: granularity for bucket dimension rounding.
-- `--onnx-bucket-max-dims <N>`: maximum dynamic dimensions tracked per bucket.
-- `--onnx-peak-concurrency-hint <N>`: hint for peak concurrent ONNX session usage.
-- `--onnx-model-tuning <SPEC>` (repeatable): per-model ONNX tuning overrides. Format: `<model_id|*>:key=value[,key=value...]`.
+ONNX Runtime settings are the `onnx` pack's `onnx_tuning` setting: set it in
+the package (`metadata.serving.onnx.onnx_tuning`) or with
+`--pack-setting 'onnx_tuning={...}'`. The `--onnx-*` flags and `KAPSL_ORT_*`
+variables of earlier releases are gone since 0.3.4. See
+[ONNX Runtime settings](docs/configuration.md).
 
 ### 4.2 Queue Overflow Policy
 
@@ -646,7 +638,7 @@ Primary runtime env vars:
 - `KAPSL_AUTH_STORE_PATH`
 - `KAPSL_ALLOW_INSECURE_HTTP`
 - `KAPSL_PROVIDER_POLICY` (`fastest` or `manifest`)
-- `KAPSL_LLM_ISOLATE_PROCESS`
+- `KAPSL_LLM_ISOLATE_PROCESS`: `1` runs a library pack's backend in a process of its own, as `placement: process` does.
 - `KAPSL_LLM_ALLOW_SCHEDULER_MICROBATCH`: allow the scheduler to micro-batch LLM requests.
 - `KAPSL_LOG_SENSITIVE_IDS` (set truthy to disable request-ID redaction; session IDs are never logged)
 - `KAPSL_RAG_STORAGE_ROOT`
@@ -678,7 +670,6 @@ Physical CUDA pool env vars (CUDA build):
 - `KAPSL_GPU_DEVICE_POOL_UNPOOLED_RESERVE_BYTES[_<id>]`: automatic-mode room retained for scratch, native-KV fallback, and later models; zero is valid.
 - `CUDA_DEVICE_MEMORY_LIMIT[_<id>]` / `KAPSL_GPU_MEMORY_LIMIT_MB`: strict automatic-sizing and admission ceiling.
 - `KAPSL_GGUF_DISABLE_SHARED_KV`: force GGUF back to llama.cpp native KV.
-- `KAPSL_ISOLATED_WORKER_GPU_POOL`: operator attestation that each isolated worker owns an exclusive GPU/MIG boundary. Pool settings alone do not establish isolation.
 
 Automatic sizing happens after startup package planning and before backend/ORT
 session construction. It subtracts known external weights, an unpooled reserve,
@@ -738,7 +729,7 @@ Provider memory governance:
   `directml`, and an exact device entry overrides its provider-wide fallback.
   CPU and CUDA/TensorRT continue to use their dedicated limit variables.
 - Live backend memory reports are reconciled into the owning elastic lease on
-  the two-second monitor cadence, including isolated worker processes. Provider
+  the two-second monitor cadence. Provider
   growth, shrink, compaction, and migration therefore update the unified
   snapshot without a reload. A physical overage that cannot be newly reserved
   remains visible as `observed` bytes and blocks subsequent admission.
@@ -760,7 +751,7 @@ When a CUDA pool is materialized, ONNX CUDA/TensorRT sessions use the pool
 through the ORT environment allocator. Compatible rank-4 autoregressive ONNX graphs also
 retain authoritative `present.*` KV OrtValues on CUDA and bind them directly as
 the next step's `past_key_values.*`; an unsupported graph, disabled/fallback
-allocator, isolated worker, or binding failure uses the host KV implementation.
+allocator, or binding failure uses the host KV implementation.
 The llama.cpp-backed GGUF path remains explicit backend-managed CUDA memory for
 weights and compute scratch because GGML does not yet expose a Kapsl pool buffer
 adapter; its shared paged KV is still runtime-managed in the pool.
@@ -779,20 +770,19 @@ Thresholds are configured via env vars (see Section 12). Memory decides the emer
 
 ## 14. LLM Shared KV Cache
 
-There are two related layers. `SharedKvState` coordinates logical token/block
-budgets across LLM engines. In the stable CUDA profile, `GpuDevicePool` also
-provides one physical byte backing allocation per used device for ORT and
-compatible paged-KV consumers. The physical pool is geometry-neutral and is
-sized once before backend sessions are constructed.
+The engine holds no token or block scheduler of its own. A backend pack
+accounts for its own KV cache and reports it to the engine's memory authority.
+In the stable CUDA profile, `GpuDevicePool` provides one physical byte backing
+allocation per used device for ORT and compatible paged-KV consumers. The
+physical pool is geometry-neutral and is sized once before backend sessions
+are constructed.
 
 Key details:
 
-- The logical coordinator uses nominal 2 MiB / 16-token accounting blocks.
+- When a backend reports where its KV cache lives but not what one request
+  takes, the engine plans the request at a nominal 2 MiB for every 16 tokens.
 - Physical paged-KV block bytes are derived from the model geometry; they are
-  not necessarily the logical coordinator's nominal size.
-- The `SharedKvState` coordinates device-level block allocator pools and a `GlobalKvScheduler`.
-- Each LLM engine attaches to the shared pool on startup and detaches on shutdown.
-- Cross-model token-budget coordination prevents any single engine from monopolising device memory.
+  not necessarily that nominal size.
 
 ## 15. Example API Calls
 

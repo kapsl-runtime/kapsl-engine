@@ -1,5 +1,5 @@
 use super::super::MemoryOwner;
-use crate::runtime::memory::device::{GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
+use crate::runtime::memory::device::ONNX_POOL_BACKEND;
 use crate::runtime::memory::gpu_pool::fixture::{
     pool, pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
 };
@@ -10,9 +10,13 @@ use crate::runtime::memory::gpu_pool::{
 use crate::runtime::memory::gpu_regions::{
     GpuRegionIsolation, GpuRegionKind, GpuRegionSource, GpuRegionUsage,
 };
-use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
+use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
 use parking_lot::Mutex;
 use std::sync::Arc;
+
+/// The pool label of the llama.cpp pack, for owners that are not the ONNX
+/// pack's.
+const LLAMA_CPP_POOL_BACKEND: PoolBackend = PoolBackend::from_static("llama-cpp");
 
 #[derive(Default)]
 struct State {
@@ -387,10 +391,10 @@ fn a_local_request_before_load_admission_is_refused_with_the_gate_error() {
         ),
         GATE_ORT_GUARANTEED_BYTES,
     );
-    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
+    let llama_kv = PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
     let refused = pool
         .acquire_region(GpuRegionRequest::Local {
-            owner: gguf_kv,
+            owner: llama_kv,
             bytes: 0,
             alignment: 1,
         })
@@ -401,12 +405,12 @@ fn a_local_request_before_load_admission_is_refused_with_the_gate_error() {
     // Load admission admits the workload under its weights class; every class
     // of the same model/replica then shares it.
     admissions.admit(
-        gguf_kv.with_class(PoolAllocationClass::PersistentWeights),
+        llama_kv.with_class(PoolAllocationClass::PersistentWeights),
         GATE_POOL_BYTES / 4,
     );
     assert!(pool
         .acquire_region(GpuRegionRequest::Local {
-            owner: gguf_kv,
+            owner: llama_kv,
             bytes: 0,
             alignment: 1,
         })
@@ -423,33 +427,33 @@ fn a_construction_binding_leases_the_arena_only_after_load_admission() {
         PoolAllocationClass::PersistentWeights,
     );
     admissions.admit(ort, GATE_ORT_GUARANTEED_BYTES);
-    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
+    let llama_kv = PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
 
     // Backend construction: binds without an admission and without a lease.
     let binding = pool
-        .bind_local_arena(gguf_kv)
+        .bind_local_arena(llama_kv)
         .expect("binding at construction must not require the admission that follows it");
-    assert_eq!(binding.owner(), gguf_kv);
+    assert_eq!(binding.owner(), llama_kv);
     let early = binding.acquire().err().expect("still no admission");
     assert!(early.contains(GATE_REFUSAL), "{early}");
-    assert!(early.contains("\"gguf\""), "{early}");
+    assert!(early.contains("\"llama-cpp\""), "{early}");
     assert_eq!(pool.snapshots().len(), 1);
 
     // Load admission, then the pack creates its KV pool from load_model.
     admissions.admit(
-        gguf_kv.with_class(PoolAllocationClass::PersistentWeights),
+        llama_kv.with_class(PoolAllocationClass::PersistentWeights),
         GATE_POOL_BYTES / 4,
     );
     let lease = binding
         .acquire()
         .expect("admitted workload leases the arena");
-    let table_owner = gguf_kv.with_class(PoolAllocationClass::BlockTable);
+    let table_owner = llama_kv.with_class(PoolAllocationClass::BlockTable);
     let table = lease
         .allocate(table_owner, 64 * 1024, 4)
         .expect("block table fits");
-    // Admission is unchanged: the ORT guarantee stays out of the GGUF's reach.
+    // Admission is unchanged: the ORT guarantee stays out of llama.cpp's reach.
     let beyond = GATE_POOL_BYTES - GATE_ORT_GUARANTEED_BYTES;
-    assert!(lease.allocate(gguf_kv, beyond, 1).is_err());
+    assert!(lease.allocate(llama_kv, beyond, 1).is_err());
     // Another workload cannot allocate through this workload's lease.
     assert!(lease.allocate(ort, 64, 1).is_err());
     unsafe {
@@ -460,9 +464,9 @@ fn a_construction_binding_leases_the_arena_only_after_load_admission() {
 #[test]
 fn a_construction_binding_refuses_a_device_without_an_arena() {
     let pool = pool(0);
-    let gguf_kv = PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
+    let llama_kv = PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 1, 0, PoolAllocationClass::KvCache);
     let error = pool
-        .bind_local_arena(gguf_kv)
+        .bind_local_arena(llama_kv)
         .err()
         .expect("no pool, no binding");
     assert!(error.contains("no runtime-owned arena"), "{error}");
@@ -479,7 +483,7 @@ fn a_construction_binding_refuses_a_device_without_an_arena() {
             state,
         }),
     );
-    assert!(pool.bind_local_arena(gguf_kv).is_err());
+    assert!(pool.bind_local_arena(llama_kv).is_err());
     unsafe {
         export.release_export_after_fence().unwrap();
     }
@@ -487,9 +491,9 @@ fn a_construction_binding_refuses_a_device_without_an_arena() {
     // A binding whose arena was reclaimed before admission is refused, not
     // redirected: the lease still needs an installed, admitted arena.
     let (pool, arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
-    let binding = pool.bind_local_arena(gguf_kv).unwrap();
+    let binding = pool.bind_local_arena(llama_kv).unwrap();
     assert!(pool.retire_arena(&arena).unwrap());
-    admissions.admit(gguf_kv, GATE_POOL_BYTES / 4);
+    admissions.admit(llama_kv, GATE_POOL_BYTES / 4);
     assert!(binding.acquire().is_err());
 }
 
