@@ -585,7 +585,7 @@ fn test_parse_queue_overflow_policy_literal() {
 
 #[test]
 fn test_manifest_queue_overflow_policy_prefers_runtime_server_path() {
-    let metadata: serde_yaml::Value = serde_yaml::from_str(
+    let metadata: yaml_serde::Value = yaml_serde::from_str(
         r#"
 runtime:
   server:
@@ -642,7 +642,7 @@ fn test_effective_topology_choice_falls_back_tensor_parallel_to_data_parallel() 
 
 #[test]
 fn test_effective_topology_choice_uses_pipeline_metadata_stage_count() {
-    let metadata: serde_yaml::Value = serde_yaml::from_str(
+    let metadata: yaml_serde::Value = yaml_serde::from_str(
         r#"
 llm:
   pipeline:

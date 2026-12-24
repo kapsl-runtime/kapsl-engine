@@ -200,7 +200,7 @@ mod tests {
             model_type: None,
             task: None,
             metadata: (!metadata.is_empty())
-                .then(|| serde_yaml::from_str(metadata).expect("metadata YAML")),
+                .then(|| yaml_serde::from_str(metadata).expect("metadata YAML")),
             hardware_requirements: kapsl_core::HardwareRequirements::default(),
             cron_jobs: Vec::new(),
         }

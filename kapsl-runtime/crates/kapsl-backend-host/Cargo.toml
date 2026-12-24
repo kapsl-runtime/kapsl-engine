@@ -20,12 +20,12 @@ gpu-device-pool = [
 
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
-kapsl-core = "=0.4.1"
+kapsl-core = "=0.5.0"
 # Contract v1 pack manifests, which the pack catalog reads from the signed index.
 kapsl-pack-manifest = "=0.1.0"
 kapsl-hal = "=0.4.1"
 kapsl-engine-api = "0.3.3"
-kapsl-backend-abi = "=0.2.1"
+kapsl-backend-abi = "=0.3.0"
 # The `kapsl-kv-native` host extension: engine-owned KV pools for packs.
 kapsl-kv-abi = "0.6.4"
 tokio = { version = "1.0", features = ["full"] }
@@ -33,7 +33,7 @@ log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 futures = "0.3"
-serde_yaml = "0.9"
+yaml_serde = "0.10"
 async-trait = "0.1"
 async-channel = "2.3"
 flate2 = "1.0"
@@ -53,5 +53,5 @@ libloading = "0.8"
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 kapsl-native-test-adapter = { path = "../../tests/native-adapter" }
 # A replica request carries the metrics of its engine.
-kapsl-monitor = "0.4.0"
+kapsl-monitor = "0.5.0"
 prometheus = "0.14"

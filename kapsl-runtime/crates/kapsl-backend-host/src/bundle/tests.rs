@@ -180,7 +180,7 @@ fn write_model_package(
         .to_string();
     let metadata = apply_serving_backend_override(None, serving_backend.as_ref())
         .unwrap()
-        .map(|metadata| serde_yaml::to_value(metadata).unwrap());
+        .map(|metadata| yaml_serde::to_value(metadata).unwrap());
     let manifest = kapsl_core::Manifest {
         project_name: name.to_string(),
         framework: extension.to_string(),
@@ -414,7 +414,7 @@ fn a_bundle_carries_the_backend_pack_of_a_model_for_another_backend() {
         format: Some("safetensors".to_string()),
         model_type: Some("causal-lm".to_string()),
         task: Some("generate".to_string()),
-        metadata: Some(serde_yaml::from_str("serving:\n  backend: example-native\n").unwrap()),
+        metadata: Some(yaml_serde::from_str("serving:\n  backend: example-native\n").unwrap()),
         hardware_requirements: kapsl_core::HardwareRequirements::default(),
         cron_jobs: Vec::new(),
     };

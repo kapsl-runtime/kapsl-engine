@@ -184,7 +184,7 @@ pub fn create_kapsl_package(
             request.serving_backend.as_ref(),
         )? {
             Some(metadata) => Some(
-                serde_yaml::to_value(metadata)
+                yaml_serde::to_value(metadata)
                     .map_err(|e| format!("Failed to convert metadata payload: {}", e))?,
             ),
             None => None,
