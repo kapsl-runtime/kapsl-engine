@@ -17,7 +17,7 @@ fn package(metadata: &str) -> Manifest {
         model_type: Some("causal-lm".to_string()),
         task: Some("generate".to_string()),
         metadata: (!metadata.is_empty())
-            .then(|| serde_yaml::from_str(metadata).expect("metadata YAML")),
+            .then(|| yaml_serde::from_str(metadata).expect("metadata YAML")),
         hardware_requirements: kapsl_core::HardwareRequirements::default(),
         cron_jobs: Vec::new(),
     }
@@ -305,7 +305,6 @@ fn auto_takes_the_compatible_pack_with_the_highest_priority() {
         decision.reason,
         format!("automatic backend selection: alpha/cu12 version 1.0.0 serves {SERVES}")
     );
-    assert_eq!(decision.load_request(), None);
 }
 
 #[test]
@@ -328,7 +327,6 @@ fn a_named_backend_is_chosen_whatever_its_priority() {
         requested.reason,
         format!("the load request names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
     );
-    assert_eq!(requested.load_request(), Some(&named("beta")));
 
     let packaged = selector
         .select(&packs, &causal_lm(), &named("beta"), BackendSource::Package)
@@ -338,8 +336,6 @@ fn a_named_backend_is_chosen_whatever_its_priority() {
         packaged.reason,
         format!("the package names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
     );
-    // Only a load request is handed on: a worker reads the package itself.
-    assert_eq!(packaged.load_request(), None);
 }
 
 #[test]
@@ -1351,35 +1347,4 @@ fn a_backend_without_a_model_gets_the_build_of_the_targets_accelerator() {
         chosen(&onnx, "nobody", Cuda),
         Err("no backend pack has the id or alias `nobody`; the backends are: onnx".to_string())
     );
-}
-
-#[test]
-fn a_worker_is_given_the_settings_of_its_load_and_nothing_else() {
-    let gamma = pack("gamma", "cu12", |manifest| {
-        manifest["settings_schema"] = gamma_settings_schema();
-    });
-    let model = package("serving:\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n");
-    let overrides: Vec<SettingOverride> = ["flash_attention=null", r#"stop=["a=b"]"#]
-        .iter()
-        .map(|text| text.parse().unwrap())
-        .collect();
-    let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
-    let written: Vec<String> = settings
-        .worker_overrides(&model, &gamma)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    // Every setting, and null for each other key the package declares.
-    let mut sorted = written.clone();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        ["flash_attention=null", "n_ctx=4096", r#"stop=["a=b"]"#]
-    );
-
-    // The worker reads the same package and ends up with the settings
-    // planned here.
-    let read: Vec<SettingOverride> = written.iter().map(|text| text.parse().unwrap()).collect();
-    let worker = PackSettings::for_pack(&model, &gamma, &read);
-    assert_eq!(worker, Ok(settings));
 }

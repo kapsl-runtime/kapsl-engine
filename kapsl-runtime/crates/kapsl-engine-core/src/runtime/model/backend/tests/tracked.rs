@@ -11,7 +11,6 @@ use crate::runtime::model::backend::{
 use crate::runtime::model::NoBackendPacks;
 use crate::runtime::resources::RuntimeResources;
 use futures::{stream, StreamExt};
-use kapsl_core::EngineKind;
 use kapsl_engine_api::{
     BinaryTensorPacket, Engine, EngineError, EngineMetrics, EngineStream, InferenceRequest,
     MemoryAllocation, MemoryAllocationClass as EngineMemoryClass, MemoryAllocationSource,
@@ -157,7 +156,6 @@ async fn every_load_outcome_destroys_the_backend_and_releases_its_memory() {
             &resources,
             61,
             0,
-            EngineKind::Native,
             1,
             "fake adapter lifecycle",
         ));
@@ -450,7 +448,7 @@ async fn live_backend_reports_resize_the_persistent_lease() {
     .report();
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::OnnxGenerate, true, None)
+        .begin_load(&plan, Some(PoolBackend::from_static("fake")))
         .await
         .unwrap();
     admission.reconcile(&initial).unwrap();
@@ -464,7 +462,6 @@ async fn live_backend_reports_resize_the_persistent_lease() {
         lease,
         resources.clone(),
         owner,
-        EngineKind::OnnxGenerate,
         priority,
     );
 
@@ -517,7 +514,6 @@ async fn deferred_request_lease_tracks_active_slot_not_waiting_stream() {
         lease,
         resources.clone(),
         owner,
-        EngineKind::OnnxGenerate,
         priority,
     );
     let request = InferenceRequest::new(
@@ -571,7 +567,6 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
         lease,
         resources.clone(),
         owner,
-        EngineKind::OnnxGenerate,
         priority,
     );
 
@@ -616,9 +611,9 @@ async fn openai_wire_delegation_holds_request_lease_until_stream_drop() {
         .all(|row| row.owner != owner || row.class != MemoryAllocationClass::RequestTransient));
 }
 
-/// A backend is admitted to the device pool unless its route is known to
-/// take nothing from it (#443). The pool refuses every allocation of a model
-/// it did not admit, so a pack that allocates all its device memory there is
+/// A backend pack's model is admitted to the device pool as the pack's use
+/// of the pool says (#443). The pool refuses every allocation of a model it
+/// did not admit, so a pack that allocates all its device memory there is
 /// admitted whatever its plan names.
 #[test]
 fn a_load_admits_its_model_to_the_device_pool_when_the_backend_draws_from_it() {
@@ -647,18 +642,25 @@ fn a_load_admits_its_model_to_the_device_pool_when_the_backend_draws_from_it() {
     // weights are its own.
     let runtime_kv = row(cuda.clone(), MemoryAllocationSource::RuntimeManaged, 0);
     let own_weights = row(cuda, MemoryAllocationSource::BackendManaged, MIB);
+    let label = PoolBackend::from_static("fake");
+    // Whether each plan admits the model to the pool, under the pack's label.
     let admitted = |backend: PreparedBackend| {
-        [&host_only, &runtime_kv, &own_weights].map(|plan| backend.draws_from_pool(plan))
+        [&host_only, &runtime_kv, &own_weights].map(|plan| match backend.pool_admission(plan) {
+            Some(admitted_as) => {
+                assert_eq!(admitted_as, label);
+                true
+            }
+            None => false,
+        })
     };
 
-    let label = PoolBackend::from_static("fake");
     let pack = |pool_use| engine().with_pack_pool(label, pool_use);
     assert_eq!(admitted(pack(PoolUse::Always)), [true, true, true]);
     assert_eq!(admitted(pack(PoolUse::AsPlanned)), [false, true, false]);
     assert_eq!(admitted(pack(PoolUse::Never)), [false, false, false]);
 
-    // A route that says nothing keeps its share.
-    assert_eq!(admitted(engine()), [true, true, true]);
+    // A backend that names no pool label takes nothing from the pool.
+    assert_eq!(admitted(engine()), [false, false, false]);
 }
 
 #[cfg(feature = "gpu-device-pool")]
@@ -674,20 +676,14 @@ async fn swap_resamples_and_contracts_activation_peak_before_returning() {
     let plan = MemoryPlan::from_backend_report(owner, &initial_report);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, EngineKind::Native, true, None)
+        .begin_load(&plan, Some(PoolBackend::from_static("fake")))
         .await
         .unwrap();
     admission.reconcile(&initial_report).unwrap();
     let lease = admission.commit();
     let priority = resources.priority().register(owner, 1);
-    let engine = MemoryTrackedEngine::new(
-        Box::new(backend),
-        lease,
-        resources.clone(),
-        owner,
-        EngineKind::Native,
-        priority,
-    );
+    let engine =
+        MemoryTrackedEngine::new(Box::new(backend), lease, resources.clone(), owner, priority);
 
     engine.stage(Path::new("ignored")).await.unwrap();
     engine.swap().await.unwrap();
@@ -786,7 +782,6 @@ async fn a_request_holds_its_kv_room_in_the_models_elastic_pool() {
         lease,
         resources.clone(),
         owner,
-        EngineKind::GgufGenerate,
         priority,
     );
     let request = InferenceRequest::new(

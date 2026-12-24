@@ -1,26 +1,8 @@
-//! Mapping memory owners and classes to pool owners, pool classes and
-//! metric labels.
+//! Mapping memory classes to pool classes, and pool owners to metric
+//! labels.
 
-use crate::runtime::memory::device::{GGUF_POOL_BACKEND, NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND};
-use crate::runtime::memory::{MemoryAllocationClass, MemoryOwner};
-use kapsl_core::EngineKind;
+use crate::runtime::memory::MemoryAllocationClass;
 use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
-
-pub(super) fn pool_owner_for(kind: EngineKind, owner: MemoryOwner) -> PoolOwner {
-    let backend = if kind.is_gguf() {
-        GGUF_POOL_BACKEND
-    } else if kind == EngineKind::Native {
-        NATIVE_POOL_BACKEND
-    } else {
-        ONNX_POOL_BACKEND
-    };
-    PoolOwner::new(
-        backend,
-        owner.model_id,
-        owner.replica_id,
-        PoolAllocationClass::PersistentWeights,
-    )
-}
 
 pub(super) fn pool_class(class: MemoryAllocationClass) -> PoolAllocationClass {
     match class {

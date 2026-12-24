@@ -20,7 +20,7 @@ use kapsl_engine_core::runtime::config::{
 use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
 use kapsl_engine_core::runtime::kv::KvControlConfig;
 use kapsl_engine_core::runtime::memory::{DEFAULT_PREEMPT_GRACE, DEFAULT_RECLAIM_IDLE_FLOOR};
-use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
+use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig};
 use kapsl_engine_core::runtime::serving::{
     parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode, DEFAULT_LATENCY_SLOTS_PER_CALLER,
 };
@@ -59,8 +59,6 @@ pub(crate) struct ResolvedRuntimeConfig {
     /// Stop when any startup model fails to load. The default keeps serving
     /// the models that loaded.
     pub(crate) startup_fail_fast: bool,
-    worker: bool,
-    worker_model_id: Option<u32>,
     startup_summary: RuntimeStartupSummary,
 }
 
@@ -191,20 +189,6 @@ impl ResolvedRuntimeConfig {
         self.model_paths = expand_run_bundles(&self.model_paths, device_info)?;
         Ok(())
     }
-
-    pub(crate) fn worker_config(&self) -> Result<Option<WorkerRunConfig>, String> {
-        if !self.worker {
-            return Ok(None);
-        }
-        let [model_path] = self.model_paths.as_slice() else {
-            return Err("worker mode expects exactly one --model".to_string());
-        };
-        Ok(Some(WorkerRunConfig::new(
-            self.worker_model_id.unwrap_or(0),
-            model_path.clone(),
-            self.transport.socket_path.clone(),
-        )))
-    }
 }
 
 pub(crate) fn resolve_runtime_config(
@@ -316,8 +300,6 @@ pub(crate) fn resolve_runtime_config(
         idle_unload,
         reclaim,
         startup_fail_fast,
-        worker: args.worker,
-        worker_model_id: args.worker_model_id,
         startup_summary,
     })
 }

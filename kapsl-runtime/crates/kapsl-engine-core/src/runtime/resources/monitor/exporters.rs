@@ -5,13 +5,13 @@ use crate::runtime::memory::{CeilingSample, MemorySnapshot};
 use std::collections::HashMap;
 
 /// Prometheus gauges and transition logs for the co-tenancy KV ceiling, fed
-/// with the `CeilingSample`s returned by `refresh_ceilings` each monitor tick.
+/// with the `CeilingSample`s the memory authority returns each monitor tick.
 /// Without this the shrink-fast/recover-slow behavior is invisible from outside
 /// the process: an operator sees throughput drop (or the autoscaler hold back)
 /// with nothing to correlate it against. Only constructed when the co-tenancy
 /// guard is enabled, so the default configuration exports no new series.
 pub(crate) struct CotenancyCeilingExporter {
-    /// Smoothed live ceiling — the value that actually drives per-engine caps.
+    /// Smoothed live ceiling — the value that is the device's budget.
     ceiling_bytes: prometheus::IntGaugeVec,
     /// Instantaneous target; the smoothed gauge lags it during recovery, and
     /// that visible gap is the grow-slow hysteresis.

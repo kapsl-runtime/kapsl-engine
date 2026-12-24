@@ -17,7 +17,7 @@ fn package(format: &str, metadata: &str) -> Manifest {
         format: Some(format.to_string()),
         model_type: Some("causal-lm".to_string()),
         task: Some("generate".to_string()),
-        metadata: (!metadata.is_empty()).then(|| serde_yaml::from_str(metadata).unwrap()),
+        metadata: (!metadata.is_empty()).then(|| yaml_serde::from_str(metadata).unwrap()),
         hardware_requirements: kapsl_core::HardwareRequirements::default(),
         cron_jobs: Vec::new(),
     }
