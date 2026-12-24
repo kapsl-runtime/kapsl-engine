@@ -1,6 +1,6 @@
 //! Model planning, loading, lifecycle, registry, and scaling orchestration.
 
-use crate::runtime::memory::{KvGrowthDemand, MemoryAdmissionFailure, MemorySnapshot};
+use crate::runtime::memory::{KvGrowthDemand, MemoryAdmissionFailure, MemorySnapshot, StoppedFor};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
@@ -268,14 +268,21 @@ impl ModelRuntime {
             .unwrap_or_else(|error| Err(format!("loader task failed: {error}").into()))
     }
 
-    /// Load again the models that were stopped for a model of a higher
-    /// weight and whose memory is free again. Like a model that starts with
-    /// the runtime, each takes idle KV memory only and stops no model.
+    /// Load again the models that were stopped to make room and whose
+    /// memory is free again; one stopped for pressure only once loading it
+    /// keeps its device under the low watermark. Like a model that starts
+    /// with the runtime, each takes idle KV memory only and stops no model.
     /// Returns the models that loaded.
     pub(crate) async fn reload_preempted_models(self: &Arc<Self>) -> Vec<u32> {
         let mut reloaded = Vec::new();
         for (model_id, preempted) in self.models.preempted_models() {
-            if !has_room_for(&self.resources, &preempted.held) {
+            let room = match preempted.stopped_for {
+                StoppedFor::Model(_) => has_room_for(&self.resources, &preempted.held),
+                StoppedFor::Pressure => {
+                    has_room_under_pressure_watermark(&self.resources, &preempted.held)
+                }
+            };
+            if !room {
                 continue;
             }
             // A start, stop, or removal that is running decides for the
@@ -283,7 +290,7 @@ impl ModelRuntime {
             let Some(_lifecycle) = self.models.try_lock_lifecycle(model_id) else {
                 continue;
             };
-            if self.models.contains_pool(model_id) || self.models.preempted_by(model_id).is_none() {
+            if self.models.contains_pool(model_id) || self.models.stopped_for(model_id).is_none() {
                 continue;
             }
             let Some((path, options)) = self.kept_load(model_id) else {
@@ -291,10 +298,13 @@ impl ModelRuntime {
             };
             let registry = self.models.registry();
             let _ = registry.set_status(model_id, ModelStatus::Starting);
+            let stopped_for = match preempted.stopped_for {
+                StoppedFor::Model(by_model) => format!("model {by_model}"),
+                StoppedFor::Pressure => "memory pressure".to_string(),
+            };
             log::info!(
                 "[memory-reclaim] loading model {model_id} again: the memory it gave up for \
-                 model {} is free",
-                preempted.by_model,
+                 {stopped_for} is free",
             );
             let started = Instant::now();
             let loaded = self
@@ -315,8 +325,8 @@ impl ModelRuntime {
                     // It stays preempted, so a later pass tries again.
                     let _ = registry.set_status(model_id, ModelStatus::Inactive);
                     log::warn!(
-                        "[memory-reclaim] model {model_id} stays stopped for model {}: {error}",
-                        preempted.by_model,
+                        "[memory-reclaim] model {model_id} stays stopped for {stopped_for}: \
+                         {error}",
                     );
                 }
             }
@@ -414,6 +424,8 @@ impl ModelRuntime {
         plan: ModelLoadPlan,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
         let model_id = plan.base_model_id();
+        // Memory pressure stops no model while this runs.
+        let load = self.models.begin_load(model_id);
         #[cfg(feature = "gpu-device-pool")]
         {
             let bootstrap =
@@ -446,6 +458,7 @@ impl ModelRuntime {
         let pool = ReplicaPool::new();
         pool.add_replica(0, scheduler);
         log::info!("✓ Scheduler started for Model ID {}\n", model_id);
+        load.loaded();
 
         Ok((Arc::new(pool), swap_handles))
     }

@@ -83,8 +83,17 @@ before it frees (`ReleaseLevel`).
    included, because live resize already trims idle KV on its own schedule.
    It checks every 5 s, starts at 92% of a device's budget, releases down to
    85%, and waits 30 s between releases. Use beyond a budget that a co-tenant
-   has squeezed counts as need. Under pressure every idle model is eligible,
-   lowest weight first, regardless of the idle floor.
+   has squeezed counts as need. Under pressure a model is eligible once idle
+   for the idle floor (any idle model with the floor off), lowest weight
+   first. No model is unloaded while a load runs, and for 120 s after a load
+   pressure is put down to that model (`ReclaimTrigger::Pressure {
+   after_load }`): it takes only from that weight or lower, and the new model
+   is the last one stopped, never while it serves (issue #572: before, a
+   weight-1 start stopped a busy weight-4 model in a gap between requests).
+   A model stopped by pressure, or for a refused load, is preempted
+   (`StoppedFor::Pressure` / `StoppedFor::Model`): 503 + `Retry-After`, and
+   the reclaim task loads it again; for pressure only once the device stays
+   at or below 85% with it.
 9. **Participant KV counts toward its model.** Managed vLLM and SGLang KV is
    charged to an external participant owner, not to the model. The planner
    adds each participant's ledger rows to its model and replica; without that,

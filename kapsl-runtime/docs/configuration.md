@@ -271,9 +271,10 @@ is used before a higher-weight one. Among equal weights Kapsl first unloads
 the model whose reload costs least: longest idle, quickest to load (load times
 are measured), most memory freed. If everything it could release together
 would not be enough, it releases nothing and the load fails. Models with a
-running load, stop, swap, or scale operation are skipped. An unloaded model is
-marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
-`--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
+running load, stop, swap, or scale operation are skipped. A model stopped
+this way is preempted, as one stopped while serving is (see below): its
+requests get HTTP 503 with `Retry-After`, no request loads it again, and Kapsl
+loads it again once the memory it held is free. Each release is logged at `warn` with a `[memory-reclaim]`
 prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
 at most once a minute. When a load cannot fit, the log line names the models
 that hold the memory, each with its weight and whether it is serving. So do
@@ -313,10 +314,22 @@ fails when the idle models do not free enough.
 
 With `--reclaim-on-pressure` (or `KAPSL_RECLAIM_ON_PRESSURE=1`), Kapsl checks
 every 5 seconds whether a GPU is above 92% of its budget or squeezed by a
-process outside Kapsl. If so it trims idle KV pools, then unloads idle models,
-lowest weight first and regardless of the idle floor, until use is back at
-85%, then waits 30 seconds before releasing again. Unlike a load, pressure
-releases what it can even when that is not enough.
+process outside Kapsl. If so it trims idle KV pools, then unloads models that
+have served no request for `--reclaim-idle-floor-seconds` (with `0`, any idle
+model), lowest weight first, until use is back at 85%, then waits 30 seconds
+before releasing again. Unlike a load, pressure releases what it can even
+when that is not enough.
+
+- While a model loads, pressure only trims KV pools.
+- In the two minutes after a model has loaded, pressure is put down to that
+  model: it trims and unloads only models of that model's weight or lower,
+  and if that is not enough it stops the model that loaded, unless a request
+  runs on it. A model of a higher weight keeps serving.
+- A model stopped for pressure is preempted: its requests get HTTP 503 with
+  `Retry-After` and the reason `model_preempted`, also with `--idle-reload`.
+  Kapsl loads it again once the memory it held is free and loading it keeps
+  the GPU at or below 85%. `kapsl list` shows it as `preempted (pressure)`,
+  and `GET /api/models` reports `stopped_for_pressure: true`.
 
 Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
 [FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own

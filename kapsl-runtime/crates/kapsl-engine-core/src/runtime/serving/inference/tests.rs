@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::runtime::memory::StoppedFor;
 use crate::runtime::model::{IdleUnloadConfig, LoadedModel, Preempted};
 use crate::runtime::resources::RuntimePressureConfig;
 use kapsl_auth::ApiPrincipal;
@@ -606,7 +607,7 @@ async fn without_idle_reload_a_stopped_model_is_not_loaded_again() {
 
 fn stopped_for_model_nine() -> Preempted {
     Preempted {
-        by_model: 9,
+        stopped_for: StoppedFor::Model(9),
         held: Vec::new(),
     }
 }
@@ -645,6 +646,51 @@ async fn no_request_reloads_a_model_that_is_stopped_for_a_higher_weight() {
     assert!(service
         .scheduler_for_transport(&local_caller(), MODEL_ID)
         .is_some());
+}
+
+#[tokio::test]
+async fn a_model_stopped_for_pressure_is_refused_with_a_retry_hint() {
+    // Before #572 such a model was marked idle-unloaded: without idle
+    // reload it answered "not loaded", and with it a request loaded it
+    // straight back into the pressure.
+    let (service, models, loads) = idle_unloaded_service(Ok(()));
+    models.begin_preemption(
+        MODEL_ID,
+        Preempted {
+            stopped_for: StoppedFor::Pressure,
+            held: Vec::new(),
+        },
+    );
+    models.stop_runtime(MODEL_ID);
+
+    assert_eq!(models.stopped_for(MODEL_ID), Some(StoppedFor::Pressure));
+    assert_eq!(
+        models.preempted_by(MODEL_ID),
+        None,
+        "no model took its room"
+    );
+    let refusal = service
+        .ensure_loaded(MODEL_ID)
+        .await
+        .expect_err("stopped for pressure");
+    assert!(matches!(refusal, IdleReloadError::Preempted { .. }));
+    assert_eq!(refusal.retry_after_seconds(), Some(15));
+    assert!(refusal.to_string().contains("memory pressure"), "{refusal}");
+    let error = service
+        .infer(
+            MODEL_ID,
+            request(10),
+            admitted(Priority::LatencyCritical),
+            false,
+        )
+        .await
+        .expect_err("stopped for pressure");
+    assert!(matches!(error, EngineError::ResourceExhausted { .. }));
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    assert!(models
+        .preempted_models()
+        .iter()
+        .any(|(model_id, _)| *model_id == MODEL_ID));
 }
 
 /// Runs until its request is cancelled, like a long generation.
