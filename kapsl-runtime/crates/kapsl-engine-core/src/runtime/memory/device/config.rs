@@ -21,13 +21,13 @@ pub(super) fn configured_bytes(name: &str, device_id: usize) -> Result<Option<us
     })
 }
 
-/// What the list setting `name` gives the backend pack called one of
-/// `packs` on `device_id`: its `_<device>` form first, then the setting for
-/// every device. `None` when neither names the pack. `zero_allowed`: whether
-/// a pack may be given 0 bytes.
+/// What the list setting `name` gives the backend pack `pack` on
+/// `device_id`: its `_<device>` form first, then the setting for every
+/// device. `None` when neither names the pack. `zero_allowed`: whether a
+/// pack may be given 0 bytes.
 pub(super) fn configured_pack_bytes(
     name: &str,
-    packs: &[&str],
+    pack: &str,
     device_id: usize,
     zero_allowed: bool,
 ) -> Result<Option<usize>, String> {
@@ -35,21 +35,21 @@ pub(super) fn configured_pack_bytes(
         let Some(raw) = optional_env_var(&name) else {
             continue;
         };
-        if let Some(bytes) = pack_bytes_in(&raw, &name, packs, zero_allowed)? {
+        if let Some(bytes) = pack_bytes_in(&raw, &name, pack, zero_allowed)? {
             return Ok(Some(bytes));
         }
     }
     Ok(None)
 }
 
-/// The bytes `raw`, the value of the list setting `name`, gives the first
-/// of `packs` it names. Every entry is checked, so a mistake in the list is
-/// found whichever pack is asked for. An entry of 0 bytes is a mistake
-/// unless `zero_allowed`.
+/// The bytes `raw`, the value of the list setting `name`, gives the pack
+/// `wanted`: its first entry, when the list names it twice. Every entry is
+/// checked, so a mistake in the list is found whichever pack is asked for.
+/// An entry of 0 bytes is a mistake unless `zero_allowed`.
 pub(super) fn pack_bytes_in(
     raw: &str,
     name: &str,
-    packs: &[&str],
+    wanted: &str,
     zero_allowed: bool,
 ) -> Result<Option<usize>, String> {
     let count = if zero_allowed {
@@ -57,7 +57,7 @@ pub(super) fn pack_bytes_in(
     } else {
         "positive byte count"
     };
-    let mut found: Option<(usize, usize)> = None;
+    let mut found = None;
     for entry in raw
         .split(',')
         .map(str::trim)
@@ -80,13 +80,11 @@ pub(super) fn pack_bytes_in(
             parse_cuda_memory_limit(bytes)
         }
         .ok_or_else(invalid)?;
-        if let Some(rank) = packs.iter().position(|candidate| *candidate == pack) {
-            if found.is_none_or(|(best, _)| rank < best) {
-                found = Some((rank, bytes));
-            }
+        if pack == wanted && found.is_none() {
+            found = Some(bytes);
         }
     }
-    Ok(found.map(|(_, bytes)| bytes))
+    Ok(found)
 }
 
 fn configured_value(name: &str, device_id: usize) -> Option<(String, String)> {

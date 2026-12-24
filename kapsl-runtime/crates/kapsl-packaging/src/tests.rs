@@ -4,7 +4,8 @@ use crate::{
     prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
     PackageKapslRequest, TempDirGuard,
 };
-use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_core::model_contract::effective_format;
+use kapsl_core::PackageLoader;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, package_backend_request, BackendRequest,
 };
@@ -40,7 +41,7 @@ fn test_file_build_infers_safetensors_instead_of_pytorch_or_onnx() {
 
     let manifest = inspect_serving_manifest(&output_path).expect("packaged manifest");
     assert_eq!(manifest.framework, "safetensors");
-    assert_eq!(EngineKind::resolve(&manifest), EngineKind::Native);
+    assert_eq!(effective_format(&manifest), "safetensors");
 }
 
 #[test]

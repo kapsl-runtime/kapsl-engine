@@ -722,19 +722,13 @@ mod tests {
     }
 
     #[test]
-    fn an_onnx_peak_plan_denial_reads_needs_the_peak_and_the_free_bytes() {
-        // ONNX on ORT's own arena is admitted at its peak plan: YOLOX-nano at 4 sessions is
-        // 1,625,423,128 B, and the 409 body carries that figure as the cuda:0 request.
-        let peak =
-            kapsl_engine_core::runtime::model::load_plan::onnx_arena_peak_bytes(3_702_598, 4);
-        assert_eq!(peak, 1_625_423_128);
-        let body = format!(
-            r#"{{"status":"denied","reason":"memory_admission","requested":[{{"domain":"cuda:0","bytes":{peak}}}]}}"#
-        );
+    fn a_cuda_denial_reads_needs_the_request_and_the_free_bytes() {
+        // The 409 body carries the bytes the load asked of cuda:0.
+        let body = r#"{"status":"denied","reason":"memory_admission","requested":[{"domain":"cuda:0","bytes":1625423128}]}"#;
         let view = parse_memory_view(STATS).expect("parse stats");
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &start_result(409, &body, Some(&view)),
+            &start_result(409, body, Some(&view)),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -744,7 +738,7 @@ mod tests {
         // A class budget narrower than the free bytes: no free figure, the budget is named.
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &start_result(409, &body, None),
+            &start_result(409, body, None),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -757,7 +751,7 @@ mod tests {
     #[cfg(feature = "gpu-device-pool")]
     #[test]
     fn a_pool_floor_refusal_and_a_hidden_device_reach_the_cli_as_a_failure_reason() {
-        // Opt-in path: the pool refusal is a plain error, not a memory denial.
+        // The pool refusal is a plain error, not a memory denial.
         let reason = kapsl_engine_core::runtime::memory::pool_floor_refusal(
             0,
             268_435_456,

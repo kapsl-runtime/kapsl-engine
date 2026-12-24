@@ -18,11 +18,11 @@ pub(crate) fn normalize_output_path_for_context(
 
 pub(crate) fn collect_existing_file_references_from_metadata(
     context_dir: &Path,
-    value: &serde_yaml::Value,
+    value: &yaml_serde::Value,
     out: &mut HashSet<PathBuf>,
 ) {
     match value {
-        serde_yaml::Value::String(text) => {
+        yaml_serde::Value::String(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return;
@@ -35,12 +35,12 @@ pub(crate) fn collect_existing_file_references_from_metadata(
                 out.insert(relative.to_path_buf());
             }
         }
-        serde_yaml::Value::Sequence(seq) => {
+        yaml_serde::Value::Sequence(seq) => {
             for item in seq {
                 collect_existing_file_references_from_metadata(context_dir, item, out);
             }
         }
-        serde_yaml::Value::Mapping(map) => {
+        yaml_serde::Value::Mapping(map) => {
             for (_, item) in map {
                 collect_existing_file_references_from_metadata(context_dir, item, out);
             }

@@ -1,10 +1,10 @@
 // ---- run 9b, check o: a running model's request on a device with no physical pool ----
 //
-// With `KAPSL_GPU_DEVICE_POOL_DISABLED=1` (what check o set for its engine, and what every isolated
-// worker runs with) the device manager keeps its ledger but materialises no pool. A request grows the
-// lease by a runtime-managed KV claim; the pool-quota check used to treat "no pool" as an error, so the
-// running Qwen answered HTTP 429 "runtime-managed CUDA claim for model 0 replica 0 targets device 0
-// without a physical pool". Nothing in that path reads the sampling state.
+// With `KAPSL_GPU_DEVICE_POOL_DISABLED=1` (what check o set for its engine) the device manager
+// keeps its ledger but materialises no pool. A request grows the lease by a runtime-managed KV
+// claim; the pool-quota check used to treat "no pool" as an error, so the running Qwen answered
+// HTTP 429 "runtime-managed CUDA claim for model 0 replica 0 targets device 0 without a physical
+// pool". Nothing in that path reads the sampling state.
 
 use crate::runtime::memory::device::{DeviceMemoryLease, DeviceMemoryManager};
 use crate::runtime::memory::host::HostMemoryManager;

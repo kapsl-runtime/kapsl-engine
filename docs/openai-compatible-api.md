@@ -236,8 +236,8 @@ template (such as Qwen3-Reranker) use it; others use llama-server's
 - **`usage` and `finish_reason` need a backend that reports them.** The
   llama.cpp and ONNX packs count the tokens of the prompt, with the chat
   template, and of the reply, without its end token. For a backend that
-  reports nothing, and for a model that runs in its own worker process
-  (`isolate_process`), the counts are estimated at about 4 characters per token
+  reports nothing, and for a library pack that runs in a process of its own
+  (`placement: process`), the counts are estimated at about 4 characters per token
   and a cut reply still says `stop`. Do not bill on estimated numbers.
 - **Multi-turn chat templates are chosen by model name.** A single user
   message reaches the backend untouched, so GGUF models apply the chat

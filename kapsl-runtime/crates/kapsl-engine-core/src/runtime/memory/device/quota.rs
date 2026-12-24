@@ -4,7 +4,7 @@
 use crate::runtime::env::{
     GPU_DEVICE_POOL_BYTES_ENV, GPU_PACK_GUARANTEED_BYTES_ENV, GPU_PACK_MAX_BYTES_ENV,
 };
-use crate::runtime::memory::device::{configured_pack_bytes, GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
+use crate::runtime::memory::device::{configured_pack_bytes, ONNX_POOL_BACKEND};
 use kapsl_hal::gpu_arena::{GpuDevicePoolSnapshot, PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 
@@ -52,20 +52,9 @@ pub(crate) fn pack_quota_is_set(backend: PoolBackend, device_id: usize) -> bool 
         .any(|setting| !matches!(quota_bound(setting, backend, device_id), Ok((None, _))))
 }
 
-/// The pack ids the quota settings name a workload by. A backend pack's
-/// workload is named by its pack id. The workloads of the routes that
-/// predate backend packs are named by their group; llama.cpp's is also
-/// named by the id of the llama.cpp pack.
-pub(super) fn quota_names(backend: PoolBackend) -> Vec<&'static str> {
-    let mut names = vec![backend.name()];
-    if backend == GGUF_POOL_BACKEND {
-        names.push("llama-cpp");
-    }
-    names
-}
-
 /// One bound of a workload's quota, from the list setting `pack_setting`,
-/// and how to write that setting for the workload, for messages.
+/// and how to write that setting for the workload, for messages. The
+/// setting names a workload by the id of its backend pack.
 ///
 /// Kapsl 0.3.2 set quotas per backend group with
 /// `KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES`; 0.3.3 still read
@@ -75,14 +64,14 @@ fn quota_bound(
     backend: PoolBackend,
     device_id: usize,
 ) -> Result<(Option<usize>, String), String> {
-    let names = quota_names(backend);
+    let pack = backend.name();
     // A guarantee of zero turns the default off; a maximum of zero is a
     // mistake.
     let zero_allowed = pack_setting == GPU_PACK_GUARANTEED_BYTES_ENV;
-    let bytes = configured_pack_bytes(pack_setting, &names, device_id, zero_allowed)?;
+    let bytes = configured_pack_bytes(pack_setting, pack, device_id, zero_allowed)?;
     let setting = match bytes {
-        Some(_) => format!("{pack_setting} ({}=...)", names[0]),
-        None => format!("{pack_setting} ({}=<bytes>)", names[0]),
+        Some(_) => format!("{pack_setting} ({pack}=...)"),
+        None => format!("{pack_setting} ({pack}=<bytes>)"),
     };
     Ok((bytes, setting))
 }
@@ -165,8 +154,6 @@ pub(super) fn pool_workload_label(owner: PoolOwner) -> String {
     let backend = owner.backend();
     let backend = if backend == ONNX_POOL_BACKEND {
         "ONNX"
-    } else if backend == GGUF_POOL_BACKEND {
-        "GGUF"
     } else {
         backend.name()
     };

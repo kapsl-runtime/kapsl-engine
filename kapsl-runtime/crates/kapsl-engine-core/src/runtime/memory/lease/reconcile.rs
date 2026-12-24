@@ -6,8 +6,7 @@ use super::{aggregate_claim_rows, overlay_reported_rows, row_migrated_by_report}
 use crate::runtime::memory::external_cuda_report_from_backend;
 use crate::runtime::memory::host::HostMemoryLease;
 use crate::runtime::memory::{
-    held_report, MemoryClaim, MemoryDomain, MemoryLease, MemoryPlan, MemoryRowKey,
-    ProviderMemoryLease,
+    MemoryClaim, MemoryDomain, MemoryLease, MemoryPlan, MemoryRowKey, ProviderMemoryLease,
 };
 use kapsl_engine_api::MemoryReport as BackendMemoryReport;
 #[cfg(any(feature = "gpu-device-pool", test))]
@@ -34,17 +33,12 @@ impl MemoryLease {
             return Ok(());
         }
         let owner = self.single_owner()?;
-        // `actual` is what the backend really holds (observed and committed);
-        // `held` is what stays reserved: a held ONNX arena claim never drops
-        // below its peak plan or its observed high-water mark.
-        let held = held_report(&mut self.arena_hold, report);
-        let actual = aggregate_claim_rows(MemoryPlan::from_backend_report(owner, report).claims());
-        let held_plan = MemoryPlan::from_backend_report(owner, &held);
-        let held_rows = aggregate_claim_rows(held_plan.claims());
+        let reported_plan = MemoryPlan::from_backend_report(owner, report);
+        let actual = aggregate_claim_rows(reported_plan.claims());
 
         #[cfg(feature = "gpu-device-pool")]
         {
-            let external_cuda = external_cuda_report_from_backend(&held);
+            let external_cuda = external_cuda_report_from_backend(report);
             let result = self
                 .cuda
                 .iter_mut()
@@ -64,17 +58,16 @@ impl MemoryLease {
 
         let mut growth = MemoryPlan::new();
         // CUDA rows whose device-ledger charge `reconcile_report` has just set to
-        // the held bytes (absolute). The authority's row grows to match, but the
-        // ledger must not be charged for the growth a second time: run 9 charged
-        // YOLOX's plan (1,625,423,128 B) plus the hold's shortfall (1,528,954,136 B)
-        // again as a request-lifetime lease, 3,154,377,264 B for one model, and a
+        // the reported bytes (absolute). The authority's row grows to match, but
+        // the ledger must not be charged for the growth a second time: GPU run 9
+        // charged one model's growth again as a request-lifetime lease, and a
         // tight budget refused the second charge.
         #[cfg(feature = "gpu-device-pool")]
         let mut ledger_charged = Vec::new();
-        for (key, actual_bytes) in &held_rows {
+        for (key, actual_bytes) in &actual {
             let current_bytes = current.get(key).copied().unwrap_or(0);
             if *actual_bytes > current_bytes {
-                let mut claim = held_plan
+                let mut claim = reported_plan
                     .claims()
                     .iter()
                     .find(|claim| MemoryRowKey::from_claim(claim) == *key)
@@ -82,7 +75,7 @@ impl MemoryLease {
                     .expect("aggregated backend row has a claim template");
                 claim.bytes = actual_bytes - current_bytes;
                 #[cfg(feature = "gpu-device-pool")]
-                if self.device_ledger_charges_row(&held_plan, key) {
+                if self.device_ledger_charges_row(&reported_plan, key) {
                     ledger_charged.push(claim);
                     continue;
                 }
@@ -124,9 +117,9 @@ impl MemoryLease {
             // Only rows the backend reported (or moved to another domain) may
             // shrink. Anything else (e.g. the transient workspace admitted for
             // the load) keeps its admitted bytes until unload.
-            let target = match held_rows.get(&key) {
+            let target = match actual.get(&key) {
                 Some(&target) => target,
-                None if row_migrated_by_report(&key, &held_rows) => 0,
+                None if row_migrated_by_report(&key, &actual) => 0,
                 None => continue,
             };
             if current_bytes > target {
@@ -240,21 +233,16 @@ impl MemoryLease {
         report: &BackendMemoryReport,
         target_planned: HashMap<MemoryRowKey, usize>,
     ) -> Result<(), String> {
-        // Reserve against the held report (see `reconcile_locked`); observed
-        // and committed below take the real one.
-        let held = held_report(&mut self.arena_hold, report);
         #[cfg(feature = "gpu-device-pool")]
         {
-            let external_cuda = external_cuda_report_from_backend(&held);
+            let external_cuda = external_cuda_report_from_backend(report);
             for lease in &mut self.cuda {
                 lease.reconcile_report(&external_cuda)?;
             }
         }
 
         let owner = self.single_owner()?;
-        let measured =
-            aggregate_claim_rows(MemoryPlan::from_backend_report(owner, report).claims());
-        let actual_plan = MemoryPlan::from_backend_report(owner, &held);
+        let actual_plan = MemoryPlan::from_backend_report(owner, report);
         let actual = aggregate_claim_rows(actual_plan.claims());
         let current = aggregate_claim_rows(&self.claims);
 
@@ -311,8 +299,8 @@ impl MemoryLease {
             self.set_claim_row_bytes(key, *bytes);
         }
         self.planned = target_planned;
-        self.observed = measured.clone();
-        self.committed = measured;
+        self.observed = actual.clone();
+        self.committed = actual;
         self.refresh_accounting(false);
         Ok(())
     }

@@ -93,9 +93,16 @@ selected = os.environ["KAPSL_ORT_PACK_PROFILES"]
 for profile, (accelerator, include_tensorrt) in profiles.items():
     if profile != selected:
         continue
+    # The GPU pack's own name for ONNX Runtime's core; the CPU pack's name
+    # with FIXTURE_CPU_RUNTIME_NAME, which the packager must refuse.
+    runtime = (
+        "libonnxruntime.so.1"
+        if os.environ.get("FIXTURE_CPU_RUNTIME_NAME")
+        else f"libonnxruntime_kapsl_{profile}.so.1"
+    )
     libraries = {
         "libkapsl_backend_ort.so": b"fixture adapter\n",
-        "libonnxruntime.so.1": b"fixture runtime\n",
+        runtime: b"fixture runtime\n",
         "libonnxruntime_providers_shared.so": b"fixture shared provider\n",
         "libonnxruntime_providers_cuda.so": b"fixture CUDA provider\n",
         "libcublas.so.12": b"fixture cuBLAS\n",
@@ -157,9 +164,7 @@ for profile, (accelerator, include_tensorrt) in profiles.items():
         name: {
             "sha256": hashlib.sha256(data).hexdigest(),
             "needed_libraries": (
-                ["libonnxruntime.so.1"]
-                if name == "libkapsl_backend_ort.so"
-                else ["libc.so.6"]
+                [runtime] if name == "libkapsl_backend_ort.so" else ["libc.so.6"]
             ),
             "maximum_required_glibc": "2.35",
             "runpath": "$ORIGIN",
@@ -301,6 +306,11 @@ for profile in cpu cuda11 ""; do
 done
 if FIXTURE_BAD_ADAPTER=1 run_packager tensorrt10 >/dev/null 2>&1; then
   echo "ORT GPU packager accepted an invalid adapter ABI" >&2
+  exit 1
+fi
+rm -rf "$output_dir"
+if FIXTURE_CPU_RUNTIME_NAME=1 run_packager cuda12 >/dev/null 2>&1; then
+  echo "ORT GPU packager accepted a pack that names its runtime libonnxruntime.so.1 (#539)" >&2
   exit 1
 fi
 rm -rf "$output_dir"

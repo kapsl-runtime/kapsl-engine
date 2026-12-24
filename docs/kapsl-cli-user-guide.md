@@ -194,8 +194,8 @@ The CUDA build sizes one GPU memory pool per device from the startup models
 and admits a model only when its memory fits; `kapsl add-model` and
 `kapsl list` show the result per model. Pool sizing and limits
 (`KAPSL_GPU_DEVICE_POOL_*`, `CUDA_DEVICE_MEMORY_LIMIT`,
-`KAPSL_GPU_MEMORY_LIMIT_MB`, `KAPSL_PROVIDER_MEMORY_LIMITS`), isolated workers
-and the pool metrics are described in
+`KAPSL_GPU_MEMORY_LIMIT_MB`, `KAPSL_PROVIDER_MEMORY_LIMITS`) and the pool
+metrics are described in
 [GPU memory and shared KV](../kapsl-runtime/docs/configuration.md#gpu-memory-and-shared-kv).
 
 ## Add a model to a running runtime (`kapsl add-model`)

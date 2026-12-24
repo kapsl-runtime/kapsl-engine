@@ -227,12 +227,12 @@ def validate_mixed_memory(
     metrics_text: str, *, vllm_model: str, llama_model_id: int
 ) -> dict[str, Any]:
     metrics = parse_prometheus(metrics_text)
-    vllm_labels = {"model": vllm_model}
+    vllm_labels = {"backend": "vllm", "model": vllm_model}
     backing = _integral_by_device(
-        metrics, "kapsl_managed_vllm_kv_backing_bytes", vllm_labels
+        metrics, "kapsl_managed_backend_kv_backing_bytes", vllm_labels
     )
     quarantine = _integral_by_device(
-        metrics, "kapsl_managed_vllm_kv_quarantine_bytes", vllm_labels
+        metrics, "kapsl_managed_backend_kv_quarantine_bytes", vllm_labels
     )
     # Runtime pool metrics retain the allocation class in the owner label.
     # Admission is established with the model-load representative while the
