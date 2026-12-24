@@ -13,10 +13,10 @@ use std::time::Duration;
 // Coordinator and accounting types are portable; control.rs gates the Unix
 // socket transport internally so non-Unix fail-closed paths still compile.
 mod control;
-mod shared;
+mod request_plan;
 
 pub use control::*;
-pub(crate) use shared::*;
+pub(crate) use request_plan::request_kv_plan;
 
 #[derive(Clone, Debug)]
 pub struct KvControlConfig {

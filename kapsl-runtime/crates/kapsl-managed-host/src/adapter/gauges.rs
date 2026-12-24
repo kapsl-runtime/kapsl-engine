@@ -402,7 +402,7 @@ mod tests {
         // A pool registered without a grant shows no grant.
         assert!(!text.contains("kv_granted_bytes{"), "{text}");
         assert!(!text.contains("effective_target_concurrency{"), "{text}");
-        // The 0.3.2 names are for the backend called `vllm` only.
+        // The names of Kapsl 0.3.2 are no longer exported.
         assert!(
             !text.contains("kapsl_managed_vllm_kv_backing_bytes{"),
             "{text}"

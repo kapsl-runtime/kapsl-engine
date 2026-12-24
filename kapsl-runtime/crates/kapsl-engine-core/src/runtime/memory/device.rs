@@ -44,12 +44,11 @@ use config::*;
 use pool_owner::*;
 use quota::*;
 
-/// The three groups device-pool owners fall into. A group has its quota
-/// settings and its metric label. They stand until the pool is labelled by
-/// the backend pack that serves a model.
+/// The device-pool label of the ONNX pack. A pool owner is labelled by the
+/// id of the backend pack that serves its model; this one has a name here
+/// because startup plans the pool for the ONNX pack's models with a floor of
+/// its own.
 pub const ONNX_POOL_BACKEND: PoolBackend = PoolBackend::from_static("onnx");
-pub const GGUF_POOL_BACKEND: PoolBackend = PoolBackend::from_static("gguf");
-pub const NATIVE_POOL_BACKEND: PoolBackend = PoolBackend::from_static("native");
 
 const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const RELEASE_RETRY_ATTEMPTS: usize = 400;

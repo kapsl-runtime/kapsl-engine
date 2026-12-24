@@ -9,7 +9,7 @@ use crate::runtime::env::{
 use crate::runtime::resources::GGUF_THREADS_ENV;
 use crate::runtime::serving::provider_policy;
 use kapsl_core::loader::Manifest;
-use kapsl_core::EngineKind;
+use kapsl_core::model_contract::{effective_format, effective_task};
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
@@ -37,13 +37,13 @@ pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
 }
 
 pub(crate) fn yaml_lookup<'a>(
-    value: &'a serde_yaml::Value,
+    value: &'a yaml_serde::Value,
     path: &[&str],
-) -> Option<&'a serde_yaml::Value> {
+) -> Option<&'a yaml_serde::Value> {
     let mut current = value;
     for key in path {
         let mapping = match current {
-            serde_yaml::Value::Mapping(mapping) => mapping,
+            yaml_serde::Value::Mapping(mapping) => mapping,
             _ => return None,
         };
         current = mapping.get(*key)?;
@@ -51,10 +51,10 @@ pub(crate) fn yaml_lookup<'a>(
     Some(current)
 }
 
-pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
+pub(crate) fn yaml_bool(value: &yaml_serde::Value) -> Option<bool> {
     match value {
-        serde_yaml::Value::Bool(val) => Some(*val),
-        serde_yaml::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+        yaml_serde::Value::Bool(val) => Some(*val),
+        yaml_serde::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(true),
             "0" | "false" | "no" | "off" => Some(false),
             _ => None,
@@ -63,10 +63,10 @@ pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
     }
 }
 
-pub(crate) fn yaml_u32(value: &serde_yaml::Value) -> Option<u32> {
+pub(crate) fn yaml_u32(value: &yaml_serde::Value) -> Option<u32> {
     match value {
-        serde_yaml::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
-        serde_yaml::Value::String(text) => text.trim().parse::<u32>().ok(),
+        yaml_serde::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
+        yaml_serde::Value::String(text) => text.trim().parse::<u32>().ok(),
         _ => None,
     }
 }
@@ -241,7 +241,7 @@ pub fn manifest_llm_pipeline_stages(manifest: &Manifest) -> Option<Vec<String>> 
     let meta = manifest.metadata.as_ref()?;
     let value = yaml_lookup(meta, &["llm", "pipeline", "stages"])?;
     match value {
-        serde_yaml::Value::Sequence(items) => {
+        yaml_serde::Value::Sequence(items) => {
             let stages: Vec<String> = items
                 .iter()
                 .filter_map(|item| item.as_str().map(|s| s.to_string()))
@@ -288,12 +288,28 @@ pub(crate) fn resolve_isolate_process_strict(manifest: &Manifest) -> bool {
     manifest_llm_flag(manifest, "isolate_process_strict").unwrap_or(false)
 }
 
+/// Whether `manifest` describes an ONNX text generator: the models whose
+/// scheduler is tuned for generation and that may run as a pipeline.
+fn is_onnx_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "onnx" && effective_task(manifest) == "generate"
+}
+
+/// Whether `manifest` describes GGUF text generation, and not one of the
+/// pooled GGUF tasks (embed, rerank, classify), which have no decode loop.
+fn is_gguf_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "gguf"
+        && !matches!(
+            effective_task(manifest).as_str(),
+            "embed" | "rerank" | "classify"
+        )
+}
+
 pub(crate) fn resolve_scheduler_tuning_for_framework(
     manifest: &Manifest,
     scheduler_max_micro_batch: usize,
     scheduler_queue_delay_ms: u64,
 ) -> (usize, u64) {
-    if !EngineKind::resolve(manifest).is_onnx_generate() {
+    if !is_onnx_text_generator(manifest) {
         return (scheduler_max_micro_batch, scheduler_queue_delay_ms);
     }
 
@@ -393,7 +409,7 @@ pub(crate) fn export_gguf_auto_sizing_hint(
 ) {
     // Prefill and concurrency hints size the generation scheduler; pooled
     // GGUF tasks have no decode loop to size.
-    if !EngineKind::resolve(manifest).is_gguf_generate() {
+    if !is_gguf_text_generator(manifest) {
         return;
     }
     if env_auto_sizing_sealed() {
@@ -563,8 +579,7 @@ pub fn resolve_effective_topology_choice(
     let requested = requested_topology.trim().to_ascii_lowercase();
     let requested_degree = requested_tp_degree.max(1);
     let pipeline_stage_count = pipeline_stages.map(|stages| stages.len()).unwrap_or(0);
-    let pipeline_ready =
-        EngineKind::resolve(manifest).is_onnx_generate() && pipeline_stage_count > 0;
+    let pipeline_ready = is_onnx_text_generator(manifest) && pipeline_stage_count > 0;
 
     match requested.as_str() {
         "pipeline" | "pipeline-parallel" => {

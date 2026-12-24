@@ -92,6 +92,11 @@ fn a_geometry_is_checked_before_a_pool_is_made() {
         .contains("zero dimension"));
 }
 
+/// The pool label of the llama.cpp pack, whose KV these hosts hold.
+#[cfg(feature = "gpu-device-pool")]
+const LLAMA_CPP_POOL_BACKEND: kapsl_hal::pool_backend::PoolBackend =
+    kapsl_hal::pool_backend::PoolBackend::from_static("llama-cpp");
+
 /// The v0.3.0 stable gate: ORT model 0 is admitted on the automatic pool,
 /// then GGUF model 1's pack instance is built. Construction precedes the
 /// model's load admission, so building the host must not need it; the KV
@@ -102,7 +107,7 @@ fn a_pool_host_is_built_before_its_load_admission() {
     use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
         pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
     };
-    use kapsl_engine_core::runtime::memory::{GGUF_POOL_BACKEND, ONNX_POOL_BACKEND};
+    use kapsl_engine_core::runtime::memory::ONNX_POOL_BACKEND;
     use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
     let (regions, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
@@ -115,7 +120,7 @@ fn a_pool_host_is_built_before_its_load_admission() {
         ),
         GATE_ORT_GUARANTEED_BYTES,
     );
-    let host = KvPoolHost::arena(&regions, GGUF_POOL_BACKEND, 0, 1, 0)
+    let host = KvPoolHost::arena(&regions, LLAMA_CPP_POOL_BACKEND, 0, 1, 0)
         .expect("the GGUF pack instance is constructed before its load admission");
     let refused = host
         .lease_arena()
@@ -126,7 +131,7 @@ fn a_pool_host_is_built_before_its_load_admission() {
     // What load admission (DeviceMemoryManager::admit_pool) does next.
     admissions.admit(
         PoolOwner::new(
-            GGUF_POOL_BACKEND,
+            LLAMA_CPP_POOL_BACKEND,
             1,
             0,
             PoolAllocationClass::PersistentWeights,
@@ -138,7 +143,12 @@ fn a_pool_host_is_built_before_its_load_admission() {
         .expect("an admitted model's KV pool leases the arena");
     let table = lease
         .allocate(
-            PoolOwner::new(GGUF_POOL_BACKEND, 1, 0, PoolAllocationClass::BlockTable),
+            PoolOwner::new(
+                LLAMA_CPP_POOL_BACKEND,
+                1,
+                0,
+                PoolAllocationClass::BlockTable,
+            ),
             4096,
             std::mem::align_of::<u32>(),
         )
@@ -154,15 +164,14 @@ fn pool_hosts_lease_only_on_their_own_admission() {
     use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
         pool_with_admission_arena, GATE_POOL_BYTES,
     };
-    use kapsl_engine_core::runtime::memory::GGUF_POOL_BACKEND;
     use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
     let (regions, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
-    let first = KvPoolHost::arena(&regions, GGUF_POOL_BACKEND, 0, 1, 0).unwrap();
-    let second = KvPoolHost::arena(&regions, GGUF_POOL_BACKEND, 0, 2, 0).unwrap();
+    let first = KvPoolHost::arena(&regions, LLAMA_CPP_POOL_BACKEND, 0, 1, 0).unwrap();
+    let second = KvPoolHost::arena(&regions, LLAMA_CPP_POOL_BACKEND, 0, 2, 0).unwrap();
     admissions.admit(
         PoolOwner::new(
-            GGUF_POOL_BACKEND,
+            LLAMA_CPP_POOL_BACKEND,
             2,
             0,
             PoolAllocationClass::PersistentWeights,
@@ -173,7 +182,7 @@ fn pool_hosts_lease_only_on_their_own_admission() {
     assert!(first.lease_arena().is_err());
     admissions.admit(
         PoolOwner::new(
-            GGUF_POOL_BACKEND,
+            LLAMA_CPP_POOL_BACKEND,
             1,
             0,
             PoolAllocationClass::PersistentWeights,
@@ -190,11 +199,9 @@ fn a_pool_host_refuses_a_device_without_a_runtime_pool() {
         pool_with_admission_arena, GATE_POOL_BYTES,
     };
 
-    use kapsl_engine_core::runtime::memory::GGUF_POOL_BACKEND;
-
     let (regions, arena, _admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
     assert!(regions.retire_arena(&arena).unwrap());
-    let error = KvPoolHost::arena(&regions, GGUF_POOL_BACKEND, 0, 1, 0)
+    let error = KvPoolHost::arena(&regions, LLAMA_CPP_POOL_BACKEND, 0, 1, 0)
         .err()
         .expect("no pool, no shared-pool pack");
     assert!(

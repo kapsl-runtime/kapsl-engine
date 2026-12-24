@@ -29,7 +29,7 @@ if [ -e kapsl-runtime/crates/kapsl-backend-llama-cpp ] \
   exit 1
 fi
 require_literal "$integration_verifier" '--ignored=matching'
-require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.2.1"'
+require_literal "$cli_manifest" 'kapsl-backend-abi = "=0.3.0"'
 
 # llama.cpp packs are backend contract v1 packs: the engine loads them like
 # every other pack and keeps no llama.cpp table, route or switch of its own.
