@@ -221,14 +221,6 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) reclaim_on_pressure: bool,
 
-    /// Run as isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker: bool,
-
-    /// Model ID for isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker_model_id: Option<u32>,
-
     /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB).
     /// Default: 256.
     #[arg(long, value_name = "MIB")]
