@@ -19,7 +19,7 @@ SPEC.loader.exec_module(probe)
 
 
 def metric(name: str, value: int, replica: int = 0, device: int = 0) -> str:
-    return f'{name}{{model="model",replica="{replica}",device="{device}"}} {value}'
+    return f'{name}{{backend="vllm",model="model",replica="{replica}",device="{device}"}} {value}'
 
 
 class ManagedVllmScalingConformanceTests(unittest.TestCase):
@@ -46,12 +46,17 @@ class ManagedVllmScalingConformanceTests(unittest.TestCase):
         probe.validate_exact_rows(rows, 2)
         self.assertEqual([(row.replica, row.device) for row in rows], [(0, 0), (1, 0)])
 
+    def test_rows_of_another_backend_are_ignored(self):
+        other = self.metrics().replace('backend="vllm"', 'backend="sglang"')
+        rows = probe.active_kv_rows(self.metrics() + other, "model")
+        self.assertEqual([(row.replica, row.device) for row in rows], [(0, 0)])
+
     def test_released_zero_backing_row_is_ignored(self):
         text = self.metrics()
         released = self.metrics().replace('replica="0"', 'replica="1"')
         released = released.replace(
-            f"{probe.MEMORY_METRICS['backing_bytes']}{{model=\"model\",replica=\"1\",device=\"0\"}} 600",
-            f"{probe.MEMORY_METRICS['backing_bytes']}{{model=\"model\",replica=\"1\",device=\"0\"}} 0",
+            f"{probe.MEMORY_METRICS['backing_bytes']}{{backend=\"vllm\",model=\"model\",replica=\"1\",device=\"0\"}} 600",
+            f"{probe.MEMORY_METRICS['backing_bytes']}{{backend=\"vllm\",model=\"model\",replica=\"1\",device=\"0\"}} 0",
         )
         rows = probe.active_kv_rows(text + released, "model")
         self.assertEqual([row.replica for row in rows], [0])
@@ -59,8 +64,8 @@ class ManagedVllmScalingConformanceTests(unittest.TestCase):
     def test_quarantine_row_is_never_hidden(self):
         rows = probe.active_kv_rows(
             self.metrics(quarantine=128).replace(
-                f"{probe.MEMORY_METRICS['backing_bytes']}{{model=\"model\",replica=\"0\",device=\"0\"}} 600",
-                f"{probe.MEMORY_METRICS['backing_bytes']}{{model=\"model\",replica=\"0\",device=\"0\"}} 0",
+                f"{probe.MEMORY_METRICS['backing_bytes']}{{backend=\"vllm\",model=\"model\",replica=\"0\",device=\"0\"}} 600",
+                f"{probe.MEMORY_METRICS['backing_bytes']}{{backend=\"vllm\",model=\"model\",replica=\"0\",device=\"0\"}} 0",
             ),
             "model",
         )

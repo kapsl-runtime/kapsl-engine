@@ -3,7 +3,8 @@
 //! instead of finding out from what the engine does.
 
 /// A removed variable, the release that stopped reading it, and what to set
-/// instead. Each was also read with a `_<device>` suffix.
+/// instead. The GPU quota variables were also read with a `_<device>`
+/// suffix; that form is recognised for every entry.
 const REMOVED_VARIABLES: &[(&str, &str, &str)] = &[
     (
         "KAPSL_GPU_ONNX_GUARANTEED_BYTES",
@@ -34,6 +35,41 @@ const REMOVED_VARIABLES: &[(&str, &str, &str)] = &[
         "KAPSL_GPU_NATIVE_MAX_BYTES",
         "0.3.4",
         "KAPSL_GPU_PACK_MAX_BYTES=<pack id>=<bytes>",
+    ),
+    (
+        "KAPSL_ORT_MEMORY_PATTERN",
+        "0.3.4",
+        "onnx_tuning.memory_pattern in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_ORT_DISABLE_CPU_MEM_ARENA",
+        "0.3.4",
+        "onnx_tuning.disable_cpu_mem_arena in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_ORT_SESSION_BUCKETS",
+        "0.3.4",
+        "onnx_tuning.session_buckets in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_ORT_BUCKET_DIM_GRANULARITY",
+        "0.3.4",
+        "onnx_tuning.bucket_dim_granularity in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_ORT_BUCKET_MAX_DIMS",
+        "0.3.4",
+        "onnx_tuning.bucket_max_dims in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_MODEL_PEAK_CONCURRENCY",
+        "0.3.4",
+        "onnx_tuning.peak_concurrency_hint in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
+    ),
+    (
+        "KAPSL_ORT_INTRA_OP_THREADS",
+        "0.3.4",
+        "onnx_tuning.intra_op_threads in the onnx pack's settings (--pack-setting 'onnx_tuning={...}')",
     ),
 ];
 
@@ -97,6 +133,15 @@ mod tests {
             [
                 "KAPSL_GPU_ONNX_GUARANTEED_BYTES_1 is not read since Kapsl 0.3.4 and changes \
               nothing; set KAPSL_GPU_PACK_GUARANTEED_BYTES=onnx=<bytes>"
+            ]
+        );
+        // The ONNX Runtime settings of `kapsl run` are pack settings now.
+        assert_eq!(
+            warnings(["KAPSL_ORT_SESSION_BUCKETS"]),
+            [
+                "KAPSL_ORT_SESSION_BUCKETS is not read since Kapsl 0.3.4 and changes nothing; \
+              set onnx_tuning.session_buckets in the onnx pack's settings \
+              (--pack-setting 'onnx_tuning={...}')"
             ]
         );
         // A longer name that only starts with a removed one is not it.

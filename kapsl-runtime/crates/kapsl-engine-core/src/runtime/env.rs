@@ -73,8 +73,8 @@ pub(crate) const KAPSL_CPU_MEMORY_LIMIT_MB_ENV: &str = "KAPSL_CPU_MEMORY_LIMIT_M
 /// `metal=8g,directml:0=6g`. An exact device entry overrides the provider-wide
 /// fallback. CUDA/TensorRT and CPU retain their dedicated limit variables.
 pub(crate) const PROVIDER_MEMORY_LIMITS_ENV: &str = "KAPSL_PROVIDER_MEMORY_LIMITS";
-/// Internal worker override used to keep process-local CUDA arenas from each
-/// claiming the parent process's full configured pool.
+/// Internal override with the highest precedence: admission accounting stays
+/// on without a physical CUDA pool.
 pub(crate) const GPU_DEVICE_POOL_DISABLED_ENV: &str = "KAPSL_GPU_DEVICE_POOL_DISABLED";
 /// Selects physical CUDA pool policy: `auto`, `fixed`, or `off`. A per-device
 /// `_<device_id>` suffix takes precedence. When omitted, an explicit
@@ -82,10 +82,6 @@ pub(crate) const GPU_DEVICE_POOL_DISABLED_ENV: &str = "KAPSL_GPU_DEVICE_POOL_DIS
 /// profile otherwise defaults to `auto`.
 #[cfg(feature = "gpu-device-pool")]
 pub(crate) const GPU_DEVICE_POOL_MODE_ENV: &str = "KAPSL_GPU_DEVICE_POOL_MODE";
-/// Explicit operator attestation that each isolated worker receives an
-/// exclusive GPU/MIG slice. A configured per-process VRAM cap is also accepted
-/// as an isolation boundary.
-pub(crate) const ISOLATED_WORKER_GPU_POOL_ENV: &str = "KAPSL_ISOLATED_WORKER_GPU_POOL";
 /// Enables the runtime-owned elastic CUDA pool and gives its exact backing
 /// allocation size. The full backing capacity is charged against the same safe
 /// device budget as backend-owned external weights, so this must leave room for

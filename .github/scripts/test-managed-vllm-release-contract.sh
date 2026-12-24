@@ -90,7 +90,7 @@ require_literal "$index_generator" 'kapsl-backend-artifact-v1\0'
 require_literal "$rust_sdk_verifier" '"kapsl-engine-api": "0.3.3"'
 require_literal "$rust_sdk_verifier" '"kapsl-communication": "0.6.1"'
 require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.4"'
-require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.6.1"'
+require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.7.0"'
 require_literal "$rust_sdk_verifier" 'package.get("source") != CRATES_IO'
 
 build_workflow=".github/workflows/build-linux-accelerators.yml"

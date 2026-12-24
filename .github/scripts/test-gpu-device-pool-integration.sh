@@ -1121,7 +1121,7 @@ main() {
   fi
 
   if is_true "${KAPSL_GPU_DEVICE_POOL_DISABLED:-0}"; then
-    die "KAPSL_GPU_DEVICE_POOL_DISABLED is an isolated-worker safeguard and cannot be enabled for this in-process sharing test"
+    die "KAPSL_GPU_DEVICE_POOL_DISABLED turns the physical pool off and cannot be enabled for this in-process sharing test"
   fi
 
   cuda_visible_devices="${KAPSL_GPU_TEST_CUDA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-0}}"

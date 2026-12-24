@@ -3,13 +3,12 @@
 
 use crate::runtime::memory::device::{
     configured_quota, default_guarantee, default_guarantee_share, pool_admission_refusal,
-    pool_owner_for, pool_workload_label, DeviceMemoryAdmission, DeviceMemoryManager,
-    DeviceMemorySwapAdmission, DeviceMemoryTransientLease, ExternalReservation,
+    pool_workload_label, DeviceMemoryAdmission, DeviceMemoryManager, DeviceMemorySwapAdmission,
+    DeviceMemoryTransientLease, ExternalReservation,
 };
 use crate::runtime::memory::{
     classify_external_allocation, MemoryClaim, MemoryClaimSource, MemoryDomain, MemoryOwner,
 };
-use kapsl_core::EngineKind;
 use kapsl_engine_api::{ExternalDeviceMemory, ExternalDeviceMemoryReport};
 use kapsl_hal::gpu_arena::{ArenaError, PoolAllocationClass, PoolBackend, PoolOwner};
 use std::sync::atomic::Ordering;
@@ -97,20 +96,18 @@ impl DeviceMemoryManager {
     /// to one backend. The returned guard rolls both reservations back if load
     /// fails before `commit` is called.
     ///
-    /// A workload that takes nothing from the device pool
-    /// (`uses_device_pool: false`) is not admitted there: it holds no
-    /// guarantee, and it does not keep the pool from being resized or
-    /// released (#443). `pool_planned_bytes` is what the load plans to take
-    /// from the pool on this device; without a configured guarantee it
-    /// guarantees that much ([`default_guarantee_share`]).
-    #[allow(clippy::too_many_arguments)]
+    /// `pool_backend` is the label of the workload's backend pack when it
+    /// takes memory from the device pool. A workload that takes nothing
+    /// from the pool (`None`) is not admitted there: it holds no guarantee,
+    /// and it does not keep the pool from being resized or released (#443).
+    /// `pool_planned_bytes` is what the load plans to take from the pool on
+    /// this device; without a configured guarantee it guarantees that much
+    /// ([`default_guarantee_share`]).
     pub(crate) async fn begin_admission(
         self: &Arc<Self>,
         device_id: usize,
         memory_owner: MemoryOwner,
-        kind: EngineKind,
         planned_report: &ExternalDeviceMemoryReport,
-        uses_device_pool: bool,
         pool_backend: Option<PoolBackend>,
         pool_planned_bytes: usize,
     ) -> Result<Option<DeviceMemoryAdmission>, String> {
@@ -118,14 +115,13 @@ impl DeviceMemoryManager {
             return Ok(None);
         };
         let load_guard = Arc::clone(&authority.load_lock).lock_owned().await;
-        let pool_owner = uses_device_pool.then(|| match pool_backend {
-            Some(backend) => PoolOwner::new(
+        let pool_owner = pool_backend.map(|backend| {
+            PoolOwner::new(
                 backend,
                 memory_owner.model_id,
                 memory_owner.replica_id,
                 PoolAllocationClass::PersistentWeights,
-            ),
-            None => pool_owner_for(kind, memory_owner),
+            )
         });
         let mut planned_allocations: Vec<_> = planned_report
             .allocations

@@ -1,6 +1,7 @@
 //! An engine wrapped with its memory lease: the lease follows the
 //! backend's reports and is released when the engine unloads.
 
+use crate::runtime::kv::request_kv_plan;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::MemorySwapLease;
 use crate::runtime::memory::{
@@ -8,7 +9,6 @@ use crate::runtime::memory::{
 };
 use crate::runtime::model::backend::PreparedBackend;
 use crate::runtime::resources::RuntimeResources;
-use kapsl_core::EngineKind;
 use kapsl_engine_api::{
     BatchingPolicy, BinaryTensorPacket, EngineError, EngineMetrics, EngineModelInfo, EngineStream,
     ExternalDeviceMemoryReport, InferenceRequest, MemoryReport, OpenAiWireRequest,
@@ -29,7 +29,6 @@ pub(super) struct MemoryTrackedEngine {
     lease: std::sync::Mutex<Option<MemoryLease>>,
     resources: Arc<RuntimeResources>,
     owner: MemoryOwner,
-    engine_kind: EngineKind,
     request_profile: Arc<crate::runtime::model::request_profile::RequestProfile>,
     priority_lease: std::sync::Mutex<Option<ModelPriorityLease>>,
     reconciliation_error: std::sync::Mutex<Option<String>>,
@@ -43,7 +42,6 @@ impl MemoryTrackedEngine {
         lease: MemoryLease,
         resources: Arc<RuntimeResources>,
         owner: MemoryOwner,
-        engine_kind: EngineKind,
         priority_lease: ModelPriorityLease,
     ) -> Self {
         Self {
@@ -51,7 +49,6 @@ impl MemoryTrackedEngine {
             lease: std::sync::Mutex::new(Some(lease)),
             resources,
             owner,
-            engine_kind,
             request_profile: Arc::new(crate::runtime::model::request_profile::RequestProfile::new(
                 "engine.dispatch",
                 owner.model_id,
@@ -94,12 +91,7 @@ impl MemoryTrackedEngine {
                     })
                     .unwrap_or_default();
                 if persistent_kv_bytes == 0 && !templates.is_empty() {
-                    request_plan.extend(self.resources.kv().request_memory_plan(
-                        self.owner,
-                        request,
-                        &templates,
-                        self.engine_kind == EngineKind::OnnxGenerate,
-                    ));
+                    request_plan.extend(request_kv_plan(request, &templates));
                 }
             }
             plan.extend(request_plan);
