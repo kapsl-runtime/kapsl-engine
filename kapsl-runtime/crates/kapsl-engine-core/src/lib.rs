@@ -5,6 +5,7 @@
 //! - [`http_client`]: the HTTP client settings every outbound request uses
 //! - [`paths`]: how a canonical path is shown
 //! - [`notice`]: when a condition that repeats is worth a log line
+//! - [`blocking`]: waiting on a backend without stalling the async runtime
 //!
 //! The `kapsl` executable builds its command line, its features and its
 //! protocol adapters (HTTP, gRPC, MCP) on this crate. Two more crates are
@@ -14,6 +15,7 @@
 //! (`kapsl-managed-host`) through [`runtime::resources::PackHost`]. Nothing
 //! here depends on them.
 
+pub mod blocking;
 pub mod http_client;
 pub mod notice;
 pub mod paths;

@@ -415,8 +415,10 @@ mod tests {
             models.registry().get(1).unwrap().status,
             ModelStatus::Inactive
         );
-        // Marked like an idle unload, so `--idle-reload` can bring it back.
-        assert!(models.is_idle_unloaded(1));
+        // Stopped to make room for model 9: its requests are told to retry,
+        // and the runtime loads it again once its memory is free.
+        assert_eq!(models.preempted_by(1), Some(9));
+        assert!(!models.is_idle_unloaded(1));
         assert!(resources
             .memory()
             .snapshot()

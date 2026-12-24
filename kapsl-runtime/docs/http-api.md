@@ -117,10 +117,13 @@ no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. A model that is stopped for one
-of a higher priority weight, or is still finishing its requests before that
+`idle_unloaded: true` and `reloads_on_request`. A model that is stopped to
+make room for another model, or is still finishing its requests before that
 stop, has `preempted_by` with that model's ID
-([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
+([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving));
+one stopped for memory pressure has `stopped_for_pressure: true`
+([Under memory pressure](configuration.md#under-memory-pressure)). Requests for
+either get HTTP 503 with `Retry-After` until Kapsl has loaded it again.
 `backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
 `execution_mode`); it is `null` for a model that is not loaded. `replica`
 says where the backend of that replica runs (`placement`: `native`, `process`
@@ -305,7 +308,7 @@ series:
 | `kapsl_inference_total` | `model`, `status` | Inference requests |
 | `kapsl_inference_latency_seconds` | `model` | Inference latency histogram |
 | `kapsl_ttft_seconds` | `model` | Time to first token |
-| `kapsl_queue_wait_seconds` | `model` | Scheduler queue wait |
+| `kapsl_queue_wait_seconds` | `model` | Time a request waited in Kapsl's scheduler queues before it was dispatched, OpenAI requests passed to a pack included (empty before 0.3.4) |
 | `kapsl_active_inferences` | `model` | Requests running now |
 | `kapsl_batch_size` | `model` | Requests per engine dispatch |
 | `kapsl_pool_active_replicas`, `kapsl_pool_healthy_replicas` | `model` | Replicas per model |
@@ -328,10 +331,19 @@ engine adds `kapsl_managed_backend_*` series, labelled by `backend`: backing,
 leased, and quarantined KV bytes and the total, allocated, active, and idle
 block counts, read from the KV control plane at each scrape. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
-usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` (stage
-`ingress`, mode `wire`) times how long Kapsl takes to parse and validate a
-Chat Completions request before relaying it to a pack that declares
-`openai_wire`.
+usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` times the
+steps of a request on its way to a pack that runs as its own process:
+
+| `stage` | What it times |
+|---------|---------------|
+| `ingress_parse_validation` (replica `ingress`) | Parsing and validating a Chat Completions request before it is relayed to a pack that declares `openai_wire` |
+| `plan` | The pack's plan of the request's memory, one round trip to the pack |
+| `slot_wait` | The wait for one of the replica's request slots |
+| `answer` | From dispatch to the pack's answer, for a request with one answer |
+| `stream_head` | From dispatch to the head of a streamed answer |
+
+`mode` is `wire` for an OpenAI request passed on as it is and `tensor` for
+the others.
 
 Until 0.3.2 these series existed for managed vLLM only, as
 `kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
