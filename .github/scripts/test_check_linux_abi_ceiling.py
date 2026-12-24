@@ -123,6 +123,54 @@ class ObjdumpTests(unittest.TestCase):
         self.assertEqual(ceiling.symbols_in_objdump(output, "GLIBCXX_3.4.3"), [])
 
 
+class WheelTests(unittest.TestCase):
+    def test_the_0_3_3_managed_wheels_install_on_the_floor(self):
+        # From the SHA256SUMS of the 0.3.3 vLLM and SGLang packs; SGLang itself
+        # is already at the floor.
+        for name in (
+            "sglang-0.5.23-cp312-cp312-manylinux_2_34_x86_64.whl",
+            "torch-2.13.0+cu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+            "llguidance-1.9.1-cp39-abi3-manylinux_2_31_x86_64.whl",
+            "nvidia_nvvm-13.5.37-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+            "charset_normalizer-3.5.3-cp312-cp312-manylinux1_x86_64."
+            "manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl",
+            "kapsl_vllm_connector-0.7.3-py3-none-any.whl",
+        ):
+            self.assertIsNone(ceiling.wheel_problem(name), name)
+
+    def test_a_wheel_newer_than_the_floor_fails(self):
+        self.assertEqual(
+            ceiling.wheel_problem("sglang-0.6.0-cp312-cp312-manylinux_2_35_x86_64.whl"),
+            "needs glibc 2.35; the floor has 2.34",
+        )
+
+    def test_the_oldest_of_a_wheels_tags_counts(self):
+        name = "pkg-1.0-cp312-cp312-manylinux_2_17_x86_64.manylinux_2_39_x86_64.whl"
+        self.assertIsNone(ceiling.wheel_problem(name))
+
+    def test_versions_compare_as_numbers_not_text(self):
+        self.assertIsNotNone(ceiling.wheel_problem("pkg-1.0-cp312-cp312-manylinux_2_100_x86_64.whl"))
+        self.assertIsNone(ceiling.wheel_problem("pkg-1.0-cp312-cp312-manylinux_2_9_x86_64.whl"))
+
+    def test_a_wheel_without_a_manylinux_tag_fails(self):
+        for platform in ("linux_x86_64", "musllinux_1_2_x86_64"):
+            problem = ceiling.wheel_problem(f"pkg-1.0-cp312-cp312-{platform}.whl")
+            self.assertIn("has no manylinux tag", problem)
+
+    def test_a_build_tag_is_read_and_other_files_are_refused(self):
+        self.assertIsNone(ceiling.wheel_problem("pkg-1.0-1-cp312-cp312-manylinux2014_x86_64.whl"))
+        self.assertEqual(ceiling.wheel_problem("pkg-1.0.tar.gz"), "is not named as a wheel")
+
+    def test_wheels_mode_searches_directories_and_fails_on_one_bad_wheel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "requirements.lock").write_text("pkg==1.0\n")
+            (root / "good-1.0-py3-none-any.whl").write_bytes(b"")
+            self.assertEqual(ceiling.main(["--wheels", str(root)]), 0)
+            (root / "bad-1.0-cp312-cp312-manylinux_2_35_x86_64.whl").write_bytes(b"")
+            self.assertEqual(ceiling.main(["--wheels", str(root)]), 1)
+
+
 class FileTests(unittest.TestCase):
     def test_directories_are_searched_for_elf_files_only(self):
         with tempfile.TemporaryDirectory() as directory:
