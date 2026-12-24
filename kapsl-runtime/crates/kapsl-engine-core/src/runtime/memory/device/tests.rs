@@ -273,12 +273,6 @@ fn a_device_is_tried_for_elastic_kv_only_when_a_model_depends_on_it() {
         plan.mark_pool_consumer(0);
     };
     assert!(demand(&both).wants_implicit_pool(untried));
-    // An isolated worker keeps its device free of one either way.
-    let worker = |plan: &mut DeviceMemoryBootstrapPlan| {
-        depends(plan);
-        plan.mark_isolated_worker(0);
-    };
-    assert!(!demand(&worker).wants_implicit_pool(untried));
 }
 
 #[test]

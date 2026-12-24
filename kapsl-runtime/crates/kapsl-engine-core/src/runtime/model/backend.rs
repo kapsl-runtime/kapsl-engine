@@ -7,12 +7,9 @@ use kapsl_monitor::middleware::MonitoringMiddleware;
 use std::path::Path;
 use std::sync::Arc;
 
-mod isolated_worker;
 mod tracked;
 
-// The rest of `runtime::model` reaches the isolated-worker items through this
-// module, as before the split. `tracked` is used only here and in the tests.
-pub(super) use isolated_worker::*;
+// `tracked` is used only here and in the tests.
 use tracked::*;
 
 /// A backend built for one device and not yet loaded. Dropping it unloads the

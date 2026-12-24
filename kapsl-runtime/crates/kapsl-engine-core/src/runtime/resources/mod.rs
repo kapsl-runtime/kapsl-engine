@@ -181,8 +181,7 @@ impl RuntimeResources {
         })
     }
 
-    /// The CPU thread budget. Where startup planned none (an isolated worker,
-    /// a test) it is the budget of a single CPU replica, with llama.cpp's
+    /// The CPU thread budget. Where startup planned none (a test) it is the budget of a single CPU replica, with llama.cpp's
     /// thread count as the environment of the process gives it.
     pub(crate) fn cpu_threads(&self) -> CpuThreadBudget {
         self.plan_cpu_threads(1, false)

@@ -45,8 +45,6 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         reclaim_idle_floor_seconds: None,
         preempt_grace_seconds: None,
         reclaim_on_pressure: false,
-        worker: false,
-        worker_model_id: None,
         shm_size_mb: None,
         kv_compression_bits: Some(3_u8),
     };

@@ -486,9 +486,9 @@ impl DeviceMemoryManager {
         };
         let pool = self.pools.lock().unwrap().get(&device_id).cloned();
         let Some(pool) = pool else {
-            // Pooling disabled (`KAPSL_GPU_DEVICE_POOL_DISABLED`, as every isolated worker
-            // runs): the device keeps its ledger but has no workload quota to bound a request
-            // by, so a running model's request is bounded by the authority's own rows alone.
+            // Pooling disabled (`KAPSL_GPU_DEVICE_POOL_DISABLED`): the device keeps its ledger
+            // but has no workload quota to bound a request by, so a running model's request is
+            // bounded by the authority's own rows alone.
             // Only a device this manager does not account at all is an error.
             if self.budget.lock().unwrap().snapshot(device_id).is_some() {
                 return Ok(None);

@@ -256,6 +256,10 @@ pub fn manifest_llm_pipeline_stages(manifest: &Manifest) -> Option<Vec<String>> 
     }
 }
 
+/// Whether a load asks for process isolation: its pack's library runs in a
+/// process of its own (`placement: process`) when the load names no
+/// placement. `KAPSL_LLM_ISOLATE_PROCESS` decides when it is set; otherwise
+/// the package's `metadata.llm.isolate_process_strict`.
 pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
     if let Some(env) = parse_env_bool(LLM_ISOLATE_PROCESS_ENV) {
         return env;
@@ -265,7 +269,7 @@ pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
     }
     if manifest_llm_flag(manifest, "isolate_process").unwrap_or(false) {
         log::info!(
-            "metadata.llm.isolate_process=true is advisory; running in-process by default. Set {}=1 or metadata.llm.isolate_process_strict=true to force worker isolation.",
+            "metadata.llm.isolate_process=true is advisory; running in-process by default. Set {}=1 or metadata.llm.isolate_process_strict=true to run the backend in a process of its own (`placement: process`).",
             LLM_ISOLATE_PROCESS_ENV
         );
     }
@@ -273,10 +277,10 @@ pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
 }
 
 /// Whether process isolation is *required* (fail-closed). When true, a model
-/// that requested isolation but whose worker cannot start fails to load instead
-/// of silently falling back to in-process — which would drop the isolation
-/// guarantee and rejoin the shared KV pool. Defaults to false for backward
-/// compatibility (silent fallback preserved, but logged prominently).
+/// that asked for isolation but whose pack cannot run in a process of its own,
+/// or whose process does not start, fails to load instead of running inside
+/// the engine, which would drop the isolation guarantee. Defaults to false:
+/// the backend then runs inside the engine, and a warning says so.
 pub(crate) fn resolve_isolate_process_strict(manifest: &Manifest) -> bool {
     if let Some(env) = parse_env_bool(LLM_ISOLATE_PROCESS_STRICT_ENV) {
         return env;
@@ -1111,6 +1115,15 @@ pub(crate) fn select_mesh_devices_with(
 #[cfg(test)]
 #[path = "visibility_tests.rs"]
 mod visibility_tests;
+
+/// The lock a test holds while it sets or reads the environment variables
+/// the runtime reads, so that tests running at once do not see each other's.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(test)]
 mod gguf_auto_sizing_tests;
