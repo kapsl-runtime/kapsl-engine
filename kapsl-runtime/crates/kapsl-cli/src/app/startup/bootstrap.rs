@@ -1,4 +1,4 @@
-//! Ordered construction and execution of worker and server runtime modes.
+//! Ordered construction and execution of the server runtime.
 
 use crate::app::config::ResolvedRuntimeConfig;
 use crate::app::startup::supervisor::RuntimeSupervisor;
@@ -27,9 +27,9 @@ use kapsl_engine_core::runtime::model::load_plan::{
     count_cpu_startup_replicas, ModelLoadPlan, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{
-    run_worker, spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
+    spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
     AutoScalerTaskConfig, IdleReloader, IdleUnloadTaskConfig, MemoryReclaimTaskConfig,
-    ModelManager, ModelRuntime, WorkerRunConfig,
+    ModelManager, ModelRuntime,
 };
 use kapsl_engine_core::runtime::resources::{
     cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
@@ -54,14 +54,6 @@ pub(crate) struct RuntimeBootstrap {
     device_info: Arc<DeviceInfo>,
 }
 
-pub(crate) enum RuntimeBootstrapOutcome {
-    Worker {
-        config: WorkerRunConfig,
-        load_planner: Arc<ModelLoadPlanner>,
-    },
-    Server(Box<PreparedServerRuntime>),
-}
-
 pub(crate) struct PreparedServerRuntime {
     config: ResolvedRuntimeConfig,
     registry: Arc<Registry>,
@@ -81,12 +73,12 @@ impl RuntimeBootstrap {
         }
     }
 
-    pub(crate) async fn prepare(mut self) -> Result<RuntimeBootstrapOutcome, DynError> {
+    pub(crate) async fn prepare(mut self) -> Result<PreparedServerRuntime, DynError> {
         // Map engine CUDA devices to the CUDA runtime's visible ordinals before any
         // model is planned: admission denies a request for a device this process
         // cannot see (for example one hidden by `CUDA_VISIBLE_DEVICES`). When the
-        // process can use none of them, everything planned from here on, in a
-        // worker too, treats the host as CPU-only.
+        // process can use none of them, everything planned from here on treats
+        // the host as CPU-only.
         #[cfg(feature = "gpu-device-pool")]
         {
             let map = install_cuda_ordinal_map(&self.device_info);
@@ -102,17 +94,6 @@ impl RuntimeBootstrap {
         log_hardware(&self.device_info);
         let load_planner = Arc::new(self.config.model_loading.planner(self.device_info.clone()));
         self.config.expand_model_bundles(&self.device_info)?;
-
-        if let Some(worker_config) = self
-            .config
-            .worker_config()
-            .map_err(|error| format!("Invalid worker configuration: {error}"))?
-        {
-            return Ok(RuntimeBootstrapOutcome::Worker {
-                config: worker_config,
-                load_planner,
-            });
-        }
 
         preflight_http_bind(self.config.http_bind_addr, self.config.http_port)?;
         #[cfg(feature = "grpc-server")]
@@ -214,35 +195,21 @@ impl RuntimeBootstrap {
         // model loads reuse the already-resolved values.
         seal_env_auto_sizing();
 
-        Ok(RuntimeBootstrapOutcome::Server(Box::new(
-            PreparedServerRuntime {
-                config: self.config,
-                registry,
-                resources,
-                model_runtime,
-                inference,
-                auto_scaler,
-                monitor,
-                kv_control_task,
-            },
-        )))
-    }
-}
-
-impl RuntimeBootstrapOutcome {
-    pub(crate) async fn run(self, startup_started_at: Instant) -> Result<(), DynError> {
-        match self {
-            Self::Worker {
-                config,
-                load_planner,
-            } => run_worker(config, load_planner, SignedBackendPacks::shared()).await,
-            Self::Server(runtime) => (*runtime).run(startup_started_at).await,
-        }
+        Ok(PreparedServerRuntime {
+            config: self.config,
+            registry,
+            resources,
+            model_runtime,
+            inference,
+            auto_scaler,
+            monitor,
+            kv_control_task,
+        })
     }
 }
 
 impl PreparedServerRuntime {
-    async fn run(self, startup_started_at: Instant) -> Result<(), DynError> {
+    pub(crate) async fn run(self, startup_started_at: Instant) -> Result<(), DynError> {
         let Self {
             config,
             registry,

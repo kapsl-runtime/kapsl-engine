@@ -1,6 +1,5 @@
 use kapsl_hal::device::DeviceInfo;
 
-mod isolated_worker;
 mod tracked;
 
 const MIB: usize = 1024 * 1024;
@@ -17,13 +16,6 @@ fn device_info() -> DeviceInfo {
         has_directml: false,
         devices: Vec::new(),
     }
-}
-
-fn roomy_host_info() -> DeviceInfo {
-    let mut info = device_info();
-    // `total_memory` is in KiB: 64 GiB.
-    info.total_memory = 64 * 1024 * 1024;
-    info
 }
 
 #[test]

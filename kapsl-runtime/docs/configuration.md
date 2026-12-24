@@ -37,20 +37,13 @@ settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
 `bucket_max_dims`, `peak_concurrency_hint` and `intra_op_threads`. A package
 sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
 `--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
-object. Kapsl fills the settings the package leaves out from `--batch-size` and
-the host's cores.
+object. A setting the package leaves out takes the pack's default; the pack
+keeps one session per logical core, at most four, unless `peak_concurrency_hint`
+says otherwise.
 
-The flags and variables of earlier releases still set them in 0.3.3, on top of
-the package's settings and under `--pack-setting`, and Kapsl logs a warning
-when one is given. They will be removed in the release after 0.3.3:
-`--onnx-memory-pattern` (`KAPSL_ORT_MEMORY_PATTERN`),
-`--onnx-disable-cpu-mem-arena` (`KAPSL_ORT_DISABLE_CPU_MEM_ARENA`),
-`--onnx-session-buckets` (`KAPSL_ORT_SESSION_BUCKETS`),
-`--onnx-bucket-dim-granularity` (`KAPSL_ORT_BUCKET_DIM_GRANULARITY`),
-`--onnx-bucket-max-dims` (`KAPSL_ORT_BUCKET_MAX_DIMS`),
-`--onnx-peak-concurrency-hint` (`KAPSL_MODEL_PEAK_CONCURRENCY`),
-`--onnx-intra-op-threads` (`KAPSL_ORT_INTRA_OP_THREADS`), and
-`--onnx-model-tuning <id|*>:key=value[,key=value]`.
+The `--onnx-*` flags, `--onnx-model-tuning`, the `KAPSL_ORT_*` variables and
+`KAPSL_MODEL_PEAK_CONCURRENCY` of earlier releases are gone since 0.3.4. Kapsl warns at startup when one of the
+variables is set; a removed flag is refused as an unknown argument.
 
 ## Environment variables
 
@@ -89,7 +82,7 @@ when one is given. They will be removed in the release after 0.3.3:
 | Variable | Description |
 |----------|-------------|
 | `KAPSL_PROVIDER_POLICY` | `fastest` (default) picks the fastest available execution provider; `manifest` requires the provider the package declares. |
-| `KAPSL_LLM_ISOLATE_PROCESS` | `1` runs each LLM model in an isolated worker process; `0` keeps it in-process even when the package asks for isolation. |
+| `KAPSL_LLM_ISOLATE_PROCESS` | `1` runs the backend of each model whose pack brings a library in a process of its own, as `placement: process` does; `0` turns that off even when the package asks for it. See [Where a backend runs](#where-a-backend-runs). |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Reject `media` payloads; clients must send tensors. |
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
 
@@ -129,7 +122,6 @@ model.
 | `KAPSL_CPU_THREADS` | Total threads for CPU inference. Default: the physical cores the process may use (CPU affinity and container quotas are respected). |
 | `KAPSL_CPU_THREADS_PER_REPLICA` | Threads of one CPU replica. Default: `KAPSL_CPU_THREADS` divided by the number of models that start on the CPU, but at least 4 (or all threads on a smaller host). |
 | `KAPSL_GGUF_THREADS` | Threads of each llama.cpp context. When a model starts on the CPU, or the host has no GPU, Kapsl sets it to the per-replica share; a value you set is kept. Otherwise llama.cpp uses 4. Keep it at or below the physical core count: more threads than cores can make llama.cpp many times slower. |
-| `KAPSL_ORT_INTRA_OP_THREADS` | Deprecated: the `intra_op_threads` of the `onnx` pack's `onnx_tuning` setting. Intra-op threads of each ONNX Runtime session. Not set by Kapsl; ONNX Runtime defaults to one thread per physical core. |
 
 The autoscaler adds a replica to a CPU model only while that model's replicas
 leave room for one more under `KAPSL_CPU_THREADS`. A llama.cpp replica counts
@@ -406,8 +398,8 @@ suffixes, for example `onnx=2g,llama-cpp=512m`; a `_N` suffix on the name sets
 them for device `N`, and a pack the device's list does not name takes the
 value of the list for every device. The 0.3.2 settings
 `KAPSL_GPU_{ONNX,GGUF,NATIVE}_{GUARANTEED,MAX}_BYTES` are not read since
-0.3.4; Kapsl warns at startup when one is set. Models on managed packs such as vLLM and SGLang, and isolated
-workers, reserve their memory on the device but hold no share of the pool, so
+0.3.4; Kapsl warns at startup when one is set. Models whose backend runs in a process of its own,
+such as vLLM and SGLang, reserve their memory on the device but hold no share of the pool, so
 they do not shrink what pooled models can use.
 
 | Variable | Description |
@@ -423,14 +415,10 @@ they do not shrink what pooled models can use.
 | `KAPSL_COTENANCY_GUARD` | `1` probes for other processes on the GPU and leaves room for their memory. |
 | `KAPSL_GGUF_DISABLE_SHARED_KV` | `1` forces llama.cpp native KV for GGUF, for diagnosis or rollback. |
 | `KAPSL_GPU_DEVICE_POOL_DISABLED` | Internal override with the highest precedence: admission accounting stays on without a physical pool. |
-| `KAPSL_ISOLATED_WORKER_GPU_POOL` | `true` attests that each isolated worker owns an exclusive GPU or MIG slice. |
 
 If implicit automatic sizing fails, Kapsl logs a breakdown and runs without a
 pool; explicit `auto` and every `fixed` setting fail startup instead. A global
-byte setting still conflicts with a per-device `auto` or `off` mode. Isolated
-workers do not inherit pooling unless an exclusive GPU/MIG attestation or a
-process memory cap is present (pool settings alone do not count), and an
-isolated model stops the parent from creating a new implicit pool on its device.
+byte setting still conflicts with a per-device `auto` or `off` mode.
 
 Every backend is resampled every two seconds. Changes in backend-owned host,
 CUDA, Metal/CoreML, DirectML, ROCm, or custom provider memory resize the
@@ -540,15 +528,23 @@ every placement, and a load that asks for one its pack cannot run in is
 refused with the reason:
 
 - A pack that brings its own program does not run inside the engine.
-- A pack that brings a library runs in a process only when it keeps its
-  memory to itself, as the `cpu` profiles of the llama.cpp and ONNX packs do.
-  A pack that takes its KV memory or its device memory from the engine (their
-  CUDA profiles) runs inside the engine only. A request or an answer that
-  crosses to the process holds about 6 MB of tensor data at most.
+- A pack that brings a library runs in a process unless it takes its device
+  memory from the engine's allocator, as the CUDA profiles of the ONNX pack
+  do; those run inside the engine only. A pack that takes its KV memory from
+  the engine, as the CUDA profile of the llama.cpp pack does, runs in a
+  process on Linux only. A request or an answer that crosses to the process
+  holds about 6 MB of tensor data at most.
 - No pack runs in a container yet.
 
-`KAPSL_LLM_ISOLATE_PROCESS` and `metadata.llm.isolate_process_strict` still
-start an isolated worker for a load that names no placement.
+The process-isolation settings are another way to ask for `process`. With
+`KAPSL_LLM_ISOLATE_PROCESS=1`, or `metadata.llm.isolate_process_strict: true`
+in the package, a load that names no placement and whose pack brings a
+library runs in a process of its own. A placement that the load or the
+package names stands. If the pack cannot run in a process, or its process does
+not start, the backend runs inside the engine and Kapsl logs a warning; under
+strict isolation (`KAPSL_LLM_ISOLATE_PROCESS_STRICT=1` as well, or
+`isolate_process_strict` in the package) the load fails instead.
+`metadata.llm.isolate_process: true` alone changes nothing.
 
 ### vLLM
 

@@ -133,12 +133,14 @@ profile = sys.argv[4]
 contract = {
     "cuda12": {
         "accelerator": "cuda",
+        "runtime": "libonnxruntime_kapsl_cuda12.so.1",
         "provider": "libonnxruntime_providers_cuda.so",
         "forbidden": "libonnxruntime_providers_tensorrt.so",
         "extra": set(),
     },
     "tensorrt10": {
         "accelerator": "tensorrt",
+        "runtime": "libonnxruntime_kapsl_tensorrt10.so.1",
         "provider": "libonnxruntime_providers_tensorrt.so",
         "forbidden": None,
         "extra": {"libnvinfer.so.10", "libnvonnxparser.so.10"},
@@ -151,9 +153,12 @@ runtime_distribution_url = (
 runtime_distribution_sha256 = (
     "2083e361072a79ce16a90dcd5f5cb3ab92574a82a3ce0ac01e5cfa3158176f53"
 )
+# A GPU pack carries ONNX Runtime's core under a name of its own: under the
+# CPU pack's libonnxruntime.so.1 it would share the CPU build in a process
+# that loads both (#539).
+cpu_runtime_name = "libonnxruntime.so.1"
 common_libraries = {
     "libkapsl_backend_ort.so",
-    "libonnxruntime.so.1",
     "libonnxruntime_providers_shared.so",
     "libonnxruntime_providers_cuda.so",
     "libcublas.so.12",
@@ -232,11 +237,16 @@ with tarfile.open(archive_path, "r:gz") as archive:
 required = (
     common_libraries
     | contract["extra"]
-    | {contract["provider"], "backend-pack.json", "provenance.json"}
+    | {contract["runtime"], contract["provider"], "backend-pack.json", "provenance.json"}
 )
 missing = sorted(required - set(member_digests))
 if missing:
     raise SystemExit(f"{archive_path}: missing {', '.join(missing)}")
+if cpu_runtime_name in member_digests:
+    raise SystemExit(
+        f"{archive_path}: carries {cpu_runtime_name}, the CPU pack's runtime name; "
+        f"a {profile} pack carries {contract['runtime']}"
+    )
 if contract["forbidden"] in member_digests:
     raise SystemExit(f"{archive_path}: CUDA profile contains TensorRT provider")
 driver_libraries = sorted(
@@ -291,6 +301,9 @@ if not isinstance(libraries, dict) or set(libraries) != {
     name for name in member_digests if ".so" in name
 }:
     raise SystemExit(f"{archive_path}: provenance library closure is incomplete")
+adapter_needs = libraries.get("libkapsl_backend_ort.so", {}).get("needed_libraries", [])
+if contract["runtime"] not in adapter_needs:
+    raise SystemExit(f"{archive_path}: the adapter does not link {contract['runtime']}")
 for filename, metadata in libraries.items():
     if metadata.get("sha256") != signed_files[filename]:
         raise SystemExit(f"{archive_path}: provenance digest mismatch for {filename}")

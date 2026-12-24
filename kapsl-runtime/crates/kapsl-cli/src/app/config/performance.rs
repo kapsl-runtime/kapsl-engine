@@ -17,7 +17,7 @@ pub(crate) fn apply_performance_profile(
     matches: &ArgMatches,
 ) -> AppliedPerformanceTuning {
     let mut tuning = AppliedPerformanceTuning::default();
-    if args.worker || matches!(args.performance_profile, PerformanceProfile::Standard) {
+    if matches!(args.performance_profile, PerformanceProfile::Standard) {
         return tuning;
     }
 
