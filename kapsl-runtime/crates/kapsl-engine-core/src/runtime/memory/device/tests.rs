@@ -1,17 +1,16 @@
+use crate::runtime::memory::device::pack_bytes_in;
 use crate::runtime::memory::device::{
     arena_region_usage, auto_pool_requires_rematerialization, auto_safe_budget_from_inputs,
     default_guarantee, default_guarantee_share, elastic_kv_by_default, guarantees_held_for_others,
     init_error_means_no_visible_device, parse_nonnegative_cuda_bytes, pool_admission_refusal,
     pool_floor_refusal, pool_owner_metric_label, pool_snapshot_metrics, reservation_outcome,
     resolve_device_pool_mode_values, unprotected_free_bytes, untracked_observed_bytes,
-    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, GGUF_POOL_BACKEND,
-    NATIVE_POOL_BACKEND, ONNX_POOL_BACKEND,
+    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, ONNX_POOL_BACKEND,
 };
-use crate::runtime::memory::device::{pack_bytes_in, quota_names};
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
 use kapsl_hal::cuda_ordinal::CudaMatch;
 use kapsl_hal::gpu_arena::{
-    GpuDevicePoolSnapshot, PoolAllocationClass, PoolOwner, PoolOwnerSnapshot,
+    GpuDevicePoolSnapshot, PoolAllocationClass, PoolBackend, PoolOwner, PoolOwnerSnapshot,
 };
 
 fn admitted(owner: PoolOwner, usage_bytes: usize, guaranteed_bytes: usize) -> PoolOwnerSnapshot {
@@ -39,6 +38,11 @@ fn pool_snapshot(capacity_bytes: usize, owners: Vec<PoolOwnerSnapshot>) -> GpuDe
     }
 }
 
+/// The labels of two more backend packs, for owners that are not the ONNX
+/// pack's.
+const LLAMA_CPP_POOL_BACKEND: PoolBackend = PoolBackend::from_static("llama-cpp");
+const MOCK_POOL_BACKEND: PoolBackend = PoolBackend::from_static("mock-pack");
+
 const STT: PoolOwner = PoolOwner::new(
     ONNX_POOL_BACKEND,
     1,
@@ -46,12 +50,13 @@ const STT: PoolOwner = PoolOwner::new(
     PoolAllocationClass::PersistentWeights,
 );
 const LLM: PoolOwner = PoolOwner::new(
-    GGUF_POOL_BACKEND,
+    LLAMA_CPP_POOL_BACKEND,
     2,
     0,
     PoolAllocationClass::PersistentWeights,
 );
-const LLM_KV: PoolOwner = PoolOwner::new(GGUF_POOL_BACKEND, 2, 0, PoolAllocationClass::KvCache);
+const LLM_KV: PoolOwner =
+    PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 2, 0, PoolAllocationClass::KvCache);
 const TTS: PoolOwner = PoolOwner::new(
     ONNX_POOL_BACKEND,
     3,
@@ -66,7 +71,7 @@ const DETECTOR: PoolOwner = PoolOwner::new(
 );
 
 /// The pool of #250 scaled to 2,400 bytes: three residents with the default
-/// guarantee of a quarter (600). The GGUF one has grown past its quarter,
+/// guarantee of a quarter (600). The llama.cpp one has grown past its quarter,
 /// across two allocation classes. 900 bytes are in use and 1,500 are free.
 fn pool_with_a_resident_above_its_share() -> GpuDevicePoolSnapshot {
     pool_snapshot(
@@ -83,7 +88,7 @@ fn pool_with_a_resident_above_its_share() -> GpuDevicePoolSnapshot {
 #[test]
 fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
     let snapshot = pool_with_a_resident_above_its_share();
-    // The GGUF workload uses 700 of its 600, so it holds nothing back.
+    // The llama.cpp workload uses 700 of its 600, so it holds nothing back.
     assert_eq!(
         guarantees_held_for_others(&snapshot, DETECTOR),
         vec![(STT, 500), (TTS, 500)]
@@ -114,7 +119,7 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
             admitted(LLM, 0, 600),
             admitted(TTS, 0, 600),
             admitted(
-                PoolOwner::new(NATIVE_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache),
+                PoolOwner::new(MOCK_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache),
                 0,
                 600,
             ),
@@ -126,7 +131,7 @@ fn a_default_guarantee_shrinks_to_what_the_pool_can_still_protect() {
 #[test]
 fn a_default_guarantee_is_what_the_load_plans_so_a_fifth_model_still_fits() {
     const POOL: usize = 1_200;
-    let fourth = PoolOwner::new(NATIVE_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache);
+    let fourth = PoolOwner::new(MOCK_POOL_BACKEND, 5, 0, PoolAllocationClass::KvCache);
     // #538: with a quarter each, four models that use 80 bytes reserved the
     // whole pool. A fifth got a guarantee of nothing, and every free byte
     // was held for someone else.
@@ -494,19 +499,19 @@ fn pool_owner_metric_labels_are_stable_and_include_model_identity() {
     );
     assert_eq!(
         pool_owner_metric_label(PoolOwner::new(
-            GGUF_POOL_BACKEND,
+            LLAMA_CPP_POOL_BACKEND,
             42,
             3,
             PoolAllocationClass::KvCache
         )),
-        "gguf:42:3:kv-cache"
+        "llama-cpp:42:3:kv-cache"
     );
     assert_eq!(
         pool_owner_metric_label(PoolOwner::unattributed(
-            NATIVE_POOL_BACKEND,
+            MOCK_POOL_BACKEND,
             PoolAllocationClass::ExternallyOwned
         )),
-        "native:unattributed:externally-owned"
+        "mock-pack:unattributed:externally-owned"
     );
 }
 
@@ -519,8 +524,8 @@ fn arena_region_preserves_mixed_and_unattributed_logical_owners() {
             2,
             PoolAllocationClass::TransientWorkspace,
         ),
-        PoolOwner::new(GGUF_POOL_BACKEND, 3, 4, PoolAllocationClass::KvCache),
-        PoolOwner::unattributed(NATIVE_POOL_BACKEND, PoolAllocationClass::BlockTable),
+        PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 3, 4, PoolAllocationClass::KvCache),
+        PoolOwner::unattributed(MOCK_POOL_BACKEND, PoolAllocationClass::BlockTable),
     ];
     let usage = arena_region_usage(kapsl_hal::gpu_arena::GpuDevicePoolSnapshot {
         capacity_bytes: 4096,
@@ -552,7 +557,7 @@ fn arena_region_preserves_mixed_and_unattributed_logical_owners() {
     assert_eq!(usage.owners[1].owner, Some(MemoryOwner::new(3, 4)));
     assert_eq!(usage.owners[1].class, MemoryAllocationClass::KvCache);
     assert_eq!(usage.owners[2].owner, None);
-    assert_eq!(usage.owners[2].backend, "native");
+    assert_eq!(usage.owners[2].backend, "mock-pack");
     assert_eq!(usage.owners[2].class, MemoryAllocationClass::BlockTable);
 }
 
@@ -567,7 +572,7 @@ fn pool_snapshot_maps_every_live_and_owner_metric() {
         largest_free_range_bytes: 500,
         fragmentation_ratio: 1.0 / 6.0,
         owners: vec![kapsl_hal::gpu_arena::PoolOwnerSnapshot {
-            owner: PoolOwner::new(GGUF_POOL_BACKEND, 9, 4, PoolAllocationClass::KvCache),
+            owner: PoolOwner::new(LLAMA_CPP_POOL_BACKEND, 9, 4, PoolAllocationClass::KvCache),
             usage_bytes: 400,
             guaranteed_bytes: 300,
             max_bytes: 800,
@@ -583,7 +588,7 @@ fn pool_snapshot_maps_every_live_and_owner_metric() {
     assert_eq!(metrics.largest_free_range_bytes, 500);
     assert_eq!(metrics.fragmentation_ratio, 1.0 / 6.0);
     assert_eq!(metrics.owners.len(), 1);
-    assert_eq!(metrics.owners[0].owner, "gguf:9:4:kv-cache");
+    assert_eq!(metrics.owners[0].owner, "llama-cpp:9:4:kv-cache");
     assert_eq!(metrics.owners[0].usage_bytes, 400);
     assert_eq!(metrics.owners[0].guaranteed_bytes, 300);
     assert_eq!(metrics.owners[0].max_bytes, 800);
@@ -649,27 +654,24 @@ fn the_pool_floor_refusal_text_is_the_one_the_harness_parses() {
 fn a_pack_quota_list_gives_each_pack_its_bytes() {
     const NAME: &str = "KAPSL_GPU_PACK_MAX_BYTES";
     let list = " onnx=2G, llama-cpp = 512m ,vendor.backend-1=4096,";
+    assert_eq!(pack_bytes_in(list, NAME, "onnx", false), Ok(Some(2 << 30)));
     assert_eq!(
-        pack_bytes_in(list, NAME, &["onnx"], false),
-        Ok(Some(2 << 30))
-    );
-    assert_eq!(
-        pack_bytes_in(list, NAME, &["llama-cpp"], false),
+        pack_bytes_in(list, NAME, "llama-cpp", false),
         Ok(Some(512 << 20))
     );
     assert_eq!(
-        pack_bytes_in(list, NAME, &["vendor.backend-1"], false),
+        pack_bytes_in(list, NAME, "vendor.backend-1", false),
         Ok(Some(4096))
     );
-    assert_eq!(pack_bytes_in(list, NAME, &["sglang"], false), Ok(None));
-    assert_eq!(pack_bytes_in("", NAME, &["onnx"], false), Ok(None));
-    // The first of the names a workload goes by wins, wherever the list puts
-    // it, and a name is taken as it is written.
+    assert_eq!(pack_bytes_in(list, NAME, "sglang", false), Ok(None));
+    assert_eq!(pack_bytes_in("", NAME, "onnx", false), Ok(None));
+    // A pack named twice gets its first entry, and a name is taken as it is
+    // written.
     assert_eq!(
-        pack_bytes_in("llama-cpp=1G,gguf=2G", NAME, &["gguf", "llama-cpp"], false),
-        Ok(Some(2 << 30))
+        pack_bytes_in("onnx=1G,llama-cpp=3G,onnx=2G", NAME, "onnx", false),
+        Ok(Some(1 << 30))
     );
-    assert_eq!(pack_bytes_in("ONNX=1G", NAME, &["onnx"], false), Ok(None));
+    assert_eq!(pack_bytes_in("ONNX=1G", NAME, "onnx", false), Ok(None));
 
     // A mistake anywhere in the list is refused, whichever pack is asked for.
     for list in [
@@ -680,7 +682,7 @@ fn a_pack_quota_list_gives_each_pack_its_bytes() {
         "onnx=1G,llama-cpp",
         "onnx=0",
     ] {
-        let error = pack_bytes_in(list, NAME, &["sglang"], false).unwrap_err();
+        let error = pack_bytes_in(list, NAME, "sglang", false).unwrap_err();
         assert!(error.starts_with("invalid entry `"), "{list}: {error}");
         assert!(error.contains(NAME), "{error}");
     }
@@ -688,30 +690,16 @@ fn a_pack_quota_list_gives_each_pack_its_bytes() {
     // A guarantee may be zero, which turns the default guarantee off.
     const GUARANTEED: &str = "KAPSL_GPU_PACK_GUARANTEED_BYTES";
     assert_eq!(
-        pack_bytes_in("onnx=0", GUARANTEED, &["onnx"], true),
+        pack_bytes_in("onnx=0", GUARANTEED, "onnx", true),
         Ok(Some(0))
     );
     assert_eq!(
-        pack_bytes_in("onnx=0g", GUARANTEED, &["onnx"], true),
+        pack_bytes_in("onnx=0g", GUARANTEED, "onnx", true),
         Ok(Some(0))
     );
     assert_eq!(
-        pack_bytes_in("onnx=64m", GUARANTEED, &["onnx"], true),
+        pack_bytes_in("onnx=64m", GUARANTEED, "onnx", true),
         Ok(Some(64 << 20))
     );
-    assert!(pack_bytes_in("onnx=-1", GUARANTEED, &["onnx"], true).is_err());
-}
-
-#[test]
-fn a_workload_is_named_by_its_pack_id() {
-    use kapsl_hal::pool_backend::PoolBackend;
-
-    // A workload is named by its pack id; the GGUF group of 0.3.2 also by
-    // the llama.cpp pack's.
-    assert_eq!(
-        quota_names(PoolBackend::named("vendor.backend-1")),
-        ["vendor.backend-1"]
-    );
-    assert_eq!(quota_names(ONNX_POOL_BACKEND), ["onnx"]);
-    assert_eq!(quota_names(GGUF_POOL_BACKEND), ["gguf", "llama-cpp"]);
+    assert!(pack_bytes_in("onnx=-1", GUARANTEED, "onnx", true).is_err());
 }

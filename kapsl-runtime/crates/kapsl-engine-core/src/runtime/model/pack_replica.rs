@@ -17,7 +17,6 @@ use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, Replica
 use crate::runtime::model::{select_replica_device_ids, PackRoute};
 use crate::runtime::resources::{PackHost, PackReplicaRequest, Placement, RuntimeResources};
 use crate::DynError;
-use kapsl_core::EngineKind;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, KvMode, PackManifest};
@@ -116,7 +115,6 @@ pub(super) async fn load_pack_replica(
         &resources,
         plan.base_model_id,
         plan.replica_id,
-        EngineKind::Native,
         plan.priority_weight,
         &role.load_context(&plan, placement.device_ids.first().copied()),
     )

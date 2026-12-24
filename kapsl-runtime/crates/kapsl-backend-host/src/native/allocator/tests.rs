@@ -8,8 +8,6 @@ use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::gpu_pool::GpuDevicePool;
-#[cfg(feature = "gpu-device-pool")]
-use kapsl_engine_core::runtime::memory::NATIVE_POOL_BACKEND;
 use kapsl_engine_core::runtime::memory::{
     MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
@@ -790,7 +788,7 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
         .unwrap();
     let allocator = GpuAllocator {
         pool,
-        backend: NATIVE_POOL_BACKEND,
+        backend: kapsl_hal::pool_backend::PoolBackend::from_static("mock-pack"),
         model_id: 0,
         replica_id: 0,
     };

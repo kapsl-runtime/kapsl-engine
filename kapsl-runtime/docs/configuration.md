@@ -379,14 +379,13 @@ pooled model targets the device.
 A model is pooled when its route allocates from the runtime pool: GGUF on the
 signed `llama-cpp/cuda12` pack (KV, when its KV pool is
 [not elastic](#elastic-llamacpp-kv)), native
-SafeTensors models, ONNX with `KAPSL_ONNX_CUDA_POOL=1`, ONNX on a signed
+SafeTensors models, ONNX on a signed
 `onnx/cuda12` or `onnx/tensorrt10` pack, and a model on any native backend
 pack for an accelerator whose manifest declares
 `capabilities.governed_device_allocator`, which takes all its device memory
 from the pool. At startup such a pack's model counts toward the
 pool with the pack's `memory` estimate: its accelerator bytes, the model's
-weights and their workspace. Embedded ONNX Runtime without the opt-in keeps
-its own arena.
+weights and their workspace.
 
 Only a pooled model is admitted to the pool, with a guarantee: the bytes its
 load plans to take from the pool, at most a quarter of the pool and only as

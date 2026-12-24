@@ -1,6 +1,5 @@
 //! Process-scoped resource ownership and resource-pressure monitoring.
 
-use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
 use crate::runtime::memory::{
@@ -56,11 +55,10 @@ impl ResourcePressure {
 
 /// Coordinating facade for runtime-owned resources.
 ///
-/// Logical KV allocation and pressure monitoring remain independent policy
-/// components. All physical/accounting memory domains live below one
-/// `MemoryAuthority` owned here.
+/// Pressure monitoring remains an independent policy component. All
+/// physical/accounting memory domains live below one `MemoryAuthority` owned
+/// here.
 pub struct RuntimeResources {
-    kv: KvCoordinator,
     memory: Arc<MemoryAuthority>,
     priority: Arc<PriorityArbiter>,
     pressure: Arc<ResourcePressure>,
@@ -101,7 +99,6 @@ impl RuntimeResources {
         {
             let memory = MemoryAuthority::new(device_info)?;
             Ok(Arc::new(Self {
-                kv: KvCoordinatorInner::new(memory.clone()),
                 elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
                 memory,
                 priority: PriorityArbiter::new(),
@@ -130,7 +127,6 @@ impl RuntimeResources {
             })
         });
         Ok(Arc::new(Self {
-            kv: KvCoordinatorInner::new(memory.clone()),
             elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
             memory,
             priority: PriorityArbiter::new(),
@@ -140,10 +136,6 @@ impl RuntimeResources {
             cpu_threads: std::sync::OnceLock::new(),
             backend_packs,
         }))
-    }
-
-    pub(crate) fn kv(&self) -> &KvCoordinator {
-        &self.kv
     }
 
     pub(crate) fn backend_packs(&self) -> &dyn BackendPacks {
