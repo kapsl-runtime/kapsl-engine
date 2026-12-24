@@ -269,7 +269,7 @@ pub fn create_kapsl_package_from_context(
             serving_backend_override,
         )?
         .map(|value| {
-            serde_yaml::to_value(value)
+            yaml_serde::to_value(value)
                 .map_err(|e| format!("Failed to convert metadata payload: {}", e))
         })
         .transpose()?;

@@ -34,7 +34,7 @@ pub(in crate::runtime::model) fn normalize_backend_id(value: &str) -> Option<Str
 /// `metadata.serving` of a package, when it has one.
 pub(super) fn serving_metadata(
     manifest: &Manifest,
-) -> Result<Option<&serde_yaml::Mapping>, String> {
+) -> Result<Option<&yaml_serde::Mapping>, String> {
     let Some(serving) = manifest
         .metadata
         .as_ref()

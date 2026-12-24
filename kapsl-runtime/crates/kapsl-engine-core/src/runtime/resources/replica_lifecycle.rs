@@ -15,7 +15,7 @@
 //! each replica it spun up, see
 //! [`PackHost::replica_lifecycles`](super::PackHost::replica_lifecycles).
 
-use kapsl_pack_manifest::ExecutionMode;
+use kapsl_pack_manifest::{AdapterAbi, ExecutionMode, KvMode, PackManifest};
 use serde::{Deserialize, Serialize};
 
 /// Where the backend of a replica runs.
@@ -75,6 +75,51 @@ impl Placement {
             Self::Container => "in a container",
         }
     }
+}
+
+/// Whether a pack can run in a process of its own, started as the engine's
+/// pack runner: a pack that brings a library and needs nothing that reaches
+/// it only inside the engine process. An error says what keeps the pack
+/// inside.
+///
+/// The engine's KV pools cross the process boundary on Linux, through its
+/// KV control plane; the device memory it lends through its allocator does
+/// not.
+pub fn library_runs_in_a_process(manifest: &PackManifest) -> Result<(), String> {
+    if manifest.execution_mode != ExecutionMode::Native
+        || manifest.adapter_abi != AdapterAbi::KapslBackendV1
+    {
+        return Err("it does not bring a library".to_string());
+    }
+    let signed = &manifest.capabilities;
+    let engine_kv = manifest.kv_mode == Some(KvMode::SharedPool);
+    if engine_kv != signed.kv_participation {
+        return Err(if engine_kv {
+            "it takes its KV memory from the engine without taking part in the engine's KV \
+             control plane, which hands that memory to another process"
+        } else {
+            "it takes part in the engine's KV control plane but keeps its own KV memory"
+        }
+        .to_string());
+    }
+    if engine_kv && !cfg!(target_os = "linux") {
+        return Err(
+            "it takes its KV memory from the engine, which hands it to another process only \
+             on Linux"
+                .to_string(),
+        );
+    }
+    if signed.governed_device_allocator || signed.scoped_device_allocator {
+        return Err(
+            "it takes its device memory from the engine's allocator, which reaches a pack \
+             only inside the engine process"
+                .to_string(),
+        );
+    }
+    if signed.openai_wire {
+        return Err("it takes OpenAI requests unchanged, which the runner does not pass on".into());
+    }
+    Ok(())
 }
 
 /// Where a replica is in its life.

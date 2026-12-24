@@ -100,16 +100,20 @@ class ManagedVllmGpuConformanceTests(unittest.TestCase):
         for field, metric in probe.MEMORY_METRICS.items():
             for replica, device in reversed(tuple(values[field])):
                 lines.append(
-                    f'{metric}{{model="target",replica="{replica}",device="{device}"}} '
+                    f'{metric}{{backend="vllm",model="target",replica="{replica}",device="{device}"}} '
                     f'{values[field][(replica, device)]}'
                 )
             lines.append(
-                f'{metric}{{model="other",replica="0",device="0"}} 999999'
+                f'{metric}{{backend="vllm",model="other",replica="0",device="0"}} 999999'
+            )
+            lines.append(
+                f'{metric}{{backend="sglang",model="target",replica="0",device="0"}} 999999'
             )
         lines.extend(
             [
-                f'{probe.GENERATION_METRIC}{{model="target",replica="0"}} 3',
-                f'{probe.GENERATION_METRIC}{{model="other",replica="0"}} 99',
+                f'{probe.GENERATION_METRIC}{{backend="vllm",model="target",replica="0"}} 3',
+                f'{probe.GENERATION_METRIC}{{backend="vllm",model="other",replica="0"}} 99',
+                f'{probe.GENERATION_METRIC}{{backend="sglang",model="target",replica="0"}} 99',
             ]
         )
         with mock.patch.object(probe, "_get_text", return_value="\n".join(lines)):

@@ -41,15 +41,6 @@ pub struct BackendDecision {
     pub reason: String,
 }
 
-impl BackendDecision {
-    /// The request a load request made, to hand on to whatever plans the same
-    /// model again (an isolated worker). `None` when the load request named
-    /// nothing.
-    pub fn load_request(&self) -> Option<&BackendRequest> {
-        (self.source == BackendSource::LoadRequest).then_some(&self.requested)
-    }
-}
-
 /// Why a pack cannot serve one load.
 enum Rejection {
     /// The pack does not serve the model, on any host.

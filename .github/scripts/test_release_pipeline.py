@@ -128,9 +128,9 @@ class PublishedSdkTests(TestCase):
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.1")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.3.0")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.7.0")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
         for name, wrong in (("kapsl-hal", "0.3.1"), ("kapsl-communication", "0.4.0"), ("kapsl-engine-api", "0.4.0"),
@@ -195,7 +195,7 @@ class PublishedSdkTests(TestCase):
             result = subprocess.run([sys.executable, sdk.__file__, "--metadata", str(path)],
                                     capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected 0.2.1, resolved 99.0.0", result.stderr)
+            self.assertIn("expected 0.3.0, resolved 99.0.0", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
 

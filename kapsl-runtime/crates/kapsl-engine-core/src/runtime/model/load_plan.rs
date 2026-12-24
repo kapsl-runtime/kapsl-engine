@@ -9,27 +9,22 @@ use crate::runtime::config::{
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveResize};
-use crate::runtime::model::backend::IsolatedWorkerMemory;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
     inspect_serving_manifest, package_placement, resolve_package_loader, BackendRequest, PackRoute,
     PackRouteRefusal, PackRouting, SettingOverride,
 };
-use crate::runtime::resources::Placement;
-use crate::runtime::serving::{
-    spawn_worker_process, start_worker_with_supervisor, wait_for_worker_ready_async, WorkerProcess,
-};
+use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
 use kapsl_core::loader::Manifest;
-use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_core::PackageLoader;
 use kapsl_hal::device::DeviceInfo;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_hal::pool_backend::PoolBackend;
-use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode};
+use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Immutable runtime defaults injected into model-load planning.
 ///
@@ -200,14 +195,16 @@ pub struct ModelLoadPlan {
     pub(super) scheduler_queue_delay_ms: u64,
     pub(super) queue_overflow_policy: kapsl_scheduler::QueueOverflowPolicy,
     pub(super) priority_weight: u32,
-    pub(super) worker_topology: &'static str,
     pub(super) worker_tp_degree: usize,
     pub(super) use_pipeline_backend: bool,
-    pub(super) isolate_process: bool,
-    pub(super) isolate_strict: bool,
-    /// Where the load or the package asks for the replica to run. `None`
-    /// leaves it to the pack.
+    /// Where the load or the package asks for the replica to run, or where
+    /// the process-isolation settings place it ([`isolated_placement`]).
+    /// `None` leaves it to the pack.
     pub(super) placement: Option<Placement>,
+    /// The placement is a process of its own only because process isolation
+    /// was asked for without `strict`: if no process can be started for the
+    /// replica, it runs inside the engine.
+    pub(super) isolation_may_drop: bool,
 }
 
 impl ModelLoadPlan {
@@ -229,15 +226,6 @@ impl ModelLoadPlan {
     pub fn runs_in(&self) -> Placement {
         self.placement
             .unwrap_or_else(|| Placement::of_pack(self.pack.pack().execution_mode))
-    }
-
-    /// Whether the replica is served by an isolated worker: its package asks
-    /// for process isolation, its pack brings a library, and neither the
-    /// load nor the package names a placement.
-    pub(super) fn in_isolated_worker(&self) -> bool {
-        self.isolate_process
-            && self.placement.is_none()
-            && self.pack.pack().execution_mode == ExecutionMode::Native
     }
 
     /// Whether the replica's backend runs out of the engine process and
@@ -284,8 +272,7 @@ pub(super) fn build_model_load_plan(
         )
     })?;
     let replica = format!("model {base_model_id} replica {replica_id}");
-    let preflight_pack =
-        resolve_load_backend(&policy_manifest, base_model_id, options, packs, &replica)?;
+    let preflight_pack = resolve_load_backend(&policy_manifest, options, packs, &replica)?;
     let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
@@ -309,7 +296,6 @@ pub(super) fn build_model_load_plan(
     let model_file_path = loader.get_model_path();
     let pack = resolve_load_backend(
         &loader.manifest,
-        base_model_id,
         options,
         packs,
         &format!("{replica} after package load"),
@@ -338,6 +324,13 @@ pub(super) fn build_model_load_plan(
         )
         .into());
     }
+    let (placement, isolation_may_drop) = isolated_placement(
+        placement,
+        Isolation::of(&loader.manifest),
+        pack.pack(),
+        &replica,
+    )
+    .map_err(|error| format!("Backend selection rejected {replica}: {error}"))?;
     let queue_overflow_policy = resolve_queue_overflow_policy(&loader.manifest);
     log_queue_policy_caveat(queue_overflow_policy);
     let (scheduler_max_micro_batch, scheduler_queue_delay_ms) =
@@ -365,7 +358,7 @@ pub(super) fn build_model_load_plan(
     });
     let EffectiveTopologyChoice {
         mesh_topology: _,
-        worker_topology,
+        worker_topology: _,
         worker_tp_degree,
         use_pipeline_backend,
     } = topology_choice;
@@ -396,21 +389,97 @@ pub(super) fn build_model_load_plan(
         scheduler_queue_delay_ms,
         queue_overflow_policy,
         priority_weight,
-        worker_topology,
         worker_tp_degree,
         use_pipeline_backend,
-        isolate_process: resolve_isolate_process(&loader.manifest),
-        isolate_strict: resolve_isolate_process_strict(&loader.manifest),
         placement,
+        isolation_may_drop,
         loader,
     })
 }
 
-/// Choose the backend pack that serves the model of `manifest`. `model_id`
-/// is the model it is for; `replica` names the load in the refusal.
+/// What the process-isolation settings (`KAPSL_LLM_ISOLATE_PROCESS`,
+/// `KAPSL_LLM_ISOLATE_PROCESS_STRICT`, `metadata.llm.isolate_process_strict`)
+/// ask of a load.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Isolation {
+    Off,
+    /// A process of its own where the pack can run in one; inside the engine
+    /// otherwise.
+    Advisory,
+    /// A process of its own, or no load.
+    Strict,
+}
+
+impl Isolation {
+    fn of(manifest: &Manifest) -> Self {
+        if !resolve_isolate_process(manifest) {
+            Self::Off
+        } else if resolve_isolate_process_strict(manifest) {
+            Self::Strict
+        } else {
+            Self::Advisory
+        }
+    }
+}
+
+/// Where a replica runs once the process-isolation settings are applied:
+/// `placement`, the one its load or package names, when there is one; else,
+/// when isolation is asked for and `pack` brings a library, a process of its
+/// own (`placement: process`), which is what the settings mean. The second
+/// value says the replica may still run inside the engine if no process can
+/// be started for it: isolation was asked for without `strict`.
+///
+/// A pack that cannot run in a process of its own
+/// ([`library_runs_in_a_process`]) is refused under `strict`, and runs inside
+/// the engine otherwise. A pack that brings a program runs in a process of
+/// its own already.
+pub(super) fn isolated_placement(
+    placement: Option<Placement>,
+    isolation: Isolation,
+    pack: &PackManifest,
+    replica: &str,
+) -> Result<(Option<Placement>, bool), String> {
+    if isolation == Isolation::Off || pack.execution_mode != ExecutionMode::Native {
+        return Ok((placement, false));
+    }
+    if placement.is_some() {
+        if placement == Some(Placement::Native) {
+            log::info!(
+                "Ignoring the process-isolation request of {replica}: its load or package \
+                 places it inside the engine"
+            );
+        }
+        return Ok((placement, false));
+    }
+    let pack_name = format!("{}/{}", pack.backend, pack.profile);
+    match library_runs_in_a_process(pack) {
+        Ok(()) => {
+            log::info!(
+                "✓ Process isolation for {replica}: backend pack {pack_name} runs in a process \
+                 of its own (strict={}); the isolation settings mean `placement: process`",
+                isolation == Isolation::Strict
+            );
+            Ok((Some(Placement::Process), isolation == Isolation::Advisory))
+        }
+        Err(reason) if isolation == Isolation::Strict => Err(format!(
+            "it requires process isolation, but backend pack {pack_name} cannot run in a \
+             process of its own: {reason}"
+        )),
+        Err(reason) => {
+            log::warn!(
+                "{replica} asked for process isolation, but backend pack {pack_name} cannot run \
+                 in a process of its own ({reason}); it runs inside the engine (ISOLATION \
+                 GUARANTEE DROPPED)"
+            );
+            Ok((None, false))
+        }
+    }
+}
+
+/// Choose the backend pack that serves the model of `manifest`. `replica`
+/// names the load in the refusal.
 fn resolve_load_backend(
     manifest: &Manifest,
-    model_id: u32,
     options: &ModelLoadOptions,
     packs: Option<&PackRouting>,
     replica: &str,
@@ -425,7 +494,6 @@ fn resolve_load_backend(
     packs
         .route_load(
             manifest,
-            Some(model_id),
             options.serving_backend.as_ref(),
             &options.pack_settings,
         )
@@ -527,21 +595,10 @@ fn plan_pack_device_demand(
         return Ok(());
     }
     let selection = select_mesh_devices(&plan.loader.manifest.hardware_requirements, device_info)?;
-    // An isolated worker plans its model as replica 0 of its own process.
-    let isolated = plan.in_isolated_worker();
-    let replica_id = if isolated { 0 } else { plan.replica_id };
-    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, replica_id) else {
+    let Ok(device_ids) = select_replica_device_ids(&selection.devices, 1, plan.replica_id) else {
         // No CUDA device to place on: the load itself says why.
         return Ok(());
     };
-    if isolated {
-        // The worker allocates in its own process: keep its device free of
-        // a pool this process would provision for it.
-        for device_id in device_ids {
-            bootstrap.mark_isolated_worker(device_id);
-        }
-        return Ok(());
-    }
     let model_bytes = std::fs::metadata(&plan.model_file_path)
         .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
         .len();
@@ -585,8 +642,19 @@ fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
         .get(ONNX_TUNING_SETTING)
         .and_then(|tuning| tuning.get("peak_concurrency_hint"))
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
+        .unwrap_or_else(onnx_default_sessions);
     estimate.max(onnx_pool_demand_bytes(model_bytes, sessions))
+}
+
+/// The sessions the ONNX pack keeps for a model whose `onnx_tuning` names
+/// no `peak_concurrency_hint`: one per logical core, at most four. That is
+/// the pack's own default (kapsl-runtime/kapsl-integrations#111). Kapsl
+/// 0.3.3 sent that count itself, with the default `--batch-size`, from the
+/// automatic ONNX settings of `kapsl run`.
+#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
+pub(crate) fn onnx_default_sessions() -> u64 {
+    const MOST: usize = 4;
+    crate::runtime::config::logical_cpu_cores().min(MOST) as u64
 }
 
 /// The ONNX pack's setting that holds its ONNX Runtime session settings.
@@ -601,7 +669,7 @@ const ONNX_POOL_WORKSPACE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
 /// What Kapsl 0.3.2 planned in the device pool for an ONNX model on a GPU:
 /// the weights and a workspace of half the weights, at least 256 MiB, for
 /// each session the model may run at once (`onnx_tuning`'s
-/// `peak_concurrency_hint`, which `kapsl run` sets to 4 by default).
+/// `peak_concurrency_hint`, else [`onnx_default_sessions`]).
 ///
 /// The ONNX pack estimates one workspace of a quarter of the weights. For
 /// four ONNX models that sized a 3.8 GB pool, in which one model's weights
@@ -641,193 +709,6 @@ pub(crate) fn pack_workspace_bytes(
     )
     .unwrap_or(u64::MAX)
     .max(memory.minimum_workspace_bytes.unwrap_or(0))
-}
-
-/// Opt-in that puts ONNX CUDA sessions back on the shared Kapsl GPU pool.
-///
-/// By default ONNX models use ORT's own per-session arenas: run 5 and run 6
-/// showed CUDA 700 (illegal memory access) and hangs when concurrent ONNX
-/// sessions drew from the pool, and none with the pool off. GGUF and native
-/// models keep the pool either way.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) const ONNX_CUDA_POOL_ENV: &str = "KAPSL_ONNX_CUDA_POOL";
-
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn onnx_cuda_pool_opt_in() -> bool {
-    std::env::var(ONNX_CUDA_POOL_ENV)
-        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
-        .unwrap_or(false)
-}
-
-/// Whether an engine's CUDA claim is ORT's own arena, which the memory
-/// authority holds at its peak plan and observed high-water mark rather than
-/// following the arena down to its idle size (a second model must not be
-/// admitted against memory the first reclaims under load).
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn onnx_arena_claims_held(kind: EngineKind) -> bool {
-    arena_claims_held(kind, onnx_cuda_pool_opt_in())
-}
-
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn arena_claims_held(kind: EngineKind, onnx_pool_opt_in: bool) -> bool {
-    // Only the opt-in puts an ONNX session on the shared pool.
-    kind.uses_onnx_session() && !onnx_pool_opt_in
-}
-
-/// Per-session workspace an ONNX CUDA session reaches under concurrent load
-/// with ORT's own arena: `max(0.9 x model, 384 MiB)`. The ledger rows measured
-/// in runs 5 and 6 (4 sessions all busy) were: YOLOX-nano 130,023,424 B,
-/// ResNet-50 1,761,607,680 B, ZFNet-512 2,437,110,191 B, BERT-base
-/// 2,810,119,568 B. Beyond the weights that is 29, 337, 255 and 267 MB per
-/// session, which is driven by activations and cuDNN workspaces, not file
-/// size, so a floor (set by ResNet-50) and a share of the model cover them.
-pub(crate) const ONNX_ARENA_WORKSPACE_FLOOR_BYTES: usize = 384 * 1024 * 1024;
-
-pub(crate) fn onnx_arena_workspace_per_session_bytes(model_bytes: usize) -> usize {
-    (model_bytes.saturating_mul(9) / 10).max(ONNX_ARENA_WORKSPACE_FLOOR_BYTES)
-}
-
-/// Device bytes an ONNX CUDA model on ORT's own arena can reach with every
-/// session busy: weights and workspace per session. Admission reserves this,
-/// not the load-time figure (ResNet-50 loads at 950 MB and reaches 1758 MB).
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub fn onnx_arena_peak_bytes(model_bytes: usize, sessions: usize) -> usize {
-    model_bytes
-        .saturating_add(onnx_arena_workspace_per_session_bytes(model_bytes))
-        .saturating_mul(sessions.max(1))
-}
-
-/// Spawn the isolated worker, if the plan asks for one. `memory` is the
-/// parent's reservation for it (see [`reserve_isolated_worker_memory`]): it is
-/// tied to the worker's life, and dropped here when no worker is kept.
-/// `offline` is the parent's backend-pack setting, which the worker inherits.
-/// The worker plans the model with `serving_backend`, the backend the load
-/// request named, and `pack_settings`, the settings of its backend pack.
-pub(super) async fn start_isolated_worker(
-    plan: &ModelLoadPlan,
-    memory: Option<IsolatedWorkerMemory>,
-    offline: bool,
-    serving_backend: Option<BackendRequest>,
-    pack_settings: Vec<String>,
-) -> Result<Option<Arc<WorkerProcess>>, Box<dyn std::error::Error + Send + Sync>> {
-    if !plan.isolate_process {
-        return Ok(None);
-    }
-
-    log::info!(
-        "✓ Process isolation enabled for Model ID {} replica #{} (strict={})",
-        plan.base_model_id,
-        plan.replica_id,
-        plan.isolate_strict
-    );
-    match spawn_worker_process(
-        plan.runtime_model_id,
-        &plan.absolute_path,
-        plan.batch_size,
-        plan.scheduler_queue_size,
-        plan.scheduler_max_micro_batch,
-        plan.scheduler_queue_delay_ms,
-        plan.worker_topology,
-        plan.worker_tp_degree,
-        serving_backend,
-        pack_settings,
-        offline,
-    ) {
-        Ok(worker) => {
-            let worker = Arc::new(worker);
-            if let Some(memory) = memory {
-                worker.attach_memory_guard(Box::new(memory));
-            }
-            match wait_for_worker_ready_async(worker.as_ref(), Duration::from_secs(30)).await {
-                Ok(()) => Ok(Some(start_worker_with_supervisor(worker))),
-                Err(error) => {
-                    worker.kill();
-                    if plan.isolate_strict {
-                        Err(format!(
-                            "Model {} replica {} requires process isolation but the worker was not ready: {}",
-                            plan.base_model_id, plan.replica_id, error
-                        )
-                        .into())
-                    } else {
-                        log::warn!(
-                            "Model {} replica {} requested process isolation, but worker was not ready; falling back to in-process load (ISOLATION GUARANTEE DROPPED): {}",
-                            plan.base_model_id,
-                            plan.replica_id,
-                            error
-                        );
-                        Ok(None)
-                    }
-                }
-            }
-        }
-        Err(error) if plan.isolate_strict => Err(format!(
-            "Model {} replica {} requires process isolation but the worker failed to spawn: {}",
-            plan.base_model_id, plan.replica_id, error
-        )
-        .into()),
-        Err(error) => {
-            log::warn!(
-                "Model {} replica {} requested process isolation, but worker spawn failed; falling back to in-process load (ISOLATION GUARANTEE DROPPED): {}",
-                plan.base_model_id,
-                plan.replica_id,
-                error
-            );
-            Ok(None)
-        }
-    }
-}
-
-#[cfg(all(test, feature = "gpu-device-pool"))]
-mod device_memory_plan_tests {
-    use super::*;
-
-    #[test]
-    fn only_onnx_on_its_own_arena_has_its_claim_held() {
-        for kind in [
-            EngineKind::OnnxForward,
-            EngineKind::OnnxDetect,
-            EngineKind::OnnxClassify,
-        ] {
-            assert!(
-                arena_claims_held(kind, false),
-                "{kind:?} on ORT's arena is held"
-            );
-            assert!(
-                !arena_claims_held(kind, true),
-                "{kind:?} on the pool is not held"
-            );
-        }
-        // GGUF and native claims keep following the backend's report.
-        for kind in [EngineKind::GgufGenerate, EngineKind::Native] {
-            assert!(!arena_claims_held(kind, false), "{kind:?}");
-            assert!(!arena_claims_held(kind, true), "{kind:?}");
-        }
-    }
-
-    /// Ledger rows (4 sessions all busy, ORT's own arena) from GPU runs 5 and 6.
-    const MEASURED_ARENA_PEAKS: [(&str, usize, usize); 4] = [
-        ("yolox-nano", 3_702_598, 130_023_424),
-        ("resnet50", 102_576_593, 1_761_607_680),
-        ("zfnet512", 349_005_501, 2_437_110_191),
-        ("bert-base", 435_852_736, 2_810_119_568),
-    ];
-
-    #[test]
-    fn the_onnx_arena_peak_plan_covers_every_measured_run_5_and_6_peak() {
-        for (name, model_bytes, measured) in MEASURED_ARENA_PEAKS {
-            let plan = onnx_arena_peak_bytes(model_bytes, 4);
-            assert!(
-                plan >= measured / 100 * 110,
-                "{name}: plan {plan} must cover the measured peak {measured} with 10% margin"
-            );
-        }
-        // ResNet-50 loads at about 950 MB; the load-time figure is not the plan.
-        assert!(onnx_arena_peak_bytes(102_576_593, 4) > 950_009_856 * 2);
-        // Larger models scale with 0.9 x model per session beyond the floor.
-        let big = 3_000_000_000usize;
-        assert_eq!(onnx_arena_workspace_per_session_bytes(big), big / 10 * 9);
-        assert_eq!(onnx_arena_peak_bytes(big, 0), big + big / 10 * 9);
-    }
 }
 
 #[cfg(test)]
