@@ -12,9 +12,12 @@ set -euo pipefail
 # Transformers pack. The image is tagged
 # $KAPSL_BACKEND_IMAGE_REPOSITORY:$KAPSL_VERSION-BACKEND-PROFILE, the way
 # Triton tags one image per backend and release. With
-# KAPSL_BACKEND_IMAGE_PUSH=1 it is pushed, after the check. Then
-# dist/<archive>.image.json records, next to its tag and size, the image by
-# digest, as a container pack's manifest names it.
+# KAPSL_BACKEND_IMAGE_PUSH=1 it is pushed, after the check, under the same tag
+# to $KAPSL_BACKEND_IMAGE_STAGING_REPOSITORY, private, where it waits for its
+# release; publish-backend-image.sh then copies it, digest unchanged, to the
+# public repository. dist/<archive>.image.json records its tag and size, and
+# after a push the staged image and the published one by digest, as a
+# container pack's manifest names it.
 
 if [ "$#" -ne 3 ]; then
   echo "usage: build-backend-image.sh ARCHIVE BACKEND PROFILE" >&2
@@ -25,6 +28,7 @@ archive="$1"
 backend="$2"
 profile="$3"
 repository="${KAPSL_BACKEND_IMAGE_REPOSITORY:-ghcr.io/kapsl-runtime/kapsl-backend}"
+staging="${KAPSL_BACKEND_IMAGE_STAGING_REPOSITORY:-$repository-staging}"
 
 # The module each pack's bootstrap.sh imports to check its own install, and
 # whether the image needs a C compiler for Triton.
@@ -85,15 +89,19 @@ docker run --rm --init --network none --cap-drop ALL \
 
 image_bytes="$(docker image inspect --format '{{.Size}}' "$tag")"
 image=null
+staged=null
 if [ "${KAPSL_BACKEND_IMAGE_PUSH:-0}" = 1 ]; then
-  docker push --quiet "$tag"
-  digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" \
-    | grep -m1 "^$repository@sha256:" || true)"
-  if [ -z "$digest" ]; then
-    echo "Docker names no digest in $repository for $tag after the push." >&2
+  staged_tag="$staging:${tag#"$repository:"}"
+  docker tag "$tag" "$staged_tag"
+  docker push --quiet "$staged_tag"
+  digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$staged_tag" \
+    | grep -m1 "^$staging@sha256:" | cut -d @ -f 2 || true)"
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "Docker names no digest in $staging for $staged_tag after the push." >&2
     exit 1
   fi
-  image="\"$digest\""
+  staged="\"$staging@$digest\""
+  image="\"$repository@$digest\""
 fi
 mkdir -p dist
 record="dist/$(basename "$archive").image.json"
@@ -101,6 +109,7 @@ cat > "$record" <<EOF
 {
   "tag": "$tag",
   "image": $image,
+  "staged": $staged,
   "backend": "$backend",
   "profile": "$profile",
   "image_bytes": $image_bytes

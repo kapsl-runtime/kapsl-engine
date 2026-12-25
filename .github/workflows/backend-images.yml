@@ -1,8 +1,10 @@
 name: Backend image
 
 # Builds the Transformers CPU pack, builds its container image from it
-# (docker/backend/Dockerfile) and runs the image the way the engine starts a
-# container pack. Every image is built and pushed once a beta or stable
+# (docker/backend/Dockerfile), runs the image the way the engine starts a
+# container pack, then stages and publishes it the way a release does, to a
+# registry on the runner. A beta or stable build stages every image
+# (build-linux-accelerators.yml, job backend-images) and publishes it once the
 # release is out (publish-backend-images.yml); the CUDA ones are too large for
 # every pull request.
 on:
@@ -10,6 +12,7 @@ on:
     paths:
       - "docker/backend/**"
       - ".github/scripts/build-backend-image.sh"
+      - ".github/scripts/publish-backend-image.sh"
       - ".github/workflows/backend-images.yml"
       - ".github/scripts/package-linux-transformers-backend.sh"
       - ".github/scripts/bootstrap-transformers-backend.sh"
@@ -59,8 +62,29 @@ jobs:
           KAPSL_TRANSFORMERS_PACK_PROFILE: cpu
         run: .github/scripts/package-linux-transformers-backend.sh
 
-      - name: Build and check the Transformers cpu image
+      # Plain HTTP on the loopback, which Docker allows without configuration.
+      - name: Start a registry on the runner
+        run: docker run --detach --name registry --publish 127.0.0.1:5000:5000 registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+
+      - name: Build, check and stage the Transformers cpu image
+        env:
+          KAPSL_BACKEND_IMAGE_REPOSITORY: localhost:5000/kapsl-backend
+          KAPSL_BACKEND_IMAGE_PUSH: "1"
         run: |
           .github/scripts/build-backend-image.sh \
             "dist/kapsl-backend-transformers-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz" transformers cpu
           cat dist/*.image.json
+
+      - name: Publish it as a released image
+        env:
+          KAPSL_BACKEND_IMAGE_TLS_VERIFY: "false"
+        run: |
+          set -euo pipefail
+          command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          record="dist/kapsl-backend-transformers-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz.image.json"
+          .github/scripts/publish-backend-image.sh "$record"
+          # The published tag pulls the staged image itself.
+          image="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$record")"
+          docker image rm --force "localhost:5000/kapsl-backend:${KAPSL_VERSION}-transformers-cpu" \
+            "localhost:5000/kapsl-backend-staging:${KAPSL_VERSION}-transformers-cpu"
+          docker pull --quiet "$image"

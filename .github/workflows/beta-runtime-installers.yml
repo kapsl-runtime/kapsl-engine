@@ -276,11 +276,13 @@ jobs:
   build-cuda-runtime:
     name: Build CUDA runtime and backend packs
     needs: prepare-version
-    # The reusable build must be allowed to read its same-run artifacts.
+    # The reusable build must be allowed to read its same-run artifacts, and
+    # to stage the backend images in the private kapsl-backend-staging.
     # Keep this grant scoped to the caller, not every beta/publication job.
     permissions:
       contents: read
       actions: read
+      packages: write
     uses: ./.github/workflows/build-linux-accelerators.yml
     with:
       version: ${{ needs.prepare-version.outputs.version }}
