@@ -1,0 +1,66 @@
+name: Backend image
+
+# Builds the Transformers CPU pack, builds its container image from it
+# (docker/backend/Dockerfile) and runs the image the way the engine starts a
+# container pack. The CUDA images build in the release pipeline
+# (build-linux-accelerators.yml, job backend-images): they are too large for
+# every pull request.
+on:
+  pull_request:
+    paths:
+      - "docker/backend/**"
+      - ".github/scripts/build-backend-image.sh"
+      - ".github/workflows/backend-images.yml"
+      - ".github/scripts/package-linux-transformers-backend.sh"
+      - ".github/scripts/bootstrap-transformers-backend.sh"
+      - ".github/scripts/package-managed-adapter-pack.py"
+      - ".github/scripts/managed-transformers-cpu.lock"
+      - ".github/scripts/verify-transformers-integration-checkout.sh"
+      - ".github/transformers-integration.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-images-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  transformers-cpu:
+    name: Transformers CPU image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve the version and the certified Transformers commit
+        id: inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(grep -m1 '^version = ' kapsl-runtime/crates/kapsl-cli/Cargo.toml | cut -d '"' -f2)"
+          ref="$(tr -d '\r\n' < .github/transformers-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_VERSION=$version" >> "$GITHUB_ENV"
+          echo "KAPSL_TRANSFORMERS_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified Transformers adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.inputs.outputs.ref }}
+          path: kapsl-integrations-transformers
+
+      - name: Package the Transformers cpu backend
+        env:
+          KAPSL_TRANSFORMERS_INTEGRATIONS_DIR: kapsl-integrations-transformers
+          KAPSL_TRANSFORMERS_PACK_PROFILE: cpu
+        run: .github/scripts/package-linux-transformers-backend.sh
+
+      - name: Build and check the Transformers cpu image
+        run: |
+          .github/scripts/build-backend-image.sh \
+            "dist/kapsl-backend-transformers-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz" transformers cpu
+          cat dist/*.image.json
