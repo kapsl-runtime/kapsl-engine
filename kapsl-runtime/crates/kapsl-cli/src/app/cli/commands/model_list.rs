@@ -1,9 +1,10 @@
 //! `kapsl list`: the models loaded in a running runtime.
 //!
-//! The last column says where the backend of each model runs. On a
-//! terminal the table gets a title, coloured status markers, the reason
-//! behind any failed load and a summary line. Piped or redirected, it stays a
-//! bare table so scripts can read it; `--json` prints the API response.
+//! The last two columns say which backend pack serves each model and where
+//! that backend runs. On a terminal the table gets a title, coloured status
+//! markers, the reason behind any failed load and a summary line. Piped or
+//! redirected, it stays a bare table so scripts can read it; `--json` prints
+//! the API response.
 
 use super::model_client::{fetch_memory_view, is_host_memory_domain, MemoryView};
 use super::runtime_client::{api_error, ApiError, RuntimeClient};
@@ -18,12 +19,51 @@ use std::time::Duration;
 
 /// The replica of a model in `GET /api/models`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-struct ListedReplica {
+pub(super) struct ListedReplica {
     /// Where its backend runs: `native`, `process` or `container`.
-    placement: String,
+    pub(super) placement: String,
+    /// Where the replica is in its life: `starting`, `ready`, `restarting`,
+    /// `idle`, `stopping`, `gone` or `failed`.
+    #[serde(default)]
+    pub(super) stage: Option<String>,
+    /// Why it is restarting or failed.
+    #[serde(default)]
+    pub(super) reason: Option<String>,
+    /// The process its backend runs in, while a `process` replica runs.
+    #[serde(default)]
+    pub(super) pid: Option<u32>,
+    /// The container its backend runs in, while a `container` replica runs.
+    #[serde(default)]
+    pub(super) container: Option<ListedContainer>,
 }
 
-/// A model in `GET /api/models`.
+/// The container the backend of a replica runs in.
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct ListedContainer {
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) id: String,
+    /// The image, as the pack's manifest names it: by digest.
+    #[serde(default)]
+    pub(super) image: String,
+}
+
+/// The backend pack that serves a model in `GET /api/models`.
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct ListedPack {
+    pub(super) backend: String,
+    #[serde(default)]
+    pub(super) profile: String,
+    #[serde(default)]
+    pub(super) version: String,
+    /// `native` for a pack that brings a library, `managed` for one that
+    /// brings a program of its own.
+    #[serde(default)]
+    pub(super) execution_mode: String,
+}
+
+/// A model in `GET /api/models`, and in `GET /api/models/{id}`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct ListedModel {
     pub(super) id: u32,
@@ -35,11 +75,11 @@ pub(super) struct ListedModel {
     #[serde(default)]
     framework: String,
     #[serde(default)]
-    device: String,
+    pub(super) device: String,
     #[serde(default)]
     status: String,
     #[serde(default)]
-    healthy: Option<bool>,
+    pub(super) healthy: Option<bool>,
     /// The idle unloader stopped this model.
     #[serde(default)]
     idle_unloaded: bool,
@@ -54,11 +94,18 @@ pub(super) struct ListedModel {
     stopped_for_pressure: bool,
     /// Why the last load failed; the runtime clears it once the model loads.
     #[serde(default)]
-    load_error: Option<String>,
+    pub(super) load_error: Option<String>,
+    /// The package the model was loaded from, when the runtime knows it.
+    #[serde(default)]
+    pub(super) package_path: Option<String>,
+    /// The backend pack that serves the model; nothing for a model that is
+    /// not loaded, and from a runtime that does not report it.
+    #[serde(default)]
+    pub(super) backend_pack: Option<ListedPack>,
     /// Where the backend of this entry runs; nothing for a model that is
     /// not loaded, and from a runtime that does not report it.
     #[serde(default)]
-    replica: Option<ListedReplica>,
+    pub(super) replica: Option<ListedReplica>,
     /// The entry this one is a replica of; equal to `id` for a primary.
     #[serde(default)]
     pub(super) base_model_id: Option<u32>,
@@ -79,7 +126,7 @@ impl ListedModel {
     /// Status shown in the table: an idle-unloaded model, one stopped to
     /// make room, and one whose load failed are told apart from one that was
     /// stopped explicitly.
-    fn display_status(&self) -> Cow<'_, str> {
+    pub(super) fn display_status(&self) -> Cow<'_, str> {
         if let Some(by_model) = self.preempted_by {
             // Still loaded while its running requests finish.
             return Cow::Owned(if self.status == "inactive" {
@@ -109,15 +156,29 @@ impl ListedModel {
 
     /// `native`, `process` or `container`; empty when the model has no
     /// replica.
-    fn placement(&self) -> &str {
+    pub(super) fn placement(&self) -> &str {
         self.replica
             .as_ref()
             .map_or("", |replica| replica.placement.as_str())
     }
+
+    /// `backend/profile` of the pack that serves the model; empty when it is
+    /// not loaded.
+    fn backend(&self) -> String {
+        self.backend_pack.as_ref().map_or_else(String::new, |pack| {
+            format!("{}/{}", pack.backend, pack.profile)
+        })
+    }
+
+    /// The format column: `format`, or for a runtime that reports none, the
+    /// legacy `framework`.
+    pub(super) fn format(&self) -> &str {
+        self.format.as_deref().unwrap_or(&self.framework)
+    }
 }
 
 /// Marker and colour for a status, as `display_status` words it.
-fn status_look(status: &str) -> (&'static str, Style) {
+pub(super) fn status_look(status: &str) -> (&'static str, Style) {
     match status {
         "active" => ("●", Style::Green),
         "starting" | "loading" | "stopping" | "stopping (pressure)" => ("◐", Style::Yellow),
@@ -177,6 +238,7 @@ fn render_model_list(
             ("MEMORY", Align::Right),
             ("STATUS", Align::Left),
             ("HEALTH", Align::Left),
+            ("BACKEND", Align::Left),
             ("PLACEMENT", Align::Left),
         ])
         .indent(indent)
@@ -204,14 +266,12 @@ fn render_model_list(
                 Cell::plain(model.id.to_string()),
                 value_cell(&model.name, Style::Bold),
                 value_cell(&model.version, Style::Plain),
-                value_cell(
-                    model.format.as_deref().unwrap_or(&model.framework),
-                    Style::Plain,
-                ),
+                value_cell(model.format(), Style::Plain),
                 value_cell(&model.device, Style::Plain),
                 value_cell(&memory_text, Style::Plain),
                 value_cell(&status_text, status_style),
                 health,
+                value_cell(&model.backend(), Style::Plain),
                 value_cell(model.placement(), Style::Plain),
             ]);
         }
@@ -291,23 +351,29 @@ pub(super) fn fetch_models(client: &RuntimeClient) -> Result<(String, Vec<Listed
     Ok((body, models))
 }
 
+/// Print an API response `body` as indented JSON, for `--json`.
+pub(super) fn print_api_json(body: &str) -> Result<(), DynError> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|error| {
+        dyn_error_from_message(format!(
+            "The running engine returned invalid JSON: {}",
+            error
+        ))
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).map_err(|error| {
+            dyn_error_from_message(format!("Failed to format the response: {}", error))
+        })?
+    );
+    Ok(())
+}
+
 pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError> {
     let timeout = Duration::from_millis(args.timeout_ms.max(1));
     let client = args.connection.client(ApiRole::Reader, timeout)?;
     let (body, models) = fetch_models(&client).map_err(api_error)?;
     if args.json {
-        let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
-            dyn_error_from_message(format!(
-                "The running engine returned invalid JSON: {}",
-                error
-            ))
-        })?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(|error| {
-                dyn_error_from_message(format!("Failed to format the model list: {}", error))
-            })?
-        );
+        print_api_json(&body)?;
     } else {
         let memory = fetch_memory_view(&client).unwrap_or_default();
         print!(
@@ -320,7 +386,9 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_listed_models, render_model_list, status_look, ListedModel, ListedReplica};
+    use super::{
+        parse_listed_models, render_model_list, status_look, ListedModel, ListedPack, ListedReplica,
+    };
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
     use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
@@ -343,8 +411,19 @@ mod tests {
             preempted_by: None,
             stopped_for_pressure: false,
             load_error: None,
+            package_path: None,
+            backend_pack: Some(ListedPack {
+                backend: "llama-cpp".to_string(),
+                profile: "cuda12".to_string(),
+                version: "0.3.4".to_string(),
+                execution_mode: "native".to_string(),
+            }),
             replica: Some(ListedReplica {
                 placement: "native".to_string(),
+                stage: Some("ready".to_string()),
+                reason: None,
+                pid: None,
+                container: None,
             }),
             base_model_id: Some(id),
             model_type: Some("causal-lm".to_string()),
@@ -448,8 +527,8 @@ mod tests {
         assert!(lines[0].contains("ID") && lines[0].contains("HEALTH"));
         assert!(lines[1].starts_with('2') && lines[1].contains("gguf"));
         assert!(lines[2].starts_with('9') && lines[2].contains("onnx"));
-        assert!(lines[0].ends_with("PLACEMENT"));
-        assert!(lines[2].ends_with("unhealthy  native"));
+        assert!(lines[0].ends_with("BACKEND           PLACEMENT"));
+        assert!(lines[2].ends_with("unhealthy  llama-cpp/cuda12  native"));
     }
 
     #[test]
@@ -508,32 +587,37 @@ mod tests {
     }
 
     #[test]
-    fn model_table_says_where_each_backend_runs() {
+    fn model_table_says_which_backend_serves_each_model_and_where_it_runs() {
         let models = parse_listed_models(
             r#"[{"id":1,"name":"gguf","status":"active",
+                 "backend_pack":{"backend":"llama-cpp","profile":"cpu","version":"0.3.4","execution_mode":"native"},
                  "replica":{"placement":"native","stage":"ready","reason":null}},
                 {"id":2,"name":"vllm","status":"active",
-                 "replica":{"placement":"process","stage":"ready","reason":null}},
-                {"id":3,"name":"stopped","status":"inactive","replica":null},
+                 "backend_pack":{"backend":"vllm","profile":"cu130","version":"0.3.4","execution_mode":"managed"},
+                 "replica":{"placement":"process","stage":"ready","reason":null,"pid":4242}},
+                {"id":3,"name":"stopped","status":"inactive","backend_pack":null,"replica":null},
                 {"id":4,"name":"older-runtime","status":"active"}]"#,
         )
         .expect("parse model list");
 
         let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
-        let placement = |line: usize| {
-            output
+        // The BACKEND and PLACEMENT cells of one line.
+        let last_two = |line: usize| {
+            let cells: Vec<&str> = output
                 .lines()
                 .nth(line)
                 .unwrap()
-                .rsplit("  ")
-                .next()
-                .unwrap()
+                .split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            (cells[cells.len() - 2], cells[cells.len() - 1])
         };
-        assert_eq!(placement(0), "PLACEMENT");
-        assert_eq!(placement(1), "native");
-        assert_eq!(placement(2), "process");
-        assert_eq!(placement(3), "-");
-        assert_eq!(placement(4), "-");
+        assert_eq!(last_two(0), ("BACKEND", "PLACEMENT"));
+        assert_eq!(last_two(1), ("llama-cpp/cpu", "native"));
+        assert_eq!(last_two(2), ("vllm/cu130", "process"));
+        assert_eq!(last_two(3), ("-", "-"));
+        assert_eq!(last_two(4), ("-", "-"));
     }
 
     /// The STATUS cell of one line of a plain table.
@@ -579,8 +663,8 @@ mod tests {
         let output = render_model_list(&[listed_model(1, "chat")], &view, SOURCE, &plain());
         assert_eq!(
             output,
-            "ID  NAME  VERSION  FORMAT  DEVICE   MEMORY  STATUS  HEALTH   PLACEMENT\n\
-             1   chat  1.0.0    gguf    CUDA    0.98 GB  active  healthy  native\n"
+            "ID  NAME  VERSION  FORMAT  DEVICE   MEMORY  STATUS  HEALTH   BACKEND           PLACEMENT\n\
+             1   chat  1.0.0    gguf    CUDA    0.98 GB  active  healthy  llama-cpp/cuda12  native\n"
         );
     }
 
@@ -591,10 +675,13 @@ mod tests {
         summarizer.format = Some("onnx".to_string());
         summarizer.status = "loading".to_string();
         summarizer.healthy = None;
+        // No pack serves a model until it has loaded.
+        summarizer.backend_pack = None;
         let mut too_big = listed_model(5, "assistant-7b");
         too_big.status = "inactive".to_string();
         too_big.healthy = None;
         too_big.load_error = Some("needs 5.30 GB, 1.09 GB free".to_string());
+        too_big.backend_pack = None;
         too_big.replica = None;
 
         let output = render_model_list(
@@ -607,10 +694,10 @@ mod tests {
             output,
             "\n  ▌ Models  http://127.0.0.1:9095\n\
              \n\
-             \x20 ID  NAME          VERSION  FORMAT  DEVICE   MEMORY  STATUS     HEALTH   PLACEMENT\n\
-             \x20 1   chat          1.0.0    gguf    CUDA    0.98 GB  ● active   healthy  native\n\
-             \x20 2   summarizer    1.0.0    onnx    CUDA    0.97 GB  ◐ loading  -        native\n\
-             \x20 5   assistant-7b  1.0.0    gguf    CUDA          -  ✗ failed   -        -\n\
+             \x20 ID  NAME          VERSION  FORMAT  DEVICE   MEMORY  STATUS     HEALTH   BACKEND           PLACEMENT\n\
+             \x20 1   chat          1.0.0    gguf    CUDA    0.98 GB  ● active   healthy  llama-cpp/cuda12  native\n\
+             \x20 2   summarizer    1.0.0    onnx    CUDA    0.97 GB  ◐ loading  -        -                 native\n\
+             \x20 5   assistant-7b  1.0.0    gguf    CUDA          -  ✗ failed   -        -                 -\n\
              \n\
              \x20 ✗  assistant-7b (id=5)  needs 5.30 GB, 1.09 GB free\n\
              \n\

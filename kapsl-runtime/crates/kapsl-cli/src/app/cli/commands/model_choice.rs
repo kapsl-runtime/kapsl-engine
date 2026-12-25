@@ -1,6 +1,7 @@
 //! Choosing one of the models a runtime has loaded: by the name given on the
 //! command line, or picked from a list when a person is at the terminal.
 
+use super::model_list::ListedModel;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_terminal::prompt::{self, Choice, PromptError};
@@ -68,6 +69,54 @@ pub(crate) fn choose_model(
     }
 }
 
+/// The model of `GET /api/models` to use, chosen as [`choose_model`] does
+/// among the names of `models`.
+pub(super) fn choose_listed_model<'a>(
+    models: &'a [ListedModel],
+    base_url: &str,
+    requested: Option<&str>,
+    can_ask: bool,
+    command: &str,
+) -> Result<&'a ListedModel, DynError> {
+    let names = model_names(models);
+    let chosen = choose_model(&names, base_url, requested, can_ask, command)?;
+    find_model(models, &chosen)
+        .ok_or_else(|| dyn_error_from_message(format!("The model '{chosen}' is not loaded.")))
+}
+
+/// The names of the models to choose from: one per primary entry (replicas
+/// share their primary's name), sorted.
+fn model_names(models: &[ListedModel]) -> Vec<String> {
+    let mut names: Vec<String> = models
+        .iter()
+        .filter(|model| is_primary(model))
+        .map(|model| model.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The listed model `chosen` names: by name (as the model choice spells
+/// it), by `name:version`, or by id.
+fn find_model<'a>(models: &'a [ListedModel], chosen: &str) -> Option<&'a ListedModel> {
+    let primaries = || models.iter().filter(|model| is_primary(model));
+    if let Ok(id) = chosen.parse::<u32>() {
+        if let Some(model) = models.iter().find(|model| model.id == id) {
+            return Some(model);
+        }
+    }
+    if let Some(model) = primaries().find(|model| model.name.eq_ignore_ascii_case(chosen)) {
+        return Some(model);
+    }
+    let (name, version) = chosen.rsplit_once(':')?;
+    primaries().find(|model| model.name.eq_ignore_ascii_case(name) && model.version == version)
+}
+
+fn is_primary(model: &ListedModel) -> bool {
+    model.base_model_id.is_none_or(|base| base == model.id)
+}
+
 fn ask_for_model(available: &[String]) -> Result<String, DynError> {
     let choices: Vec<Choice> = available.iter().map(|name| Choice::new(name, "")).collect();
     match prompt::select("Model loaded in the runtime", &choices, 0) {
@@ -79,7 +128,8 @@ fn ask_for_model(available: &[String]) -> Result<String, DynError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{match_model, not_loaded};
+    use super::{choose_listed_model, find_model, match_model, model_names, not_loaded};
+    use crate::app::cli::commands::model_list::ListedModel;
 
     fn loaded() -> Vec<String> {
         vec!["coder".to_string(), "qwen".to_string()]
@@ -101,6 +151,54 @@ mod tests {
         assert_eq!(match_model(&loaded(), "llama:1.0"), None);
         assert_eq!(match_model(&loaded(), "llama"), None);
         assert_eq!(match_model(&loaded(), "  "), None);
+    }
+
+    fn listed(id: u32, name: &str, base_model_id: u32) -> ListedModel {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "version": "1", "base_model_id": base_model_id
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn replicas_do_not_repeat_their_primary() {
+        let models = vec![
+            listed(1, "bge", 1),
+            listed(5, "bge", 1),
+            listed(2, "jina", 2),
+        ];
+        assert_eq!(model_names(&models), vec!["bge", "jina"]);
+        assert_eq!(find_model(&models, "BGE").unwrap().id, 1);
+        assert_eq!(find_model(&models, "bge:1").unwrap().id, 1);
+        assert_eq!(find_model(&models, "2").unwrap().name, "jina");
+        // A replica is found by its own id.
+        assert_eq!(find_model(&models, "5").unwrap().id, 5);
+        assert!(find_model(&models, "bge:9").is_none());
+        assert!(find_model(&models, "missing").is_none());
+    }
+
+    #[test]
+    fn a_listed_model_is_chosen_as_a_name_is() {
+        let models = vec![listed(1, "bge", 1), listed(2, "jina", 2)];
+        let chosen = |requested| {
+            choose_listed_model(&models, "http://127.0.0.1:9095", requested, false, "show")
+                .map(|model| model.id)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(chosen(Some("jina")), Ok(2));
+        assert_eq!(chosen(Some("1")), Ok(1));
+        assert_eq!(
+            chosen(Some("llama")),
+            Err("The model 'llama' is not loaded. Available models: bge, jina".to_string())
+        );
+        // Several models and nobody to ask: name one.
+        assert_eq!(
+            chosen(None),
+            Err("Several models are loaded (bge, jina); name one: kapsl show <MODEL>".to_string())
+        );
+        let only = vec![listed(4, "qwen", 4)];
+        let model = choose_listed_model(&only, "http://127.0.0.1:9095", None, false, "show");
+        assert_eq!(model.unwrap().id, 4);
     }
 
     #[test]

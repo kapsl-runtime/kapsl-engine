@@ -17,7 +17,7 @@ use kapsl_engine_api::{
 };
 use kapsl_engine_core::runtime::kv::ManagedParticipantState;
 use kapsl_engine_core::runtime::memory::KvTrimCandidate;
-use kapsl_engine_core::runtime::resources::LifecycleStage;
+use kapsl_engine_core::runtime::resources::{LifecycleStage, RunningBackend};
 use kapsl_managed_abi::{Admission, Capabilities, ElasticAllocation, ErrorCode};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -323,6 +323,16 @@ impl ManagedReplica {
             Phase::Stopped if state.idled => LifecycleStage::Idle,
             Phase::Stopped => LifecycleStage::Gone,
         }
+    }
+
+    /// The process or the container the adapter of the moment runs in,
+    /// while it runs: `None` while it is being replaced, after it failed and
+    /// once the replica is stopped.
+    pub(crate) fn running(&self) -> Option<RunningBackend> {
+        if !matches!(self.state.lock().phase, Phase::Running) {
+            return None;
+        }
+        self.current().running()
     }
 
     /// Stop the replica as [`Self::stop`] does, and remember whether it was

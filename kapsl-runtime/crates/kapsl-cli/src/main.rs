@@ -54,6 +54,7 @@ async fn run() -> Result<(), DynError> {
         Some(KapslCommand::Extension(args)) => return execute_extension_command(args),
         Some(KapslCommand::AddModel(args)) => return execute_add_model_command(args),
         Some(KapslCommand::List(args)) => return execute_list_command(args),
+        Some(KapslCommand::Show(args)) => return crate::app::cli::execute_show_command(args),
         Some(KapslCommand::Chat(args)) => return execute_chat_command(args),
         Some(KapslCommand::Try(args)) => return execute_try_command(args),
         Some(KapslCommand::RemoveModel(args)) => return execute_remove_model_command(args),

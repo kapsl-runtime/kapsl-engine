@@ -51,6 +51,7 @@ binaries do not include.
 | [`run`](#run-models-kapsl-run) | Start the runtime and load model packages or bundles |
 | [`add-model`](#add-a-model-to-a-running-runtime-kapsl-add-model) | Load models into a running runtime without a restart |
 | [`list`](#list-models-kapsl-list) | List the models in a running runtime |
+| [`show`](#show-one-model-kapsl-show) | Show one model: its package, backend pack and where the backend runs |
 | [`chat`](#chat-with-a-model-kapsl-chat) | Chat with a model, or answer one prompt |
 | [`try`](#try-embedding-rerank-and-classification-models-kapsl-try) | Send inputs to an embedding, rerank or classification model |
 | [`remove-model`](#remove-a-model-kapsl-remove-model) | Unload and unregister a model |
@@ -257,7 +258,7 @@ polls the model until it settles.
 | `--timeout-ms <MS>` | `600000` | Request timeout; without `--no-wait` it covers admission and the full load |
 | `--no-wait` | off | Return once the load is queued |
 
-Connection options, shared by `add-model`, `list`, `chat`, `try`,
+Connection options, shared by `add-model`, `list`, `show`, `chat`, `try`,
 `remove-model` and `extension install`:
 
 | Option | Default | Meaning |
@@ -276,11 +277,48 @@ kapsl list --json            # the complete GET /api/models response
 ```
 
 The table shows each model's ID, name, version, format, device, memory,
-status, health and placement. MEMORY is the model's current lease from the
-memory authority (`GET /api/system/stats`), or `-` when the runtime reports
-none. PLACEMENT is where the model's backend runs: `native` (inside the
-engine), `process` or `container`; `-` for a model that is not loaded.
-Piped or redirected, the output is a plain table. Options: the connection
+status, health, backend and placement. MEMORY is the model's current lease
+from the memory authority (`GET /api/system/stats`), or `-` when the runtime
+reports none. BACKEND is the backend pack that serves the model, as
+`backend/profile` (for example `llama-cpp/cpu` or `vllm/cu130`). PLACEMENT is
+where the model's backend runs: `native` (inside the engine), `process` or
+`container`. Both are `-` for a model that is not loaded. Piped or
+redirected, the output is a plain table. Options: the connection options,
+`--json`, and `--timeout-ms` (default `30000`).
+
+## Show one model (`kapsl show`)
+
+```bash
+kapsl show qwen3-4b
+kapsl show 3 --json          # the model's GET /api/models/{id} response
+```
+
+Name the model as with `kapsl chat`: by name, `name:version` or ID; with
+several loaded and none named, the command asks. It prints, in short
+sections:
+
+- the model: ID, name, version, format, model type and task, and the
+  package it was loaded from;
+- the backend pack: backend, profile, version, and whether it is a library
+  or a program of its own;
+- where it runs: the placement, the process ID or the container and its
+  image, the device and the memory lease;
+- its status and health, the replica's stage, and the reason for a failed
+  load or a restart;
+- the routes to call it: `POST /api/models/{id}/infer`, and the
+  OpenAI-compatible route for its task (`/v1/chat/completions`,
+  `/v1/embeddings` or `/v1/rerank`).
+
+```text
+  Where it runs
+    placement  container
+    container  kapsl-812-18f3a9c2b1d4e000-0 (4f1d2c3b4a59)
+    image      ghcr.io/kapsl-runtime/kapsl-backend@sha256:…
+    device     cuda
+    memory     0.98 GB
+```
+
+Piped or redirected, the same lines are plain text. Options: the connection
 options, `--json`, and `--timeout-ms` (default `30000`).
 
 ## Chat with a model (`kapsl chat`)
