@@ -326,6 +326,45 @@ expect_template_failure(
     {**external, "adapter_abi": "kapsl-backend-v1"},
     "only native packs may declare adapter_abi",
 )
+
+# A pack that runs in a container image is held to kapsl-pack-manifest's
+# rules, since the engine refuses an index with an entry it refuses.
+image = "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64
+contained = {
+    **managed,
+    "installer": {"kind": "extract"},
+    "capabilities": {"kv_participation": False},
+    "container": {"image": image, "image_bytes": 1},
+}
+module.validate_template(contained, source)
+module.validate_template({**contained, "container": {"image": image, "image_bytes": 1, "shm_bytes": 2}}, source)
+module.validate_template(
+    {**contained, "container": {"image": "localhost:5000/kapsl-backend@sha256:" + "4" * 64, "image_bytes": 1}},
+    source,
+)
+# What the packager leaves for the release to fill in is not signed.
+expect_template_failure(
+    {**contained, "container": {"image_record": "example-managed/cu130"}},
+    "the release names the image of a container pack",
+)
+for unpinned in (
+    "ghcr.io/kapsl-runtime/kapsl-backend:0.3.4-transformers-cpu",
+    "ghcr.io/kapsl-runtime/kapsl-backend:latest@sha256:" + "4" * 64,
+    "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "A" * 64,
+    "-ghcr.io/kapsl-backend@sha256:" + "4" * 64,
+):
+    expect_template_failure({**contained, "container": {"image": unpinned, "image_bytes": 1}}, "pinned by digest")
+expect_template_failure({**contained, "container": {"image": image, "image_bytes": 0}}, "image_bytes must be")
+expect_template_failure(
+    {**contained, "container": {"image": image, "image_bytes": 1, "shm_bytes": 0}}, "shm_bytes must be"
+)
+expect_template_failure({**external, "container": contained["container"]}, "only a managed pack")
+expect_template_failure({**contained, "platform": "macos-aarch64"}, "on Linux only")
+expect_template_failure(
+    {**contained, "installer": {"kind": "bootstrap", "path": "bootstrap.sh"}}, "installs by extracting"
+)
+expect_template_failure({**contained, "capabilities": {"kv_participation": True}}, "KV memory")
+expect_template_failure({**contained, "kv_mode": "shared_pool"}, "KV memory")
 PY
 
 echo "backend index generation tests passed"

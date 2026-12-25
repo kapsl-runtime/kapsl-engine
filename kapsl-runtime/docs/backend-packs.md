@@ -30,6 +30,7 @@ Packs are published for Linux x86_64:
 | `sglang/cu130` | SGLang, as a managed pack, for a package or load that asks for `sglang` |
 | `transformers/cpu` | SafeTensors embedding, classification and rerank models with PyTorch, on the CPU (since 0.3.4) |
 | `transformers/cu130` | The same models on one CUDA device, with PyTorch's CUDA 13.0 build (since 0.3.4) |
+| `transformers/cpu-container`, `transformers/cu130-container` | The same two in their container image, for a load that asks for `--placement container` (since 0.3.4) |
 
 Where a backend has several builds, the package's `preferred_provider` and then
 its `fallback_providers` choose among the ones this host can run, in that order:
@@ -62,6 +63,13 @@ How packs run:
   a supervised child process and talks to it over `kapsl-managed-v1`. The vLLM
   and SGLang adapters start the server; the Transformers adapter runs the
   model itself, with PyTorch.
+- A `-container` pack runs a managed pack in that pack's container image,
+  `ghcr.io/kapsl-runtime/kapsl-backend`, which the signed index names by
+  digest. The image holds the pack as its `bootstrap.sh` installs it; the
+  container pack holds only an entrypoint that starts it, its manifest and the
+  notices. Installing the pack pulls the image. It needs Docker on Linux, and
+  a load gets it when the load or its package asks for a container
+  ([Where a backend runs](configuration.md#where-a-backend-runs)).
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for

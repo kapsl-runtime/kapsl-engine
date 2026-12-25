@@ -3,7 +3,10 @@ name: Backend image
 # Builds the Transformers CPU pack, builds its container image from it
 # (docker/backend/Dockerfile), runs the image the way the engine starts a
 # container pack, then stages and publishes it the way a release does, to a
-# registry on the runner. A beta or stable build stages every image
+# registry on the runner. Then it runs the pack that runs the CPU pack in that
+# image (transformers/cpu-container) as the engine starts it, and signs a test
+# index with both packs, the container pack naming the image by digest as a
+# release names it. A beta or stable build stages every image
 # (build-linux-accelerators.yml, job backend-images) and publishes it once the
 # release is out (publish-backend-images.yml); the CUDA ones are too large for
 # every pull request.
@@ -20,6 +23,8 @@ on:
       - ".github/scripts/managed-transformers-cpu.lock"
       - ".github/scripts/verify-transformers-integration-checkout.sh"
       - ".github/transformers-integration.lock"
+      - ".github/scripts/release_build_inputs.py"
+      - ".github/scripts/generate-backend-index.py"
   workflow_dispatch:
 
 permissions:
@@ -88,3 +93,59 @@ jobs:
           docker image rm --force "localhost:5000/kapsl-backend:${KAPSL_VERSION}-transformers-cpu" \
             "localhost:5000/kapsl-backend-staging:${KAPSL_VERSION}-transformers-cpu"
           docker pull --quiet "$image"
+
+      # As the engine starts a container pack (kapsl-managed-host,
+      # adapter/container.rs): the pack mounted read-only at its own path, its
+      # entrypoint run in the image by digest. Without the engine's protocol
+      # argument the adapter stops at its usage line, once it has read its
+      # profile from the image's install of the cpu pack.
+      - name: Run the cpu container pack in its image
+        run: |
+          set -euo pipefail
+          record="dist/kapsl-backend-transformers-cpu-${KAPSL_VERSION}-linux-x86_64.tar.gz.image.json"
+          image="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$record")"
+          pack="$RUNNER_TEMP/transformers-cpu-container"
+          mkdir -p "$pack"
+          tar -xzf "dist/kapsl-backend-transformers-cpu-container-${KAPSL_VERSION}-linux-x86_64.tar.gz" -C "$pack"
+          status=0
+          docker run --rm --pull never --init --network none --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp --env NVIDIA_VISIBLE_DEVICES=void \
+            --volume "$pack:$pack:ro" --workdir /tmp \
+            --entrypoint "$pack/bin/kapsl-transformers" "$image" \
+            > "$RUNNER_TEMP/container-pack.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/container-pack.log"
+          test "$status" = 2
+          grep -q '^usage: .* --kapsl-managed-protocol=1$' "$RUNNER_TEMP/container-pack.log"
+
+      # The release names the image in the container pack's manifest from the
+      # image's record (release_build_inputs.py); the index generator then
+      # signs both packs.
+      - name: Sign a test index with both cpu packs
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("release_build_inputs", ".github/scripts/release_build_inputs.py")
+          build = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(build)
+          records = build.image_records(sorted(Path("dist").glob("*.image.json")))
+          missing = build.place_images(sorted(Path("dist").glob("*.tar.gz.manifest.json")), records)
+          if missing:
+              raise SystemExit(f"no image record for {[path.name for path in missing]}")
+          PY
+          openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/test-key.pem"
+          python3 .github/scripts/generate-backend-index.py --version "$KAPSL_VERSION" \
+            --artifacts-dir dist --output "$RUNNER_TEMP/backend-index.json" \
+            --signing-key "$RUNNER_TEMP/test-key.pem" --channel beta
+          python3 - "$RUNNER_TEMP/backend-index.json" <<'PY'
+          import json
+          import sys
+          packs = {pack["profile"]: pack for pack in json.load(open(sys.argv[1]))["packs"]}
+          assert set(packs) == {"cpu", "cpu-container"}, sorted(packs)
+          assert "container" not in packs["cpu"]
+          container = packs["cpu-container"]["container"]
+          assert container["image"].startswith("localhost:5000/kapsl-backend@sha256:"), container
+          print(json.dumps(packs["cpu-container"], indent=2, sort_keys=True))
+          PY

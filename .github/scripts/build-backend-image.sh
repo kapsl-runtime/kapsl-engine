@@ -71,13 +71,17 @@ docker build \
 rm -rf "$context"
 
 # As the engine starts it (kapsl-managed-host, adapter/container.rs), with a
-# throwaway HOME in place of the replica's working directory.
+# throwaway HOME in place of the replica's working directory. The pack that
+# runs in the image starts the image's install of this pack, which names the
+# pack it was installed from.
 user="$(id -u):$(id -g)"
 docker run --rm --init --network none --cap-drop ALL \
   --security-opt no-new-privileges --user "$user" \
   --env HOME=/tmp --env NVIDIA_VISIBLE_DEVICES=void \
+  --env KAPSL_BACKEND="$backend" --env KAPSL_PROFILE="$profile" \
   --entrypoint /bin/sh "$tag" -c '
     set -eu
+    python3 -c "import json, os; pack = json.load(open(\"/opt/kapsl/backend/backend-pack.json\")); assert [pack[\"backend\"], pack[\"profile\"]] == [os.environ[\"KAPSL_BACKEND\"], os.environ[\"KAPSL_PROFILE\"]], pack"
     python="$(command -v python3)"
     if [ "$python" != /opt/kapsl/backend/bin/python3 ]; then
       echo "python3 is $python, not /opt/kapsl/backend/bin/python3" >&2

@@ -8,6 +8,11 @@ set -euo pipefail
 # manifest come from the exact kapsl-integrations commit in
 # .github/transformers-integration.lock. Kapsl installs the pack with
 # bootstrap.sh.
+#
+# Next to it goes the pack that runs it in its container image, profile
+# <profile>-container: an entrypoint that starts the image's install of this
+# pack, its payload manifest and the notices. The release names the image
+# (docker/backend/Dockerfile, built from this pack) in its manifest.
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
 : "${KAPSL_TRANSFORMERS_INTEGRATIONS_REF:?KAPSL_TRANSFORMERS_INTEGRATIONS_REF is required and must be an exact 40-hex commit}"
@@ -208,6 +213,8 @@ EOF
 
 archive_name="kapsl-backend-transformers-${profile}-${KAPSL_VERSION}-linux-x86_64.tar.gz"
 archive_path="dist/$archive_name"
+container_archive_name="kapsl-backend-transformers-${profile}-container-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+container_root="$build_root/container"
 # The adapter's own pack/package.py states the pack's contract. The helper puts
 # its backend-pack.json at the payload root and its files under adapter/, which
 # bootstrap.sh installs, and writes the manifest template the index signs.
@@ -218,7 +225,9 @@ archive_path="dist/$archive_name"
   --kapsl-version "$KAPSL_VERSION" \
   --payload "$payload" \
   --installed-manifest kapsl-transformers-backend.json \
-  --template "dist/${archive_name}.manifest.json"
+  --template "dist/${archive_name}.manifest.json" \
+  --container-root "$container_root" \
+  --container-template "dist/${container_archive_name}.manifest.json"
 .github/scripts/verify-transformers-integration-checkout.sh "$integrations_dir" "$integrations_ref"
 
 (cd "$payload" && {
@@ -230,6 +239,8 @@ archive_path="dist/$archive_name"
 # size cost, and --remove-files keeps peak disk close to one bundle.
 tar --remove-files -C "$build_root/payload" -I 'gzip -1' -cf "$archive_path" .
 (cd dist && sha256sum "$archive_name" > "$archive_name.sha256")
+tar -C "$container_root" -czf "dist/$container_archive_name" .
+(cd dist && sha256sum "$container_archive_name" > "$container_archive_name.sha256")
 
-echo "Packaged $archive_path"
-du -h "$archive_path"
+echo "Packaged $archive_path and dist/$container_archive_name"
+du -h "$archive_path" "dist/$container_archive_name"
