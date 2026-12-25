@@ -3,7 +3,6 @@ use crate::native::allocator::GpuAllocator;
 use crate::native::allocator::{
     AllocationLedger, DeviceAllocation, DeviceAllocator, HostAllocator, NativeBackendHost,
 };
-use crate::SignedBackendPacks;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};
 #[cfg(feature = "gpu-device-pool")]
@@ -362,20 +361,17 @@ fn host_only_instances_serve_host_memory_without_a_device() {
 
 #[test]
 fn governed_cpu_packs_get_a_host_only_allocator() {
-    let resources = RuntimeResources::new(
-        &kapsl_hal::device::DeviceInfo {
-            cpu_cores: 1,
-            total_memory: 10 * 1024 * 1024,
-            os_type: "test".to_string(),
-            os_release: "test".to_string(),
-            has_cuda: false,
-            has_metal: false,
-            has_rocm: false,
-            has_directml: false,
-            devices: Vec::new(),
-        },
-        SignedBackendPacks::shared(),
-    )
+    let resources = RuntimeResources::new(&kapsl_hal::device::DeviceInfo {
+        cpu_cores: 1,
+        total_memory: 10 * 1024 * 1024,
+        os_type: "test".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: false,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: Vec::new(),
+    })
     .unwrap();
     let host = NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true).unwrap();
     let governed = host.allocator.as_ref().expect("governed host");

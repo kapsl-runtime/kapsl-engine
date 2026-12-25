@@ -7,7 +7,7 @@ use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_core::runtime::model::load_plan::{
     ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner,
 };
-use kapsl_engine_core::runtime::model::{ModelManager, ModelRuntime, NoBackendPacks};
+use kapsl_engine_core::runtime::model::{ModelManager, ModelRuntime};
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_hal::device::{Device, DeviceBackend, DeviceInfo};
 use kapsl_scheduler::ReplicaPool;
@@ -58,8 +58,7 @@ fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
             options: ModelLoadOptions::new("data-parallel", 1),
         },
     ));
-    let resources = RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared())
-        .expect("runtime resources");
+    let resources = RuntimeResources::new(device_info.as_ref()).expect("runtime resources");
     let models = ModelManager::new(Arc::new(ModelRegistry::new()));
     let metrics = kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(prometheus::Registry::new()));
     let runtime = Arc::new(ModelRuntime::new(planner, resources, models, metrics));
