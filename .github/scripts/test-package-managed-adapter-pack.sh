@@ -187,4 +187,72 @@ unset FAKE_PROFILE
 grep -qF 'is profile cu130, not cpu' "$test_root/refusal.log"
 test ! -e "$template"
 
+# --container-root also lays out the pack that runs this one in its container
+# image: an entrypoint that starts the image's install of the pack, the payload
+# manifest and the notices. Its template waits for the release to name the
+# image, and the index generator takes it once that is done.
+reset_payload
+container_root="$test_root/container"
+container_template="$test_root/dist/kapsl-backend-test-container.tar.gz.manifest.json"
+run_helper --profile cpu --container-root "$container_root" --container-template "$container_template"
+python3 - "$container_root" "$container_template" "$template" "$test_root" <<'PY'
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+import tarfile
+from pathlib import Path
+
+root, template_path, process_path, scratch = (Path(argument) for argument in sys.argv[1:5])
+template = json.loads(template_path.read_text(encoding="utf-8"))
+process = json.loads(process_path.read_text(encoding="utf-8"))
+files = template["files"]
+assert set(files) == {"bin/kapsl-test-adapter", "backend-pack.json", "LICENSE", "NOTICE",
+                      "licenses/LICENSE", "licenses/NOTICE"}, sorted(files)
+for name, digest in files.items():
+    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
+assert sorted(str(path.relative_to(root)).replace(os.sep, "/") for path in root.rglob("*") if path.is_file()) \
+    == sorted(files)
+entrypoint = root / "bin/kapsl-test-adapter"
+assert os.access(entrypoint, os.X_OK)
+assert 'exec /opt/kapsl/backend/bin/kapsl-test-adapter "$@"\n' in entrypoint.read_text(), entrypoint.read_text()
+payload = json.loads((root / "backend-pack.json").read_text(encoding="utf-8"))
+assert payload["profile"] == template["profile"] == "cpu-container", (payload, template["profile"])
+assert template["installer"] == {"kind": "extract"}
+assert template["container"] == {"image_record": "test/cpu"}
+assert template["installed_bytes"] == sum((root / name).stat().st_size for name in files)
+assert [notice["path"] for notice in template["licenses"]] == ["LICENSE", "licenses/LICENSE", "licenses/NOTICE"]
+# The contract is the pack's own: only the identity, the files and the image differ.
+for key in set(process) | set(template):
+    if key not in ("profile", "installer", "installed_bytes", "files", "licenses", "container"):
+        assert template.get(key) == process.get(key), key
+
+spec = importlib.util.spec_from_file_location(
+    "generate_backend_index", ".github/scripts/generate-backend-index.py")
+index = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(index)
+try:
+    index.validate_template(template, template_path)
+except SystemExit as error:
+    assert "the release names the image of a container pack" in str(error), error
+else:
+    raise AssertionError("the index generator signed a container pack without its image")
+template["container"] = {"image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64, "image_bytes": 1}
+index.validate_template(template, template_path)
+index.validate_payload(template, payload, template_path)
+archive = scratch / "container.tar.gz"
+with tarfile.open(archive, "w:gz") as bundle:
+    bundle.add(root, arcname=".")
+index.validate_extract_file_hashes(template, archive)
+assert index.payload_manifest(archive) == payload
+PY
+
+# The two container options go together.
+reset_payload
+rm -rf "$container_root" "$container_template"
+expect_refusal "package-managed-adapter-pack.py took --container-root alone." --container-root "$container_root"
+grep -qF 'go together' "$test_root/refusal.log"
+test ! -e "$container_root"
+
 echo "Managed adapter pack packaging tests passed."

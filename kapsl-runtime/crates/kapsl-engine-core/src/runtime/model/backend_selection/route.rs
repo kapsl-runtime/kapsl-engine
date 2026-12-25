@@ -2,11 +2,12 @@
 
 use super::kv::kv_serving_for;
 use super::{
-    backend_request_for, AcceleratorPreference, BackendDecision, BackendRequest, BackendSelector,
-    InstalledPack, PackCatalog, PackSettings, SettingOverride,
+    backend_request_for, package_placement, AcceleratorPreference, BackendDecision, BackendRequest,
+    BackendSelector, InstalledPack, PackCatalog, PackSettings, SettingOverride,
 };
 use crate::runtime::memory::KvServing;
 use crate::runtime::model::package_manifest::validate_model_contract;
+use crate::runtime::resources::Placement;
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::PackManifest;
@@ -60,27 +61,30 @@ impl PackRouting {
     /// Route the load of `manifest` to a backend pack.
     ///
     /// `requested` is the backend the load request names: `auto`, or a
-    /// backend by pack id or alias. `overrides` are the operator's pack
+    /// backend by pack id or alias. `placement` is where the load request
+    /// asks the backend to run. `overrides` are the operator's pack
     /// settings for this load.
     pub fn route_load(
         &self,
         manifest: &Manifest,
         requested: Option<&BackendRequest>,
+        placement: Option<Placement>,
         overrides: &[SettingOverride],
     ) -> Result<PackRoute, PackRouteRefusal> {
-        self.route(manifest, requested, overrides).map_err(|error| {
-            // A load that names no backend, for a model no pack is made
-            // for, may be for a file the model contract refuses with a
-            // better explanation.
-            let names_a_backend = backend_request_for(manifest, requested)
-                .is_ok_and(|(request, _)| request.pack_id().is_some());
-            if !names_a_backend && !self.serves(manifest) {
-                if let Err(contract) = validate_model_contract(manifest) {
-                    return PackRouteRefusal::Contract(contract);
+        self.route(manifest, requested, placement, overrides)
+            .map_err(|error| {
+                // A load that names no backend, for a model no pack is made
+                // for, may be for a file the model contract refuses with a
+                // better explanation.
+                let names_a_backend = backend_request_for(manifest, requested)
+                    .is_ok_and(|(request, _)| request.pack_id().is_some());
+                if !names_a_backend && !self.serves(manifest) {
+                    if let Err(contract) = validate_model_contract(manifest) {
+                        return PackRouteRefusal::Contract(contract);
+                    }
                 }
-            }
-            PackRouteRefusal::Selection(error)
-        })
+                PackRouteRefusal::Selection(error)
+            })
     }
 
     /// Choose the pack that serves the model of `manifest`, and read the
@@ -88,11 +92,14 @@ impl PackRouting {
     ///
     /// `load_request` is the backend the load request names. Without one the
     /// package decides, and a package that names none leaves the choice to
-    /// the engine. `overrides` go on top of the settings the package holds.
+    /// the engine. `placement` is the one the load request asks for, else
+    /// the package's (`metadata.serving.placement`). `overrides` go on top of
+    /// the settings the package holds.
     pub(in crate::runtime::model) fn route(
         &self,
         manifest: &Manifest,
         load_request: Option<&BackendRequest>,
+        placement: Option<Placement>,
         overrides: &[SettingOverride],
     ) -> Result<PackRoute, String> {
         let contract = ModelContract::from_manifest(manifest);
@@ -100,6 +107,10 @@ impl PackRouting {
             .validate()
             .map_err(|error| format!("model `{}`: {error}", manifest.project_name))?;
         let (request, source) = backend_request_for(manifest, load_request)?;
+        let placement = match placement {
+            Some(asked) => Some(asked),
+            None => package_placement(manifest)?,
+        };
         let candidates = self
             .catalog
             .candidates()
@@ -107,6 +118,7 @@ impl PackRouting {
         let decision = self
             .selector
             .preferring(AcceleratorPreference::of(manifest))
+            .placing(placement)
             .select(&candidates, &contract, &request, source)?;
         let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
         let kv = kv_serving_for(manifest, &decision.selected.manifest)?;
