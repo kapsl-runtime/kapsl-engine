@@ -18,9 +18,16 @@ it must be inside the context), `--project-name`,
 `--version`, `--format` (`onnx`, `gguf`, `safetensors`), `--model-type`
 (`causal-lm`, `embedding`, `seq-classifier`, `seq2seq`, `opaque`), `--task`
 (`generate`, `embed`, `classify`, `rerank`, `forward`), `--serving-backend`
-(below), and `--metadata-json` (merged into the manifest metadata).
-`--framework` is the deprecated combined tag. A running server builds packages
-with `POST /api/engine/package` ([HTTP API](http-api.md#package-management)).
+(below), `--placement` (`native`, `process` or `container`, stored as
+`metadata.serving.placement`, see
+[Where a backend runs](configuration.md#where-a-backend-runs)), and
+`--metadata-json` (merged into the manifest metadata). `--framework` is the
+deprecated combined tag. At a terminal, `kapsl build` asks for what these
+options leave open, offering only the backends with a pack that serves the
+model and the placements that backend runs in; `--yes` asks nothing
+([CLI user guide](../../docs/kapsl-cli-user-guide.md#build-packages-kapsl-build)).
+A running server builds packages with `POST /api/engine/package`
+([HTTP API](http-api.md#package-management)).
 
 | Format | Extension | Notes |
 |--------|-----------|-------|

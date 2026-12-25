@@ -378,22 +378,16 @@ pub(super) fn build_model_load_plan(
         .into());
     }
     // Where the replica runs: what the load asks, else what the package
-    // asks. Selection took only packs that run there, in a container image
-    // or not. A pack that brings a program has no library to load into the
-    // engine.
+    // asks, and only where the pack can run.
     let placement = match options.placement {
         Some(asked) => Some(asked),
         None => package_placement(&loader.manifest)
             .map_err(|error| format!("Backend selection rejected {replica}: {error}"))?,
     };
-    if placement == Some(Placement::Native) && pack.pack().execution_mode == ExecutionMode::Managed
-    {
-        return Err(format!(
-            "Backend selection rejected {replica}: backend pack {} brings a program of its own, \
-             which cannot run inside the engine; its placement is `process` or `container`",
-            pack.pack_name()
-        )
-        .into());
+    if let Some(placement) = placement {
+        placement
+            .check_pack(pack.pack())
+            .map_err(|error| format!("Backend selection rejected {replica}: {error}"))?;
     }
     let (placement, isolation_may_drop) = isolated_placement(
         placement,

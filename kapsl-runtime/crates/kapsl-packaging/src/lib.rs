@@ -2,8 +2,12 @@
 //! registry, and pushing and pulling packages.
 //!
 //! The `kapsl build`, `push`, `pull` and `login` commands run this code, and
-//! so do the package routes of the HTTP adapter. When a person runs it, it
-//! asks its questions and reports progress on standard error.
+//! so do the package routes of the HTTP adapter. A build asks nothing: the
+//! guided `kapsl build` asks its questions first, from what this crate reads
+//! of a build context ([`parse_context_manifest`], [`model_files_in_context`],
+//! [`build_contract`]) and the model vocabulary it packages
+//! ([`FORMAT_OPTIONS`], [`MODEL_TYPE_OPTIONS`], [`task_options_for_model_type`]).
+//! Login and progress talk to the person on standard error.
 
 mod archive;
 mod auth;
@@ -21,14 +25,13 @@ pub use auth::{
     is_likely_headless_session, perform_browser_login_flow, perform_device_code_login_flow,
     resolved_login_remote_url, OAuthProvider,
 };
-pub use build::create_kapsl_package;
 #[cfg(test)]
 pub(crate) use build::find_model_file_in_context;
-pub use context::{create_kapsl_package_from_context, AxisOverrides, ContextPackageRequest};
-#[cfg(test)]
-pub(crate) use context::{
-    prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
-    prompt_with_default, resolve_axis_triple,
+pub use build::{create_kapsl_package, model_files_in_context};
+pub use context::{
+    build_contract, create_kapsl_package_from_context, default_task_for_model_type,
+    parse_context_manifest, resolve_axis_triple, task_options_for_model_type, AxisOverrides,
+    ContextManifest, ContextPackageRequest, FORMAT_OPTIONS, MODEL_TYPE_OPTIONS,
 };
 pub use remote::{pull_kapsl_from_remote, push_kapsl_to_remote};
 pub use target::{parse_model_target, target_uses_default_repo, DEFAULT_REPO};

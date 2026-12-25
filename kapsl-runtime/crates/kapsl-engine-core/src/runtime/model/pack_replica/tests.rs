@@ -850,8 +850,8 @@ fn a_pack_in_a_container_image_runs_in_it() {
         refusal(&planner, &on_image, Some(&asking(Placement::Process))),
         "Backend selection rejected model 7 replica 0: the package names backend `fake-image`, \
          but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
-         on linux-x86_64 (cpu); rejected: fake-image/cpu: runs in the container image its \
-         manifest names, so not with placement `process`"
+         on linux-x86_64 (cpu); rejected: fake-image/cpu: runs with placement `container`, not \
+         `process`"
     );
 
     // A pack that brings its program without an image runs in a process.
@@ -864,9 +864,46 @@ fn a_pack_in_a_container_image_runs_in_it() {
         refusal(&planner, &on_program, Some(&asking(Placement::Container))),
         "Backend selection rejected model 7 replica 0: the package names backend \
          `fake-managed`, but none of its packs can serve format=kapsl-fake model_type=fake-echo \
-         task=generate on linux-x86_64 (cpu); rejected: fake-managed/cpu: names no container \
-         image to run with placement `container`"
+         task=generate on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement \
+         `process`, not `container`"
     );
+}
+
+/// The placements a pack offers are the ones its load accepts.
+#[test]
+fn a_pack_offers_the_placements_its_load_accepts() {
+    use crate::runtime::resources::pack_placements;
+
+    // A library runs inside the engine, and in a process of its own when
+    // nothing keeps it inside.
+    let library = pack("fake-native", "native", "cpu", |_| {});
+    assert_eq!(
+        pack_placements(&library),
+        [Placement::Native, Placement::Process]
+    );
+    // A library that takes the engine's device allocator stays inside.
+    let inside = pack("fake-native", "native", "cuda", |_| {});
+    assert_eq!(pack_placements(&inside), [Placement::Native]);
+    // A program runs in a process, or in the image its manifest names.
+    let program = pack("fake-managed", "managed", "cpu", |_| {});
+    assert_eq!(pack_placements(&program), [Placement::Process]);
+    let in_image = pack("fake-image", "managed", "cpu", |manifest| {
+        manifest["container"] = json!({
+            "image": format!("registry.example.com/fake@sha256:{}", "4".repeat(64)),
+            "image_bytes": 1
+        });
+    });
+    assert_eq!(pack_placements(&in_image), [Placement::Container]);
+
+    for (pack, offered) in [
+        (&library, [true, true, false]),
+        (&program, [false, true, false]),
+        (&in_image, [false, false, true]),
+    ] {
+        for (placement, offered) in Placement::ALL.into_iter().zip(offered) {
+            assert_eq!(placement.check_pack(pack).is_ok(), offered, "{placement:?}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -930,9 +967,10 @@ async fn a_replica_runs_where_its_load_asks() {
         hosts_asked(&planner, &device_info, &inside, None)
             .await
             .unwrap_err(),
-        "Backend selection rejected model 7 replica 0: backend pack fake-managed/cpu brings a \
-         program of its own, which cannot run inside the engine; its placement is `process` or \
-         `container`"
+        "Backend selection rejected model 7 replica 0: the package names backend `fake-managed`, \
+         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
+         on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement `process`, not \
+         `native`"
     );
 
     // A pack that names no container image does not run in a container.
@@ -947,8 +985,8 @@ async fn a_replica_runs_where_its_load_asks() {
         .unwrap_err(),
         "Backend selection rejected model 7 replica 0: the package names backend `fake-native`, \
          but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
-         on linux-x86_64 (cpu); rejected: fake-native/cpu: names no container image to run with \
-         placement `container`"
+         on linux-x86_64 (cpu); rejected: fake-native/cpu: runs with placement `native` or \
+         `process`, not `container`"
     );
 
     // A placement the engine does not know is refused with the ones it knows.

@@ -1,22 +1,17 @@
 use super::super::archive::{write_package_archive, PackageArchivePlan};
 use crate::build::{find_model_file_in_context, infer_framework_from_model_path};
-use crate::context::axes::{
-    default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
-    resolve_axis_triple, AxisOverrides, FORMAT_OPTIONS, MODEL_TYPE_OPTIONS,
-};
+use crate::context::axes::{infer_format_from_model_path, resolve_axis_triple, AxisOverrides};
 use crate::context::files::{
     collect_context_files, collect_existing_file_references_from_metadata,
     normalize_output_path_for_context,
 };
-use crate::context::manifest::parse_context_manifest;
-use crate::context::prompts::{
-    prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
-    prompt_select_with_default, prompt_task_for_model_type,
-};
+use crate::context::manifest::{parse_context_manifest, ContextManifest};
 use crate::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::runtime::model::{apply_serving_backend_override, BackendRequest};
-use kapsl_terminal::{run_with_loading, Ansi};
+use kapsl_engine_core::runtime::model::{
+    apply_serving_backend_override, apply_serving_placement_override, BackendRequest,
+};
+use kapsl_engine_core::runtime::resources::Placement;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -35,8 +30,9 @@ pub struct ContextPackageRequest<'a> {
     pub version_override: Option<&'a str>,
     pub metadata_override: Option<&'a serde_json::Value>,
     pub serving_backend_override: Option<&'a BackendRequest>,
+    /// Stored as `metadata.serving.placement`.
+    pub placement_override: Option<Placement>,
     pub axes: AxisOverrides<'a>,
-    pub interactive_metadata_setup: bool,
 }
 
 impl<'a> ContextPackageRequest<'a> {
@@ -50,8 +46,8 @@ impl<'a> ContextPackageRequest<'a> {
             version_override: None,
             metadata_override: None,
             serving_backend_override: None,
+            placement_override: None,
             axes: AxisOverrides::default(),
-            interactive_metadata_setup: false,
         }
     }
 }
@@ -85,8 +81,8 @@ pub fn create_kapsl_package_from_context(
         version_override,
         metadata_override,
         serving_backend_override,
+        placement_override,
         axes,
-        interactive_metadata_setup,
     } = request;
     let context_input = PathBuf::from(context_path);
     if !context_input.exists() {
@@ -112,19 +108,19 @@ pub fn create_kapsl_package_from_context(
     let source_metadata_path = context_dir.join("metadata.json");
     let should_create_source_metadata = !source_metadata_path.exists();
 
-    let (
-        project_name_from_manifest,
-        framework_from_manifest,
-        version_from_manifest,
-        model_file_from_manifest,
-        format_from_manifest,
-        model_type_from_manifest,
-        task_from_manifest,
-        hardware_requirements_from_manifest,
-        metadata_from_manifest,
-    ) = parse_context_manifest(&context_dir)?;
+    let ContextManifest {
+        project_name: project_name_from_manifest,
+        framework: framework_from_manifest,
+        version: version_from_manifest,
+        model_file: model_file_from_manifest,
+        format: format_from_manifest,
+        model_type: model_type_from_manifest,
+        task: task_from_manifest,
+        hardware_requirements: hardware_requirements_from_manifest,
+        metadata: metadata_from_manifest,
+    } = parse_context_manifest(&context_dir)?;
 
-    let mut model_path = if let Some(model_path) = model_override {
+    let model_path = if let Some(model_path) = model_override {
         let candidate = if model_path.is_absolute() {
             model_path.to_path_buf()
         } else {
@@ -169,9 +165,9 @@ pub fn create_kapsl_package_from_context(
         ));
     }
 
-    let mut model_file = manifest_model_file(&model_path, &context_dir)?;
+    let model_file = manifest_model_file(&model_path, &context_dir)?;
 
-    let mut project_name = project_name_override
+    let project_name = project_name_override
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -191,14 +187,14 @@ pub fn create_kapsl_package_from_context(
         .or(framework_from_manifest)
         .unwrap_or_else(|| infer_framework_from_model_path(&model_path));
 
-    let mut version = version_override
+    let version = version_override
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .or(version_from_manifest)
         .unwrap_or_else(|| "1.0.0".to_string());
 
-    let mut hardware_requirements = hardware_requirements_from_manifest.unwrap_or_default();
+    let hardware_requirements = hardware_requirements_from_manifest.unwrap_or_default();
 
     // Orthogonal model axes; CLI overrides win, otherwise preserve the source
     // manifest before falling back to legacy `framework` inference.
@@ -206,7 +202,7 @@ pub fn create_kapsl_package_from_context(
     let mut model_type_axis = model_type_from_manifest;
     let mut task_axis = task_from_manifest;
 
-    // Non-interactive: --format / --model-type / --task fill the axes.
+    // --format / --model-type / --task fill the axes.
     if axes.any() {
         let (fmt, mt, tk, fw) =
             resolve_axis_triple(infer_format_from_model_path(&model_path), axes);
@@ -216,127 +212,80 @@ pub fn create_kapsl_package_from_context(
         task_axis = Some(tk);
     }
 
-    if should_create_source_metadata && interactive_metadata_setup {
-        let a = Ansi::new();
-        eprintln!(
-            "{}",
-            a.bold("No metadata.json found. Let's create one for this model.")
-        );
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        model_path = prompt_model_file_with_default(&mut reader, &context_dir, &model_file)?;
-        model_file = manifest_model_file(&model_path, &context_dir)?;
+    let output_path =
+        normalize_output_path_for_context(&context_dir, output_override, &project_name);
+    let created_at = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("System clock error: {}", e))?
+        .as_secs()
+        .to_string();
 
-        project_name = prompt_non_empty_with_default(&mut reader, "Project name", &project_name)?;
-        let format_default = format_axis
-            .as_deref()
-            .unwrap_or_else(|| infer_format_from_model_path(&model_path));
-        let format =
-            prompt_select_with_default(&mut reader, "Format", FORMAT_OPTIONS, format_default)?;
-        let model_type_default = model_type_axis
-            .as_deref()
-            .unwrap_or_else(|| default_model_type_for_format(&format));
-        let model_type = prompt_select_with_default(
-            &mut reader,
-            "Model type",
-            MODEL_TYPE_OPTIONS,
-            model_type_default,
-        )?;
-        let task = prompt_task_for_model_type(&mut reader, &model_type, task_axis.as_deref())?;
-        framework = legacy_framework_for(&format, &model_type, &task);
-        format_axis = Some(format);
-        model_type_axis = Some(model_type);
-        task_axis = Some(task);
-        version = prompt_non_empty_with_default(&mut reader, "Version", &version)?;
-        hardware_requirements.preferred_provider = prompt_provider_with_default(
-            &mut reader,
-            hardware_requirements.preferred_provider.as_deref(),
-        )?;
-        eprintln!();
-    }
-
-    let package = move || -> Result<PackageKapslResponse, String> {
-        let output_path =
-            normalize_output_path_for_context(&context_dir, output_override, &project_name);
-        let created_at = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("System clock error: {}", e))?
-            .as_secs()
-            .to_string();
-
-        let metadata_value = apply_serving_backend_override(
-            metadata_override.cloned().or(metadata_from_manifest),
-            serving_backend_override,
-        )?
+    let metadata_value = apply_serving_backend_override(
+        metadata_override.cloned().or(metadata_from_manifest),
+        serving_backend_override,
+    )?;
+    let metadata_value = apply_serving_placement_override(metadata_value, placement_override)?
         .map(|value| {
             yaml_serde::to_value(value)
                 .map_err(|e| format!("Failed to convert metadata payload: {}", e))
         })
         .transpose()?;
 
-        let primary_model_ext = model_path
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+    let primary_model_ext = model_path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
 
-        let mut referenced_files = HashSet::new();
-        referenced_files.insert(PathBuf::from(&model_file));
-        if let Some(metadata) = metadata_value.as_ref() {
-            collect_existing_file_references_from_metadata(
-                &context_dir,
-                metadata,
-                &mut referenced_files,
-            );
-        }
+    let mut referenced_files = HashSet::new();
+    referenced_files.insert(PathBuf::from(&model_file));
+    if let Some(metadata) = metadata_value.as_ref() {
+        collect_existing_file_references_from_metadata(
+            &context_dir,
+            metadata,
+            &mut referenced_files,
+        );
+    }
 
-        let mut keep_primary_model_files: HashSet<PathBuf> = HashSet::new();
-        if !primary_model_ext.is_empty() {
-            for rel in &referenced_files {
-                let ext = rel
-                    .extension()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if !ext.is_empty() && ext == primary_model_ext {
-                    keep_primary_model_files.insert(rel.to_path_buf());
-                }
+    let mut keep_primary_model_files: HashSet<PathBuf> = HashSet::new();
+    if !primary_model_ext.is_empty() {
+        for rel in &referenced_files {
+            let ext = rel
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !ext.is_empty() && ext == primary_model_ext {
+                keep_primary_model_files.insert(rel.to_path_buf());
             }
         }
-
-        let manifest = Manifest {
-            project_name: project_name.clone(),
-            framework: framework.clone(),
-            version: version.clone(),
-            created_at,
-            model_file,
-            format: format_axis,
-            model_type: model_type_axis,
-            task: task_axis,
-            metadata: metadata_value,
-            hardware_requirements,
-            cron_jobs: Vec::new(),
-        };
-        let entries = collect_context_files(
-            &context_dir,
-            &output_path,
-            &primary_model_ext,
-            &keep_primary_model_files,
-        )?;
-        write_package_archive(PackageArchivePlan {
-            output_path,
-            manifest,
-            entries,
-            source_metadata_path: should_create_source_metadata.then_some(source_metadata_path),
-        })
-    };
-
-    // Prompts (above) ran without a spinner; show it here for the packaging work.
-    if interactive_metadata_setup {
-        run_with_loading("Building package", package)
-    } else {
-        package()
     }
+
+    let manifest = Manifest {
+        project_name: project_name.clone(),
+        framework: framework.clone(),
+        version: version.clone(),
+        created_at,
+        model_file,
+        format: format_axis,
+        model_type: model_type_axis,
+        task: task_axis,
+        metadata: metadata_value,
+        hardware_requirements,
+        cron_jobs: Vec::new(),
+    };
+    let entries = collect_context_files(
+        &context_dir,
+        &output_path,
+        &primary_model_ext,
+        &keep_primary_model_files,
+    )?;
+    write_package_archive(PackageArchivePlan {
+        output_path,
+        manifest,
+        entries,
+        source_metadata_path: should_create_source_metadata.then_some(source_metadata_path),
+    })
 }

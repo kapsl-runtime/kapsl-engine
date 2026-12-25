@@ -24,8 +24,10 @@ kapsl build ./qwen2.5-7b-instruct-q4_k_m.gguf --project-name qwen --output ./qwe
 kapsl run ./qwen.aimod
 ```
 
-At a terminal, the first build asks a few questions about the model and saves
-the answers in `metadata.json` next to it. Or pull a ready-made package
+At a terminal, the build asks what the command line leaves open (model type,
+task, serving backend and where it runs), each question with its usual answer marked, and saves
+the answers in `metadata.json` next to the model; `--yes` takes the marked
+answers. Or pull a ready-made package
 from the Kapsl library (`kapsl pull` opens a browser login when the registry
 asks for one):
 

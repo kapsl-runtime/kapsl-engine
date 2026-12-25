@@ -4,7 +4,7 @@ use super::{
     compare_pack_versions, AcceleratorPreference, BackendAccelerator, BackendRequest,
     BackendSource, BackendTarget, PackHostNeeds,
 };
-use crate::runtime::resources::Placement;
+use crate::runtime::resources::{pack_placements, Placement};
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use semver::{Version, VersionReq};
@@ -89,9 +89,10 @@ impl BackendSelector {
         }
     }
 
-    /// This selector for a load that asks to run in `placement`. A pack
-    /// whose manifest names a container image runs only in it, and a pack
-    /// that names none never runs in a container. `None` asks for nothing.
+    /// This selector for a load that asks to run in `placement`: it takes
+    /// only packs that run there ([`pack_placements`]). A pack whose manifest
+    /// names a container image runs only in it, and a pack that names none
+    /// never runs in a container. `None` asks for nothing.
     pub fn placing(&self, placement: Option<Placement>) -> Self {
         Self {
             placement,
@@ -343,19 +344,15 @@ impl BackendSelector {
 
     /// Why `pack` cannot run here, whatever it serves. `None` when it can.
     fn host_rejection(&self, pack: &PackManifest) -> Option<Rejection> {
-        match self.placement {
-            Some(Placement::Container) if !in_image(pack) => {
-                return Some(Rejection::Host(
-                    "names no container image to run with placement `container`".to_string(),
-                ));
-            }
-            Some(placement) if placement != Placement::Container && in_image(pack) => {
+        if let Some(placement) = self.placement {
+            let placements = pack_placements(pack);
+            if !placements.contains(&placement) {
                 return Some(Rejection::Host(format!(
-                    "runs in the container image its manifest names, so not with placement `{}`",
+                    "runs with placement {}, not `{}`",
+                    listed(&placements),
                     placement.as_str()
                 )));
             }
-            _ => {}
         }
         let profile = pack.accelerator_profile;
         if profile == AcceleratorProfile::Tensorrt && !self.accelerators.names(profile) {
@@ -468,6 +465,19 @@ fn built_for_cpu(pack: &PackManifest) -> bool {
 /// Whether `pack` runs in the container image its manifest names.
 fn in_image(pack: &PackManifest) -> bool {
     pack.container.is_some()
+}
+
+/// `placements` as a message lists them: `` `native` or `process` ``.
+fn listed(placements: &[Placement]) -> String {
+    let names: Vec<String> = placements
+        .iter()
+        .map(|placement| format!("`{}`", placement.as_str()))
+        .collect();
+    match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => "none".to_string(),
+    }
 }
 
 /// How a message names the request.

@@ -915,7 +915,7 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
             .unwrap_err(),
         format!(
             "the load request names backend `alpha`, but none of its packs can serve {SERVES}; \
-             rejected: alpha/cu12: names no container image to run with placement `container`"
+             rejected: alpha/cu12: runs with placement `process`, not `container`"
         )
     );
     let inside = [pack("alpha", "cu12-container", in_container)];
@@ -932,8 +932,7 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
                 .unwrap_err(),
             format!(
                 "automatic backend selection found no backend pack that can serve {SERVES}; \
-                 rejected: alpha/cu12-container: runs in the container image its manifest \
-                 names, so not with placement `{}`",
+                 rejected: alpha/cu12-container: runs with placement `container`, not `{}`",
                 placement.as_str()
             )
         );
