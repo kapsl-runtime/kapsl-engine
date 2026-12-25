@@ -241,6 +241,12 @@ pub(crate) struct Args {
     /// Also configurable via KAPSL_LLM_KV_COMPRESSION_BITS.
     #[arg(long, value_name = "BITS")]
     pub(crate) kv_compression_bits: Option<u8>,
+
+    /// Ask nothing and start with what the options and the packages say, as
+    /// in a pipe or under a service. Without it, `kapsl run` at a terminal
+    /// asks what they leave open. Also read from KAPSL_YES.
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
 }
 
 /// `--max-queue-wait-seconds`: a number of seconds, fractions allowed.

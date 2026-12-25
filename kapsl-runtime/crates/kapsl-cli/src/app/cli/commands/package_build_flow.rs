@@ -12,10 +12,14 @@
 //! The plain functions here decide which questions are asked, with which
 //! answers; only [`guide_build`] talks to the terminal.
 
+use super::guided::{
+    answered, backend_choices, command_line, placement_answers, placement_choices, read_offers,
+    runs_on,
+};
 use crate::app::cli::BuildCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_backend_host::{backends_serving, BackendOffer};
+use kapsl_backend_host::backends_serving;
 use kapsl_core::ModelContract;
 use kapsl_engine_core::runtime::model::{looks_like_model_file_path, BackendRequest};
 use kapsl_engine_core::runtime::resources::Placement;
@@ -25,7 +29,7 @@ use kapsl_packaging::{
     FORMAT_OPTIONS, MODEL_TYPE_OPTIONS,
 };
 use kapsl_terminal::prompt::{self, Choice, PromptError};
-use kapsl_terminal::{run_with_loading, Ansi};
+use kapsl_terminal::Ansi;
 use std::path::{Path, PathBuf};
 
 /// What a build packages: a directory with the model and its files, or one
@@ -321,18 +325,8 @@ pub(super) fn guide_build(
         .as_ref()
         .is_some_and(|backend| backend.pack_id().is_some());
     if backend_open || (names_backend && placement_open) {
-        let offers = match run_with_loading("Reading the backend packs", || {
-            backends_serving(&contract).map_err(|error| error.to_string())
-        }) {
-            Ok(offers) => Some(offers),
-            Err(error) => {
-                eprintln!(
-                    "  {}",
-                    Ansi::new().dim(&format!("The backend packs cannot be listed: {error}"))
-                );
-                None
-            }
-        };
+        // A build has no --offline: KAPSL_OFFLINE keeps it off the network.
+        let offers = read_offers(|| backends_serving(&contract, false));
         if backend_open {
             let backend = match &offers {
                 Some(offers) => {
@@ -356,10 +350,7 @@ pub(super) fn guide_build(
             .or(given.serving_backend.clone());
         if let (true, Some(offers), Some(backend)) = (placement_open, &offers, backend) {
             if let Some(placements) = placement_choices(offers, &backend) {
-                let choices: Vec<Choice> = placements
-                    .iter()
-                    .map(|placement| Choice::new(placement.as_str(), placement.described()))
-                    .collect();
+                let choices = placement_answers(&placements);
                 let picked = ask(prompt::select("Placement", &choices, 0))?;
                 asked = true;
                 args.placement = Some(placements[picked]);
@@ -398,10 +389,7 @@ pub(super) fn guide_build(
 /// The answer of a question, or the error that ends the build: a cancelled
 /// question writes nothing.
 fn ask<T>(answer: Result<T, PromptError>) -> Result<T, DynError> {
-    answer.map_err(|error| match error {
-        PromptError::Cancelled => dyn_error_from_message("Build cancelled; nothing was written."),
-        PromptError::Io(error) => error.into(),
-    })
+    answered(answer, "Build cancelled; nothing was written.")
 }
 
 fn not_empty(answer: &str) -> Result<(), String> {
@@ -500,50 +488,6 @@ fn task_choices(model_type: &str, detected: Option<&str>) -> (Vec<Choice>, usize
     (choices, marked)
 }
 
-/// The backends to pick from, `auto` first and marked: then each backend
-/// with a pack that serves the model, in `placement` when one is given.
-fn backend_choices(offers: &[BackendOffer], placement: Option<Placement>) -> Vec<Choice> {
-    let mut choices = vec![Choice::new(
-        BackendRequest::Auto.as_str(),
-        "the engine picks the pack that fits the host it runs on",
-    )];
-    choices.extend(
-        offers
-            .iter()
-            .filter(|offer| placement.is_none_or(|placement| offer.placements.contains(&placement)))
-            .map(|offer| {
-                Choice::new(
-                    offer.backend.as_str(),
-                    format!("runs {}", placements_named(&offer.placements)),
-                )
-            }),
-    );
-    choices
-}
-
-/// The placements to pick from for `backend`, the first marked. `None` when
-/// there is nothing to choose: under `auto` the pack is chosen where the
-/// model is loaded, and a backend whose packs run in one placement runs there
-/// anyway.
-fn placement_choices(offers: &[BackendOffer], backend: &BackendRequest) -> Option<Vec<Placement>> {
-    let id = backend.pack_id()?;
-    let placements = &offers.iter().find(|offer| offer.is_named(id))?.placements;
-    (placements.len() > 1).then(|| placements.clone())
-}
-
-/// `native or process`, for a backend's note.
-fn placements_named(placements: &[Placement]) -> String {
-    let names: Vec<&str> = placements
-        .iter()
-        .map(|placement| placement.as_str())
-        .collect();
-    match names.split_last() {
-        None => "nowhere this engine knows".to_string(),
-        Some((last, [])) => last.to_string(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-    }
-}
-
 /// The backend a package's metadata names at `serving.backend` or
 /// `serving.backend_pack`. As at load time, a backend named in one stands
 /// over `auto` in the other.
@@ -611,14 +555,7 @@ fn shown_build(
 
 /// What the build will build, for the person to check before it does.
 fn summary_lines(args: &BuildCommandArgs, model: &Path, contract: &ModelContract) -> Vec<String> {
-    let runs = match (args.serving_backend.as_ref(), args.placement) {
-        (Some(BackendRequest::Pack(id)), Some(placement)) => {
-            format!("{id}, {}", placement.as_str())
-        }
-        (Some(BackendRequest::Pack(id)), None) => format!("{id}, where its pack runs"),
-        (_, Some(placement)) => format!("auto, {}", placement.as_str()),
-        (_, None) => "auto, chosen when the model is loaded".to_string(),
-    };
+    let runs = runs_on(args.serving_backend.as_ref(), args.placement);
     let model = args
         .model
         .clone()
@@ -648,10 +585,8 @@ fn equivalent_command(args: &BuildCommandArgs) -> String {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
     }
-    let mut words = vec!["kapsl".to_string(), "build".to_string()];
-    if let Some(context) = path(&args.context) {
-        words.push(quoted(&context));
-    }
+    let mut words = vec!["build".to_string()];
+    words.extend(path(&args.context));
     let options = [
         ("--model", path(&args.model)),
         ("--project-name", args.project_name.clone()),
@@ -677,44 +612,18 @@ fn equivalent_command(args: &BuildCommandArgs) -> String {
     for (option, value) in options {
         if let Some(value) = value {
             words.push(option.to_string());
-            words.push(quoted(&value));
+            words.push(value);
         }
     }
     words.push("--yes".to_string());
-    words.join(" ")
-}
-
-/// `word` as a shell reads it back: as it is when no shell treats any of its
-/// characters specially, else in single quotes.
-fn quoted(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.chars().all(|character| {
-            character.is_ascii_alphanumeric()
-                || "-_./:=+".contains(character)
-                || (cfg!(windows) && character == '\\')
-        });
-    if plain {
-        word.to_string()
-    } else if cfg!(windows) {
-        // PowerShell doubles a quote inside single quotes.
-        format!("'{}'", word.replace('\'', "''"))
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
+    command_line(words)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::cli::commands::test_support::labels;
     use clap::Parser;
-
-    fn offer(backend: &str, aliases: &[&str], placements: &[Placement]) -> BackendOffer {
-        BackendOffer {
-            backend: backend.to_string(),
-            aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
-            placements: placements.to_vec(),
-        }
-    }
 
     fn contract(format: &str, model_type: &str, task: &str) -> ModelContract {
         ModelContract {
@@ -722,10 +631,6 @@ mod tests {
             model_type: model_type.to_string(),
             task: task.to_string(),
         }
-    }
-
-    fn labels(choices: &[Choice]) -> Vec<&str> {
-        choices.iter().map(|choice| choice.label.as_str()).collect()
     }
 
     fn build_args(arguments: &[&str]) -> BuildCommandArgs {
@@ -955,68 +860,6 @@ mod tests {
     }
 
     #[test]
-    fn the_backends_are_auto_and_the_ones_with_a_pack_for_the_model() {
-        let offers = [
-            offer(
-                "llama-cpp",
-                &["llama.cpp", "llama_cpp"],
-                &[Placement::Native, Placement::Process],
-            ),
-            offer("vllm", &[], &[Placement::Process]),
-        ];
-        let choices = backend_choices(&offers, None);
-        assert_eq!(labels(&choices), ["auto", "llama-cpp", "vllm"]);
-        assert_eq!(choices[1].note, "runs native or process");
-        assert_eq!(choices[2].note, "runs process");
-        // --placement keeps the backends that run there.
-        let choices = backend_choices(&offers, Some(Placement::Native));
-        assert_eq!(labels(&choices), ["auto", "llama-cpp"]);
-        let choices = backend_choices(&offers, Some(Placement::Container));
-        assert_eq!(labels(&choices), ["auto"]);
-    }
-
-    #[test]
-    fn a_placement_is_asked_only_where_a_backend_runs_in_several() {
-        let offers = [
-            offer(
-                "llama-cpp",
-                &["llama_cpp"],
-                &[Placement::Native, Placement::Process],
-            ),
-            offer("vllm", &[], &[Placement::Process]),
-            offer(
-                "transformers",
-                &[],
-                &[Placement::Process, Placement::Container],
-            ),
-        ];
-        // A backend is found by an alias too.
-        let llama = BackendRequest::parse("llama_cpp").unwrap();
-        assert_eq!(
-            placement_choices(&offers, &llama),
-            Some(vec![Placement::Native, Placement::Process])
-        );
-        let transformers = BackendRequest::parse("transformers").unwrap();
-        assert_eq!(
-            placement_choices(&offers, &transformers),
-            Some(vec![Placement::Process, Placement::Container])
-        );
-        // vllm runs in a process only, auto leaves the choice to the load,
-        // and a backend no pack offers has nothing to choose from.
-        let vllm = BackendRequest::parse("vllm").unwrap();
-        assert_eq!(placement_choices(&offers, &vllm), None);
-        assert_eq!(placement_choices(&offers, &BackendRequest::Auto), None);
-        let unknown = BackendRequest::parse("nobody").unwrap();
-        assert_eq!(placement_choices(&offers, &unknown), None);
-
-        assert_eq!(placements_named(&[Placement::Process]), "process");
-        assert_eq!(
-            placements_named(&Placement::ALL),
-            "native, process or container"
-        );
-    }
-
-    #[test]
     fn the_package_metadata_names_the_backend_and_placement() {
         let metadata = serde_json::json!({
             "serving": {"backend": "Llama_CPP", "placement": "process"}
@@ -1154,15 +997,5 @@ mod tests {
             equivalent_command(&args),
             r#"kapsl build model.gguf --project-name 'my model' --metadata-json '{"team":"inference"}' --yes"#
         );
-        assert_eq!(quoted("plain-1.0"), "plain-1.0");
-        assert_eq!(quoted("a,b"), "'a,b'");
-        assert_eq!(quoted(""), "''");
-        if cfg!(windows) {
-            assert_eq!(quoted(r".\models\qwen"), r".\models\qwen");
-            assert_eq!(quoted("it's"), "'it''s'");
-        } else {
-            assert_eq!(quoted(r".\models"), r"'.\models'");
-            assert_eq!(quoted("it's"), r"'it'\''s'");
-        }
     }
 }

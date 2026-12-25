@@ -11,7 +11,8 @@
 //! - `pack_route`: the pack the signed index chooses for a model
 //! - `bundle`: offline bundles (`kapsl bundle`)
 //! - `selection`: `kapsl backend-plan`
-//! - `offers`: the backends the guided `kapsl build` offers for a model
+//! - `offers`: the backends the guided `kapsl build` and `kapsl run` offer
+//!   for a model
 
 mod bundle;
 #[cfg(test)]

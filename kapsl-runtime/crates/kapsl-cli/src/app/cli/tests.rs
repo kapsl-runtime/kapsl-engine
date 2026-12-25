@@ -307,6 +307,39 @@ fn build_takes_a_placement_and_yes() {
 }
 
 #[test]
+fn run_takes_yes_to_ask_nothing() {
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert!(!args.yes, "a run at a terminal asks by default");
+
+    for yes in ["--yes", "-y"] {
+        let cli = Cli::try_parse_from(["kapsl", "run", yes]).unwrap();
+        let Some(KapslCommand::Run(args)) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.yes);
+        assert!(args.input.is_empty());
+
+        // `kapsl` without a subcommand runs too, and the runtime reads the
+        // command line again without `run`.
+        let cli = Cli::try_parse_from(["kapsl", yes, "--model", "a.aimod"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.run.yes);
+        assert_eq!(cli.run.model, [PathBuf::from("a.aimod")]);
+        let argv: Vec<String> = ["kapsl", "run", "a.aimod", yes]
+            .map(str::to_string)
+            .to_vec();
+        let (args, _) =
+            super::parse_runtime_args_and_matches(&super::runtime_argv_from_invocation(&argv))
+                .unwrap();
+        assert!(args.yes);
+        assert_eq!(args.input, [PathBuf::from("a.aimod")]);
+    }
+}
+
+#[test]
 fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let cli =
         Cli::try_parse_from(["kapsl", "run", "a.aimod", "--serving-backend", "vllm"]).unwrap();

@@ -1,7 +1,7 @@
-//! The backends a model can be packaged for, as the guided `kapsl build`
-//! offers them: each backend of the signed index with a pack that serves the
-//! model's format, model type and task on some host, and the placements its
-//! packs run in.
+//! The backends a model can be packaged or run with, as the guided
+//! `kapsl build` and `kapsl run` offer them: each backend of the signed index
+//! with a pack that serves the model's format, model type and task on some
+//! host, and the placements its packs run in.
 
 use crate::manager::{BackendManager, SignedPackCatalog};
 use kapsl_core::ModelContract;
@@ -34,9 +34,13 @@ impl BackendOffer {
 /// The backends of this release's signed index with a pack that serves
 /// `contract` on some host, sorted by id. The index is read as
 /// `kapsl backend-plan` reads it: fetched when there is no fresh copy, and
-/// only the cached copy when Kapsl is offline (`KAPSL_OFFLINE`).
-pub fn backends_serving(contract: &ModelContract) -> Result<Vec<BackendOffer>, DynError> {
-    let manager = BackendManager::from_env(false)?;
+/// only the cached copy when Kapsl is offline (`offline`, as
+/// `kapsl run --offline` is, or `KAPSL_OFFLINE`).
+pub fn backends_serving(
+    contract: &ModelContract,
+    offline: bool,
+) -> Result<Vec<BackendOffer>, DynError> {
+    let manager = BackendManager::from_env(offline)?;
     let packs = SignedPackCatalog::new(manager.clone()).candidates()?;
     // Only what a pack serves is compared, so any host will do.
     let any_host = BackendTarget {

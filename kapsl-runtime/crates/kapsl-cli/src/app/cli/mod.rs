@@ -38,14 +38,21 @@ pub(crate) struct Cli {
 #[derive(Subcommand, Debug)]
 pub(crate) enum KapslCommand {
     /// Start the inference server and load one or more model packages
+    ///
+    /// At a terminal, `kapsl run` asks what its options and the packages'
+    /// metadata leave open: the model when none is named (a package or
+    /// bundle in the current directory, or none), the serving backend and
+    /// where it runs, and the HTTP port. It then prints the command line that
+    /// starts the same runtime without questions. --yes or KAPSL_YES asks
+    /// nothing; in a pipe, on CI or under a service nothing is asked.
     Run(Args),
     /// Package a model file or directory into a portable .aimod archive
     ///
     /// At a terminal, `kapsl build` asks what its options and the context's
     /// metadata.json leave open, each question with the answer it would take
     /// marked first, then prints the command line that builds the same
-    /// package without questions. --yes takes the marked answers; in a pipe
-    /// or on CI nothing is asked.
+    /// package without questions. --yes or KAPSL_YES takes the marked
+    /// answers; in a pipe or on CI nothing is asked.
     Build(BuildCommandArgs),
     /// Create a self-contained model and backend bundle for offline deployment
     Bundle(BundleCommandArgs),

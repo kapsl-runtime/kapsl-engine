@@ -85,6 +85,9 @@ docker run --rm --gpus all \
   run --model /models/model.aimod --http-bind 0.0.0.0
 ```
 
+The images set `KAPSL_YES=1`, so `kapsl run` asks no questions in a container,
+with a terminal (`-t`) or without.
+
 Release tags are `<version>-cpu`, `<version>-cuda`, and `<version>-tensorrt`.
 `latest` always points to the CPU image, so pulling Kapsl never downloads
 NVIDIA libraries implicitly. Stable releases update `latest`, `latest-cpu`,
@@ -160,6 +163,10 @@ EnvironmentFile=/etc/kapsl/tokens.env
 [Install]
 WantedBy=multi-user.target
 ```
+
+A service has no terminal, so `kapsl run` asks nothing. Started unattended on
+a terminal, for example in a detached `tmux`, it needs `--yes` or
+`KAPSL_YES=1`, or it waits for answers.
 
 `/etc/kapsl/tokens.env` holds `KAPSL_API_TOKEN_ADMIN=...` and any other role
 tokens, readable only by the service user. Adjust the binary path: the shell

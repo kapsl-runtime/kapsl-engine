@@ -48,6 +48,7 @@ fn test_state_dir_namespaces_runtime_state_paths() {
         reclaim_on_pressure: false,
         shm_size_mb: None,
         kv_compression_bits: Some(3_u8),
+        yes: false,
     };
 
     let layout = resolve_runtime_state_layout(args.state_dir.as_deref());
