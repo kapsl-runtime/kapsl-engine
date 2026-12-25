@@ -316,6 +316,35 @@ class BuildPlanTests(TestCase):
         self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
         self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
 
+    def test_every_managed_pack_gets_an_image_built_from_it(self):
+        # docker/backend/Dockerfile installs a pack's own bootstrap payload.
+        # Every managed pack a release packages gets its image and no other
+        # pack does: the contract runs only managed packs in a container.
+        for stable in (True, False):
+            managed = {item["component"] for item in build.components(stable)
+                       if item["component"] in ("vllm", "sglang")
+                       or item["component"].startswith("transformers-")}
+            self.assertEqual(managed, {"vllm", "sglang", "transformers-cpu", "transformers-cu130"})
+        block = job(workflow("build-linux-accelerators"), "backend-images")
+        self.assertIn("needs: [prepare, components]", block)
+        self.assertIn("if: '!inputs.cache_only'", block)
+        # Not pushed and not used yet, so it cannot stop a release.
+        self.assertIn("continue-on-error: true", block)
+        self.assertNotIn("permissions:", block)
+        self.assertIn("name: build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
+        self.assertIn(".github/scripts/build-backend-image.sh", block)
+        rows = re.findall(r"- \{component: ([\w-]+), archive: ([\w-]+), backend: (\w+), profile: ([\w-]+)\}",
+                          block)
+        self.assertEqual({row[0] for row in rows}, managed)
+        script = (ROOT / ".github/scripts/build-backend-image.sh").read_text()
+        for component, archive, backend, profile in rows:
+            with self.subTest(component=component):
+                self.assertEqual(archive, f"kapsl-backend-{component}")
+                self.assertIn(f"  {backend}/{profile}) module=", script)
+        # The base is pinned like every image a pack names: by digest.
+        dockerfile = (ROOT / "docker/backend/Dockerfile").read_text()
+        self.assertRegex(dockerfile, r"(?m)^ARG BASE_IMAGE=[^\s@]+@sha256:[0-9a-f]{64}$")
+
     def test_the_llama_cpp_packs_build_on_the_oldest_supported_linux(self):
         # Linked on Ubuntu 22.04 they needed GLIBCXX_3.4.30, which the RHEL 9
         # family lacks (engine #574); the rest keep the Ubuntu image and its caches.
