@@ -155,7 +155,12 @@ impl RuntimeBootstrap {
         ));
         let fail_fast = self.config.startup_fail_fast;
         self.config.kv_control.validate(&self.config.transport)?;
-        install_pack_hosts(&mut self.config, &startup_plans, &resources)?;
+        install_pack_hosts(
+            &mut self.config,
+            &startup_plans,
+            &resources,
+            &self.device_info,
+        )?;
         let kv_control_task = self.config.kv_control.start(&resources).await?;
 
         let auto_scaler = Arc::new(RwLock::new(AutoScaler::new()));
@@ -408,6 +413,7 @@ fn install_pack_hosts(
     config: &mut ResolvedRuntimeConfig,
     startup_plans: &[(PathBuf, ModelLoadPlan)],
     resources: &RuntimeResources,
+    device_info: &DeviceInfo,
 ) -> Result<(), DynError> {
     resources.install_pack_host(NativePackHost::shared())?;
     let a_startup_pack_takes_kv = cfg!(unix)
@@ -417,6 +423,7 @@ fn install_pack_hosts(
     let managed = if config.kv_control.socket_path.is_some() || a_startup_pack_takes_kv {
         let prepared = ManagedPackHost::prepare(
             config.state_dir.as_deref(),
+            &device_info.devices,
             config.kv_control.socket_path.as_deref(),
             config.kv_control.lease_ttl_ms,
         )?;
@@ -425,7 +432,7 @@ fn install_pack_hosts(
             .adopt_control_socket(&prepared.control_socket);
         prepared.host
     } else {
-        ManagedPackHost::new(config.state_dir.as_deref())?
+        ManagedPackHost::new(config.state_dir.as_deref(), &device_info.devices)?
     };
     resources.install_pack_host(managed)?;
     Ok(())

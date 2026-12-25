@@ -809,6 +809,62 @@ async fn hosts_asked(
     Ok((packs(&native), packs(&managed)))
 }
 
+#[test]
+fn a_pack_in_a_container_image_runs_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let in_image = pack("fake-image", "managed", "cpu", |manifest| {
+        manifest["container"] = json!({
+            "image": format!("registry.example.com/fake@sha256:{}", "4".repeat(64)),
+            "image_bytes": 1
+        });
+    });
+    let catalog = ScriptedCatalog::new(vec![
+        in_image,
+        pack("fake-managed", "managed", "cpu", |_| {}),
+    ]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cpu")));
+    let package_of = |serving: Value| package(dir.path(), fake_model(serving));
+    let asking =
+        |placement| ModelLoadOptions::new("data-parallel", 1).with_placement(Some(placement));
+
+    // Where the load names no placement, the pack runs in its image.
+    let on_image = package_of(json!({ "backend": "fake-image" }));
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &on_image, None)
+        .unwrap();
+    assert_eq!(plan.runs_in(), Placement::Container);
+    let plan = planner
+        .prepare(
+            MODEL_ID,
+            MODEL_ID,
+            0,
+            &on_image,
+            Some(&asking(Placement::Container)),
+        )
+        .unwrap();
+    assert_eq!(plan.runs_in(), Placement::Container);
+
+    // Its program is in the image, not on this system.
+    assert_eq!(
+        refusal(&planner, &on_image, Some(&asking(Placement::Process))),
+        "Backend selection rejected model 7 replica 0: backend pack fake-image/cpu runs in the \
+         container image its manifest names; its placement is `container`"
+    );
+
+    // A pack that brings its program without an image runs in a process.
+    let on_program = package_of(json!({ "backend": "fake-managed" }));
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &on_program, None)
+        .unwrap();
+    assert_eq!(plan.runs_in(), Placement::Process);
+    assert_eq!(
+        refusal(&planner, &on_program, Some(&asking(Placement::Container))),
+        "Backend selection rejected model 7 replica 0: backend pack fake-managed/cpu names no \
+         container image, so it does not run in a container"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_runs_where_its_load_asks() {
     let dir = tempfile::tempdir().unwrap();
@@ -875,7 +931,7 @@ async fn a_replica_runs_where_its_load_asks() {
          `container`"
     );
 
-    // No host of this engine starts containers.
+    // A pack that names no container image does not run in a container.
     assert_eq!(
         hosts_asked(
             &planner,
@@ -885,8 +941,8 @@ async fn a_replica_runs_where_its_load_asks() {
         )
         .await
         .unwrap_err(),
-        "backend pack fake-native/cpu cannot run in a container here: this engine has no host \
-         for that placement"
+        "Backend selection rejected model 7 replica 0: backend pack fake-native/cpu names no \
+         container image, so it does not run in a container"
     );
 
     // A placement the engine does not know is refused with the ones it knows.

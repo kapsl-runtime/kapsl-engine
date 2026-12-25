@@ -25,6 +25,8 @@ use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod containers;
 mod elastic;
 mod runner;
 mod runtime;
@@ -110,6 +112,15 @@ fn signed_manifest() -> PackManifest {
     .unwrap()
 }
 
+/// The manifest of the model package the fixture loads.
+fn package() -> Manifest {
+    serde_json::from_value(json!({
+        "project_name": "demo", "framework": "onnx", "version": "1.0",
+        "created_at": "2026-09-10", "model_file": "model.onnx"
+    }))
+    .unwrap()
+}
+
 /// What an adapter that keeps the manifest's promises says about itself.
 fn descriptor_of(manifest: &PackManifest) -> Descriptor {
     let capabilities = Capabilities {
@@ -170,6 +181,7 @@ struct Fixture {
     host: Arc<ManagedPackHost>,
     resources: Arc<RuntimeResources>,
     metrics: KapslMetrics,
+    model_path: PathBuf,
     /// The engine's KV settings of the packages the fixture loads.
     kv_serving: std::sync::Mutex<KvServing>,
 }
@@ -249,6 +261,7 @@ impl Fixture {
 
         let host = ManagedPackHost::build(
             Some(&directory.path().join("state")),
+            &[],
             kv.then_some((None, 30_000)),
             supervision,
             elastic_memory,
@@ -273,6 +286,7 @@ impl Fixture {
             host,
             resources,
             metrics: KapslMetrics::new(&Arc::new(prometheus::Registry::new())),
+            model_path: PathBuf::from("model.onnx"),
             kv_serving: std::sync::Mutex::default(),
         }
     }
@@ -288,11 +302,7 @@ impl Fixture {
         settings: Value,
         tensor_parallel_size: usize,
     ) -> Result<Box<dyn Engine>, String> {
-        let package: Manifest = serde_json::from_value(json!({
-            "project_name": "demo", "framework": "onnx", "version": "1.0",
-            "created_at": "2026-09-10", "model_file": "model.onnx"
-        }))
-        .unwrap();
+        let package = package();
         let overrides = settings
             .as_object()
             .unwrap()
@@ -310,7 +320,7 @@ impl Fixture {
                 settings: &settings,
                 kv: *self.kv_serving.lock().unwrap(),
                 manifest: &package,
-                model_path: Path::new("model.onnx"),
+                model_path: &self.model_path,
                 model_id,
                 replica_id,
                 device_ids: &[],
@@ -1171,6 +1181,7 @@ impl AdapterLauncher for UnprovenStops {
             }),
             answers: launched.answers,
             commands: launched.commands,
+            devices: launched.devices,
         })
     }
 }

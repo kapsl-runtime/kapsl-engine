@@ -6,21 +6,22 @@
 //! and the group is the unit whose exit the engine proves before it frees
 //! the memory the replica held.
 
+use super::device_numbers::DeviceNumbers;
 use super::launcher::{AdapterLauncher, LaunchedAdapter, RunningAdapter};
 use crate::child_output::drain_child_output;
 use parking_lot::Mutex;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
 /// The argument that tells a pack's entrypoint to speak `kapsl-managed-v1`.
-const PROTOCOL_ARGUMENT: &str = "--kapsl-managed-protocol=1";
+pub(super) const PROTOCOL_ARGUMENT: &str = "--kapsl-managed-protocol=1";
 
 /// How long a process group gets to exit after it is asked to.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -52,6 +53,60 @@ pub(crate) struct AdapterProcessSpec {
     pub(crate) stop_grace: Duration,
 }
 
+/// A child process whose standard streams are the connection to an adapter.
+pub(super) struct Connected {
+    pub(super) child: Child,
+    pub(super) answers: ChildStdout,
+    pub(super) commands: ChildStdin,
+    pub(super) diagnostics: ChildStderr,
+}
+
+/// Start `command`, in a process group of its own where the system has them.
+pub(super) fn spawn_connected(command: &mut Command) -> io::Result<Connected> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    Ok(Connected {
+        commands: child.stdin.take().expect("stdin was piped"),
+        answers: child.stdout.take().expect("stdout was piped"),
+        diagnostics: child.stderr.take().expect("stderr was piped"),
+        child,
+    })
+}
+
+/// The adapter's log, which only the engine's user can read.
+pub(super) fn open_log(path: &Path) -> io::Result<File> {
+    let mut log = OpenOptions::new();
+    log.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log.mode(0o600);
+    }
+    log.open(path)
+}
+
+/// Copy the adapter's standard error to its log until it ends.
+pub(super) fn archive_diagnostics(
+    diagnostics: ChildStderr,
+    log: File,
+    label: &str,
+) -> io::Result<()> {
+    let log = Arc::new(std::sync::Mutex::new(log));
+    let label = label.to_string();
+    std::thread::Builder::new()
+        .name("kapsl-adapter-stderr".to_string())
+        .spawn(move || drain_child_output(diagnostics, log, &label, "stderr"))?;
+    Ok(())
+}
+
 /// Starts adapters as processes of this system.
 pub(crate) struct ProcessLauncher;
 
@@ -62,6 +117,7 @@ impl AdapterLauncher for ProcessLauncher {
             adapter: Box::new(process),
             answers: Box::new(answers),
             commands: Box::new(commands),
+            devices: DeviceNumbers::Engine,
         })
     }
 }
@@ -78,33 +134,19 @@ impl AdapterProcess {
     /// Start the adapter. Returns it with its standard output, where its
     /// answers arrive, and its standard input, where commands go.
     pub(crate) fn spawn(spec: &AdapterProcessSpec) -> io::Result<(Self, ChildStdout, ChildStdin)> {
-        let mut log = OpenOptions::new();
-        log.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            log.mode(0o600);
-        }
-        let log = Arc::new(std::sync::Mutex::new(log.open(&spec.log_path)?));
-
+        let log = open_log(&spec.log_path)?;
         let mut command = Command::new(&spec.entrypoint);
         command
             .args(&spec.arguments)
             .arg(PROTOCOL_ARGUMENT)
             .current_dir(&spec.working_dir)
-            .envs(spec.environment.iter().cloned())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command.spawn()?;
-        let commands = child.stdin.take().expect("stdin was piped");
-        let answers = child.stdout.take().expect("stdout was piped");
-        let diagnostics = child.stderr.take().expect("stderr was piped");
+            .envs(spec.environment.iter().cloned());
+        let Connected {
+            child,
+            answers,
+            commands,
+            diagnostics,
+        } = spawn_connected(&mut command)?;
         let id = child.id();
         let process = Self {
             child: Mutex::new(child),
@@ -113,11 +155,8 @@ impl AdapterProcess {
             stop_grace: spec.stop_grace,
         };
 
-        let label = spec.label.clone();
         // On failure `process` is dropped, which stops the adapter.
-        std::thread::Builder::new()
-            .name(format!("kapsl-adapter-{id}-stderr"))
-            .spawn(move || drain_child_output(diagnostics, log, &label, "stderr"))?;
+        archive_diagnostics(diagnostics, log, &spec.label)?;
         log::info!(
             "Started adapter {} as process {id}, log {}",
             spec.label,
