@@ -4,7 +4,7 @@ use crate::runtime::memory::{KvGrowthDemand, MemoryAdmissionFailure, MemorySnaps
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 use crate::runtime::model::load_plan::{ModelLoadOptions, ModelLoadPlan, ModelLoadPlanner};
-use crate::runtime::resources::{CpuThreadBudget, LifecycleStage, Placement, RuntimeResources};
+use crate::runtime::resources::{CpuThreadBudget, ReplicaStatus, RuntimeResources};
 use crate::DynError;
 use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_api::EngineHandle;
@@ -158,19 +158,20 @@ impl ModelRuntime {
         &self.shared_metrics
     }
 
-    /// Where the backend of one replica of a model runs, and where the
-    /// replica is in its life. `None` for a replica no pack host runs, such
-    /// as one that is not loaded.
-    pub fn replica_state(
-        &self,
-        base_model_id: u32,
-        replica_id: u32,
-    ) -> Option<(Placement, LifecycleStage)> {
+    /// Where the backend of one replica of a model runs, where the replica
+    /// is in its life, and the process or container its backend runs in.
+    /// `None` for a replica no pack host runs, such as one that is not
+    /// loaded.
+    pub fn replica_state(&self, base_model_id: u32, replica_id: u32) -> Option<ReplicaStatus> {
         self.resources
             .replica_lifecycles(base_model_id)
             .into_iter()
             .find(|replica| replica.replica_id() == replica_id)
-            .map(|replica| (replica.placement(), replica.stage()))
+            .map(|replica| ReplicaStatus {
+                placement: replica.placement(),
+                stage: replica.stage(),
+                running: replica.running(),
+            })
     }
 
     pub(crate) async fn reclaim_for_load(

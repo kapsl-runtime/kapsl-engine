@@ -261,6 +261,16 @@ fn the_adapter_talks_through_the_container_and_its_exit_is_the_containers() {
     let mut answer = String::new();
     BufReader::new(answers).read_line(&mut answer).unwrap();
     assert_eq!(answer, "got hello\n");
+    // A person finds the adapter by its container's name or ID, and sees
+    // the image as the pack pins it.
+    match adapter.running() {
+        Some(RunningBackend::Container { name, id, image }) => {
+            assert!(has(&pack.docker.created_with(), "--name", &name), "{name}");
+            assert_eq!(id, format!("{:064x}", 1));
+            assert_eq!(image, IMAGE);
+        }
+        other => panic!("the adapter runs in no container: {other:?}"),
+    }
     assert_eq!(wait_for_exit(&*adapter).code(), Some(3));
     pack.wait_for_log(&format!("in {}", pack.path("replica").display()));
 

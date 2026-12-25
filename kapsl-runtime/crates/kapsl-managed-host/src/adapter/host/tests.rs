@@ -13,7 +13,7 @@ use kapsl_engine_api::{
 };
 use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing, LiveResize};
 use kapsl_engine_core::runtime::model::{InstalledPack, PackSettings, SettingOverride};
-use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement};
+use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement, RunningBackend};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_kv_abi::KvCoordinator as _;
 use kapsl_managed_abi::{Capabilities, Descriptor, Method};
@@ -1637,11 +1637,19 @@ async fn stopping_a_model_stops_the_adapters_of_its_replicas() {
         assert_eq!(lifecycle.placement(), Placement::Process);
         // Spun up, and no model is loaded.
         assert_eq!(lifecycle.stage(), LifecycleStage::Starting);
+        // Its adapter runs in a process of its own.
+        assert!(matches!(
+            lifecycle.running(),
+            Some(RunningBackend::Process { pid }) if pid != std::process::id()
+        ));
     }
     assert_eq!(lifecycles[0].idle(), TearDown::Proven);
     assert_eq!(lifecycles[0].stage(), LifecycleStage::Idle);
     assert_eq!(lifecycles[1].tear_down(), TearDown::Proven);
     assert_eq!(lifecycles[1].stage(), LifecycleStage::Gone);
+    // A replica that is stopped runs in nothing.
+    assert_eq!(lifecycles[0].running(), None);
+    assert_eq!(lifecycles[1].running(), None);
     assert!(first.health_check().is_err());
     assert!(second.health_check().is_err());
     other.health_check().unwrap();

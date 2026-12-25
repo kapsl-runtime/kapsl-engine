@@ -11,6 +11,7 @@ use kapsl_engine_api::{
     BatchingPolicy, EngineError, EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology,
     MemoryReport,
 };
+use kapsl_engine_core::runtime::resources::RunningBackend;
 use kapsl_managed_abi::{
     Admission, Command, Descriptor, ElasticAllocation, ErrorCode, Initialize, InstanceIdentity,
     Request, Response,
@@ -107,6 +108,11 @@ impl AdapterSession {
     /// The adapter's exit status, if it has exited.
     pub(crate) fn exit_status(&self) -> io::Result<Option<ExitStatus>> {
         self.adapter.try_wait()
+    }
+
+    /// The process or the container the adapter was started in.
+    pub(crate) fn running(&self) -> Option<RunningBackend> {
+        self.adapter.running()
     }
 
     /// The engine's error for a command that did not get its answer.

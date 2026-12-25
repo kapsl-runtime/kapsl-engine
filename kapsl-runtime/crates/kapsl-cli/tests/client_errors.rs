@@ -135,6 +135,7 @@ fn an_unreachable_runtime_is_one_readable_error() {
     let unreachable = format!("cannot reach a Kapsl runtime at http://127.0.0.1:{port} (");
     for (args, prefix) in [
         (&["list"][..], ""),
+        (&["show", "qwen"][..], ""),
         (&["try", "bge", "a cat"][..], ""),
         (&["remove-model", "2"][..], "Failed to remove model 2: "),
         (
@@ -162,6 +163,10 @@ fn a_missing_token_names_the_token_each_command_needs() {
     };
     let reader = hint("a reader", "KAPSL_API_TOKEN_READER");
     assert_eq!(error_line(&["list"], port), format!("error: {reader}"));
+    assert_eq!(
+        error_line(&["show", "qwen"], port),
+        format!("error: {reader}")
+    );
     assert_eq!(
         error_line(&["try", "bge", "a cat"], port),
         format!("error: {reader}")

@@ -15,7 +15,7 @@ mod session;
 mod target;
 mod tensor;
 
-use super::model_choice::choose_model;
+use super::model_choice::choose_listed_model;
 use super::runtime_client::RuntimeConnectionArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
@@ -92,16 +92,13 @@ pub(crate) fn execute_try_command(args: TryCommandArgs) -> Result<(), DynError> 
     }
 
     let models = client.list_models()?;
-    let names = target::model_names(&models);
-    let chosen = choose_model(
-        &names,
+    let model = choose_listed_model(
+        &models,
         client.base_url(),
         args.model.as_deref(),
         kapsl_terminal::prompt::can_ask(),
         "try",
     )?;
-    let model = target::find_model(&models, &chosen)
-        .ok_or_else(|| dyn_error_from_message(format!("The model '{chosen}' is not loaded.")))?;
     let mode = target::mode_for(model, request_body.is_some()).map_err(dyn_error_from_message)?;
     let trial = Trial {
         client,
