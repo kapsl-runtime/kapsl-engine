@@ -1,0 +1,90 @@
+name: Publish backend images
+
+# The container image of each managed pack a release packaged
+# (docker/backend/Dockerfile), built from the pack of the same run, run the
+# way the engine starts a container pack, and pushed to
+# ghcr.io/kapsl-runtime/kapsl-backend, a public package, as
+# <version>-<backend>-<profile>. The beta and stable pipelines call it once
+# their release is published, as they publish the engine image.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The published release version
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  packages: write
+
+jobs:
+  image:
+    name: Publish the ${{ matrix.component }} image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Nothing installs the images yet, so a failure here does not undo a
+    # release that is already out.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {component: vllm, archive: kapsl-backend-vllm, backend: vllm, profile: cu130-flash-attn}
+          - {component: sglang, archive: kapsl-backend-sglang, backend: sglang, profile: cu130}
+          - {component: transformers-cu130, archive: kapsl-backend-transformers-cu130, backend: transformers, profile: cu130}
+          - {component: transformers-cpu, archive: kapsl-backend-transformers-cpu, backend: transformers, profile: cpu}
+    env:
+      KAPSL_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # A CUDA environment is about 10 GB, once in the build and once in the
+      # image. The pack and the build context go to the runner's second disk.
+      - name: Make room for the image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          work="${RUNNER_TEMP}"
+          if [ -d /mnt ]; then
+            sudo mkdir -p /mnt/kapsl-image
+            sudo chown "$(id -u):$(id -g)" /mnt/kapsl-image
+            work=/mnt/kapsl-image
+          fi
+          echo "KAPSL_BACKEND_IMAGE_WORK_DIR=$work" >> "$GITHUB_ENV"
+          df -h / "$work"
+
+      - name: Download the ${{ matrix.component }} pack of this run
+        uses: actions/download-artifact@v4
+        with:
+          name: build-cuda-${{ matrix.component }}-${{ github.sha }}
+          path: ${{ env.KAPSL_BACKEND_IMAGE_WORK_DIR }}/pack
+
+      - name: Log in to ghcr.io
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build, check and push the ${{ matrix.component }} image
+        shell: bash
+        env:
+          KAPSL_BACKEND_IMAGE_PUSH: "1"
+        run: |
+          set -euo pipefail
+          .github/scripts/build-backend-image.sh \
+            "$KAPSL_BACKEND_IMAGE_WORK_DIR/pack/${{ matrix.archive }}-${KAPSL_VERSION}-linux-x86_64.tar.gz" \
+            "${{ matrix.backend }}" "${{ matrix.profile }}"
+          { echo '```json'; cat dist/*.image.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The digest a container pack's manifest will name.
+      - name: Keep the image record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-image-${{ matrix.component }}-${{ github.sha }}
+          path: dist/*.image.json
+          if-no-files-found: error
+          retention-days: 30

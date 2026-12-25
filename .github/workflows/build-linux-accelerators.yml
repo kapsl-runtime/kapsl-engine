@@ -312,62 +312,6 @@ jobs:
           retention-days: ${{ inputs.stable_release && 7 || 1 }}
           overwrite: true
 
-  # The container image of each managed pack, built from the pack this run
-  # packaged (docker/backend/Dockerfile) and run the way the engine starts a
-  # container pack. On the runner itself, where Docker is. The images are not
-  # pushed yet and nothing uses them, so a failure here does not stop a release.
-  backend-images:
-    name: Build the ${{ matrix.component }} image
-    needs: [prepare, components]
-    if: '!inputs.cache_only'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {component: vllm, archive: kapsl-backend-vllm, backend: vllm, profile: cu130-flash-attn}
-          - {component: sglang, archive: kapsl-backend-sglang, backend: sglang, profile: cu130}
-          - {component: transformers-cu130, archive: kapsl-backend-transformers-cu130, backend: transformers, profile: cu130}
-          - {component: transformers-cpu, archive: kapsl-backend-transformers-cpu, backend: transformers, profile: cpu}
-    env:
-      KAPSL_VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # A CUDA environment is about 10 GB, once in the build and once in the
-      # image. The pack and the build context go to the runner's second disk.
-      - name: Make room for the image
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force
-          work="${RUNNER_TEMP}"
-          if [ -d /mnt ]; then
-            sudo mkdir -p /mnt/kapsl-image
-            sudo chown "$(id -u):$(id -g)" /mnt/kapsl-image
-            work=/mnt/kapsl-image
-          fi
-          echo "KAPSL_BACKEND_IMAGE_WORK_DIR=$work" >> "$GITHUB_ENV"
-          df -h / "$work"
-
-      - name: Download the ${{ matrix.component }} pack of this run
-        uses: actions/download-artifact@v4
-        with:
-          name: build-cuda-${{ matrix.component }}-${{ github.sha }}
-          path: ${{ env.KAPSL_BACKEND_IMAGE_WORK_DIR }}/pack
-
-      - name: Build and check the ${{ matrix.component }} image
-        shell: bash
-        run: |
-          set -euo pipefail
-          .github/scripts/build-backend-image.sh \
-            "$KAPSL_BACKEND_IMAGE_WORK_DIR/pack/${{ matrix.archive }}-${KAPSL_VERSION}-linux-x86_64.tar.gz" \
-            "${{ matrix.backend }}" "${{ matrix.profile }}"
-          { echo '```json'; cat dist/*.image.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
   # The ONNX Runtime CUDA and TensorRT packs of a beta. They run on the host, not
   # in the CUDA container: the pinned integrations tooling collects the CUDA and
   # cuDNN libraries from a digest-pinned NVIDIA image with Docker. A stable build

@@ -2,8 +2,8 @@ name: Backend image
 
 # Builds the Transformers CPU pack, builds its container image from it
 # (docker/backend/Dockerfile) and runs the image the way the engine starts a
-# container pack. The CUDA images build in the release pipeline
-# (build-linux-accelerators.yml, job backend-images): they are too large for
+# container pack. Every image is built and pushed once a beta or stable
+# release is out (publish-backend-images.yml); the CUDA ones are too large for
 # every pull request.
 on:
   pull_request:

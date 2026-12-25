@@ -109,6 +109,7 @@ on:
       - ".github/workflows/beta-runtime-installers.yml"
       - ".github/workflows/build-linux-accelerators.yml"
       - ".github/workflows/release-build-cache.yml"
+      - ".github/workflows/publish-backend-images.yml"
       - ".github/actions/cache-rust-build/**"
       - ".github/scripts/release_build_inputs.py"
       - ".github/scripts/preflight_release_environment.py"

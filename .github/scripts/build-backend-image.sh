@@ -11,8 +11,10 @@ set -euo pipefail
 # ARCHIVE is the kapsl-backend-*-linux-x86_64.tar.gz of a vLLM, SGLang or
 # Transformers pack. The image is tagged
 # $KAPSL_BACKEND_IMAGE_REPOSITORY:$KAPSL_VERSION-BACKEND-PROFILE, the way
-# Triton tags one image per backend and release, and is not pushed.
-# dist/<archive>.image.json records its tag and size.
+# Triton tags one image per backend and release. With
+# KAPSL_BACKEND_IMAGE_PUSH=1 it is pushed, after the check. Then
+# dist/<archive>.image.json records, next to its tag and size, the image by
+# digest, as a container pack's manifest names it.
 
 if [ "$#" -ne 3 ]; then
   echo "usage: build-backend-image.sh ARCHIVE BACKEND PROFILE" >&2
@@ -82,14 +84,26 @@ docker run --rm --init --network none --cap-drop ALL \
   '
 
 image_bytes="$(docker image inspect --format '{{.Size}}' "$tag")"
+image=null
+if [ "${KAPSL_BACKEND_IMAGE_PUSH:-0}" = 1 ]; then
+  docker push --quiet "$tag"
+  digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" \
+    | grep -m1 "^$repository@sha256:" || true)"
+  if [ -z "$digest" ]; then
+    echo "Docker names no digest in $repository for $tag after the push." >&2
+    exit 1
+  fi
+  image="\"$digest\""
+fi
 mkdir -p dist
 record="dist/$(basename "$archive").image.json"
 cat > "$record" <<EOF
 {
   "tag": "$tag",
+  "image": $image,
   "backend": "$backend",
   "profile": "$profile",
   "image_bytes": $image_bytes
 }
 EOF
-echo "Built $tag ($image_bytes bytes)"
+echo "Built $tag ($image_bytes bytes), image $image"
