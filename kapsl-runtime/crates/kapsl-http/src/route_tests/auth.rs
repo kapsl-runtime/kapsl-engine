@@ -8,7 +8,6 @@ use kapsl_auth::{
     now_unix_seconds, sha256_hex, ApiAuthKey, ApiAuthState, ApiAuthStoreFile, ApiAuthUser, ApiRole,
     ApiRoleTokenConfig, ApiScope, ApiUserStatus, AuthService,
 };
-use kapsl_engine_core::runtime::model::NoBackendPacks;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use prometheus::Registry;
 use std::collections::HashMap;
@@ -88,8 +87,7 @@ async fn test_metrics_auth_does_not_intercept_login_or_role_routes() {
         key_hash_index: ApiAuthState::build_key_hash_index(&store),
         store,
     });
-    let resources = RuntimeResources::new(test_device_info().as_ref(), NoBackendPacks::shared())
-        .expect("runtime resources");
+    let resources = RuntimeResources::new(test_device_info().as_ref()).expect("runtime resources");
     let metrics_route = build_metrics_route(Arc::new(Registry::new()), auth.clone(), resources);
     let login_route = build_auth_routes(auth.clone()).login;
 

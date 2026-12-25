@@ -225,20 +225,17 @@ fn an_elastic_pool_host_needs_no_runtime_pool_on_the_device() {
 
     let (regions, arena, _admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
     assert!(regions.retire_arena(&arena).unwrap());
-    let resources = RuntimeResources::new(
-        &kapsl_hal::device::DeviceInfo {
-            cpu_cores: 1,
-            total_memory: 1 << 30,
-            os_type: "test".to_string(),
-            os_release: "test".to_string(),
-            has_cuda: false,
-            has_metal: false,
-            has_rocm: false,
-            has_directml: false,
-            devices: Vec::new(),
-        },
-        crate::SignedBackendPacks::shared(),
-    )
+    let resources = RuntimeResources::new(&kapsl_hal::device::DeviceInfo {
+        cpu_cores: 1,
+        total_memory: 1 << 30,
+        os_type: "test".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: false,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: Vec::new(),
+    })
     .unwrap();
     let host = KvPoolHost::elastic(
         &regions,

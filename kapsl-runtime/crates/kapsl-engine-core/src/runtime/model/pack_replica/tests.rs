@@ -10,8 +10,8 @@ use crate::runtime::model::load_plan::{
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
 use crate::runtime::model::{
-    BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, NoBackendPacks,
-    PackCatalog, PackRouting, PackSelection,
+    BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, PackCatalog,
+    PackRouting, PackSelection,
 };
 use crate::runtime::resources::{PackHost, Placement};
 use futures::stream;
@@ -602,7 +602,7 @@ async fn a_pipeline_load_is_refused_on_a_backend_pack() {
         .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
         .unwrap();
     plan.use_pipeline_backend = true;
-    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(&device_info).unwrap();
 
     let refused = load_replica(
         plan,
@@ -651,7 +651,7 @@ async fn a_replica_is_loaded_on_the_host_of_its_pack() {
     let device_info = host(0);
     let catalog = two_cpu_packs();
     let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cpu")));
-    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(&device_info).unwrap();
     let managed = ScriptedHost::new(ExecutionMode::Managed);
     resources.install_pack_host(managed.clone()).unwrap();
 
@@ -715,7 +715,7 @@ async fn a_load_its_pack_cannot_serve_here_is_refused_before_an_engine_is_built(
     let catalog = two_cpu_packs();
     let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cpu")));
     let native = ScriptedHost::new(ExecutionMode::Native);
-    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(&device_info).unwrap();
     resources.install_pack_host(native.clone()).unwrap();
     let metrics = metrics();
     let load = |plan| {
@@ -785,7 +785,7 @@ async fn hosts_asked(
     model: &Path,
     options: Option<&ModelLoadOptions>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(device_info).unwrap();
     let native = ScriptedHost::new(ExecutionMode::Native);
     let managed = ScriptedHost::new(ExecutionMode::Managed);
     resources.install_pack_host(native.clone()).unwrap();
@@ -1006,7 +1006,7 @@ async fn a_replica_isolated_without_strict_runs_inside_when_no_process_starts() 
     // Load the library as process isolation plans it, with or without
     // `strict`, and say how many replicas the engine itself spun up.
     let load = |process_host: Option<Arc<dyn PackHost>>, may_drop: bool| async move {
-        let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+        let resources = RuntimeResources::new(device_info).unwrap();
         let native = ScriptedHost::new(ExecutionMode::Native);
         resources.install_pack_host(native.clone()).unwrap();
         if let Some(process_host) = process_host {
@@ -1063,7 +1063,7 @@ async fn a_native_pack_for_an_accelerator_is_built_on_its_device() {
     // asks of a native pack for an accelerator.
     let catalog = ScriptedCatalog::new(vec![pack("fake-native", "native", "cuda", |_| {})]);
     let planner = planner(&device_info, Some((catalog.clone(), "linux-x86_64-cuda")));
-    let resources = RuntimeResources::new(&device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(&device_info).unwrap();
     let native = ScriptedHost::new(ExecutionMode::Native);
     resources.install_pack_host(native.clone()).unwrap();
     let mut manifest = fake_model(json!({ "backend": "fake-native" }));
@@ -1161,7 +1161,7 @@ fn runtime_on(
     catalog: Arc<ScriptedCatalog>,
 ) -> (ModelRuntime, Arc<ModelLoadPlanner>, Arc<ModelManager>) {
     let planner = Arc::new(planner(device_info, Some((catalog, "linux-x86_64-cpu"))));
-    let resources = RuntimeResources::new(device_info, NoBackendPacks::shared()).unwrap();
+    let resources = RuntimeResources::new(device_info).unwrap();
     resources
         .install_pack_host(ScriptedHost::new(ExecutionMode::Managed))
         .unwrap();

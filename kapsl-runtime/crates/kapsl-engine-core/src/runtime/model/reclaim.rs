@@ -1200,26 +1200,22 @@ mod tests {
     #[tokio::test]
     async fn a_kv_trim_step_reaches_an_elastic_pool() {
         use crate::runtime::memory::ReleaseLevel;
-        use crate::runtime::model::NoBackendPacks;
         use kapsl_core::ModelRegistry;
         use kapsl_hal::device::DeviceInfo;
 
         const MIB: usize = 1 << 20;
-        let resources = RuntimeResources::new(
-            &DeviceInfo {
-                cpu_cores: 1,
-                // In KiB: 16 GiB.
-                total_memory: 16 * 1024 * 1024,
-                os_type: "test".to_string(),
-                os_release: "test".to_string(),
-                has_cuda: false,
-                has_metal: false,
-                has_rocm: false,
-                has_directml: false,
-                devices: Vec::new(),
-            },
-            NoBackendPacks::shared(),
-        )
+        let resources = RuntimeResources::new(&DeviceInfo {
+            cpu_cores: 1,
+            // In KiB: 16 GiB.
+            total_memory: 16 * 1024 * 1024,
+            os_type: "test".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: false,
+            has_metal: false,
+            has_rocm: false,
+            has_directml: false,
+            devices: Vec::new(),
+        })
         .unwrap();
         let models = ModelManager::new(Arc::new(ModelRegistry::new()));
         let pool = resources.elastic_kv().create_for_test(7, 3, 256, 4);
@@ -1272,27 +1268,23 @@ mod tests {
     #[tokio::test]
     async fn a_pack_hosts_kv_pool_is_offered_and_trimmed_through_the_host() {
         use crate::runtime::memory::{KvTrimCandidate, MemoryOwner, ReleaseLevel};
-        use crate::runtime::model::NoBackendPacks;
         use crate::runtime::resources::ScriptedPackHost;
         use kapsl_core::{ModelInfo, ModelRegistry};
         use kapsl_hal::device::DeviceInfo;
         use kapsl_scheduler::{ReplicaPool, Scheduler};
 
-        let resources = RuntimeResources::new(
-            &DeviceInfo {
-                cpu_cores: 1,
-                // In KiB: 16 GiB.
-                total_memory: 16 * 1024 * 1024,
-                os_type: "test".to_string(),
-                os_release: "test".to_string(),
-                has_cuda: false,
-                has_metal: false,
-                has_rocm: false,
-                has_directml: false,
-                devices: Vec::new(),
-            },
-            NoBackendPacks::shared(),
-        )
+        let resources = RuntimeResources::new(&DeviceInfo {
+            cpu_cores: 1,
+            // In KiB: 16 GiB.
+            total_memory: 16 * 1024 * 1024,
+            os_type: "test".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: false,
+            has_metal: false,
+            has_rocm: false,
+            has_directml: false,
+            devices: Vec::new(),
+        })
         .unwrap();
         let candidate = KvTrimCandidate {
             participant_id: "adapter:7:0".to_string(),

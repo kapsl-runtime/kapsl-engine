@@ -298,7 +298,6 @@ impl PackHost for ScriptedPackHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::model::NoBackendPacks;
     use kapsl_hal::device::DeviceInfo;
 
     /// A host that only names its mode: every other answer is the default.
@@ -331,7 +330,7 @@ mod tests {
             has_directml: false,
             devices: Vec::new(),
         };
-        RuntimeResources::new(&host, NoBackendPacks::shared()).unwrap()
+        RuntimeResources::new(&host).unwrap()
     }
 
     #[test]

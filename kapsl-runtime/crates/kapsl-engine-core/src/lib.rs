@@ -9,11 +9,10 @@
 //!
 //! The `kapsl` executable builds its command line, its features and its
 //! protocol adapters (HTTP, gRPC, MCP) on this crate. Two more crates are
-//! built on it and reached through ports it defines: the host of signed
-//! backend packs (`kapsl-backend-host`) through
-//! [`runtime::model::BackendPacks`], and the host of managed packs
-//! (`kapsl-managed-host`) through [`runtime::resources::PackHost`]. Nothing
-//! here depends on them.
+//! built on it: the host of signed backend packs (`kapsl-backend-host`) and
+//! the host of managed packs (`kapsl-managed-host`), which it reaches
+//! through the port [`runtime::resources::PackHost`]. Nothing here depends
+//! on them.
 
 pub mod blocking;
 pub mod http_client;

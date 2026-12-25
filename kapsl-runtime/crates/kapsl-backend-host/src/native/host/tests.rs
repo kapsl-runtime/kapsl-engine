@@ -2,9 +2,9 @@
 //! backend contract v1 pack.
 
 use super::*;
+use crate::current_platform;
 use crate::native::allocator::tests::FakePool;
 use crate::native::{pack_capabilities_from_abi, NativePackInstance, NativePackedEngine};
-use crate::{current_platform, SignedBackendPacks};
 use kapsl_core::Manifest;
 use kapsl_engine_core::runtime::model::{PackSettings, SettingOverride};
 use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement, TearDown};
@@ -170,20 +170,17 @@ fn the_packs_settings_reach_the_adapter_of_an_engine_on_a_loaded_pack() {
 
 #[test]
 fn the_host_builds_engines_for_native_packs_on_one_device() {
-    let resources = RuntimeResources::new(
-        &DeviceInfo {
-            cpu_cores: 1,
-            total_memory: 10 * 1024 * 1024,
-            os_type: "test".to_string(),
-            os_release: "test".to_string(),
-            has_cuda: false,
-            has_metal: false,
-            has_rocm: false,
-            has_directml: false,
-            devices: Vec::new(),
-        },
-        SignedBackendPacks::shared(),
-    )
+    let resources = RuntimeResources::new(&DeviceInfo {
+        cpu_cores: 1,
+        total_memory: 10 * 1024 * 1024,
+        os_type: "test".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: false,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: Vec::new(),
+    })
     .unwrap();
     let metrics = KapslMetrics::new(&Arc::new(prometheus::Registry::new()));
     let package = model("normal");
