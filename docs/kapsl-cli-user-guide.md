@@ -388,15 +388,19 @@ config) and reads `metadata.json` in the directory when it exists. Without a
 `metadata.json` (beside the model file, for a file build), the build writes
 one for the next build.
 
-At a terminal, `kapsl build` asks what its options leave open, one question
-at a time, as `npx create-next-app` does: the model file when the directory
-holds several, the project name, the format, model type and task, the serving
-backend (`auto` or a backend with a signed pack that serves the model), where
-it runs when the backend runs in more than one place, and the output path.
-Each question marks first the answer the build would take without it, from
-`metadata.json` or the model file; the arrow keys move, Enter picks, and Esc
-or Ctrl-C stops the build before anything is written. The build then shows
-what it builds and the command line that builds the same package without
+At a terminal, `kapsl build` asks what its options and the directory's
+`metadata.json` leave open, one question at a time, as `npx create-next-app`
+does: the model file when the directory holds several, the project name, the
+format, model type and task, the serving backend (`auto` or a backend with a
+signed pack that serves the model), where it runs when the backend runs in
+more than one place, and, along with any of these, the output path. A flag
+answers before `metadata.json`, and `metadata.json` before what the build
+detects; a question either answers is not asked, so a directory whose
+`metadata.json` answers everything builds without a question. Each question
+marks first the answer the build would take without it; the arrow keys move,
+Enter picks, and Esc or Ctrl-C stops the build before anything is written.
+The build then shows what it builds, the values from `metadata.json`
+included, and the command line that builds the same package without
 questions. `--yes` takes every marked answer; in a pipe or on CI nothing is
 asked.
 
