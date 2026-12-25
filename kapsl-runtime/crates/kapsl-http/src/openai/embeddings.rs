@@ -13,7 +13,7 @@
 use crate::auth::reader_caller;
 use crate::openai::types::openai_error;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
-use crate::reply::{reply_into_response, status_code_for_engine_error};
+use crate::reply::{reply_into_response, status_code_for_engine_error, with_retry_after};
 use kapsl_auth::{ApiCaller, AuthService};
 use kapsl_core::ModelInfo;
 use kapsl_engine_api::{EngineError, RequestMetadata};
@@ -381,7 +381,7 @@ fn embedding_inference_error(model_id: u32, error: &EngineError) -> warp::reply:
     } else {
         "server_error"
     };
-    openai_error(status, error.to_string(), error_type)
+    with_retry_after(openai_error(status, error.to_string(), error_type), error)
 }
 
 fn embeddings_response(

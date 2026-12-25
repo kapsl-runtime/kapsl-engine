@@ -1,7 +1,8 @@
 use super::{
-    aggregate_foreign_vram, compute_apps_show_mps, is_own_process, parse_uuid_index,
+    aggregate_foreign_vram, compute_apps_show_mps, gpu_uuid_index, is_own_process,
     MAX_PROCESS_TREE_DEPTH,
 };
+use kapsl_hal::device::{Device, DeviceBackend};
 use std::collections::HashMap;
 
 const MIB: usize = 1024 * 1024;
@@ -21,13 +22,47 @@ fn uuid_index(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
     pairs.iter().map(|(u, i)| ((*u).to_string(), *i)).collect()
 }
 
+/// One inventory row, as `kapsl-hal` reports a device.
+fn device(id: usize, backend: DeviceBackend, uuid: Option<&str>) -> Device {
+    Device {
+        id,
+        name: format!("test-device-{id}"),
+        backend,
+        memory_mb: 24 * 1024,
+        compute_units: 1,
+        pci_bus_id: None,
+        partition_id: uuid.map(str::to_string),
+        driver_version: None,
+        cuda_version: None,
+        compute_capability: None,
+        utilization_gpu_pct: None,
+        temperature_c: None,
+        supports_fp16: true,
+        supports_int8: true,
+    }
+}
+
 #[test]
-fn parses_uuid_index_csv() {
-    let csv = "GPU-aaa, 0\nGPU-bbb, 1";
-    let map = parse_uuid_index(csv);
+fn uuid_index_comes_from_the_cuda_rows_of_the_inventory() {
+    let map = gpu_uuid_index(&[
+        device(0, DeviceBackend::Cpu, None),
+        device(0, DeviceBackend::Cuda, Some("GPU-aaa")),
+        device(1, DeviceBackend::Cuda, Some(" GPU-bbb ")),
+    ]);
     assert_eq!(map.get("GPU-aaa").copied(), Some(0));
     assert_eq!(map.get("GPU-bbb").copied(), Some(1));
     assert_eq!(map.len(), 2);
+}
+
+#[test]
+fn a_gpu_without_a_uuid_is_left_out_of_the_index() {
+    // Its compute-apps rows are then skipped, not counted against device 0.
+    let map = gpu_uuid_index(&[
+        device(0, DeviceBackend::Cuda, None),
+        device(1, DeviceBackend::Cuda, Some("")),
+        device(2, DeviceBackend::Cuda, Some("GPU-ccc")),
+    ]);
+    assert_eq!(map, uuid_index(&[("GPU-ccc", 2)]));
 }
 
 #[test]

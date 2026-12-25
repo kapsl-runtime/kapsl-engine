@@ -18,12 +18,16 @@ kapsl run model.aimod
 Every model runs on a signed backend pack from the verified lazy cache: ONNX
 Runtime and llama.cpp packs (CPU on Linux x86_64 and arm64, macOS arm64 and
 Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
-the managed vLLM and SGLang packs. Kapsl compiles in neither ONNX Runtime nor
+the managed vLLM, SGLang and Transformers packs. On Linux the runtime and its
+llama.cpp and ONNX Runtime packs need glibc 2.34 and the libstdc++ of GCC 11 or
+newer: Ubuntu 22.04, Debian 12, RHEL, Rocky Linux and AlmaLinux 9, and later
+releases. Kapsl compiles in neither ONNX Runtime nor
 llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
 commit and is distinguished from the legacy accelerator bundles by its signed
-standard-ABI marker. The managed vLLM and SGLang packs carry the adapters of
-the exact `kapsl-integrations` commits in `.github/vllm-integration.lock` and
-`.github/sglang-integration.lock`. Provider
+standard-ABI marker. The managed vLLM, SGLang and Transformers packs carry the
+adapters of the exact `kapsl-integrations` commits in
+`.github/vllm-integration.lock`, `.github/sglang-integration.lock` and
+`.github/transformers-integration.lock`. Provider
 fallback remains package-controlled, and TensorRT is selected only when the
 model contract explicitly permits it.
 

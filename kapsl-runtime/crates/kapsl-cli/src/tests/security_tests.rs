@@ -1,13 +1,6 @@
 use crate::app::cli::{
     parse_runtime_args_and_matches, AppliedPerformanceTuning, Args, PerformanceProfile,
 };
-use crate::app::config::constants::{
-    MODEL_PEAK_CONCURRENCY_ENV, ORT_BUCKET_DIM_GRANULARITY_ENV, ORT_BUCKET_MAX_DIMS_ENV,
-    ORT_DISABLE_CPU_MEM_ARENA_ENV, ORT_MEMORY_PATTERN_ENV, ORT_SESSION_BUCKETS_ENV,
-};
-use crate::app::config::onnx_session::{
-    auto_onnx_runtime_tuning, build_onnx_session_config_profile,
-};
 use crate::app::config::performance::apply_performance_profile;
 #[cfg(feature = "grpc-server")]
 use crate::transport::grpc::{grpc_caller, GrpcAuthorizer};
@@ -360,17 +353,6 @@ fn parse_and_tune(argv: &[&str]) -> (Args, AppliedPerformanceTuning) {
     (args, tuning)
 }
 
-fn onnx_session_config_env_names() -> [&'static str; 6] {
-    [
-        ORT_MEMORY_PATTERN_ENV,
-        ORT_DISABLE_CPU_MEM_ARENA_ENV,
-        ORT_SESSION_BUCKETS_ENV,
-        ORT_BUCKET_DIM_GRANULARITY_ENV,
-        ORT_BUCKET_MAX_DIMS_ENV,
-        MODEL_PEAK_CONCURRENCY_ENV,
-    ]
-}
-
 fn env_test_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -538,101 +520,6 @@ fn test_auto_profile_does_not_export_gguf_prefill_chunk_before_model_resolution(
 }
 
 #[test]
-fn test_onnx_session_config_resolves_global_and_per_model_overrides() {
-    let _guard = lock_env_tests();
-    let env_names = onnx_session_config_env_names();
-    let saved_env = save_env(&env_names);
-    clear_env(&env_names);
-
-    let (args, _) = parse_and_tune(&[
-        "kapsl",
-        "--onnx-memory-pattern",
-        "false",
-        "--onnx-model-tuning",
-        "*:session_buckets=2",
-        "--onnx-model-tuning",
-        "7:disable_cpu_mem_arena=true,peak_concurrency=8",
-    ]);
-
-    let profile =
-        build_onnx_session_config_profile(&args).expect("valid ONNX session configuration");
-    let model_7 = profile.onnx_tuning(Some(7), None);
-    assert_eq!(model_7["memory_pattern"], false);
-    assert_eq!(model_7["session_buckets"], 2);
-    assert_eq!(model_7["disable_cpu_mem_arena"], true);
-    assert_eq!(model_7["peak_concurrency_hint"], 8);
-
-    let model_9 = profile.onnx_tuning(Some(9), None);
-    assert_eq!(model_9["memory_pattern"], false);
-    assert_eq!(model_9["session_buckets"], 2);
-    assert_eq!(model_9["disable_cpu_mem_arena"], false);
-    assert_eq!(
-        model_9["peak_concurrency_hint"],
-        auto_onnx_runtime_tuning(&args)
-            .peak_concurrency_hint
-            .expect("an automatic session count")
-    );
-
-    restore_env(saved_env);
-}
-
-#[test]
-fn test_onnx_session_config_uses_env_as_override_below_cli() {
-    let _guard = lock_env_tests();
-    let env_names = onnx_session_config_env_names();
-    let saved_env = save_env(&env_names);
-    clear_env(&env_names);
-    std::env::set_var(ORT_MEMORY_PATTERN_ENV, "false");
-    std::env::set_var(ORT_SESSION_BUCKETS_ENV, "6");
-    std::env::set_var(MODEL_PEAK_CONCURRENCY_ENV, "3");
-
-    let (args, _) = parse_and_tune(&[
-        "kapsl",
-        "--onnx-session-buckets",
-        "2",
-        "--onnx-model-tuning",
-        "7:peak_concurrency=8",
-    ]);
-
-    let profile =
-        build_onnx_session_config_profile(&args).expect("valid ONNX session configuration");
-    let model_9 = profile.onnx_tuning(Some(9), None);
-    assert_eq!(model_9["memory_pattern"], false);
-    assert_eq!(model_9["session_buckets"], 2);
-    assert_eq!(model_9["peak_concurrency_hint"], 3);
-
-    let model_7 = profile.onnx_tuning(Some(7), None);
-    assert_eq!(model_7["peak_concurrency_hint"], 8);
-    // Every deprecated way of setting them is named in the warning.
-    assert_eq!(
-        profile.deprecated,
-        [
-            ORT_MEMORY_PATTERN_ENV,
-            ORT_SESSION_BUCKETS_ENV,
-            MODEL_PEAK_CONCURRENCY_ENV,
-            "the --onnx-* flags",
-            "--onnx-model-tuning",
-        ]
-    );
-
-    restore_env(saved_env);
-}
-
-#[test]
-fn test_onnx_session_config_rejects_unknown_keys() {
-    let _guard = lock_env_tests();
-    let env_names = onnx_session_config_env_names();
-    let saved_env = save_env(&env_names);
-    clear_env(&env_names);
-
-    let (args, _) = parse_and_tune(&["kapsl", "--onnx-model-tuning", "3:not_a_real_key=1"]);
-    let err = build_onnx_session_config_profile(&args).expect_err("unknown key should fail");
-    assert!(err.contains("unknown ONNX tuning key"));
-
-    restore_env(saved_env);
-}
-
-#[test]
 fn test_media_validation_rejects_shape_mismatch() {
     let request = InferenceRequest::new(BinaryTensorPacket {
         shape: vec![1, 3, 128, 128],
@@ -698,7 +585,7 @@ fn test_parse_queue_overflow_policy_literal() {
 
 #[test]
 fn test_manifest_queue_overflow_policy_prefers_runtime_server_path() {
-    let metadata: serde_yaml::Value = serde_yaml::from_str(
+    let metadata: yaml_serde::Value = yaml_serde::from_str(
         r#"
 runtime:
   server:
@@ -755,7 +642,7 @@ fn test_effective_topology_choice_falls_back_tensor_parallel_to_data_parallel() 
 
 #[test]
 fn test_effective_topology_choice_uses_pipeline_metadata_stage_count() {
-    let metadata: serde_yaml::Value = serde_yaml::from_str(
+    let metadata: yaml_serde::Value = yaml_serde::from_str(
         r#"
 llm:
   pipeline:

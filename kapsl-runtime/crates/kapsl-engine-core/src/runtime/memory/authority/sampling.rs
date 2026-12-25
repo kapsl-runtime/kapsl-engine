@@ -159,7 +159,7 @@ impl MemoryAuthority {
     }
 
     /// Reconcile externally-observed device pressure into the authority. This
-    /// is the only source of the soft ceiling consumed by KV policy.
+    /// is the only source of the live ceiling that is a CUDA domain's budget.
     pub(crate) fn reconcile_external_device_memory(
         &self,
         foreign: &HashMap<usize, usize>,

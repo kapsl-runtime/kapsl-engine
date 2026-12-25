@@ -3,7 +3,7 @@
 use super::types::*;
 use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
-use crate::reply::{reply_into_response, status_code_for_engine_error};
+use crate::reply::{reply_into_response, status_code_for_engine_error, with_retry_after};
 use futures::StreamExt;
 use kapsl_auth::{now_unix_seconds, ApiCaller, AuthService};
 use kapsl_engine_api::{
@@ -364,7 +364,10 @@ async fn handle_chat_completion(
                     error
                 );
             }
-            openai_error(status, error.to_string(), "server_error")
+            with_retry_after(
+                openai_error(status, error.to_string(), "server_error"),
+                &error,
+            )
         }
     }
 }
@@ -504,7 +507,10 @@ fn logged_wire_error(model_id: u32, error: EngineError, stage: &str) -> warp::re
             status.as_u16()
         );
     }
-    openai_error(status, error.to_string(), "server_error")
+    with_retry_after(
+        openai_error(status, error.to_string(), "server_error"),
+        &error,
+    )
 }
 
 fn wire_response_builder(
@@ -593,7 +599,10 @@ async fn stream_chat_completion(args: StreamChatArgs) -> warp::reply::Response {
                 status.as_u16(),
                 error
             );
-            return openai_error(status, error.to_string(), "server_error");
+            return with_retry_after(
+                openai_error(status, error.to_string(), "server_error"),
+                &error,
+            );
         }
     };
 

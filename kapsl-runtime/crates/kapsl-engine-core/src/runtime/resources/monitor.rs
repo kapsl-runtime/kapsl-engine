@@ -385,9 +385,11 @@ impl RuntimeMonitor {
         let telemetry = Arc::new(ModelTelemetry::default());
         let samples_for_task = samples.clone();
         let has_cuda = device_info.has_cuda;
+        // The inventory already holds each GPU's UUID, so the co-tenancy probe
+        // does not ask `nvidia-smi` for it on every sample.
+        let gpu_index_by_uuid = Arc::new(gpu_uuid_index(&device_info.devices));
         let pressure_config = resources.pressure().config();
         let pressure_state = resources.pressure().state();
-        let kv = resources.kv().clone();
         let memory = resources.memory().clone();
         let cotenancy_guard = cotenancy_guard_enabled();
         let mut cotenancy_exporter =
@@ -411,8 +413,6 @@ impl RuntimeMonitor {
             loop {
                 interval.tick().await;
 
-                // Reclaim KV block quota from engines whose health changed.
-                kv.maybe_rebalance_for_health();
                 // Backend-owned allocations may change after model loading.
                 models.reconcile_memory_reports();
 
@@ -448,15 +448,10 @@ impl RuntimeMonitor {
                 let mut foreign_by_device: HashMap<usize, usize> = HashMap::new();
                 let foreign_gpu_memory_bytes =
                     if cotenancy_guard && has_cuda && !gpu_sampler.backing_off(now) {
-                        let foreign = sample_foreign_vram_async(smi_timeout).await;
+                        let foreign =
+                            sample_foreign_vram_async(gpu_index_by_uuid.clone(), smi_timeout).await;
                         foreign_by_device = foreign.clone();
                         let ceilings = memory.reconcile_external_device_memory(&foreign);
-                        if ceilings
-                            .iter()
-                            .any(|sample| sample.smoothed_bytes != sample.previous_bytes)
-                        {
-                            kv.rebalance_kv_caps();
-                        }
                         if let Some(exporter) = cotenancy_exporter.as_mut() {
                             exporter.observe(&ceilings);
                         }

@@ -23,11 +23,33 @@ use std::time::{Duration, Instant};
 
 mod kv_room;
 mod scheduler;
+mod start_gate;
 use kv_room::{KvRoomWait, KV_ROOM_WAIT};
 use scheduler::*;
+pub use start_gate::{StartGate, StartGateSettings, StartPermit, StartRefused};
 
 type InferenceStream =
     Pin<Box<dyn futures::Stream<Item = Result<BinaryTensorPacket, EngineError>> + Send>>;
+
+/// `error`, unless a drain ended the request: then the reason its model was
+/// stopped, which tells the caller more than the cancellation does.
+fn error_after_drain(
+    models: &ModelManager,
+    model_id: u32,
+    activity: &ModelActivityGuard,
+    error: EngineError,
+) -> EngineError {
+    if !activity.drained() {
+        return error;
+    }
+    match models.stopped_for(model_id) {
+        Some(stopped_for) => IdleReloadError::preempted(model_id, stopped_for).into_engine_error(),
+        None => EngineError::resource_exhausted(format!(
+            "model {model_id} was stopped to make room for a model with a higher priority \
+             weight. Retry later."
+        )),
+    }
+}
 
 /// One runtime inference boundary shared by HTTP, OpenAI, and native
 /// transports. Protocol adapters decode requests and responses; this service
@@ -119,7 +141,14 @@ impl InferenceService {
     /// reloading it when the idle unloader stopped it and idle reload is on.
     /// The inference methods below do this themselves; routes call it first
     /// so they can answer a failed reload with their own error shape.
+    ///
+    /// A model that is stopped to make room, or is being stopped or drained
+    /// for it, is refused with that reason at once: the runtime loads it
+    /// again by itself, and a reload for this request would only be refused.
     pub async fn ensure_loaded(&self, model_id: u32) -> Result<(), IdleReloadError> {
+        if let Some(stopped_for) = self.models.stopped_for(model_id) {
+            return Err(IdleReloadError::preempted(model_id, stopped_for));
+        }
         if self.models.contains_pool(model_id) {
             return Ok(());
         }
@@ -192,16 +221,21 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<BinaryTensorPacket, EngineError> {
         let priority = admitted.priority();
-        let (pool, _activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
         let cancellation = request
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         let timeout_ms = request_timeout_ms(&request);
         let started = Instant::now();
+        let _turn = self
+            .take_turn(model_id, &pool, priority, &cancellation)
+            .await
+            .map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let kv_room = self.kv_room_wait(model_id, timeout_ms, &cancellation);
         let infer = KvRoomWait::run(kv_room.as_ref(), || {
             pool.infer(&request, priority, force_cpu)
@@ -219,6 +253,8 @@ impl InferenceService {
         } else {
             infer.await
         };
+        let result =
+            result.map_err(|error| error_after_drain(&self.models, model_id, &activity, error));
 
         if result.is_ok() {
             self.telemetry
@@ -239,21 +275,26 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<InferenceStream, EngineError> {
         let priority = admitted.priority();
-        let (pool, activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         self.apply_pressure_policy(&mut request, priority)?;
         let force_cpu = self.permit_force_cpu(effective_force_cpu(&request, force_cpu));
         let cancellation = request
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
+        let turn = self
+            .take_turn(model_id, &pool, priority, &cancellation)
+            .await
+            .map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let timeout_ms = request_timeout_ms(&request);
         let kv_room = self
             .kv_room_wait(model_id, timeout_ms, &cancellation)
             .map(|wait| (wait, request.clone()));
         let start = pool.infer_stream(request, priority, force_cpu);
-        let stream = if let Some(timeout_ms) = timeout_ms {
+        let started = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), start).await {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => {
                     cancellation.cancel();
                     return Err(EngineError::timeout(format!(
@@ -262,8 +303,10 @@ impl InferenceService {
                 }
             }
         } else {
-            start.await?
+            start.await
         };
+        let stream =
+            started.map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let stream = match kv_room {
             Some((wait, request)) => {
                 let pool = Arc::clone(&pool);
@@ -276,9 +319,10 @@ impl InferenceService {
         };
 
         let guard = CancelOnDrop(cancellation);
+        let models = Arc::clone(&self.models);
         Ok(Box::pin(stream.map(move |item| {
-            let _hold = (&guard, &activity, &admitted);
-            item
+            let _hold = (&guard, &admitted, &turn);
+            item.map_err(|error| error_after_drain(&models, model_id, &activity, error))
         })))
     }
 
@@ -290,7 +334,7 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<OpenAiWireResponse, EngineError> {
         let priority = admitted.priority();
-        let (pool, _activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
         }
@@ -299,9 +343,14 @@ impl InferenceService {
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         let timeout_ms = openai_wire_timeout_ms(&request);
         let started = Instant::now();
+        let _turn = self
+            .take_turn(model_id, &pool, priority, &cancellation)
+            .await
+            .map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let infer = pool.infer_openai_wire(request, priority, force_cpu);
         let result = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), infer).await {
@@ -316,6 +365,8 @@ impl InferenceService {
         } else {
             infer.await
         };
+        let result =
+            result.map_err(|error| error_after_drain(&self.models, model_id, &activity, error));
 
         if result.is_ok() {
             self.telemetry
@@ -336,7 +387,7 @@ impl InferenceService {
         force_cpu: bool,
     ) -> Result<OpenAiWireStreamResponse, EngineError> {
         let priority = admitted.priority();
-        let (pool, activity) = self.ready_pool(model_id).await?;
+        let (pool, mut activity) = self.ready_pool(model_id).await?;
         if let Some(cap) = self.enforce_openai_wire_pressure(priority)? {
             validate_openai_wire_generation_cap(&request, cap)?;
         }
@@ -345,12 +396,17 @@ impl InferenceService {
             .cancellation
             .get_or_insert_with(kapsl_engine_api::CancellationToken::new)
             .clone();
+        activity.cancel_on_drain(&cancellation);
         let guard = CancelOnDrop(cancellation.clone());
+        let turn = self
+            .take_turn(model_id, &pool, priority, &cancellation)
+            .await
+            .map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
         let timeout_ms = openai_wire_timeout_ms(&request);
         let start = pool.infer_openai_wire_stream(request, priority, force_cpu);
-        let response = if let Some(timeout_ms) = timeout_ms {
+        let started = if let Some(timeout_ms) = timeout_ms {
             match tokio::time::timeout(Duration::from_millis(timeout_ms), start).await {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => {
                     cancellation.cancel();
                     return Err(EngineError::timeout(format!(
@@ -359,14 +415,17 @@ impl InferenceService {
                 }
             }
         } else {
-            start.await?
+            start.await
         };
+        let response =
+            started.map_err(|error| error_after_drain(&self.models, model_id, &activity, error))?;
 
+        let models = Arc::clone(&self.models);
         Ok(OpenAiWireStreamResponse {
             head: response.head,
             body: Box::pin(response.body.map(move |item| {
-                let _hold = (&guard, &activity, &admitted);
-                item
+                let _hold = (&guard, &admitted, &turn);
+                item.map_err(|error| error_after_drain(&models, model_id, &activity, error))
             })),
         })
     }
@@ -410,6 +469,32 @@ impl InferenceService {
     ///
     /// With idle reload on, a model the idle unloader stopped (or is stopping
     /// right now) is loaded again first, and the request waits for that.
+    /// Take a turn at the model's start gate, when the operator gave it one
+    /// (see [`StartGate`]): a request that gets none within the wait is
+    /// refused with an [`EngineError::Overloaded`] whose source is a
+    /// [`StartRefused`]. Hold the permit until the response, a stream
+    /// included, has ended.
+    async fn take_turn(
+        &self,
+        model_id: u32,
+        pool: &ReplicaPool<Scheduler>,
+        priority: Priority,
+        cancellation: &kapsl_engine_api::CancellationToken,
+    ) -> Result<Option<StartPermit>, EngineError> {
+        let Some(gate) = self.models.start_gate(model_id) else {
+            return Ok(None);
+        };
+        let replicas = pool.get_healthy_replica_count();
+        tokio::select! {
+            entered = gate.enter(priority, replicas) => {
+                entered.map(Some).map_err(StartRefused::into_engine_error)
+            }
+            () = cancellation.cancelled() => Err(EngineError::cancelled(
+                "the request was cancelled while it waited for its turn",
+            )),
+        }
+    }
+
     /// The wait for KV memory of a request of `model_id`, when its KV lives
     /// in an elastic pool of the engine.
     fn kv_room_wait(
@@ -439,6 +524,11 @@ impl InferenceService {
                     return Err(EngineError::overloaded("Model pool is overloaded"));
                 }
                 return Ok((pool, activity));
+            }
+            // Being stopped, or drained, to make room: no request loads it
+            // again.
+            if let Some(stopped_for) = self.models.stopped_for(model_id) {
+                return Err(IdleReloadError::preempted(model_id, stopped_for).into_engine_error());
             }
             let Some(reloader) = &self.idle_reloader else {
                 break;

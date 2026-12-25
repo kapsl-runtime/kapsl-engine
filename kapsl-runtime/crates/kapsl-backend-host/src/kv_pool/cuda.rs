@@ -1,8 +1,12 @@
-//! The CUDA side of the engine's KV pools: arena or elastic blocks, the
-//! device block table, and the reservations of one pool.
+//! The CUDA side of the engine's KV pools: arena, elastic or imported
+//! blocks, the device block table, and the reservations of one pool.
 
+#[cfg(unix)]
+use super::imported::{reserve_mapper, ImportedKvSpec};
 use super::{KvPoolGeometry, PoolTableLayout, ReservationBook};
 use cudarc::driver::{result, sys, CudaStream};
+#[cfg(unix)]
+use kapsl_engine_core::runtime::kv::ImportedKvPool;
 use kapsl_engine_core::runtime::memory::gpu_pool::{
     GpuAllocationLease, GpuDevicePool, GpuRegionLease, LocalArenaBinding,
 };
@@ -27,6 +31,14 @@ enum KvSource {
         regions: Arc<GpuDevicePool>,
         pools: Arc<ElasticKvPools>,
         policy: ElasticKvPolicy,
+    },
+    /// Memory the engine that started this process maps and hands over:
+    /// the pack runs in a process of its own. Nothing comes from a pool
+    /// of this process.
+    #[cfg(unix)]
+    Imported {
+        device: Arc<CudaStream>,
+        spec: ImportedKvSpec,
     },
 }
 
@@ -93,6 +105,25 @@ impl KvPoolHost {
         }
     }
 
+    /// Pools whose memory the engine that started this process maps on
+    /// `device`, and hands over through its KV control plane, as `spec`
+    /// says.
+    #[cfg(unix)]
+    pub(crate) fn imported(
+        device: Arc<CudaStream>,
+        spec: ImportedKvSpec,
+        device_id: usize,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Self {
+        Self {
+            kv: KvSource::Imported { device, spec },
+            device_id,
+            model_id,
+            replica_id,
+        }
+    }
+
     pub(crate) fn device_id(&self) -> usize {
         self.device_id
     }
@@ -115,6 +146,11 @@ impl KvPoolHost {
                 "this model's KV lives in its own elastic pool, not in the device arena"
                     .to_string(),
             ),
+            #[cfg(unix)]
+            KvSource::Imported { .. } => Err(
+                "this model's KV memory comes from the engine that started this process"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -133,6 +169,13 @@ enum KvBlocks {
         pool: Arc<ElasticKvPool>,
         reserved_blocks: usize,
     },
+    /// Blocks the engine that started this process maps for it. Its
+    /// first `reserved_blocks` hold the block table, not KV.
+    #[cfg(unix)]
+    Imported {
+        pool: Arc<ImportedKvPool>,
+        reserved_blocks: usize,
+    },
 }
 
 impl KvBlocks {
@@ -141,6 +184,8 @@ impl KvBlocks {
         match self {
             Self::Arena { arena, .. } => arena.base_ptr(),
             Self::Elastic { pool, .. } => pool.base_address() as *mut c_void,
+            #[cfg(unix)]
+            Self::Imported { pool, .. } => pool.base_address() as *mut c_void,
         }
     }
 
@@ -152,6 +197,11 @@ impl KvBlocks {
                 pool,
                 reserved_blocks,
             } => pool.max_blocks().saturating_sub(*reserved_blocks),
+            #[cfg(unix)]
+            Self::Imported {
+                pool,
+                reserved_blocks,
+            } => pool.max_blocks().saturating_sub(*reserved_blocks),
         }
     }
 
@@ -160,6 +210,8 @@ impl KvBlocks {
         match self {
             Self::Arena { view, .. } => view.addressable_blocks(),
             Self::Elastic { pool, .. } => pool.max_blocks(),
+            #[cfg(unix)]
+            Self::Imported { pool, .. } => pool.max_blocks(),
         }
     }
 
@@ -182,6 +234,8 @@ impl KvBlocks {
                 Ok(fresh)
             }
             Self::Elastic { pool, .. } => pool.allocate(count),
+            #[cfg(unix)]
+            Self::Imported { pool, .. } => pool.allocate(count),
         }
     }
 
@@ -193,27 +247,37 @@ impl KvBlocks {
                 }
             }
             Self::Elastic { pool, .. } => pool.free(blocks),
+            #[cfg(unix)]
+            Self::Imported { pool, .. } => pool.free(blocks),
         }
     }
 
     /// KV bytes the pack's memory report carries. An elastic pool charges
-    /// the memory authority itself, so the report must not repeat them.
+    /// the memory authority itself, and the engine's KV control plane
+    /// charges an imported one, so the report must not repeat them.
     fn reported_bytes(&self) -> usize {
         match self {
             Self::Arena { view, .. } => view.used_bytes(),
             Self::Elastic { .. } => 0,
+            #[cfg(unix)]
+            Self::Imported { .. } => 0,
         }
     }
 }
 
 impl Drop for KvBlocks {
     fn drop(&mut self) {
-        if let Self::Elastic { pool, .. } = self {
-            // SAFETY: a pool is destroyed only after the pack's completion
-            // contract; failed construction has not exposed the pool.
-            if let Err(error) = unsafe { pool.release_after_fence() } {
-                log::error!("failed to release an elastic KV pool: {error}");
-            }
+        // SAFETY (both): a pool is destroyed only after the pack's
+        // completion contract; failed construction has not exposed the
+        // pool.
+        let released = match self {
+            Self::Arena { .. } => return,
+            Self::Elastic { pool, .. } => unsafe { pool.release_after_fence() },
+            #[cfg(unix)]
+            Self::Imported { pool, .. } => unsafe { pool.release_after_fence() },
+        };
+        if let Err(error) = released {
+            log::error!("failed to release a KV pool: {error}");
         }
     }
 }
@@ -317,6 +381,57 @@ impl Drop for BlockTable {
     }
 }
 
+/// The blocks of a pool whose first blocks hold the block table: its
+/// layout, and the geometry to ask the pool for.
+fn table_in_pool(
+    geometry: &KvPoolGeometry,
+    table_bytes: usize,
+    sequence_slots: usize,
+) -> Result<(PoolTableLayout, ElasticKvGeometry), String> {
+    // The arena view's block size: K and V.
+    let bytes_per_block = 2usize
+        .checked_mul(geometry.num_kv_heads)
+        .and_then(|bytes| bytes.checked_mul(geometry.block_size_tokens))
+        .and_then(|bytes| bytes.checked_mul(geometry.head_dim))
+        .and_then(|bytes| bytes.checked_mul(geometry.element_bytes))
+        .ok_or_else(|| "shared KV block size overflow".to_string())?;
+    let layout = PoolTableLayout::new(table_bytes, bytes_per_block);
+    let max_blocks = geometry
+        .requested_blocks
+        .checked_add(layout.reserved_blocks())
+        .ok_or_else(|| "shared KV block count overflow".to_string())?;
+    let pooled = ElasticKvGeometry {
+        bytes_per_block,
+        max_blocks,
+        // The table and one logical block of one sequence always fit, and
+        // always stay mapped.
+        floor_blocks: layout.reserved_blocks().saturating_add(geometry.num_layers),
+        reserved_blocks: layout.reserved_blocks(),
+        max_sequences: sequence_slots,
+    };
+    Ok((layout, pooled))
+}
+
+/// Before a pool unmaps a tail, the device table must stop naming the
+/// blocks of sequences that have ended.
+fn upload_before_release(table: &Arc<BlockTable>) -> ElasticKvBeforeRelease {
+    let table = Arc::clone(table);
+    Box::new(move || table.upload_if_dirty())
+}
+
+/// Put the table in a new pool. A new pool hands out its lowest blocks
+/// first: block 0, which no sequence may own, then the table's.
+fn place_table(
+    blocks: &KvBlocks,
+    layout: &PoolTableLayout,
+    table: &BlockTable,
+    bytes_per_block: usize,
+) -> Result<(), String> {
+    layout.check(&blocks.allocate(layout.reserved_blocks())?)?;
+    table.place((blocks.device_base() as usize).saturating_add(bytes_per_block));
+    Ok(())
+}
+
 /// One KV pool of one model replica: its blocks, its device block table
 /// and the reservations of its sequences.
 pub(crate) struct SharedKvPool {
@@ -406,50 +521,44 @@ impl SharedKvPool {
                 pools,
                 policy,
             } => {
-                // The arena view's block size: K and V.
-                let bytes_per_block = 2usize
-                    .checked_mul(num_kv_heads)
-                    .and_then(|bytes| bytes.checked_mul(block_size_tokens))
-                    .and_then(|bytes| bytes.checked_mul(head_dim))
-                    .and_then(|bytes| bytes.checked_mul(geometry.element_bytes))
-                    .ok_or_else(|| "shared KV block size overflow".to_string())?;
-                let layout = PoolTableLayout::new(table_bytes, bytes_per_block);
-                let max_blocks = requested_blocks
-                    .checked_add(layout.reserved_blocks())
-                    .ok_or_else(|| "shared KV block count overflow".to_string())?;
+                let (layout, pooled) = table_in_pool(geometry, table_bytes, sequence_slots)?;
                 let table = new_table(regions.device(), TableStorage::Pool(OnceLock::new()));
-                // Before the pool unmaps a tail, the device table must stop
-                // naming the blocks of sequences that have ended.
-                let before_release: ElasticKvBeforeRelease = {
-                    let table = Arc::clone(&table);
-                    Box::new(move || table.upload_if_dirty())
-                };
                 let pool = pools.create_cuda(ElasticKvRequest {
                     device_id: host.device_id,
                     model_id: host.model_id,
                     replica_id: host.replica_id,
-                    geometry: ElasticKvGeometry {
-                        bytes_per_block,
-                        max_blocks,
-                        // The table and one logical block of one sequence
-                        // always fit, and always stay mapped.
-                        floor_blocks: layout.reserved_blocks().saturating_add(num_layers),
-                        reserved_blocks: layout.reserved_blocks(),
-                        max_sequences: sequence_slots,
-                    },
+                    geometry: pooled,
                     policy: *policy,
-                    before_release: Some(before_release),
+                    before_release: Some(upload_before_release(&table)),
                 })?;
-                let table_address = pool.base_address().saturating_add(bytes_per_block);
                 // From here a failure releases the pool.
                 let blocks = KvBlocks::Elastic {
                     pool,
                     reserved_blocks: layout.reserved_blocks(),
                 };
-                // A new pool hands out its lowest blocks first: block 0,
-                // which no sequence may own, then the table's.
-                layout.check(&blocks.allocate(layout.reserved_blocks())?)?;
-                table.place(table_address);
+                place_table(&blocks, &layout, &table, pooled.bytes_per_block)?;
+                (blocks, table)
+            }
+            #[cfg(unix)]
+            KvSource::Imported { device, spec } => {
+                let (layout, pooled) = table_in_pool(geometry, table_bytes, sequence_slots)?;
+                let table = new_table(device, TableStorage::Pool(OnceLock::new()));
+                let request = spec.request(
+                    host.device_id,
+                    geometry,
+                    pooled,
+                    upload_before_release(&table),
+                )?;
+                let pool = ImportedKvPool::attach(request, |virtual_bytes| {
+                    reserve_mapper(device, virtual_bytes)
+                })?;
+                spec.current.set(&pool);
+                // From here a failure releases the pool.
+                let blocks = KvBlocks::Imported {
+                    pool,
+                    reserved_blocks: layout.reserved_blocks(),
+                };
+                place_table(&blocks, &layout, &table, pooled.bytes_per_block)?;
                 (blocks, table)
             }
         };
@@ -477,8 +586,15 @@ impl SharedKvPool {
         self.blocks.cap_blocks()
     }
 
+    /// Whether the pool's size follows its use, which a pool whose
+    /// memory comes from another process leaves to that process.
     pub(crate) fn is_elastic(&self) -> bool {
-        matches!(self.blocks, KvBlocks::Elastic { .. })
+        match self.blocks {
+            KvBlocks::Arena { .. } => false,
+            KvBlocks::Elastic { .. } => true,
+            #[cfg(unix)]
+            KvBlocks::Imported { .. } => true,
+        }
     }
 
     /// Device address of the block table.

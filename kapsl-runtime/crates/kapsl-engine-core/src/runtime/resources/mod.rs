@@ -1,12 +1,12 @@
 //! Process-scoped resource ownership and resource-pressure monitoring.
 
-use crate::runtime::kv::{KvCoordinator, KvCoordinatorInner};
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{DeviceMemoryBootstrapPlan, DevicePoolError};
-use crate::runtime::memory::{ElasticKvPools, MemoryAuthority, MemoryOwner, PriorityArbiter};
+use crate::runtime::memory::{
+    ElasticKvPools, MemoryAuthority, MemoryDomain, MemoryOwner, PriorityArbiter,
+};
 use crate::runtime::model::BackendPacks;
 use kapsl_hal::device::DeviceInfo;
-use kapsl_pack_manifest::ExecutionMode;
 use kapsl_scheduler::CpuPool;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicU8;
@@ -17,12 +17,14 @@ mod cuda_versions;
 mod gpu_sampler;
 mod monitor;
 mod pack_hosts;
+mod replica_lifecycle;
 
 pub(crate) use cpu_threads::*;
 pub use cuda_versions::*;
 pub use gpu_sampler::*;
 pub use monitor::*;
 pub use pack_hosts::*;
+pub use replica_lifecycle::*;
 
 /// Shared pressure snapshot consumed by ingress and resource policy.
 pub struct ResourcePressure {
@@ -53,11 +55,10 @@ impl ResourcePressure {
 
 /// Coordinating facade for runtime-owned resources.
 ///
-/// Logical KV allocation and pressure monitoring remain independent policy
-/// components. All physical/accounting memory domains live below one
-/// `MemoryAuthority` owned here.
+/// Pressure monitoring remains an independent policy component. All
+/// physical/accounting memory domains live below one `MemoryAuthority` owned
+/// here.
 pub struct RuntimeResources {
-    kv: KvCoordinator,
     memory: Arc<MemoryAuthority>,
     priority: Arc<PriorityArbiter>,
     pressure: Arc<ResourcePressure>,
@@ -98,7 +99,6 @@ impl RuntimeResources {
         {
             let memory = MemoryAuthority::new(device_info)?;
             Ok(Arc::new(Self {
-                kv: KvCoordinatorInner::new(memory.clone()),
                 elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
                 memory,
                 priority: PriorityArbiter::new(),
@@ -127,7 +127,6 @@ impl RuntimeResources {
             })
         });
         Ok(Arc::new(Self {
-            kv: KvCoordinatorInner::new(memory.clone()),
             elastic_kv: Arc::new(ElasticKvPools::new(memory.clone())),
             memory,
             priority: PriorityArbiter::new(),
@@ -137,10 +136,6 @@ impl RuntimeResources {
             cpu_threads: std::sync::OnceLock::new(),
             backend_packs,
         }))
-    }
-
-    pub(crate) fn kv(&self) -> &KvCoordinator {
-        &self.kv
     }
 
     pub(crate) fn backend_packs(&self) -> &dyn BackendPacks {
@@ -186,8 +181,7 @@ impl RuntimeResources {
         })
     }
 
-    /// The CPU thread budget. Where startup planned none (an isolated worker,
-    /// a test) it is the budget of a single CPU replica, with llama.cpp's
+    /// The CPU thread budget. Where startup planned none (a test) it is the budget of a single CPU replica, with llama.cpp's
     /// thread count as the environment of the process gives it.
     pub(crate) fn cpu_threads(&self) -> CpuThreadBudget {
         self.plan_cpu_threads(1, false)
@@ -214,18 +208,27 @@ impl RuntimeResources {
         Ok(())
     }
 
-    /// The host that runs packs of `mode`, if the process installed one.
-    pub fn pack_host(&self, mode: ExecutionMode) -> Option<Arc<dyn PackHost>> {
+    /// The host that runs replicas in `placement`, if the process installed
+    /// one.
+    pub fn pack_host_in(&self, placement: Placement) -> Option<Arc<dyn PackHost>> {
         self.pack_hosts
             .read()
             .iter()
-            .find(|host| host.execution_mode() == mode)
+            .find(|host| host.runs_in(placement))
             .cloned()
     }
 
     /// Every installed pack host, in installation order.
     pub fn pack_hosts(&self) -> Vec<Arc<dyn PackHost>> {
         self.pack_hosts.read().clone()
+    }
+
+    /// The lifecycle of each replica of the model, across every pack host.
+    pub fn replica_lifecycles(&self, model_id: u32) -> Vec<Arc<dyn ReplicaLifecycle>> {
+        self.pack_hosts()
+            .into_iter()
+            .flat_map(|host| host.replica_lifecycles(model_id))
+            .collect()
     }
 
     /// The ledger owner each out-of-process replica's KV pool is charged to,
@@ -236,6 +239,18 @@ impl RuntimeResources {
             owners.extend(host.external_kv_owners());
         }
         owners
+    }
+
+    /// The KV memory the backend of a replica was last refused, from the
+    /// host of its pack. See [`PackHost::take_refused_kv_grant`].
+    pub(crate) fn take_refused_kv_grant(
+        &self,
+        model_id: u32,
+        replica_id: u32,
+    ) -> Option<Vec<(MemoryDomain, usize)>> {
+        self.pack_hosts()
+            .into_iter()
+            .find_map(|host| host.take_refused_kv_grant(model_id, replica_id))
     }
 
     #[cfg(feature = "gpu-device-pool")]

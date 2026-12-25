@@ -127,10 +127,10 @@ class PublishedSdkTests(TestCase):
             self.assertNotIn(name, sdk.EXPECTED_VERSIONS)
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-communication"], "0.6.1")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-engine-api"], "0.3.3")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.0")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.2.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-hal"], "0.4.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-backend-abi"], "0.3.0")
         self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-kv-abi"], "0.6.4")
-        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.6.1")
+        self.assertEqual(sdk.EXPECTED_VERSIONS["kapsl-llm"], "0.7.0")
 
     def test_stale_or_uniform_sdk_versions_are_rejected(self):
         for name, wrong in (("kapsl-hal", "0.3.1"), ("kapsl-communication", "0.4.0"), ("kapsl-engine-api", "0.4.0"),
@@ -195,7 +195,7 @@ class PublishedSdkTests(TestCase):
             result = subprocess.run([sys.executable, sdk.__file__, "--metadata", str(path)],
                                     capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected 0.2.1, resolved 99.0.0", result.stderr)
+            self.assertIn("expected 0.3.0, resolved 99.0.0", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
 
@@ -286,7 +286,8 @@ class BuildPlanTests(TestCase):
         version, matrix = build.plan(self.values, self.manifest, self.lock)
         self.assertEqual(version, "0.2.7")
         self.assertEqual([item["component"] for item in matrix["include"]],
-                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang"])
+                         ["engine", "llama-cpu", "llama-cuda12", "vllm", "sglang",
+                          "transformers-cpu", "transformers-cu130"])
         targets = [item["target"] for item in matrix["include"] if item["target"]]
         self.assertEqual(len(targets), len(set(targets)))
 
@@ -300,6 +301,65 @@ class BuildPlanTests(TestCase):
         self.assertEqual(matrix["include"][-1]["component"], "ort-cpu")
         self.assertIn("sglang", [item["component"] for item in matrix["include"]])
         self.assertFalse(any("onnx" in item["component"] for item in matrix["include"]))
+
+    def test_the_transformers_pack_is_built_once_per_profile_on_every_channel(self):
+        for stable in (True, False):
+            profiles = {item["component"]: item["profile"] for item in build.components(stable)
+                        if item["component"].startswith("transformers-")}
+            self.assertEqual(profiles, {"transformers-cpu": "cpu", "transformers-cu130": "cu130"})
+        self.assertFalse(any(item["component"].startswith("transformers-")
+                             for item in build.components(False, cache_only=True)))
+        source = workflow("build-linux-accelerators")
+        package = source[source.index("Package the Transformers"):]
+        package = package[:package.index("\n\n")]
+        self.assertIn("if: startsWith(matrix.component, 'transformers-')", package)
+        self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
+        self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
+
+    def test_the_llama_cpp_packs_build_on_the_oldest_supported_linux(self):
+        # Linked on Ubuntu 22.04 they needed GLIBCXX_3.4.30, which the RHEL 9
+        # family lacks (engine #574); the rest keep the Ubuntu image and its caches.
+        for stable, cache_only in ((True, False), (False, False), (False, True)):
+            for item in build.components(stable, cache_only):
+                with self.subTest(stable=stable, cache_only=cache_only, component=item["component"]):
+                    expected = (build.ROCKY_CUDA_IMAGE if item["component"].startswith("llama-")
+                                else build.UBUNTU_CUDA_IMAGE)
+                    self.assertEqual({"image": item["image"], "distro": item["distro"]}, expected)
+        # The same CUDA and cuDNN, only the distribution differs.
+        self.assertEqual(build.UBUNTU_CUDA_IMAGE["image"].rsplit("-", 1)[0],
+                         build.ROCKY_CUDA_IMAGE["image"].rsplit("-", 1)[0])
+        source = workflow("build-linux-accelerators")
+        block = job(source, "components")
+        self.assertIn("    container:\n      image: ${{ matrix.image }}\n", block)
+        self.assertNotIn("nvidia/cuda:", block)
+        apt = block[block.index("Install CUDA build dependencies"):]
+        self.assertIn("if: matrix.distro == 'ubuntu2204'", apt[:apt.index("\n\n")])
+        self.assertLess(block.index("dnf -y install git-core"), block.index("uses: actions/checkout"))
+        rocky = block[block.index("Install Rocky Linux 9 build dependencies"):]
+        rocky = rocky[:rocky.index("\n\n")]
+        self.assertIn("if: matrix.distro == 'rockylinux9'", rocky)
+        self.assertIn("run: .github/scripts/install-rocky-linux-9-build-deps.sh", rocky)
+        self.assertEqual(re.findall(r"key: (.+)", block),
+                         ["release-linux-x86_64-cuda1263-${{ matrix.distro }}-${{ matrix.component }}"] * 2)
+        # The other Linux pack builds on the host of the arm runner, so it runs
+        # the same packager in a Rocky Linux 9 container.
+        cpu = job(source, "cpu-packs")
+        self.assertNotIn("apt-get", cpu)
+        package = cpu[cpu.index("Package the llama.cpp CPU pack"):]
+        package = package[:package.index("\n\n")]
+        self.assertLess(package.index(".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh"),
+                        package.index(".github/scripts/package-llama-cpp-backend-packs.sh"))
+        self.assertIn('if [ "$RUNNER_OS" = Linux ]; then', package)
+        wrapper = (ROOT / ".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh").read_text()
+        self.assertIn('image="${KAPSL_ROCKY_LINUX_9_IMAGE:-rockylinux:9}"', wrapper)
+        self.assertIn(".github/scripts/install-rocky-linux-9-build-deps.sh", wrapper)
+        self.assertIn(".github/scripts/package-llama-cpp-backend-packs.sh", wrapper)
+        # Every Linux artifact is checked against the floor where it is packaged.
+        for script in ("package-llama-cpp-backend-packs.sh", "package-linux-cuda-runtime.sh",
+                       "package-portable-runtime.sh"):
+            with self.subTest(script=script):
+                self.assertIn("check-linux-abi-ceiling.py",
+                              (ROOT / ".github/scripts" / script).read_text())
 
     def test_cache_warming_is_main_only_and_produces_no_vllm_or_ort_release_parts(self):
         values = self.values | {"CACHE_ONLY": "true", "STABLE_RELEASE": "false",
@@ -357,9 +417,10 @@ class AssemblyTests(TestCase):
     def test_complete_component_set_is_moved_without_duplicate_disk_usage(self):
         self.assemble()
         # The engine archive and checksum, plus archive, checksum and manifest
-        # for each of the four linux-x86_64 packs (llama CPU and CUDA, vLLM,
-        # SGLang) and the six CPU packs of the other platforms.
-        self.assertEqual(len(list(self.output.iterdir())), 32)
+        # for each of the six linux-x86_64 packs (llama CPU and CUDA, vLLM,
+        # SGLang, Transformers CPU and CUDA) and the six CPU packs of the
+        # other platforms.
+        self.assertEqual(len(list(self.output.iterdir())), 38)
         self.assertTrue(all(not list(directory.iterdir()) for directory in self.root.iterdir()))
 
     def test_a_beta_also_needs_its_linux_ort_packs(self):
@@ -370,8 +431,8 @@ class AssemblyTests(TestCase):
             build.assemble(self.root, self.output, self.version, self.commit, False)
         self.add_parts(["ort-tensorrt10"])
         build.assemble(self.root, self.output, self.version, self.commit, False)
-        # The stable 32, plus archive, checksum and manifest for three ORT packs.
-        self.assertEqual(len(list(self.output.iterdir())), 41)
+        # The stable 38, plus archive, checksum and manifest for three ORT packs.
+        self.assertEqual(len(list(self.output.iterdir())), 47)
 
     def test_stable_ships_every_platforms_cpu_packs_and_imports_the_linux_ort_packs(self):
         stable = build.assembled_components(True)
@@ -435,7 +496,8 @@ class NativeCacheTests(TestCase):
         repo = root / "repo"
         for relative in (".github/scripts", ".github/licenses"):
             (repo / relative).mkdir(parents=True, exist_ok=True)
-        for relative in (self.PACKAGER, ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
+        for relative in (self.PACKAGER, ".github/scripts/check-linux-abi-ceiling.py",
+                         ".github/licenses/LLAMA-CPP-LICENSE", "LICENSE", "NOTICE"):
             shutil.copyfile(ROOT / relative, repo / relative)
         verifier = ".github/scripts/verify-llama-cpp-integration-checkout.sh"
         shutil.copyfile(ROOT / verifier, repo / verifier)
@@ -900,12 +962,34 @@ class CpuSmokeWorkflowTests(TestCase):
             ".github/ort-integration.lock", ".github/ort-cpu-parity.lock.json",
             ".github/licenses/ONNX-RUNTIME-LICENSE",
             ".github/scripts/certify-ort-cpu-parity.sh",
+            ".github/scripts/smoke-pack-placement.py",
             ".github/scripts/generate-backend-index.py",
             ".github/scripts/package-ort-cpu-backend.sh",
             ".github/scripts/verify-ort-integration-checkout.sh",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.matches(path))
+
+    def test_the_pr_smoke_also_serves_the_model_from_a_process_of_its_own(self):
+        certifier = (ROOT / ".github/scripts/certify-ort-cpu-parity.sh").read_text()
+        smoke_mode = certifier.rindex('if [ "$conformance_mode" = "smoke" ]; then')
+        placement = certifier.index('"$repo_root/.github/scripts/smoke-pack-placement.py"')
+        # Only on pull requests, after the parity harness, with its configuration.
+        self.assertLess(certifier.index('"$parity_harness" certify'), smoke_mode)
+        self.assertLess(smoke_mode, placement)
+        self.assertIn('    --config "$config_path" \\\n    --output-dir "$evidence_dir" || placement_status=$?',
+                      certifier[placement:])
+        # A failed parity check is not replaced by a passing placement check.
+        self.assertIn('  if [ "$certification_status" = 0 ]; then\n    certification_status=$placement_status\n  fi',
+                      certifier[placement:])
+        smoke = (ROOT / ".github/scripts/smoke-pack-placement.py").read_text()
+        self.assertIn('("default", None, "native", 0),', smoke)
+        self.assertIn('("process", "process", "process", 1),', smoke)
+        triggers, steps = workflow("installer-smoke").split("\njobs:\n", 1)
+        for path in ("smoke-pack-placement.py", "test_smoke_pack_placement.py"):
+            self.assertIn(f'      - ".github/scripts/{path}"', triggers)
+            self.assertIn(f"python3 -m py_compile .github/scripts/{path}", steps)
+        self.assertIn("run: python3 .github/scripts/test_smoke_pack_placement.py", steps)
 
     def test_ci_authentication_and_test_only_changes_do_not_compile_ort(self):
         for path in (
@@ -991,8 +1075,8 @@ class CpuSmokeWorkflowTests(TestCase):
         self.assertNotIn("sha256sum", certifier)
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
@@ -1052,13 +1136,33 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("--version 1.0.0 </dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', self.source)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', self.source)
         # Windows runners ship OpenSSL 4; only versions before 3 lack -rawin.
         self.assertIn("(( BASH_REMATCH[1] < 3 ))", self.source)
         self.assertNotIn('!= "OpenSSL 3"*', self.source)
         # macOS's own openssl is LibreSSL.
         self.assertIn('echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"', block)
+
+    def test_linux_builds_and_serves_on_the_oldest_supported_linux(self):
+        # Rocky Linux 9, where the release builds its llama.cpp packs (#574).
+        block = job(self.source, "llama-cpp-cpu-smoke")
+        rows = re.findall(r"- platform: (\S+)\n\s+runner: \S+\n(?:\s+container: (\S+)\n)?", block)
+        self.assertEqual(dict(rows), {"linux-x86_64": "rockylinux:9", "linux-aarch64": "rockylinux:9",
+                                      "macos-aarch64": "", "windows-x86_64": ""})
+        self.assertIn("    container: ${{ matrix.container }}\n", block)
+        self.assertNotIn("apt-get", block)
+        self.assertLess(block.index("dnf -y install git-core"), block.index("uses: actions/checkout"))
+        deps = block.index("name: Install Rocky Linux 9 build dependencies")
+        self.assertLess(block.index("uses: actions/checkout"), deps)
+        self.assertLess(deps, block.index("Resolve exact parity inputs"))
+        step = block[deps:block.index("\n\n", deps)]
+        self.assertIn(".github/scripts/install-rocky-linux-9-build-deps.sh", step)
+        # The image names no PATH: without these, the first GITHUB_PATH entry
+        # (rustup's) would be the job's whole PATH.
+        self.assertIn("/usr/local/bin /usr/local/sbin >> \"$GITHUB_PATH\"", step)
+        python = block[block.index("name: Set up Python"):]
+        self.assertIn("if: runner.os != 'Linux'", python[:python.index("\n\n")])
 
     def trigger(self, event):
         block = self.source.split(f"  {event}:\n", 1)[1]
@@ -1080,6 +1184,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
                 ".github/scripts/llama_cpp_cpu_parity.py",
                 ".github/scripts/generate-backend-index.py",
                 ".github/scripts/package-llama-cpp-backend-packs.sh",
+                ".github/scripts/check-linux-abi-ceiling.py",
+                ".github/scripts/install-rocky-linux-9-build-deps.sh",
                 ".github/backend-contract-integration.lock",
                 ".github/scripts/certify-backend-neutrality.sh",
                 ".github/scripts/backend_neutrality.py",
@@ -1119,10 +1225,18 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
             ".github/scripts/certify-backend-neutrality.sh",
             ".github/scripts/backend_neutrality.py",
             ".github/workflows/llama-cpp-cpu-conformance.yml",
+            ".github/scripts/check-linux-abi-ceiling.py",
+            ".github/scripts/test_check_linux_abi_ceiling.py",
+            ".github/scripts/install-rocky-linux-9-build-deps.sh",
+            ".github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh",
         ):
             with self.subTest(path=path):
                 self.assertIn(f'      - "{path}"', triggers)
         self.assertIn("run: python3 .github/scripts/test_llama_cpp_cpu_parity.py", steps)
+        self.assertIn("run: python3 .github/scripts/test_check_linux_abi_ceiling.py", steps)
+        self.assertIn("bash -n .github/scripts/install-rocky-linux-9-build-deps.sh", steps)
+        self.assertIn("bash -n .github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh", steps)
+        self.assertIn("python3 -m py_compile .github/scripts/check-linux-abi-ceiling.py", steps)
         self.assertIn("bash -n .github/scripts/certify-backend-neutrality.sh", steps)
         self.assertIn("python3 -m py_compile .github/scripts/backend_neutrality.py", steps)
 
@@ -1156,8 +1270,8 @@ class LlamaCppCpuSmokeWorkflowTests(TestCase):
         # `kapsl build` asks for missing metadata when stdin is a terminal.
         self.assertIn("</dev/null", certifier)
         self.assertNotIn("sha256sum", certifier)
-        # Git Bash would rewrite a test key starting with / as a Windows path.
-        self.assertIn('while [[ "$public_key" == /* ]]; do', certifier)
+        # Git Bash would rewrite a test key starting with / or +/ as a Windows path.
+        self.assertIn('while [[ "$public_key" =~ ^\\+*/ ]]; do', certifier)
 
     def test_the_model_is_pinned_and_verified_before_use(self):
         model = self.lock["model"]

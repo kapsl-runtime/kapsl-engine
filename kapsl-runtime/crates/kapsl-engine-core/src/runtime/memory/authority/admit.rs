@@ -1,14 +1,12 @@
 //! Admission: reserving a plan's claims and returning the lease or the
 //! load transaction that holds them.
 
-use crate::runtime::memory::ArenaHold;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{owner_for_device, MemorySwapLease};
 use crate::runtime::memory::{
     GovernedHostLease, MemoryAdmission, MemoryAllocationClass, MemoryAuthority, MemoryClaim,
     MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan, MemorySnapshot,
 };
-use kapsl_core::EngineKind;
 use std::sync::Arc;
 
 impl MemoryAuthority {
@@ -105,15 +103,12 @@ impl MemoryAuthority {
 
     /// Begin a model-load transaction. Host and provider claims are reserved
     /// first; CUDA adapters then serialize load sampling per device.
-    /// `uses_device_pool` says whether the backend allocates from the device
-    /// pool; only then is the model admitted there, with its guarantee, under
-    /// `pool_backend` when it is a backend pack's label and under its engine
-    /// kind's otherwise.
+    /// `pool_backend` is the label of the backend pack when the backend
+    /// allocates from the device pool; only then is the model admitted
+    /// there, with its guarantee.
     pub(crate) async fn begin_load(
         self: &Arc<Self>,
         plan: &MemoryPlan,
-        kind: EngineKind,
-        uses_device_pool: bool,
         pool_backend: Option<kapsl_hal::pool_backend::PoolBackend>,
     ) -> Result<MemoryAdmission, String> {
         let non_cuda_plan = MemoryPlan {
@@ -160,9 +155,6 @@ impl MemoryAuthority {
             },
             #[cfg(feature = "gpu-device-pool")]
             cuda: Vec::new(),
-            arena_hold: crate::runtime::model::load_plan::onnx_arena_claims_held(kind)
-                .then(|| ArenaHold::from_plan(plan.claims()))
-                .flatten(),
             reconciled: false,
         };
 
@@ -178,22 +170,16 @@ impl MemoryAuthority {
         }
 
         #[cfg(not(feature = "gpu-device-pool"))]
-        let _ = (kind, uses_device_pool, pool_backend);
+        let _ = pool_backend;
 
         #[cfg(feature = "gpu-device-pool")]
         if let Some(manager) = self.cuda.as_ref() {
             for device_id in admission.cuda_plan.cuda_device_ids() {
                 let report = admission.cuda_plan.external_report_for_cuda(device_id);
+                let pool_planned = admission.cuda_plan.runtime_bytes_for_cuda(device_id);
                 let owner = owner_for_device(&admission.cuda_plan, device_id)?;
                 if let Some(cuda) = manager
-                    .begin_admission(
-                        device_id,
-                        owner,
-                        kind,
-                        &report,
-                        uses_device_pool,
-                        pool_backend,
-                    )
+                    .begin_admission(device_id, owner, &report, pool_backend, pool_planned)
                     .await?
                 {
                     admission.cuda.push(cuda);

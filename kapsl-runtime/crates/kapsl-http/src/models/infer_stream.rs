@@ -6,7 +6,10 @@ use crate::infer_adapter::{
 use crate::rag_service::{
     parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
 };
-use crate::reply::{idle_reload_error_response, reply_into_response, status_code_for_engine_error};
+use crate::reply::{
+    idle_reload_error_response, log_refused_request, reply_into_response,
+    status_code_for_engine_error, with_retry_after,
+};
 use futures::StreamExt;
 use kapsl_auth::ApiCaller;
 use kapsl_engine_api::InferenceRequest;
@@ -63,11 +66,7 @@ pub(crate) fn build_model_infer_stream_route(
                 // loaded again before the stream starts.
                 if let Err(error) = inference.ensure_loaded(model_id).await {
                     if error != IdleReloadError::NotLoaded {
-                        log::warn!(
-                            "Infer-stream request could not reload model_id={}: {}",
-                            model_id,
-                            error
-                        );
+                        log_refused_request("Infer-stream", model_id, &error);
                         return Ok::<_, warp::Rejection>(idle_reload_error_response(&error));
                     }
                 }
@@ -226,7 +225,10 @@ pub(crate) fn build_model_infer_stream_route(
                             status.as_u16(),
                             error
                         );
-                        return Ok(json_error(status, error.to_string()));
+                        return Ok(with_retry_after(
+                            json_error(status, error.to_string()),
+                            &error,
+                        ));
                     }
                 };
 

@@ -81,6 +81,7 @@ failed load. Stopped and idle-unloaded models count as healthy.
   "tp_degree": 1,
   "idle_unload_seconds": 600,
   "serving_backend": "vllm",
+  "placement": "process",
   "pack_settings": {}
 }
 ```
@@ -96,23 +97,40 @@ loaded package that is the extracted model file, which has no manifest.
 
 The request returns `202` once the load is queued. With `?wait=true` it waits:
 `200` when the model is active, `409` with `"reason": "memory_admission"` (and
-the `requested` bytes per domain) or `"reason": "device_unavailable"` when it
-is refused, `500` when the load fails. `idle_unload_seconds` sets this model's
-idle timeout ([Idle model unloading](configuration.md#idle-model-unloading)).
+the `requested` bytes per domain, plus `held_by`: the models that hold that
+memory, each with its `priority_weight` and whether it is `busy`) or
+`"reason": "device_unavailable"` when it is refused, `500` when the load
+fails. `idle_unload_seconds` sets this model's idle timeout
+([Idle model unloading](configuration.md#idle-model-unloading)).
 `serving_backend` (`auto`, or a backend by the ID or an alias of its pack,
 such as `llama-cpp`, `vllm` or `sglang`) chooses the backend for this load instead
 of the package's `metadata.serving.backend`. A value that cannot be a backend
 ID is `400`; a backend no pack declares, or one the model cannot use, fails
 the load ([Serving backend policy](model-packaging.md#serving-backend-policy)).
+`placement` (`native`, `process` or `container`) says where the backend of
+this load runs, instead of the package's `metadata.serving.placement`
+([Where a backend runs](configuration.md#where-a-backend-runs)). A value that
+is no placement is `400`; one the pack cannot run in fails the load.
 `pack_settings` is an object of settings for the backend pack that serves the
 load, on top of the package's; a `null` value removes a setting. A load that
 no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. `backend_pack` names the
-backend pack that serves a loaded model (`backend`, `profile`, `version`,
-`execution_mode`); it is `null` for a model that is not loaded. A model
+`idle_unloaded: true` and `reloads_on_request`. A model that is stopped to
+make room for another model, or is still finishing its requests before that
+stop, has `preempted_by` with that model's ID
+([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving));
+one stopped for memory pressure has `stopped_for_pressure: true`
+([Under memory pressure](configuration.md#under-memory-pressure)). Requests for
+either get HTTP 503 with `Retry-After` until Kapsl has loaded it again.
+`backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
+`execution_mode`); it is `null` for a model that is not loaded. `replica`
+says where the backend of that replica runs (`placement`: `native`, `process`
+or `container`, see [Where a backend runs](configuration.md#where-a-backend-runs))
+and where the replica is in its life (`stage`: `starting`, `ready`,
+`restarting`, `idle`, `stopping`, `gone` or `failed`, with the `reason` when
+it is restarting or failed); it is `null` for a model that is not loaded. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).
@@ -203,6 +221,14 @@ turns media payloads off.
 Server-Sent Events: one `data: {"text": "<token>", "shape": [...], "dtype": "..."}`
 event per generated token, then `data: [DONE]`.
 
+### Busy models
+
+A model with a maximum queue wait (`--max-queue-wait-seconds`, see
+[Load shedding](configuration.md#load-shedding)) refuses a request that does not
+start within it: `503` with a `Retry-After` header, on these routes and the
+OpenAI ones. Other overload refusals stay `429`. `POST /api/models/start` takes
+`max_queue_wait_seconds` for the model it starts; `0` turns the wait off.
+
 ## RAG query
 
 ```json
@@ -282,7 +308,7 @@ series:
 | `kapsl_inference_total` | `model`, `status` | Inference requests |
 | `kapsl_inference_latency_seconds` | `model` | Inference latency histogram |
 | `kapsl_ttft_seconds` | `model` | Time to first token |
-| `kapsl_queue_wait_seconds` | `model` | Scheduler queue wait |
+| `kapsl_queue_wait_seconds` | `model` | Time a request waited in Kapsl's scheduler queues before it was dispatched, OpenAI requests passed to a pack included (empty before 0.3.4) |
 | `kapsl_active_inferences` | `model` | Requests running now |
 | `kapsl_batch_size` | `model` | Requests per engine dispatch |
 | `kapsl_pool_active_replicas`, `kapsl_pool_healthy_replicas` | `model` | Replicas per model |
@@ -305,17 +331,25 @@ engine adds `kapsl_managed_backend_*` series, labelled by `backend`: backing,
 leased, and quarantined KV bytes and the total, allocated, active, and idle
 block counts, read from the KV control plane at each scrape. An idle mapped
 block is reusable by its participant but is not free on the device, so NVML
-usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` (stage
-`ingress`, mode `wire`) times how long Kapsl takes to parse and validate a
-Chat Completions request before relaying it to a pack that declares
-`openai_wire`.
+usage stays separate. `kapsl_managed_backend_bridge_stage_seconds` times the
+steps of a request on its way to a pack that runs as its own process:
+
+| `stage` | What it times |
+|---------|---------------|
+| `ingress_parse_validation` (replica `ingress`) | Parsing and validating a Chat Completions request before it is relayed to a pack that declares `openai_wire` |
+| `plan` | The pack's plan of the request's memory, one round trip to the pack |
+| `slot_wait` | The wait for one of the replica's request slots |
+| `answer` | From dispatch to the pack's answer, for a request with one answer |
+| `stream_head` | From dispatch to the head of a streamed answer |
+
+`mode` is `wire` for an OpenAI request passed on as it is and `tensor` for
+the others.
 
 Until 0.3.2 these series existed for managed vLLM only, as
 `kapsl_managed_vllm_*`, and a backend's pool of inference sessions was reported
-as `kapsl_onnx_session_pool_*`. Both old names are still exported in this
-release with the same values (the first for the backend `vllm`, without the
-`backend` label) and are removed in the next one. The new session-pool series
-are `kapsl_backend_session_pool_*`, by `backend` and `model`.
+as `kapsl_onnx_session_pool_*`. 0.3.3 exported both old names as well; since
+0.3.4 only the new names exist: `kapsl_managed_backend_*{backend="vllm"}`, and
+for session pools `kapsl_backend_session_pool_*`, by `backend` and `model`.
 
 ## Package management
 

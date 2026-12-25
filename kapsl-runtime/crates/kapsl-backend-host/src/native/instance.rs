@@ -10,6 +10,7 @@ use crate::native::{
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::{CancellationToken, EngineError};
+use kapsl_engine_core::blocking::blocking;
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::ffi::c_void;
@@ -30,9 +31,9 @@ pub(super) struct NativePackInstance {
 }
 
 // The adapter owns its handle. Concurrent inference tables take shared call
-// guards; every control/lifecycle call and every non-concurrent inference takes
-// the exclusive guard. Shutdown happens only after the engine lifecycle has
-// drained outstanding calls.
+// guards for inference and for reports; every lifecycle call, and every call
+// of a table without concurrent inference, takes the exclusive guard. Shutdown
+// happens only after the engine lifecycle has drained outstanding calls.
 unsafe impl Send for NativePackInstance {}
 unsafe impl Sync for NativePackInstance {}
 
@@ -228,6 +229,50 @@ impl NativePackInstance {
         }
     }
 
+    /// The guard of a report: metrics, memory, the batching policy, and the
+    /// memory one request plans to use.
+    ///
+    /// A pack that runs requests side by side answers reports beside them.
+    /// The scheduler asks for metrics and for a request's memory before it
+    /// hands each request over. Behind the exclusive guard those calls
+    /// waited until every running request had ended, and held back the
+    /// requests that arrived meanwhile, so the pack served one group of
+    /// requests after another instead of side by side.
+    pub(super) fn report_guard(&self) -> NativeCallGuard<'_> {
+        self.inference_guard()
+    }
+
+    /// The report guard, unless a call holds the pack: a request that runs
+    /// in a pack without concurrent inference, or a lifecycle call.
+    pub(super) fn try_report_guard(&self) -> Option<NativeCallGuard<'_>> {
+        if self.pack.api.capabilities & KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE == 0 {
+            return self.try_exclusive_guard();
+        }
+        let read = match self.call_lock.try_read() {
+            Ok(read) => read,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(NativeCallGuard {
+            _read: Some(read),
+            _write: None,
+        })
+    }
+
+    /// The report guard for a report that must be answered now. Reports are
+    /// asked from the async runtime; a wait for the pack happens off its
+    /// worker, so the runtime's other tasks keep running (engine #571).
+    pub(super) fn wait_report_guard(&self) -> NativeCallGuard<'_> {
+        self.try_report_guard()
+            .unwrap_or_else(|| blocking(|| self.report_guard()))
+    }
+
+    /// The exclusive guard, waiting for it off the async runtime's worker.
+    pub(super) fn wait_exclusive_guard(&self) -> NativeCallGuard<'_> {
+        self.try_exclusive_guard()
+            .unwrap_or_else(|| blocking(|| self.exclusive_guard()))
+    }
+
     pub(super) fn exclusive_guard(&self) -> NativeCallGuard<'_> {
         NativeCallGuard {
             _read: None,
@@ -237,6 +282,19 @@ impl NativePackInstance {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             ),
         }
+    }
+
+    /// The exclusive guard, unless a call into the pack is running.
+    fn try_exclusive_guard(&self) -> Option<NativeCallGuard<'_>> {
+        let write = match self.call_lock.try_write() {
+            Ok(write) => write,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(NativeCallGuard {
+            _read: None,
+            _write: Some(write),
+        })
     }
 
     pub(super) fn require_loaded(&self) -> Result<(), EngineError> {
@@ -251,6 +309,18 @@ impl NativePackInstance {
 
     pub(super) fn unload(&self) -> Result<(), EngineError> {
         let _guard = self.exclusive_guard();
+        self.unload_guarded()
+    }
+
+    /// Unload the model unless a call into the pack is running. `None` says
+    /// that one is, and that the model stays loaded.
+    pub(super) fn unload_if_quiet(&self) -> Option<Result<(), EngineError>> {
+        let _guard = self.try_exclusive_guard()?;
+        Some(self.unload_guarded())
+    }
+
+    /// The caller holds the exclusive guard.
+    fn unload_guarded(&self) -> Result<(), EngineError> {
         let _cancel_pause = self.cancel_target.pause();
         let result = self.unload_locked();
         self.request_profile.flush(|line| log::info!("{line}"));

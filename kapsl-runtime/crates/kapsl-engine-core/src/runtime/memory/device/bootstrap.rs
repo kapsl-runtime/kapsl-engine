@@ -16,7 +16,6 @@ pub(super) struct DeviceBootstrapDemand {
     /// Some model takes its KV from the pool only where the device cannot
     /// give it an elastic pool of its own.
     wants_pool_without_elastic_kv: bool,
-    pub(super) has_isolated_worker: bool,
     external_allocations: HashMap<String, usize>,
     pooled_allocations: HashMap<String, usize>,
 }
@@ -37,18 +36,16 @@ impl DeviceBootstrapDemand {
     }
 
     /// Whether automatic mode the operator did not request explicitly
-    /// provisions a pool: some model's route allocates from it, and no
-    /// isolated worker on the device would compete with a parent backing.
+    /// provisions a pool: some model's route allocates from it.
     /// `elastic_kv_by_default` is asked only when a model's route depends
     /// on it.
     pub(super) fn wants_implicit_pool(&self, elastic_kv_by_default: impl FnOnce() -> bool) -> bool {
-        !self.has_isolated_worker
-            && (self.wants_pool || (self.wants_pool_without_elastic_kv && !elastic_kv_by_default()))
+        self.wants_pool || (self.wants_pool_without_elastic_kv && !elastic_kv_by_default())
     }
 }
 
 /// Why a dynamic load that needs a bigger pool than the one already admitted is refused. The harness
-/// (`claude/gpu-verify/lib/gv.py`, check e on the pool opt-in path) parses exactly this text.
+/// (`claude/gpu-verify/lib/gv.py`, check e) parses exactly this text.
 pub fn pool_floor_refusal(
     device_id: usize,
     current_capacity: usize,
@@ -115,13 +112,6 @@ impl DeviceMemoryBootstrapPlan {
             .entry(device_id)
             .or_default()
             .wants_pool_without_elastic_kv = true;
-    }
-
-    pub(crate) fn mark_isolated_worker(&mut self, device_id: usize) {
-        self.devices
-            .entry(device_id)
-            .or_default()
-            .has_isolated_worker = true;
     }
 
     pub(crate) fn add_external_allocation(

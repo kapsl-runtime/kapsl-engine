@@ -3,6 +3,7 @@
 use super::runtime_client::RuntimeConnectionArgs;
 use super::ServingBackendArg;
 use kapsl_engine_core::runtime::model::SettingOverride;
+use kapsl_engine_core::runtime::resources::Placement;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
@@ -46,6 +47,13 @@ pub(crate) struct AddModelCommandArgs {
     #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
+    /// Where the backend of the new model(s) runs, in place of the package's
+    /// metadata.serving.placement: native (inside the engine), process (a
+    /// process of its own) or container. Without either, a backend runs
+    /// where its pack is made to run.
+    #[arg(long, value_name = "PLACEMENT", value_parser = Placement::parse)]
+    pub(crate) placement: Option<Placement>,
+
     /// Set one setting of the backend pack that serves the new model(s), on
     /// top of the package's metadata.serving.<backend id>. A JSON value keeps
     /// its type, anything else is text, and null removes the setting. Repeat
@@ -53,6 +61,13 @@ pub(crate) struct AddModelCommandArgs {
     /// the pack manifests takes them.
     #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
     pub(crate) pack_setting: Vec<SettingOverride>,
+
+    /// Load shedding for the new model(s): refuse a request that waits
+    /// longer than this many seconds for its turn, with HTTP 503 and
+    /// Retry-After, in place of the package's
+    /// metadata.scheduler.max_queue_wait_seconds; 0 turns it off.
+    #[arg(long, value_name = "SECONDS", value_parser = crate::app::cli::run::parse_queue_wait_seconds)]
+    pub(crate) max_queue_wait_seconds: Option<std::time::Duration>,
 }
 
 impl AddModelCommandArgs {
@@ -68,6 +83,12 @@ impl AddModelCommandArgs {
         }
         if let Some(backend) = &self.serving_backend {
             payload["serving_backend"] = backend.as_str().into();
+        }
+        if let Some(placement) = self.placement {
+            payload["placement"] = placement.as_str().into();
+        }
+        if let Some(wait) = self.max_queue_wait_seconds {
+            payload["max_queue_wait_seconds"] = wait.as_secs_f64().into();
         }
         if !self.pack_setting.is_empty() {
             // A key given twice keeps its last value, as the runtime applies

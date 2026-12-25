@@ -14,6 +14,7 @@ fn adapter(directory: &Path, script: &str, stop_grace: Duration) -> AdapterProce
     std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
     AdapterProcessSpec {
         entrypoint,
+        arguments: Vec::new(),
         working_dir: directory.to_path_buf(),
         log_path: directory.join("adapter.log"),
         environment: vec![("KAPSL_TEST_VALUE".into(), "from the engine".into())],

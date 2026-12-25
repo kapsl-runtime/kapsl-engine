@@ -25,6 +25,7 @@ fn in_a_container(
         |_| {},
         supervision,
         false,
+        |_| None,
     );
     let host = Arc::get_mut(&mut fixture.host).unwrap();
     host.containers.docker = docker.docker();

@@ -83,18 +83,44 @@ before it frees (`ReleaseLevel`).
    included, because live resize already trims idle KV on its own schedule.
    It checks every 5 s, starts at 92% of a device's budget, releases down to
    85%, and waits 30 s between releases. Use beyond a budget that a co-tenant
-   has squeezed counts as need. Under pressure every idle model is eligible,
-   lowest weight first, regardless of the idle floor.
+   has squeezed counts as need. Under pressure a model is eligible once idle
+   for the idle floor (any idle model with the floor off), lowest weight
+   first. No model is unloaded while a load runs, and for 120 s after a load
+   pressure is put down to that model (`ReclaimTrigger::Pressure {
+   after_load }`): it takes only from that weight or lower, and the new model
+   is the last one stopped, never while it serves (issue #572: before, a
+   weight-1 start stopped a busy weight-4 model in a gap between requests).
+   A model stopped by pressure, or for a refused load, is preempted
+   (`StoppedFor::Pressure` / `StoppedFor::Model`): 503 + `Retry-After`, and
+   the reclaim task loads it again; for pressure only once the device stays
+   at or below 85% with it.
 9. **Participant KV counts toward its model.** Managed vLLM and SGLang KV is
    charged to an external participant owner, not to the model. The planner
    adds each participant's ledger rows to its model and replica; without that,
    stopping such a model looked as if it freed little.
+10. **A load may drain a busy model of a lower weight** (issue #546,
+    `ReclaimAction::DrainModel`, `--preempt-grace-seconds`, default 30 s).
+    A higher weight is permission to preempt, as pod priority is in
+    Kubernetes; before, the weight counted only while the other model
+    happened to be quiet. It is the last tier of a `Demand` plan, after KV
+    slack and idle models, and it counts in the all-or-nothing check. Only a
+    strictly lower weight is drained, and only for a load: KV growth,
+    pressure, and a model that starts with the runtime never drain. An idle
+    model that the drains made unnecessary is taken out of the plan again.
+    The drain closes the model to new requests, waits the grace period for
+    the requests in flight, cancels the rest, waits up to 10 s for them to
+    end, and stops the model. A busy model goes as a whole, because requests
+    are counted per model and not per replica. The stopped model is marked
+    preempted, not idle-unloaded: a request must not reload it, since its
+    lower weight could not win the memory back and each attempt would fail.
+    The reclaim task looks every 15 s and loads it again once the memory it
+    held is free, taking idle KV memory only (`LoadReclaim::KvOnly`).
 
 ## Triggers
 
 | Trigger | Source | Notes |
 |---|---|---|
-| `Demand` | a model load refused for memory: the start API and idle reload (`load_model_with_reclaim`) | the load is retried after the plan runs |
+| `Demand` | a model load refused for memory: the start API and idle reload (`load_model_with_reclaim`) | the load is retried after the plan runs; the only trigger that drains a busy model |
 | `KvGrowth` | a managed vLLM or elastic SGLang pool refused growth for memory; supervisors send `KvGrowthDemand` on a channel | 10 s cooldown per model; asks only for the blocks the waiting reservation needs |
 | `Pressure` | the reclaim task, with `--reclaim-on-pressure` | sees processes outside Kapsl only with `KAPSL_COTENANCY_GUARD=1` |
 

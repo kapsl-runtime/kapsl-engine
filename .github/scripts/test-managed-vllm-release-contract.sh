@@ -64,6 +64,9 @@ require_literal "$packager" 'CARGO_TARGET_DIR="$adapter_target" cargo build --lo
 require_literal "$packager" '.github/scripts/package-managed-adapter-pack.py'
 require_literal "$packager" '--installed-manifest kapsl-vllm-backend.json'
 require_literal "$packager" 'find python wheels adapter -type f -print0'
+require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$adapter_bin"'
+require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"'
+require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py --wheels "$payload/wheels"'
 require_literal "$bootstrap" 'adapter_entrypoint="bin/kapsl-vllm-adapter"'
 require_literal "$bootstrap" 'cp -a "$adapter_source/." "$staging_root/"'
 require_literal "$bootstrap" 'cp "${BASH_SOURCE[0]}" "$staging_root/bootstrap.sh"'
@@ -87,7 +90,7 @@ require_literal "$index_generator" 'kapsl-backend-artifact-v1\0'
 require_literal "$rust_sdk_verifier" '"kapsl-engine-api": "0.3.3"'
 require_literal "$rust_sdk_verifier" '"kapsl-communication": "0.6.1"'
 require_literal "$rust_sdk_verifier" '"kapsl-kv-abi": "0.6.4"'
-require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.6.1"'
+require_literal "$rust_sdk_verifier" '"kapsl-llm": "0.7.0"'
 require_literal "$rust_sdk_verifier" 'package.get("source") != CRATES_IO'
 
 build_workflow=".github/workflows/build-linux-accelerators.yml"

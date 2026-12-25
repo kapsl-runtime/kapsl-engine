@@ -62,6 +62,7 @@ trap cleanup EXIT INT TERM
 adapter_target="$build_root/adapter-target"
 (cd "$integrations_dir" && CARGO_TARGET_DIR="$adapter_target" cargo build --locked --release -p "$adapter_crate")
 adapter_bin="$adapter_target/release/$adapter_crate"
+python3 .github/scripts/check-linux-abi-ceiling.py "$adapter_bin"
 .github/scripts/verify-vllm-integration-checkout.sh "$integrations_dir" "$integrations_ref"
 
 downloads="$build_root/downloads"
@@ -146,6 +147,10 @@ for required_glob in \
     exit 1
   fi
 done
+# The host that starts the pack runs this Python and installs these wheels
+# with its own pip, and it may be older than this build host (#574).
+python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"
+python3 .github/scripts/check-linux-abi-ceiling.py --wheels "$payload/wheels"
 
 # The pinned wheel is now present in the payload and standalone Python has
 # already been extracted. Remove duplicate downloads before constructing the

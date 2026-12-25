@@ -33,8 +33,12 @@ const KILL_WAIT: Duration = Duration::from_secs(2);
 /// How one adapter process is started.
 #[derive(Clone, Debug)]
 pub(crate) struct AdapterProcessSpec {
-    /// The pack's executable.
+    /// The program to start: the pack's executable, or the engine's own
+    /// for a pack that brings a library.
     pub(crate) entrypoint: PathBuf,
+    /// What the program is given before the argument that names the
+    /// protocol. A pack's own executable gets nothing.
+    pub(crate) arguments: Vec<OsString>,
     /// The directory the adapter starts in, private to its replica.
     pub(crate) working_dir: PathBuf,
     /// Where the adapter's standard error is archived.
@@ -133,6 +137,7 @@ impl AdapterProcess {
         let log = open_log(&spec.log_path)?;
         let mut command = Command::new(&spec.entrypoint);
         command
+            .args(&spec.arguments)
             .arg(PROTOCOL_ARGUMENT)
             .current_dir(&spec.working_dir)
             .envs(spec.environment.iter().cloned());

@@ -15,6 +15,7 @@ mod channel;
 #[cfg(target_os = "linux")]
 mod container;
 mod device_numbers;
+mod elastic_memory;
 mod engine;
 mod gauges;
 mod host;
@@ -22,6 +23,7 @@ mod kv;
 mod kv_resize;
 mod launch;
 mod launcher;
+mod lifecycle;
 mod process;
 mod replica;
 mod session;

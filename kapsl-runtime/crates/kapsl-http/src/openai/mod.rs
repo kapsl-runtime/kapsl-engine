@@ -59,8 +59,9 @@ pub(crate) struct OpenAiRoutesConfig {
     pub(crate) auth: AuthService,
 }
 
-/// A model that can serve inference: it has a live pool, or it was stopped for
-/// being idle and the next request reloads it.
+/// A model that takes inference requests: it has a live pool, it was stopped
+/// for being idle and the next request reloads it, or it is stopped for a
+/// higher priority weight and its requests are told to retry.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedModel {
     pub(crate) id: u32,
@@ -83,9 +84,10 @@ pub(crate) fn resolve_model(
     resolve_model_from(&served, requested)
 }
 
-/// The models that are registered and can serve a request: backed by a live
-/// pool, or stopped for being idle with reload on request. Anything else is
-/// not addressable and not advertised.
+/// The models that are registered and take requests: backed by a live pool,
+/// stopped for being idle with reload on request, or stopped for a higher
+/// priority weight until there is room again. Anything else is not
+/// addressable and not advertised.
 fn served_models(models: &ModelManager) -> Vec<ModelInfo> {
     models
         .registry()
@@ -108,9 +110,12 @@ async fn ensure_model_loaded(
         Ok(()) | Err(IdleReloadError::NotLoaded) => return Ok(()),
         Err(error) => error,
     };
-    // A model whose memory is in use is temporarily unavailable, not gone.
+    // A model whose memory is in use, or was taken by a model of a higher
+    // priority weight, is temporarily unavailable, not gone.
     let status = match error {
-        IdleReloadError::MemoryUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        IdleReloadError::MemoryUnavailable { .. } | IdleReloadError::Preempted { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let mut response = openai_error(

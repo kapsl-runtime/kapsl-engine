@@ -4,7 +4,8 @@ use crate::{
     prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
     PackageKapslRequest, TempDirGuard,
 };
-use kapsl_core::{EngineKind, PackageLoader};
+use kapsl_core::model_contract::effective_format;
+use kapsl_core::PackageLoader;
 use kapsl_engine_core::runtime::model::{
     inspect_serving_manifest, package_backend_request, BackendRequest,
 };
@@ -40,7 +41,7 @@ fn test_file_build_infers_safetensors_instead_of_pytorch_or_onnx() {
 
     let manifest = inspect_serving_manifest(&output_path).expect("packaged manifest");
     assert_eq!(manifest.framework, "safetensors");
-    assert_eq!(EngineKind::resolve(&manifest), EngineKind::Native);
+    assert_eq!(effective_format(&manifest), "safetensors");
 }
 
 #[test]
@@ -301,6 +302,66 @@ fn test_context_build_packages_nested_files_under_their_relative_paths() {
 }
 
 #[test]
+fn test_context_build_keeps_every_shard_of_a_split_model() {
+    let temp_dir = TempDirGuard::new("kapsl-build-shards").expect("temp dir");
+    let context_dir = temp_dir.path().join("source");
+    fs::create_dir_all(context_dir.join("other")).expect("other dir");
+    let kept = [
+        ("model-00001-of-00003.safetensors", "shard one"),
+        ("model-00002-of-00003.safetensors", "shard two"),
+        ("model-00003-of-00003.safetensors", "shard three"),
+        ("model.safetensors.index.json", "{}"),
+        ("config.json", "{}"),
+        // Another directory is another model's business.
+        ("other/model-00001-of-00002.safetensors", "elsewhere"),
+    ];
+    let dropped = [
+        // Not shards of the named model: other weights beside it, and a
+        // split with another number of shards.
+        "adapter.safetensors",
+        "model-00001-of-00002.safetensors",
+        "draft-00002-of-00003.safetensors",
+    ];
+    for (relative, contents) in kept {
+        fs::write(context_dir.join(relative), contents).expect("context file");
+    }
+    for relative in dropped {
+        fs::write(context_dir.join(relative), "other weights").expect("context file");
+    }
+    fs::write(
+        context_dir.join("metadata.json"),
+        r#"{
+  "project_name": "split-model",
+  "framework": "safetensors",
+  "version": "1.0",
+  "model_file": "model-00001-of-00003.safetensors"
+}"#,
+    )
+    .expect("metadata file");
+    let package = temp_dir.path().join("model.aimod");
+
+    create_kapsl_package_from_context(ContextPackageRequest {
+        output_override: Some(&package),
+        ..ContextPackageRequest::new(&context_dir)
+    })
+    .expect("context package");
+
+    let loader = PackageLoader::load(&package).expect("load package");
+    for (relative, contents) in kept {
+        assert_eq!(
+            fs::read_to_string(loader.extracted_path.join(relative)).expect(relative),
+            contents
+        );
+    }
+    for relative in dropped {
+        assert!(
+            !loader.extracted_path.join(relative).exists(),
+            "{relative} is in the package"
+        );
+    }
+}
+
+#[test]
 fn test_prompt_with_default_falls_back_on_empty_input() {
     let mut reader = Cursor::new(b"\n".to_vec());
     let value = prompt_with_default(&mut reader, "Version", "1.0.0").expect("prompt");
@@ -400,6 +461,18 @@ fn test_resolve_axis_triple_fills_defaults_and_legacy_framework() {
             "embedding".into(),
             "embed".into(),
             "onnx".into()
+        )
+    );
+
+    // --task rerank alone -> a reranker is a sequence classifier, and the
+    // task stays rerank.
+    assert_eq!(
+        resolve_axis_triple("safetensors", ax(None, None, Some("rerank"))),
+        (
+            "safetensors".into(),
+            "seq-classifier".into(),
+            "rerank".into(),
+            "safetensors".into()
         )
     );
 

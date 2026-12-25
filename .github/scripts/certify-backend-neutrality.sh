@@ -131,11 +131,11 @@ evidence_dir="$(native_path "$(cd "$evidence_dir" && pwd)")"
 )
 
 # A throwaway key signs the test index. Git Bash on Windows rewrites an
-# argument or environment value that starts with / as a Windows path, so the
-# public key never does.
+# argument or environment value that starts with /, or with plus signs and
+# then /, as a Windows path, so the public key never does.
 key_file="$work_root/test-key.pem"
 public_key=/
-while [[ "$public_key" == /* ]]; do
+while [[ "$public_key" =~ ^\+*/ ]]; do
   openssl genpkey -algorithm ED25519 -out "$key_file"
   public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
 done

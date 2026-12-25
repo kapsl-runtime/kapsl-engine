@@ -210,7 +210,8 @@ pub(crate) fn ignored_cuda_notice(ignored: &[kapsl_hal::device::Device]) -> Stri
 /// `min_cuda_version` reject the device and backend packs resolve against a
 /// different target, so fill missing versions from NVML. Use this instead of
 /// `DeviceInfo::probe()` so `run`, `bundle`, `backend ensure` and
-/// `backend-plan` agree on the host.
+/// `backend-plan` agree on the host. It lists the host's devices whether or
+/// not this process can use them; see [`probe_usable_devices`].
 pub fn probe_devices() -> kapsl_hal::device::DeviceInfo {
     let mut device_info = kapsl_hal::device::DeviceInfo::probe();
     let found_cuda = device_info.has_cuda;
@@ -229,6 +230,33 @@ pub fn probe_devices() -> kapsl_hal::device::DeviceInfo {
             .map(|device| &mut device.cuda_version),
         nvml_cuda_version,
     );
+    device_info
+}
+
+/// [`probe_devices`] as this process can use the host: with no CUDA when the
+/// CUDA runtime shows this process none of the host's CUDA devices (for
+/// example `CUDA_VISIBLE_DEVICES=""`).
+///
+/// `kapsl run` judges its devices this way at startup. A command that says
+/// what `kapsl run` would do here, such as `backend-plan` and
+/// `backend ensure`, has to judge them the same way, or it names the CUDA
+/// pack on a host whose GPUs the process cannot use (#487).
+pub fn probe_usable_devices() -> kapsl_hal::device::DeviceInfo {
+    let device_info = probe_devices();
+    #[cfg(feature = "gpu-device-pool")]
+    {
+        let map = kapsl_hal::cuda_ordinal::installed()
+            .or_else(|| crate::runtime::memory::install_cuda_ordinal_map(&device_info));
+        if let Some(cpu_only) =
+            crate::runtime::config::without_cuda_when_none_usable(&device_info, map.as_deref())
+        {
+            log::warn!(
+                "no CUDA device on this machine is usable by this process (CUDA_VISIBLE_DEVICES={:?}); planning for the CPU",
+                std::env::var("CUDA_VISIBLE_DEVICES").ok()
+            );
+            return cpu_only;
+        }
+    }
     device_info
 }
 
@@ -521,23 +549,43 @@ mod tests {
         assert!(!sampler.backing_off(t1));
     }
 
+    // Programs of the system itself. On Windows `sleep`, `echo` and `false`
+    // exist only where Git's tools are on the PATH, and a program that does
+    // not start gives `None` like one that fails or is killed.
+    #[cfg(windows)]
+    const HANGS: (&str, &[&str]) = ("ping", &["-n", "6", "127.0.0.1"]);
+    #[cfg(not(windows))]
+    const HANGS: (&str, &[&str]) = ("sleep", &["5"]);
+    #[cfg(windows)]
+    const PRINTS_HELLO: (&str, &[&str]) = ("cmd", &["/C", "echo", "hello"]);
+    #[cfg(not(windows))]
+    const PRINTS_HELLO: (&str, &[&str]) = ("echo", &["hello"]);
+    #[cfg(windows)]
+    const FAILS: (&str, &[&str]) = ("cmd", &["/C", "exit", "1"]);
+    #[cfg(not(windows))]
+    const FAILS: (&str, &[&str]) = ("false", &[]);
+
     #[test]
     fn command_runner_kills_a_hung_child_at_the_deadline() {
+        let timeout = Duration::from_millis(100);
         let start = Instant::now();
-        let out = run_command_with_timeout("sleep", &["5"], Duration::from_millis(100));
+        let out = run_command_with_timeout(HANGS.0, HANGS.1, timeout);
+        let elapsed = start.elapsed();
         assert!(out.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // A child that never started also gives `None`, but at once.
+        assert!(elapsed >= timeout, "the child did not run: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[test]
     fn command_runner_returns_stdout_on_success() {
-        let out = run_command_with_timeout("echo", &["hello"], Duration::from_secs(5));
+        let out = run_command_with_timeout(PRINTS_HELLO.0, PRINTS_HELLO.1, Duration::from_secs(5));
         assert_eq!(out.as_deref().map(str::trim), Some("hello"));
     }
 
     #[test]
     fn command_runner_none_on_failure_or_missing_binary() {
-        assert!(run_command_with_timeout("false", &[], Duration::from_secs(5)).is_none());
+        assert!(run_command_with_timeout(FAILS.0, FAILS.1, Duration::from_secs(5)).is_none());
         assert!(
             run_command_with_timeout("definitely-not-a-binary", &[], Duration::from_secs(5))
                 .is_none()

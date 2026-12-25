@@ -9,7 +9,7 @@ use crate::runtime::env::{
 use crate::runtime::resources::GGUF_THREADS_ENV;
 use crate::runtime::serving::provider_policy;
 use kapsl_core::loader::Manifest;
-use kapsl_core::EngineKind;
+use kapsl_core::model_contract::{effective_format, effective_task};
 use kapsl_engine_api::{BinaryTensorPacket, EngineModelInfo, InferenceRequest, TensorDtype};
 use kapsl_hal::device::DeviceInfo;
 use std::collections::HashMap;
@@ -37,13 +37,13 @@ pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
 }
 
 pub(crate) fn yaml_lookup<'a>(
-    value: &'a serde_yaml::Value,
+    value: &'a yaml_serde::Value,
     path: &[&str],
-) -> Option<&'a serde_yaml::Value> {
+) -> Option<&'a yaml_serde::Value> {
     let mut current = value;
     for key in path {
         let mapping = match current {
-            serde_yaml::Value::Mapping(mapping) => mapping,
+            yaml_serde::Value::Mapping(mapping) => mapping,
             _ => return None,
         };
         current = mapping.get(*key)?;
@@ -51,10 +51,10 @@ pub(crate) fn yaml_lookup<'a>(
     Some(current)
 }
 
-pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
+pub(crate) fn yaml_bool(value: &yaml_serde::Value) -> Option<bool> {
     match value {
-        serde_yaml::Value::Bool(val) => Some(*val),
-        serde_yaml::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+        yaml_serde::Value::Bool(val) => Some(*val),
+        yaml_serde::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(true),
             "0" | "false" | "no" | "off" => Some(false),
             _ => None,
@@ -63,10 +63,10 @@ pub(crate) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
     }
 }
 
-pub(crate) fn yaml_u32(value: &serde_yaml::Value) -> Option<u32> {
+pub(crate) fn yaml_u32(value: &yaml_serde::Value) -> Option<u32> {
     match value {
-        serde_yaml::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
-        serde_yaml::Value::String(text) => text.trim().parse::<u32>().ok(),
+        yaml_serde::Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
+        yaml_serde::Value::String(text) => text.trim().parse::<u32>().ok(),
         _ => None,
     }
 }
@@ -241,7 +241,7 @@ pub fn manifest_llm_pipeline_stages(manifest: &Manifest) -> Option<Vec<String>> 
     let meta = manifest.metadata.as_ref()?;
     let value = yaml_lookup(meta, &["llm", "pipeline", "stages"])?;
     match value {
-        serde_yaml::Value::Sequence(items) => {
+        yaml_serde::Value::Sequence(items) => {
             let stages: Vec<String> = items
                 .iter()
                 .filter_map(|item| item.as_str().map(|s| s.to_string()))
@@ -256,6 +256,10 @@ pub fn manifest_llm_pipeline_stages(manifest: &Manifest) -> Option<Vec<String>> 
     }
 }
 
+/// Whether a load asks for process isolation: its pack's library runs in a
+/// process of its own (`placement: process`) when the load names no
+/// placement. `KAPSL_LLM_ISOLATE_PROCESS` decides when it is set; otherwise
+/// the package's `metadata.llm.isolate_process_strict`.
 pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
     if let Some(env) = parse_env_bool(LLM_ISOLATE_PROCESS_ENV) {
         return env;
@@ -265,7 +269,7 @@ pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
     }
     if manifest_llm_flag(manifest, "isolate_process").unwrap_or(false) {
         log::info!(
-            "metadata.llm.isolate_process=true is advisory; running in-process by default. Set {}=1 or metadata.llm.isolate_process_strict=true to force worker isolation.",
+            "metadata.llm.isolate_process=true is advisory; running in-process by default. Set {}=1 or metadata.llm.isolate_process_strict=true to run the backend in a process of its own (`placement: process`).",
             LLM_ISOLATE_PROCESS_ENV
         );
     }
@@ -273,10 +277,10 @@ pub(crate) fn resolve_isolate_process(manifest: &Manifest) -> bool {
 }
 
 /// Whether process isolation is *required* (fail-closed). When true, a model
-/// that requested isolation but whose worker cannot start fails to load instead
-/// of silently falling back to in-process — which would drop the isolation
-/// guarantee and rejoin the shared KV pool. Defaults to false for backward
-/// compatibility (silent fallback preserved, but logged prominently).
+/// that asked for isolation but whose pack cannot run in a process of its own,
+/// or whose process does not start, fails to load instead of running inside
+/// the engine, which would drop the isolation guarantee. Defaults to false:
+/// the backend then runs inside the engine, and a warning says so.
 pub(crate) fn resolve_isolate_process_strict(manifest: &Manifest) -> bool {
     if let Some(env) = parse_env_bool(LLM_ISOLATE_PROCESS_STRICT_ENV) {
         return env;
@@ -284,12 +288,28 @@ pub(crate) fn resolve_isolate_process_strict(manifest: &Manifest) -> bool {
     manifest_llm_flag(manifest, "isolate_process_strict").unwrap_or(false)
 }
 
+/// Whether `manifest` describes an ONNX text generator: the models whose
+/// scheduler is tuned for generation and that may run as a pipeline.
+fn is_onnx_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "onnx" && effective_task(manifest) == "generate"
+}
+
+/// Whether `manifest` describes GGUF text generation, and not one of the
+/// pooled GGUF tasks (embed, rerank, classify), which have no decode loop.
+fn is_gguf_text_generator(manifest: &Manifest) -> bool {
+    effective_format(manifest) == "gguf"
+        && !matches!(
+            effective_task(manifest).as_str(),
+            "embed" | "rerank" | "classify"
+        )
+}
+
 pub(crate) fn resolve_scheduler_tuning_for_framework(
     manifest: &Manifest,
     scheduler_max_micro_batch: usize,
     scheduler_queue_delay_ms: u64,
 ) -> (usize, u64) {
-    if !EngineKind::resolve(manifest).is_onnx_generate() {
+    if !is_onnx_text_generator(manifest) {
         return (scheduler_max_micro_batch, scheduler_queue_delay_ms);
     }
 
@@ -389,7 +409,7 @@ pub(crate) fn export_gguf_auto_sizing_hint(
 ) {
     // Prefill and concurrency hints size the generation scheduler; pooled
     // GGUF tasks have no decode loop to size.
-    if !EngineKind::resolve(manifest).is_gguf_generate() {
+    if !is_gguf_text_generator(manifest) {
         return;
     }
     if env_auto_sizing_sealed() {
@@ -541,6 +561,136 @@ pub(crate) fn log_queue_policy_caveat(policy: kapsl_scheduler::QueueOverflowPoli
     }
 }
 
+/// The start gate of a model (issue #575): `asked_wait` from the load
+/// (`--max-queue-wait-seconds`, or the start API), else the package's
+/// `metadata.scheduler.max_queue_wait_seconds`; with the package's
+/// `metadata.scheduler.max_in_flight`. `None` when neither sets a wait, or
+/// the wait is 0: no gate.
+pub(crate) fn resolve_start_gate(
+    manifest: &Manifest,
+    asked_wait: Option<std::time::Duration>,
+) -> Result<Option<crate::runtime::serving::StartGateSettings>, String> {
+    let scheduler = manifest
+        .metadata
+        .as_ref()
+        .and_then(|meta| yaml_lookup(meta, &["scheduler"]));
+    let key = |name: &str| scheduler.and_then(|scheduler| yaml_lookup(scheduler, &[name]));
+    let package_wait = key("max_queue_wait_seconds")
+        .map(|value| {
+            value
+                .as_f64()
+                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "metadata.scheduler.max_queue_wait_seconds must be a number of seconds, \
+                         0 or more; it is {value:?}"
+                    )
+                })
+        })
+        .transpose()?;
+    let max_in_flight = key("max_in_flight")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count > 0)
+                .ok_or_else(|| {
+                    format!("metadata.scheduler.max_in_flight must be a whole number above 0; it is {value:?}")
+                })
+        })
+        .transpose()?;
+    Ok(asked_wait
+        .or(package_wait)
+        .filter(|wait| !wait.is_zero())
+        .map(|max_wait| crate::runtime::serving::StartGateSettings {
+            max_wait,
+            max_in_flight,
+        }))
+}
+
+#[cfg(test)]
+mod start_gate_tests {
+    use super::resolve_start_gate;
+    use crate::runtime::serving::StartGateSettings;
+    use std::time::Duration;
+
+    fn manifest(metadata: Option<&str>) -> kapsl_core::Manifest {
+        kapsl_core::Manifest {
+            project_name: "chat".to_string(),
+            framework: "llm".to_string(),
+            version: "1.0.0".to_string(),
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            format: Some("safetensors".to_string()),
+            model_type: Some("causal-lm".to_string()),
+            task: Some("generate".to_string()),
+            model_file: "model".to_string(),
+            metadata: metadata.map(|yaml| yaml_serde::from_str(yaml).expect("valid metadata")),
+            hardware_requirements: kapsl_core::HardwareRequirements::default(),
+            cron_jobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn no_gate_unless_the_load_or_the_package_sets_a_wait() {
+        assert_eq!(resolve_start_gate(&manifest(None), None), Ok(None));
+        let in_flight_only = manifest(Some("scheduler:\n  max_in_flight: 8\n"));
+        assert_eq!(resolve_start_gate(&in_flight_only, None), Ok(None));
+    }
+
+    #[test]
+    fn the_load_replaces_the_packages_wait_and_zero_turns_it_off() {
+        let package = manifest(Some(
+            "scheduler:\n  max_queue_wait_seconds: 2.5\n  max_in_flight: 8\n",
+        ));
+        assert_eq!(
+            resolve_start_gate(&package, None),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_millis(2500),
+                max_in_flight: Some(8),
+            }))
+        );
+        assert_eq!(
+            resolve_start_gate(&package, Some(Duration::from_secs(10))),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_secs(10),
+                max_in_flight: Some(8),
+            }))
+        );
+        assert_eq!(resolve_start_gate(&package, Some(Duration::ZERO)), Ok(None));
+        assert_eq!(
+            resolve_start_gate(&manifest(None), Some(Duration::from_secs(3))),
+            Ok(Some(StartGateSettings {
+                max_wait: Duration::from_secs(3),
+                max_in_flight: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_wrong_package_value_fails_the_load() {
+        for yaml in [
+            "scheduler:\n  max_queue_wait_seconds: -1\n",
+            "scheduler:\n  max_queue_wait_seconds: soon\n",
+        ] {
+            let error = resolve_start_gate(&manifest(Some(yaml)), None).unwrap_err();
+            assert!(
+                error.contains("max_queue_wait_seconds must be a number"),
+                "{error}"
+            );
+        }
+        for yaml in [
+            "scheduler:\n  max_queue_wait_seconds: 5\n  max_in_flight: 0\n",
+            "scheduler:\n  max_queue_wait_seconds: 5\n  max_in_flight: 2.5\n",
+        ] {
+            let error = resolve_start_gate(&manifest(Some(yaml)), None).unwrap_err();
+            assert!(
+                error.contains("max_in_flight must be a whole number"),
+                "{error}"
+            );
+        }
+    }
+}
+
 pub struct EffectiveTopologyChoice {
     pub mesh_topology: kapsl_hal::device_mesh::MeshTopology,
     pub worker_topology: &'static str,
@@ -559,8 +709,7 @@ pub fn resolve_effective_topology_choice(
     let requested = requested_topology.trim().to_ascii_lowercase();
     let requested_degree = requested_tp_degree.max(1);
     let pipeline_stage_count = pipeline_stages.map(|stages| stages.len()).unwrap_or(0);
-    let pipeline_ready =
-        EngineKind::resolve(manifest).is_onnx_generate() && pipeline_stage_count > 0;
+    let pipeline_ready = is_onnx_text_generator(manifest) && pipeline_stage_count > 0;
 
     match requested.as_str() {
         "pipeline" | "pipeline-parallel" => {
@@ -1096,6 +1245,15 @@ pub(crate) fn select_mesh_devices_with(
 #[cfg(test)]
 #[path = "visibility_tests.rs"]
 mod visibility_tests;
+
+/// The lock a test holds while it sets or reads the environment variables
+/// the runtime reads, so that tests running at once do not see each other's.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(test)]
 mod gguf_auto_sizing_tests;

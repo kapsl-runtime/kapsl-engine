@@ -18,25 +18,50 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+fn adapter_library() -> (std::path::PathBuf, String) {
+    let executable = std::env::current_exe().unwrap();
+    let root = executable.parent().unwrap().to_path_buf();
+    let filename = format!(
+        "{}kapsl_native_test_adapter{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    assert!(
+        root.join(&filename).is_file(),
+        "Cargo must build the native adapter cdylib at {}",
+        root.join(&filename).display()
+    );
+    (root, filename)
+}
+
 fn pack() -> Arc<ActiveNativePack> {
     static PACK: OnceLock<Arc<ActiveNativePack>> = OnceLock::new();
     Arc::clone(PACK.get_or_init(|| {
-        let executable = std::env::current_exe().unwrap();
-        let root = executable.parent().unwrap();
-        let filename = format!(
-            "{}kapsl_native_test_adapter{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        assert!(
-            root.join(&filename).is_file(),
-            "Cargo must build the native adapter cdylib at {}",
-            root.join(&filename).display()
-        );
+        let (root, filename) = adapter_library();
         let mut manifest = tests::test_manifest("cuda", kapsl_native_test_adapter::CAPABILITIES);
         manifest.backend = "fake-native".into();
         manifest.entrypoint = filename;
-        load_native_backend_pack(&manifest, root).unwrap()
+        load_native_backend_pack(&manifest, &root).unwrap()
+    }))
+}
+
+/// The test pack as a pack without concurrent inference: the host calls it
+/// for nothing else while a request runs.
+fn exclusive_pack() -> Arc<ActiveNativePack> {
+    static PACK: OnceLock<Arc<ActiveNativePack>> = OnceLock::new();
+    Arc::clone(PACK.get_or_init(|| {
+        let shared = pack();
+        let mut api = shared.api;
+        api.capabilities &= !KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE;
+        let (root, filename) = adapter_library();
+        Arc::new(ActiveNativePack {
+            manifest: shared.manifest.clone(),
+            api,
+            // A second handle to the same library keeps the table's
+            // functions loaded for as long as this pack lives.
+            // SAFETY: the library is the test adapter the shared pack loaded.
+            library: unsafe { libloading::Library::new(root.join(filename)) }.unwrap(),
+        })
     }))
 }
 
@@ -62,17 +87,19 @@ fn engine_with_options(
     mode: &str,
     options: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NativePackedEngine, String> {
+    engine_of(pack(), pool, owner, mode, options)
+}
+
+fn engine_of(
+    pack: Arc<ActiveNativePack>,
+    pool: &Arc<FakePool>,
+    owner: (u32, u32),
+    mode: &str,
+    options: &serde_json::Map<String, serde_json::Value>,
+) -> Result<NativePackedEngine, String> {
     let host = pool.host(owner.0, owner.1, 2048);
-    NativePackInstance::initialize_with_host(
-        pack(),
-        &model(mode),
-        host,
-        0,
-        owner.0,
-        owner.1,
-        options,
-    )
-    .map(|instance| NativePackedEngine { instance })
+    NativePackInstance::initialize_with_host(pack, &model(mode), host, 0, owner.0, owner.1, options)
+        .map(NativePackedEngine::new)
 }
 
 fn request() -> InferenceRequest {
@@ -139,7 +166,7 @@ async fn packaged_assets_reach_the_adapter_after_source_and_extraction_cleanup()
     std::fs::remove_dir_all(&context).unwrap();
     std::fs::remove_file(&package).unwrap();
 
-    let mut engine = NativePackedEngine { instance };
+    let mut engine = NativePackedEngine::new(instance);
     // The loaded cdylib reads the model and root/nested assets from the exact
     // path passed through the production native ABI, using only the cache.
     for _ in 0..2 {
@@ -406,6 +433,160 @@ async fn cancellation_covers_single_batch_and_concurrent_dispatch_ownership() {
     );
     engine.instance.unload().unwrap();
     assert_eq!(pool.bytes((7, 2)), 0);
+}
+
+/// The scheduler asks for metrics and for a request's memory before it hands
+/// each request over. If those waited for the requests that run, a pack
+/// would serve one group of requests after another, not side by side.
+#[tokio::test]
+async fn reports_answer_while_a_request_runs() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine(&pool, (7, 2), "wait-cancel").unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let mut running = request();
+    let token = CancellationToken::new();
+    running.cancellation = Some(token.clone());
+    let instance = Arc::clone(&engine.instance);
+    let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+    wait_started(&engine.instance, 1).await;
+
+    let engine = Arc::new(engine);
+    let reporting = Arc::clone(&engine);
+    let mut reports = tokio::task::spawn_blocking(move || {
+        (
+            reporting.metrics(),
+            reporting.actual_memory(),
+            reporting.batching_policy(),
+            reporting.planned_request_memory(&request()),
+        )
+    });
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reports).await;
+    // End the request before judging, so a failure leaves nothing running.
+    token.cancel();
+    assert!(matches!(
+        inference.await.unwrap().unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    let (metrics, _memory, policy, planned) = answered
+        .expect("a report waited for the running request to end")
+        .unwrap();
+    assert!(metrics.memory_usage > 0);
+    assert_eq!(policy.max_requests, 4);
+    assert_eq!(planned.allocations[0].bytes, 64);
+    engine.instance.unload().unwrap();
+    assert_eq!(pool.bytes((7, 2)), 0);
+}
+
+/// A pack without concurrent inference cannot answer while a request runs.
+/// The reports the runtime reads while it serves answer anyway: the batching
+/// policy and the description from the load, the metrics and the memory from
+/// the last time the pack was free (engine #571).
+#[tokio::test]
+async fn reports_of_an_exclusive_pack_answer_while_a_request_runs() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine_of(
+        exclusive_pack(),
+        &pool,
+        (7, 3),
+        "wait-cancel",
+        &serde_json::Map::new(),
+    )
+    .unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let mut running = request();
+    let token = CancellationToken::new();
+    running.cancellation = Some(token.clone());
+    let instance = Arc::clone(&engine.instance);
+    let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+    wait_started(&engine.instance, 1).await;
+
+    let engine = Arc::new(engine);
+    let reporting = Arc::clone(&engine);
+    let mut reports = tokio::task::spawn_blocking(move || {
+        (
+            reporting.metrics(),
+            reporting.actual_memory(),
+            reporting.batching_policy(),
+            reporting.max_batch(),
+            reporting.model_info(),
+        )
+    });
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reports).await;
+    token.cancel();
+    assert!(matches!(
+        inference.await.unwrap().unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    let (metrics, memory, policy, max_batch, info) = answered
+        .expect("a report waited for the running request to end")
+        .unwrap();
+    assert!(metrics.memory_usage > 0);
+    assert!(!memory.allocations.is_empty());
+    assert_eq!(policy.max_requests, 4);
+    assert_eq!(max_batch, 4);
+    assert_eq!(info.unwrap().framework.as_deref(), Some("fake"));
+    engine.instance.unload().unwrap();
+    assert_eq!(pool.bytes((7, 3)), 0);
+}
+
+/// The memory one request plans to use has to be asked of the pack, which
+/// answers only once the running request ends. The wait happens off the
+/// runtime's worker: with one worker, a task beside it keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_report_that_waits_for_the_pack_leaves_the_runtime_running() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine_of(
+        exclusive_pack(),
+        &pool,
+        (7, 4),
+        "wait-cancel",
+        &serde_json::Map::new(),
+    )
+    .unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let engine = Arc::new(engine);
+    let mut running = request();
+    let token = CancellationToken::new();
+    running.cancellation = Some(token.clone());
+    let instance = Arc::clone(&engine.instance);
+    let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+    wait_started(&engine.instance, 1).await;
+
+    // On the runtime's one worker: waits until the request ends.
+    let planning = Arc::clone(&engine);
+    let planned = tokio::spawn(async move { planning.planned_request_memory(&request()) });
+    // The test's own thread is not a worker of the runtime, and only a
+    // worker drives its timers: wait here without them, so a stalled worker
+    // fails the test instead of hanging it.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counting = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        loop {
+            counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let counted = ticks.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(!planned.is_finished(), "the plan did not wait for the pack");
+    token.cancel();
+    assert!(matches!(
+        inference.await.unwrap().unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    let planned = tokio::time::timeout(std::time::Duration::from_secs(3), planned)
+        .await
+        .expect("the plan never answered")
+        .unwrap();
+    ticker.abort();
+    assert!(
+        counted >= 10,
+        "the runtime ran {counted} ticks while a report waited for the pack"
+    );
+    assert_eq!(planned.allocations[0].bytes, 64);
+    engine.instance.unload().unwrap();
+    assert_eq!(pool.bytes((7, 4)), 0);
 }
 
 #[tokio::test]

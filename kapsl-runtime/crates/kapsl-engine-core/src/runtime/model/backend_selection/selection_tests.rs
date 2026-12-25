@@ -17,7 +17,7 @@ fn package(metadata: &str) -> Manifest {
         model_type: Some("causal-lm".to_string()),
         task: Some("generate".to_string()),
         metadata: (!metadata.is_empty())
-            .then(|| serde_yaml::from_str(metadata).expect("metadata YAML")),
+            .then(|| yaml_serde::from_str(metadata).expect("metadata YAML")),
         hardware_requirements: kapsl_core::HardwareRequirements::default(),
         cron_jobs: Vec::new(),
     }
@@ -305,7 +305,6 @@ fn auto_takes_the_compatible_pack_with_the_highest_priority() {
         decision.reason,
         format!("automatic backend selection: alpha/cu12 version 1.0.0 serves {SERVES}")
     );
-    assert_eq!(decision.load_request(), None);
 }
 
 #[test]
@@ -328,7 +327,6 @@ fn a_named_backend_is_chosen_whatever_its_priority() {
         requested.reason,
         format!("the load request names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
     );
-    assert_eq!(requested.load_request(), Some(&named("beta")));
 
     let packaged = selector
         .select(&packs, &causal_lm(), &named("beta"), BackendSource::Package)
@@ -338,8 +336,6 @@ fn a_named_backend_is_chosen_whatever_its_priority() {
         packaged.reason,
         format!("the package names backend `beta`: beta/cu12 version 1.0.0 serves {SERVES}")
     );
-    // Only a load request is handed on: a worker reads the package itself.
-    assert_eq!(packaged.load_request(), None);
 }
 
 #[test]
@@ -1202,7 +1198,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
             overrides.iter().map(|text| text.parse().unwrap()).collect();
         let model = package(metadata);
         let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
-        kv_serving_for(&model, &gamma, &settings).map(|kv| (kv, settings))
+        kv_serving_for(&model, &gamma).map(|kv| (kv, settings))
     };
     let kv_of = |metadata: &str, overrides: &[&str]| read(metadata, overrides).unwrap().0;
     let on = |live_resize: KvLiveResize| KvServing {
@@ -1236,144 +1232,56 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         "metadata.serving.kv.live_resize must be a boolean or an object"
     );
 
-    // A 0.3.2 package turns elastic KV on in its backend's settings, in one
-    // of two places. An operator's override is such a setting too.
-    assert_eq!(
-        kv_of("serving:\n  gamma:\n    live_resize: true\n", &[]),
-        on(KvLiveResize::default())
-    );
-    assert_eq!(
-        kv_of(
-            "serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize:\n        \
-             enabled: true\n        maximum_concurrency: 8\n        grow_utilization_percent: 70\n",
-            &[]
+    // Since 0.3.4 the 0.3.2 spellings in the backend's own settings are not
+    // the engine's switch: they are the pack's settings like any other, and
+    // the pack is given them.
+    for (metadata, given) in [
+        (
+            "serving:\n  gamma:\n    live_resize: true\n",
+            json!({ "live_resize": true }),
         ),
-        on(KvLiveResize {
-            maximum_concurrency: Some(8),
-            grow_utilization_percent: 70,
-            ..KvLiveResize::default()
-        })
-    );
-    assert_eq!(
-        kv_of("", &["live_resize=true"]),
-        on(KvLiveResize::default())
-    );
-    // Off there is off. The place that turns it on counts for more.
-    for metadata in [
-        "serving:\n  gamma:\n    live_resize: false\n",
-        "serving:\n  gamma:\n    live_resize:\n      enabled: false\n",
-        "serving:\n  gamma:\n    kv_cache:\n      live_resize: false\n",
+        (
+            "serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize: true\n",
+            json!({ "kv_cache": { "mode": "auto", "live_resize": true } }),
+        ),
     ] {
-        assert_eq!(kv_of(metadata, &[]), off, "{metadata}");
+        let (kv, settings) = read(metadata, &[]).unwrap();
+        assert_eq!(kv, KvServing::default(), "{metadata}");
+        assert_eq!(Value::Object(settings.into_object()), given, "{metadata}");
     }
+    assert_eq!(kv_of("", &["live_resize=true"]), KvServing::default());
+    // Beside the engine's switch they change nothing.
     assert_eq!(
         kv_of(
-            "serving:\n  gamma:\n    live_resize: false\n    kv_cache:\n      live_resize: true\n",
+            "serving:\n  kv:\n    live_resize: false\n  gamma:\n    live_resize: true\n",
             &[]
         ),
-        on(KvLiveResize::default())
-    );
-    // Not a switch at all: the package does not say.
-    for metadata in [
-        "serving:\n  gamma:\n    live_resize: sometimes\n",
-        "serving:\n  gamma:\n    kv_cache: fixed\n",
-    ] {
-        assert_eq!(kv_of(metadata, &[]), KvServing::default(), "{metadata}");
-    }
-
-    // The switch is the engine's: the pack is not given it, on or off. What
-    // else the package sets there stays, and so does a value that is not a
-    // switch.
-    let given = |metadata: &str| {
-        let (_, settings) = read(metadata, &[]).unwrap();
-        Value::Object(settings.for_the_pack())
-    };
-    assert_eq!(
-        given("serving:\n  gamma:\n    live_resize: true\n"),
-        json!({})
-    );
-    assert_eq!(
-        given("serving:\n  gamma:\n    n_ctx: 512\n    live_resize:\n      enabled: false\n"),
-        json!({ "n_ctx": 512 })
-    );
-    assert_eq!(
-        given("serving:\n  gamma:\n    kv_cache:\n      mode: auto\n      live_resize: true\n"),
-        json!({ "kv_cache": { "mode": "auto" } })
-    );
-    assert_eq!(
-        given("serving:\n  gamma:\n    kv_cache:\n      live_resize: true\n"),
-        json!({})
-    );
-    assert_eq!(
-        given("serving:\n  gamma:\n    live_resize: sometimes\n"),
-        json!({ "live_resize": "sometimes" })
+        off
     );
 
-    // Both spellings in one package are refused.
-    assert_eq!(
-        read(
-            "serving:\n  kv:\n    live_resize: true\n  gamma:\n    live_resize: true\n",
-            &[]
-        )
-        .unwrap_err(),
-        "metadata.serving.kv.live_resize and the `live_resize` setting of backend `gamma` are \
-         both set; keep metadata.serving.kv.live_resize"
-    );
-    assert_eq!(
-        read(
-            "serving:\n  kv:\n    live_resize: false\n",
-            &[r#"kv_cache={"live_resize":true}"#]
-        )
-        .unwrap_err(),
-        "metadata.serving.kv.live_resize and the `kv_cache.live_resize` setting of backend \
-         `gamma` are both set; keep metadata.serving.kv.live_resize"
-    );
-
-    // Off in the old place changes nothing for a package that has both.
-    assert_eq!(
-        kv_of(
-            "serving:\n  kv:\n    live_resize: true\n  gamma:\n    live_resize: false\n",
-            &[]
-        ),
-        on(KvLiveResize::default())
-    );
-
-    // A pack whose schema takes no such setting still loads a 0.3.2 package
-    // that has it: the schema checks what the pack is given.
+    // A pack whose schema does not take such a setting refuses a 0.3.2
+    // package that has it, and names the setting.
     let strict = pack("gamma", "cu12", |manifest| {
         manifest["settings_schema"] = gamma_settings_schema();
     });
     let model = package("serving:\n  gamma:\n    n_ctx: 512\n    live_resize: true\n");
-    let settings = PackSettings::for_pack(&model, &strict, &[]).unwrap();
-    assert_eq!(
-        kv_serving_for(&model, &strict, &settings),
-        Ok(on(KvLiveResize::default()))
+    let error = PackSettings::for_pack(&model, &strict, &[]).unwrap_err();
+    assert!(
+        error.starts_with("the settings for backend `gamma` are not valid for pack `gamma/cu12`: "),
+        "{error}"
     );
-    assert_eq!(
-        Value::Object(settings.for_the_pack()),
-        json!({ "n_ctx": 512 })
-    );
+    assert!(error.contains("live_resize"), "{error}");
 
     // A pack that does not take its KV memory from the engine has no pool to
-    // resize: the switch does nothing for it, in either spelling, and the
-    // pack is not given it.
+    // resize: the switch does nothing for it.
     let plain = pack("plain", "cpu", |manifest| {
         on_accelerator(manifest, "cpu");
         manifest["capabilities"]["kv_participation"] = json!(false);
     });
-    for metadata in [
-        "serving:\n  kv:\n    live_resize: true\n",
-        "serving:\n  plain:\n    live_resize: true\n",
-    ] {
-        let model = package(metadata);
-        let settings = PackSettings::for_pack(&model, &plain, &[]).unwrap();
-        assert_eq!(
-            kv_serving_for(&model, &plain, &settings),
-            Ok(KvServing::default()),
-            "{metadata}"
-        );
-        assert!(settings.for_the_pack().is_empty(), "{metadata}");
-    }
+    let model = package("serving:\n  kv:\n    live_resize: true\n");
+    let settings = PackSettings::for_pack(&model, &plain, &[]).unwrap();
+    assert_eq!(kv_serving_for(&model, &plain), Ok(KvServing::default()));
+    assert!(settings.is_empty());
 }
 
 // --- A backend without a model ---
@@ -1439,53 +1347,4 @@ fn a_backend_without_a_model_gets_the_build_of_the_targets_accelerator() {
         chosen(&onnx, "nobody", Cuda),
         Err("no backend pack has the id or alias `nobody`; the backends are: onnx".to_string())
     );
-}
-
-#[test]
-fn a_worker_is_given_the_settings_of_its_load_and_nothing_else() {
-    let gamma = pack("gamma", "cu12", |manifest| {
-        manifest["settings_schema"] = gamma_settings_schema();
-    });
-    let model = package("serving:\n  gamma:\n    n_ctx: 4096\n    flash_attention: true\n");
-    let overrides: Vec<SettingOverride> = ["flash_attention=null", r#"stop=["a=b"]"#]
-        .iter()
-        .map(|text| text.parse().unwrap())
-        .collect();
-    let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
-    let written: Vec<String> = settings
-        .worker_overrides(&model, &gamma)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    // Every setting, and null for each other key the package or the schema
-    // names.
-    let mut sorted = written.clone();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        [
-            "cache=null",
-            "flash_attention=null",
-            "fraction=null",
-            "n_ctx=4096",
-            r#"stop=["a=b"]"#,
-        ]
-    );
-
-    // The worker reads the same package, adds settings of its own, and ends
-    // up with the settings planned here.
-    struct WorkerDefaults;
-    impl PackSettingDefaults for WorkerDefaults {
-        fn for_pack(
-            &self,
-            _model_id: Option<u32>,
-            _pack: &PackManifest,
-            _declared: &serde_json::Map<String, Value>,
-        ) -> Vec<SettingOverride> {
-            vec!["fraction=0.5".parse().unwrap()]
-        }
-    }
-    let read: Vec<SettingOverride> = written.iter().map(|text| text.parse().unwrap()).collect();
-    let worker = PackSettings::for_load(&model, &gamma, Some((&WorkerDefaults, Some(7))), &read);
-    assert_eq!(worker, Ok(settings));
 }

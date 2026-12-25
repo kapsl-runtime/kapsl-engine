@@ -1,5 +1,6 @@
 //! The backend a load asks for, and who asked for it.
 
+use crate::runtime::resources::Placement;
 use kapsl_core::loader::Manifest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -8,6 +9,7 @@ use std::str::FromStr;
 pub(in crate::runtime::model) const SERVING_METADATA_KEY: &str = "serving";
 pub(in crate::runtime::model) const BACKEND_METADATA_KEY: &str = "backend";
 pub(in crate::runtime::model) const BACKEND_PACK_METADATA_KEY: &str = "backend_pack";
+pub(in crate::runtime::model) const PLACEMENT_METADATA_KEY: &str = "placement";
 
 const AUTO: &str = "auto";
 
@@ -32,7 +34,7 @@ pub(in crate::runtime::model) fn normalize_backend_id(value: &str) -> Option<Str
 /// `metadata.serving` of a package, when it has one.
 pub(super) fn serving_metadata(
     manifest: &Manifest,
-) -> Result<Option<&serde_yaml::Mapping>, String> {
+) -> Result<Option<&yaml_serde::Mapping>, String> {
     let Some(serving) = manifest
         .metadata
         .as_ref()
@@ -174,6 +176,25 @@ pub fn package_backend_request(manifest: &Manifest) -> Result<Option<BackendRequ
         (Some(auto), _) | (None, Some(auto)) => Ok(Some(auto)),
         (None, None) => Ok(None),
     }
+}
+
+/// Where a package asks for its replicas to run, when it asks:
+/// `metadata.serving.placement`.
+pub fn package_placement(manifest: &Manifest) -> Result<Option<Placement>, String> {
+    let Some(value) =
+        serving_metadata(manifest)?.and_then(|serving| serving.get(PLACEMENT_METADATA_KEY))
+    else {
+        return Ok(None);
+    };
+    let value = value.as_str().ok_or_else(|| {
+        format!(
+            "metadata.serving.{PLACEMENT_METADATA_KEY} must be a string: `native`, `process` or \
+             `container`"
+        )
+    })?;
+    Placement::parse(value)
+        .map(Some)
+        .map_err(|error| format!("metadata.serving.{PLACEMENT_METADATA_KEY}: {error}"))
 }
 
 /// The backend request of one load and who made it: the load request, else

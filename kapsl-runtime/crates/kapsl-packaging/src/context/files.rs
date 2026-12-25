@@ -18,11 +18,11 @@ pub(crate) fn normalize_output_path_for_context(
 
 pub(crate) fn collect_existing_file_references_from_metadata(
     context_dir: &Path,
-    value: &serde_yaml::Value,
+    value: &yaml_serde::Value,
     out: &mut HashSet<PathBuf>,
 ) {
     match value {
-        serde_yaml::Value::String(text) => {
+        yaml_serde::Value::String(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return;
@@ -35,18 +35,43 @@ pub(crate) fn collect_existing_file_references_from_metadata(
                 out.insert(relative.to_path_buf());
             }
         }
-        serde_yaml::Value::Sequence(seq) => {
+        yaml_serde::Value::Sequence(seq) => {
             for item in seq {
                 collect_existing_file_references_from_metadata(context_dir, item, out);
             }
         }
-        serde_yaml::Value::Mapping(map) => {
+        yaml_serde::Value::Mapping(map) => {
             for (_, item) in map {
                 collect_existing_file_references_from_metadata(context_dir, item, out);
             }
         }
         _ => {}
     }
+}
+
+/// The set a shard of split weights belongs to: what its name has before
+/// the shard number, and the number of shards. `model-00001-of-00003.gguf`
+/// is in the set `("model", "00003")`. `None` for a file that is no shard.
+fn shard_set(file_name: &str) -> Option<(&str, &str)> {
+    let (stem, _extension) = file_name.rsplit_once('.')?;
+    let (rest, total) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = rest.rsplit_once('-')?;
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (is_number(index) && is_number(total)).then_some((prefix, total))
+}
+
+/// Whether `relative` is another shard of a model file that is kept: the
+/// same directory, and the same set of shards.
+fn is_shard_of_kept_file(relative: &Path, keep: &HashSet<PathBuf>) -> bool {
+    fn name_of(path: &Path) -> Option<&str> {
+        path.file_name().and_then(|name| name.to_str())
+    }
+    let Some(set) = name_of(relative).and_then(shard_set) else {
+        return false;
+    };
+    keep.iter().any(|kept| {
+        kept.parent() == relative.parent() && name_of(kept).and_then(shard_set) == Some(set)
+    })
 }
 
 pub(crate) fn collect_context_files(
@@ -209,6 +234,9 @@ pub(crate) fn collect_context_files(
                 .unwrap_or(0)
                 > 1
             && !keep_primary_model_files.contains(&relative)
+            // Weights split into shards are one model: the named file is
+            // only the first of them.
+            && !is_shard_of_kept_file(&relative, keep_primary_model_files)
         {
             continue;
         }

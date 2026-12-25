@@ -6,7 +6,9 @@
 //! using it) the request fails with an error that says so, and the model
 //! stays stopped until a later request can load it.
 
-use crate::runtime::memory::{DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure};
+use crate::runtime::memory::{
+    DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure, StoppedFor,
+};
 use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::ModelRuntime;
@@ -24,6 +26,9 @@ use std::time::{Duration, Instant};
 /// load is attempted. A denied load is not free, and during a long training
 /// run every inference request would otherwise retry it.
 pub(crate) const IDLE_RELOAD_RETRY_SECONDS: u64 = 10;
+/// The retry hint for a model that is stopped to make room: about how often
+/// the runtime looks whether it can load it again.
+pub(crate) const PREEMPTED_RETRY_SECONDS: u64 = 15;
 
 /// A loaded model that is ready to install.
 pub type LoadedModel = (Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>);
@@ -37,6 +42,10 @@ pub enum IdleReloadError {
     MemoryUnavailable { message: String },
     /// The load failed for another reason.
     Failed { message: String },
+    /// The model was stopped to make room: for another model, or for memory
+    /// pressure. No request loads it again; the runtime does once the memory
+    /// is free.
+    Preempted { message: String },
 }
 
 impl IdleReloadError {
@@ -75,16 +84,37 @@ impl IdleReloadError {
         }
     }
 
+    /// What a request gets for a model that is stopped, or is being
+    /// stopped or drained, to make room.
+    pub(crate) fn preempted(model_id: u32, stopped_for: StoppedFor) -> Self {
+        let room = match stopped_for {
+            StoppedFor::Model(by_model) => format!("to make room for model {by_model}"),
+            StoppedFor::Pressure => "to relieve memory pressure on its device".to_string(),
+        };
+        Self::Preempted {
+            message: format!(
+                "model {model_id} was stopped {room}. It is loaded again when that memory is \
+                 free. Retry later."
+            ),
+        }
+    }
+
     /// Seconds after which a retry may succeed, for errors worth retrying.
     pub fn retry_after_seconds(&self) -> Option<u64> {
-        matches!(self, Self::MemoryUnavailable { .. }).then_some(IDLE_RELOAD_RETRY_SECONDS)
+        match self {
+            Self::MemoryUnavailable { .. } => Some(IDLE_RELOAD_RETRY_SECONDS),
+            Self::Preempted { .. } => Some(PREEMPTED_RETRY_SECONDS),
+            Self::NotLoaded | Self::Failed { .. } => None,
+        }
     }
 
     /// The closest engine error, for callers that are not HTTP routes.
     pub(crate) fn into_engine_error(self) -> EngineError {
         match self {
             Self::NotLoaded => EngineError::ModelNotLoaded,
-            Self::MemoryUnavailable { message } => EngineError::resource_exhausted(message),
+            Self::MemoryUnavailable { message } | Self::Preempted { message } => {
+                EngineError::resource_exhausted(message)
+            }
             Self::Failed { message } => EngineError::backend(message),
         }
     }
@@ -94,9 +124,9 @@ impl std::fmt::Display for IdleReloadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotLoaded => formatter.write_str("model is not loaded"),
-            Self::MemoryUnavailable { message } | Self::Failed { message } => {
-                formatter.write_str(message)
-            }
+            Self::MemoryUnavailable { message }
+            | Self::Failed { message }
+            | Self::Preempted { message } => formatter.write_str(message),
         }
     }
 }
@@ -242,7 +272,7 @@ impl IdleReloader {
                     },
                 );
             }
-            Ok(()) | Err(IdleReloadError::NotLoaded) => {
+            Ok(()) | Err(IdleReloadError::NotLoaded | IdleReloadError::Preempted { .. }) => {
                 state.remove(&model_id);
             }
         }

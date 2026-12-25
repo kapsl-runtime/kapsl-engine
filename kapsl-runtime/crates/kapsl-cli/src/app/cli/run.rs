@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::ValueEnum;
+use kapsl_engine_core::runtime::resources::Placement;
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Run Options")]
@@ -146,6 +147,15 @@ pub(crate) struct Args {
     #[arg(long, value_name = "BACKEND", value_parser = super::ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<super::ServingBackendArg>,
 
+    /// Where the backends of the models given here run, in place of the
+    /// package's metadata.serving.placement: native (inside the engine),
+    /// process (a process of its own) or container. Without either, a
+    /// backend runs where its pack is made to run. A pack that brings its
+    /// own program does not run inside the engine, and a pack that takes its
+    /// memory from the engine does not run outside it.
+    #[arg(long, value_name = "PLACEMENT", value_parser = Placement::parse)]
+    pub(crate) placement: Option<Placement>,
+
     /// Set one setting of the backend pack that serves the models given
     /// here, on top of the package's metadata.serving.<backend id>. A JSON
     /// value keeps its type, anything else is text, and null removes the
@@ -153,6 +163,15 @@ pub(crate) struct Args {
     /// pack chosen from the pack manifests takes them.
     #[arg(long = "pack-setting", value_name = "KEY=VALUE")]
     pub(crate) pack_setting: Vec<kapsl_engine_core::runtime::model::SettingOverride>,
+
+    /// Load shedding for the models given here: run only as many requests
+    /// of a model at once as its backend serves together, and refuse one
+    /// that waits longer than this many seconds for its turn, with HTTP 503
+    /// and Retry-After. Replaces the package's
+    /// metadata.scheduler.max_queue_wait_seconds; 0 turns it off. Off by
+    /// default: requests wait until they are served.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_queue_wait_seconds)]
+    pub(crate) max_queue_wait_seconds: Option<std::time::Duration>,
 
     /// Stop a model after it has served no inference requests for this many
     /// seconds, releasing its memory, for example so a training job on the
@@ -194,6 +213,15 @@ pub(crate) struct Args {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) reclaim_idle_floor_seconds: Option<u64>,
 
+    /// When a model cannot load for lack of memory and the idle models do
+    /// not free enough, Kapsl also stops models with a lower priority
+    /// weight that are serving: each takes no new requests, its running
+    /// requests get this many seconds to finish and are then cancelled, and
+    /// it is loaded again when there is room. Default 30; 0 never stops a
+    /// model that is serving. Also read from KAPSL_PREEMPT_GRACE_SECONDS.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) preempt_grace_seconds: Option<u64>,
+
     /// Release memory when a GPU is above 92% of its budget, or a process
     /// outside Kapsl (for example a training job) squeezes it: trim idle KV
     /// pools, then unload idle models, lowest priority weight first, until
@@ -202,79 +230,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) reclaim_on_pressure: bool,
 
-    /// Run as isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker: bool,
-
-    /// Model ID for isolated worker process (internal)
-    #[arg(long, hide = true)]
-    pub(crate) worker_model_id: Option<u32>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Enable ONNX Runtime memory-pattern optimisation for all ONNX models.
-    /// Pre-allocates fixed-shape output buffers to reduce per-call overhead.
-    /// Disable if your models have dynamic output shapes.
-    #[arg(long, value_name = "BOOL")]
-    pub(crate) onnx_memory_pattern: Option<bool>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Disable the ONNX Runtime CPU memory arena for all ONNX models.
-    /// The arena pre-allocates a large block and sub-allocates from it; disabling
-    /// can reduce peak RSS at the cost of more frequent allocator calls.
-    #[arg(long, value_name = "BOOL")]
-    pub(crate) onnx_disable_cpu_mem_arena: Option<bool>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Number of shape buckets for session reuse across requests with varying input sizes.
-    /// Higher values reduce recompilation but increase memory usage.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_session_buckets: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Rounding granularity (in elements) applied to non-batch dimensions when bucketing.
-    /// Larger values create fewer buckets with more padding.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_bucket_dim_granularity: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Number of leading input dimensions included in the bucket key (beyond batch).
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_bucket_max_dims: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Sessions the ONNX pack keeps for concurrent requests.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_peak_concurrency_hint: Option<u32>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Intra-op threads of each ONNX Runtime session (env: KAPSL_ORT_INTRA_OP_THREADS).
-    /// Default: ONNX Runtime's own, one thread per physical core.
-    #[arg(long, value_name = "N")]
-    pub(crate) onnx_intra_op_threads: Option<usize>,
-
     /// Shared-memory pool size in MiB for shm/hybrid/auto transports (env: KAPSL_SHM_SIZE_MB).
     /// Default: 256.
     #[arg(long, value_name = "MIB")]
     pub(crate) shm_size_mb: Option<usize>,
-
-    /// Deprecated, removed after 0.3.3: set the `onnx` pack's `onnx_tuning`
-    /// instead (`--pack-setting 'onnx_tuning={...}'`).
-    /// Per-model ONNX tuning overrides. Repeat the flag for each model.
-    /// Format: `<model_id|*>:key=value[,key=value...]`
-    /// Use `*` to apply to all ONNX models.
-    /// Keys: memory_pattern, disable_cpu_mem_arena, session_buckets,
-    ///       bucket_dim_granularity, bucket_max_dims, peak_concurrency,
-    ///       intra_op_threads
-    /// Example: --onnx-model-tuning 1:memory_pattern=false,session_buckets=8
-    #[arg(long, value_name = "SPEC")]
-    pub(crate) onnx_model_tuning: Vec<String>,
 
     /// KV-cache compression bit-width for LLM models: 2, 3, or 4 bits.
     /// 3-bit reduces KV memory by ~2.7× with minimal quality loss.
@@ -282,6 +241,16 @@ pub(crate) struct Args {
     /// Also configurable via KAPSL_LLM_KV_COMPRESSION_BITS.
     #[arg(long, value_name = "BITS")]
     pub(crate) kv_compression_bits: Option<u8>,
+}
+
+/// `--max-queue-wait-seconds`: a number of seconds, fractions allowed.
+pub(crate) fn parse_queue_wait_seconds(value: &str) -> Result<std::time::Duration, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(|| format!("`{value}` is not a number of seconds, 0 or more"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

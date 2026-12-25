@@ -1,6 +1,7 @@
 //! `kapsl list`: the models loaded in a running runtime.
 //!
-//! On a terminal the table gets a title, coloured status markers, the reason
+//! The last column says where the backend of each model runs. On a
+//! terminal the table gets a title, coloured status markers, the reason
 //! behind any failed load and a summary line. Piped or redirected, it stays a
 //! bare table so scripts can read it; `--json` prints the API response.
 
@@ -12,7 +13,15 @@ use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
+use std::borrow::Cow;
 use std::time::Duration;
+
+/// The replica of a model in `GET /api/models`.
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+struct ListedReplica {
+    /// Where its backend runs: `native`, `process` or `container`.
+    placement: String,
+}
 
 /// A model in `GET /api/models`.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
@@ -37,9 +46,19 @@ pub(super) struct ListedModel {
     /// The next request for an idle-unloaded model loads it again.
     #[serde(default)]
     reloads_on_request: bool,
+    /// The model this one is stopped for, or is being drained for.
+    #[serde(default)]
+    preempted_by: Option<u32>,
+    /// The model is stopped, or is being stopped, for memory pressure.
+    #[serde(default)]
+    stopped_for_pressure: bool,
     /// Why the last load failed; the runtime clears it once the model loads.
     #[serde(default)]
     load_error: Option<String>,
+    /// Where the backend of this entry runs; nothing for a model that is
+    /// not loaded, and from a runtime that does not report it.
+    #[serde(default)]
+    replica: Option<ListedReplica>,
     /// The entry this one is a replica of; equal to `id` for a primary.
     #[serde(default)]
     pub(super) base_model_id: Option<u32>,
@@ -57,19 +76,43 @@ pub(super) struct ListedModel {
 }
 
 impl ListedModel {
-    /// Status shown in the table: an idle-unloaded model and one whose load
-    /// failed are told apart from one that was stopped explicitly.
-    fn display_status(&self) -> &str {
-        match (self.idle_unloaded, self.reloads_on_request) {
+    /// Status shown in the table: an idle-unloaded model, one stopped to
+    /// make room, and one whose load failed are told apart from one that was
+    /// stopped explicitly.
+    fn display_status(&self) -> Cow<'_, str> {
+        if let Some(by_model) = self.preempted_by {
+            // Still loaded while its running requests finish.
+            return Cow::Owned(if self.status == "inactive" {
+                format!("preempted by {by_model}")
+            } else {
+                format!("draining for {by_model}")
+            });
+        }
+        if self.stopped_for_pressure {
+            return Cow::Borrowed(if self.status == "inactive" {
+                "preempted (pressure)"
+            } else {
+                "stopping (pressure)"
+            });
+        }
+        Cow::Borrowed(match (self.idle_unloaded, self.reloads_on_request) {
             (true, true) => "idle (reloads)",
             (true, false) => "idle",
             (false, _) if self.failed_to_load() => "failed",
-            (false, _) => &self.status,
-        }
+            (false, _) => self.status.as_str(),
+        })
     }
 
     fn failed_to_load(&self) -> bool {
         self.status == "inactive" && self.load_error.is_some()
+    }
+
+    /// `native`, `process` or `container`; empty when the model has no
+    /// replica.
+    fn placement(&self) -> &str {
+        self.replica
+            .as_ref()
+            .map_or("", |replica| replica.placement.as_str())
     }
 }
 
@@ -77,7 +120,9 @@ impl ListedModel {
 fn status_look(status: &str) -> (&'static str, Style) {
     match status {
         "active" => ("●", Style::Green),
-        "starting" | "loading" | "stopping" => ("◐", Style::Yellow),
+        "starting" | "loading" | "stopping" | "stopping (pressure)" => ("◐", Style::Yellow),
+        draining if draining.starts_with("draining for ") => ("◐", Style::Yellow),
+        preempted if preempted.starts_with("preempted ") => ("○", Style::Yellow),
         "idle" | "idle (reloads)" => ("○", Style::Teal),
         "failed" => ("✗", Style::Red),
         _ => ("○", Style::Dim),
@@ -132,12 +177,13 @@ fn render_model_list(
             ("MEMORY", Align::Right),
             ("STATUS", Align::Left),
             ("HEALTH", Align::Left),
+            ("PLACEMENT", Align::Left),
         ])
         .indent(indent)
         .header_style(Style::Dim);
         for model in &models {
             let status = model.display_status();
-            let (marker, status_style) = status_look(status);
+            let (marker, status_style) = status_look(&status);
             let status_text = if look.decorated {
                 format!("{} {}", marker, status)
             } else {
@@ -166,6 +212,7 @@ fn render_model_list(
                 value_cell(&memory_text, Style::Plain),
                 value_cell(&status_text, status_style),
                 health,
+                value_cell(model.placement(), Style::Plain),
             ]);
         }
         output.push_str(&table.render(a));
@@ -273,7 +320,7 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_listed_models, render_model_list, ListedModel};
+    use super::{parse_listed_models, render_model_list, status_look, ListedModel, ListedReplica};
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
     use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
@@ -293,7 +340,12 @@ mod tests {
             healthy: Some(true),
             idle_unloaded: false,
             reloads_on_request: false,
+            preempted_by: None,
+            stopped_for_pressure: false,
             load_error: None,
+            replica: Some(ListedReplica {
+                placement: "native".to_string(),
+            }),
             base_model_id: Some(id),
             model_type: Some("causal-lm".to_string()),
             task: Some("generate".to_string()),
@@ -396,7 +448,8 @@ mod tests {
         assert!(lines[0].contains("ID") && lines[0].contains("HEALTH"));
         assert!(lines[1].starts_with('2') && lines[1].contains("gguf"));
         assert!(lines[2].starts_with('9') && lines[2].contains("onnx"));
-        assert!(lines[2].ends_with("unhealthy"));
+        assert!(lines[0].ends_with("PLACEMENT"));
+        assert!(lines[2].ends_with("unhealthy  native"));
     }
 
     #[test]
@@ -416,6 +469,29 @@ mod tests {
     }
 
     #[test]
+    fn model_table_names_the_model_a_preempted_one_is_stopped_for() {
+        let models = parse_listed_models(
+            r#"[{"id":1,"name":"stopped","status":"inactive"},
+                {"id":2,"name":"preempted","status":"inactive","preempted_by":5},
+                {"id":3,"name":"draining","status":"active","preempted_by":5},
+                {"id":5,"name":"heavy","status":"starting","preempted_by":null},
+                {"id":6,"name":"squeezed","status":"inactive","stopped_for_pressure":true}]"#,
+        )
+        .expect("parse model list");
+
+        let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
+        assert_eq!(status_cell(&output, 1), "inactive");
+        assert_eq!(status_cell(&output, 2), "preempted by 5");
+        assert_eq!(status_cell(&output, 3), "draining for 5");
+        assert_eq!(status_cell(&output, 4), "starting");
+        assert_eq!(status_cell(&output, 5), "preempted (pressure)");
+        assert_eq!(status_look("preempted by 5").0, "○");
+        assert_eq!(status_look("draining for 5").0, "◐");
+        assert_eq!(status_look("preempted (pressure)").0, "○");
+        assert_eq!(status_look("stopping (pressure)").0, "◐");
+    }
+
+    #[test]
     fn model_table_tells_a_failed_load_from_a_stopped_model() {
         let models = parse_listed_models(
             r#"[{"id":1,"name":"stopped","status":"inactive"},
@@ -429,6 +505,35 @@ mod tests {
         assert_eq!(status_cell(&output, 2), "failed");
         // A model loading again is shown as loading, not as its last failure.
         assert_eq!(status_cell(&output, 3), "loading");
+    }
+
+    #[test]
+    fn model_table_says_where_each_backend_runs() {
+        let models = parse_listed_models(
+            r#"[{"id":1,"name":"gguf","status":"active",
+                 "replica":{"placement":"native","stage":"ready","reason":null}},
+                {"id":2,"name":"vllm","status":"active",
+                 "replica":{"placement":"process","stage":"ready","reason":null}},
+                {"id":3,"name":"stopped","status":"inactive","replica":null},
+                {"id":4,"name":"older-runtime","status":"active"}]"#,
+        )
+        .expect("parse model list");
+
+        let output = render_model_list(&models, &MemoryView::default(), SOURCE, &plain());
+        let placement = |line: usize| {
+            output
+                .lines()
+                .nth(line)
+                .unwrap()
+                .rsplit("  ")
+                .next()
+                .unwrap()
+        };
+        assert_eq!(placement(0), "PLACEMENT");
+        assert_eq!(placement(1), "native");
+        assert_eq!(placement(2), "process");
+        assert_eq!(placement(3), "-");
+        assert_eq!(placement(4), "-");
     }
 
     /// The STATUS cell of one line of a plain table.
@@ -474,8 +579,8 @@ mod tests {
         let output = render_model_list(&[listed_model(1, "chat")], &view, SOURCE, &plain());
         assert_eq!(
             output,
-            "ID  NAME  VERSION  FORMAT  DEVICE   MEMORY  STATUS  HEALTH\n\
-             1   chat  1.0.0    gguf    CUDA    0.98 GB  active  healthy\n"
+            "ID  NAME  VERSION  FORMAT  DEVICE   MEMORY  STATUS  HEALTH   PLACEMENT\n\
+             1   chat  1.0.0    gguf    CUDA    0.98 GB  active  healthy  native\n"
         );
     }
 
@@ -490,6 +595,7 @@ mod tests {
         too_big.status = "inactive".to_string();
         too_big.healthy = None;
         too_big.load_error = Some("needs 5.30 GB, 1.09 GB free".to_string());
+        too_big.replica = None;
 
         let output = render_model_list(
             &[too_big, summarizer, listed_model(1, "chat")],
@@ -501,10 +607,10 @@ mod tests {
             output,
             "\n  ▌ Models  http://127.0.0.1:9095\n\
              \n\
-             \x20 ID  NAME          VERSION  FORMAT  DEVICE   MEMORY  STATUS     HEALTH\n\
-             \x20 1   chat          1.0.0    gguf    CUDA    0.98 GB  ● active   healthy\n\
-             \x20 2   summarizer    1.0.0    onnx    CUDA    0.97 GB  ◐ loading  -\n\
-             \x20 5   assistant-7b  1.0.0    gguf    CUDA          -  ✗ failed   -\n\
+             \x20 ID  NAME          VERSION  FORMAT  DEVICE   MEMORY  STATUS     HEALTH   PLACEMENT\n\
+             \x20 1   chat          1.0.0    gguf    CUDA    0.98 GB  ● active   healthy  native\n\
+             \x20 2   summarizer    1.0.0    onnx    CUDA    0.97 GB  ◐ loading  -        native\n\
+             \x20 5   assistant-7b  1.0.0    gguf    CUDA          -  ✗ failed   -        -\n\
              \n\
              \x20 ✗  assistant-7b (id=5)  needs 5.30 GB, 1.09 GB free\n\
              \n\

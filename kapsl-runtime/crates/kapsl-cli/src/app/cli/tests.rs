@@ -36,6 +36,7 @@ fn run_accepts_positional_and_backward_compatible_model_paths() {
         "a failed startup model does not stop the others by default"
     );
     assert_eq!(args.reclaim_idle_floor_seconds, None);
+    assert_eq!(args.preempt_grace_seconds, None);
     assert!(!args.reclaim_on_pressure, "pressure reclaim is opt-in");
 }
 
@@ -47,6 +48,8 @@ fn run_accepts_memory_reclaim_settings() {
         "llm.aimod",
         "--reclaim-idle-floor-seconds",
         "0",
+        "--preempt-grace-seconds",
+        "45",
         "--reclaim-on-pressure",
     ])
     .unwrap();
@@ -54,6 +57,7 @@ fn run_accepts_memory_reclaim_settings() {
         panic!("expected run command");
     };
     assert_eq!(args.reclaim_idle_floor_seconds, Some(0));
+    assert_eq!(args.preempt_grace_seconds, Some(45));
     assert!(args.reclaim_on_pressure);
 }
 
@@ -313,6 +317,107 @@ fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
     assert!(body.get("serving_backend").is_none());
     assert!(body.get("pack_settings").is_none());
+}
+
+#[test]
+fn run_and_add_model_take_a_placement_for_the_load() {
+    use kapsl_engine_core::runtime::resources::Placement;
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod", "--placement", "process"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.placement, Some(Placement::Process));
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.placement, None);
+
+    let error = Cli::try_parse_from(["kapsl", "run", "a.aimod", "--placement", "vm"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("`vm` is not a placement: expected `native`, `process` or `container`"),
+        "{error}"
+    );
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "add-model",
+        "--model",
+        "llm.aimod",
+        "--placement",
+        "container",
+    ])
+    .unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert_eq!(body["placement"], "container");
+
+    let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert!(body.get("placement").is_none());
+}
+
+#[test]
+fn run_and_add_model_take_a_maximum_queue_wait() {
+    use std::time::Duration;
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod", "--max-queue-wait-seconds", "2.5"])
+        .unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(
+        args.max_queue_wait_seconds,
+        Some(Duration::from_millis(2500))
+    );
+
+    let cli = Cli::try_parse_from(["kapsl", "run", "a.aimod"]).unwrap();
+    let Some(KapslCommand::Run(args)) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(args.max_queue_wait_seconds, None);
+
+    for wrong in ["-1", "soon", "NaN"] {
+        let flag = format!("--max-queue-wait-seconds={wrong}");
+        let error = Cli::try_parse_from(["kapsl", "run", "a.aimod", flag.as_str()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a number of seconds, 0 or more"),
+            "{wrong}: {error}"
+        );
+    }
+
+    let cli = Cli::try_parse_from([
+        "kapsl",
+        "add-model",
+        "--model",
+        "llm.aimod",
+        "--max-queue-wait-seconds",
+        "10",
+    ])
+    .unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert_eq!(body["max_queue_wait_seconds"], 10.0);
+
+    let cli = Cli::try_parse_from(["kapsl", "add-model", "--model", "llm.aimod"]).unwrap();
+    let Some(KapslCommand::AddModel(args)) = cli.command else {
+        panic!("expected add-model command");
+    };
+    let body = args.start_request(std::path::Path::new("/models/llm.aimod"));
+    assert!(body.get("max_queue_wait_seconds").is_none());
 }
 
 /// Any backend can be asked for by the id of its pack, with settings for

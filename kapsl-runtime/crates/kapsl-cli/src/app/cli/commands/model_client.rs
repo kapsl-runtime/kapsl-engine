@@ -119,10 +119,13 @@ enum AddModelResult {
     /// really exceeds the domain's free memory; when a narrower budget (for
     /// example a per-class cap) blocked it, `free` is None so the line never
     /// reads "needs 0.27 GB, 0.48 GB free".
+    /// `held_by` names the models that hold the memory there, when the
+    /// runtime could not make room by releasing what the load may take.
     Denied {
         needed: Option<usize>,
         free: Option<usize>,
         domain: Option<String>,
+        held_by: Vec<String>,
     },
     /// Any other failure, with a short reason.
     Failed { reason: String },
@@ -138,6 +141,8 @@ struct StartModelReply {
     reason: Option<String>,
     #[serde(default)]
     requested: Vec<RequestedMemory>,
+    #[serde(default)]
+    held_by: Vec<MemoryHolder>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -145,6 +150,42 @@ struct RequestedMemory {
     domain: String,
     #[serde(default)]
     bytes: usize,
+}
+
+/// A model that holds memory a refused load needed.
+#[derive(Debug, Default, serde::Deserialize)]
+struct MemoryHolder {
+    model_id: u32,
+    #[serde(default)]
+    priority_weight: u32,
+    #[serde(default)]
+    busy: bool,
+    #[serde(default)]
+    domain: String,
+}
+
+/// The models of `reply` that hold memory on `domain` (on any domain when
+/// it is `None`), each once, worded for the result line.
+fn holders_on(reply: &StartModelReply, domain: Option<&str>) -> Vec<String> {
+    let mut seen = Vec::new();
+    reply
+        .held_by
+        .iter()
+        .filter(|holder| domain.is_none_or(|domain| holder.domain == domain))
+        .filter(|holder| {
+            let new = !seen.contains(&holder.model_id);
+            seen.push(holder.model_id);
+            new
+        })
+        .map(|holder| {
+            format!(
+                "model {} (weight {}, {})",
+                holder.model_id,
+                holder.priority_weight,
+                if holder.busy { "busy" } else { "idle" }
+            )
+        })
+        .collect()
 }
 
 /// Picks the accelerator domain that actually blocked the load: the first
@@ -170,11 +211,13 @@ fn denial_from_reply(reply: &StartModelReply, memory: Option<&MemoryView>) -> Ad
             needed: Some(r.bytes).filter(|bytes| *bytes > 0),
             free: free_for(&r.domain).filter(|free| r.bytes > *free),
             domain: Some(r.domain.clone()),
+            held_by: holders_on(reply, Some(&r.domain)),
         },
         None => AddModelResult::Denied {
             needed: None,
             free: None,
             domain: None,
+            held_by: holders_on(reply, None),
         },
     }
 }
@@ -283,6 +326,7 @@ fn add_model_result_line(display: &str, result: &AddModelResult, a: &Ansi) -> St
             needed,
             free,
             domain,
+            held_by,
         } => {
             let place = domain.as_deref().filter(|d| !d.is_empty());
             let detail = match (needed, free) {
@@ -300,12 +344,17 @@ fn add_model_result_line(display: &str, result: &AddModelResult, a: &Ansi) -> St
                 (Some(_), Some(d)) if d != "cuda:0" => format!(" on {}", d),
                 _ => String::new(),
             };
+            let holders = if held_by.is_empty() {
+                String::new()
+            } else {
+                format!(" · held by {}", held_by.join(", "))
+            };
             format!(
                 "  {}  {}  {}{}",
                 a.red("✗"),
                 display,
                 a.red("denied"),
-                a.dim(&format!("{}{}", detail, on))
+                a.dim(&format!("{}{}{}", detail, on, holders))
             )
         }
         AddModelResult::Failed { reason } => {
@@ -530,7 +579,8 @@ mod tests {
             AddModelResult::Denied {
                 needed: Some(5_300_000_000),
                 free: Some(1_090_000_000),
-                domain: Some("cuda:0".to_string())
+                domain: Some("cuda:0".to_string()),
+                held_by: Vec::new(),
             }
         );
         let line = strip_ansi(&add_model_result_line(
@@ -545,11 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn admission_denial_names_the_models_that_hold_the_memory() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let result = start_result(
+            409,
+            r#"{"error":"memory admission failed","model_id":3,"status":"denied","reason":"memory_admission",
+                "requested":[{"domain":"host","bytes":120000000},{"domain":"cuda:0","bytes":5300000000}],
+                "held_by":[{"model_id":2,"priority_weight":5,"busy":true,"domain":"cuda:0","bytes":9000000000},
+                           {"model_id":4,"priority_weight":1,"busy":false,"domain":"cuda:1","bytes":9000000000},
+                           {"model_id":6,"priority_weight":7,"busy":false,"domain":"cuda:0","bytes":2000000000}]}"#,
+            Some(&view),
+        );
+        // Only the models on the GPU that blocked the load are named.
+        let line = strip_ansi(&add_model_result_line(
+            "assistant-7b.aimod",
+            &result,
+            &Ansi::new(),
+        ));
+        assert_eq!(
+            line,
+            "  ✗  assistant-7b.aimod  denied · needs 5.30 GB, 1.09 GB free \
+             · held by model 2 (weight 5, busy), model 6 (weight 7, idle)"
+        );
+    }
+
+    #[test]
     fn denial_on_another_gpu_says_which_one() {
         let result = AddModelResult::Denied {
             needed: Some(2_000_000_000),
             free: Some(500_000_000),
             domain: Some("cuda:1".to_string()),
+            held_by: Vec::new(),
         };
         let line = strip_ansi(&add_model_result_line("big.aimod", &result, &Ansi::new()));
         assert!(line.ends_with("needs 2.00 GB, 0.50 GB free on cuda:1"));
@@ -634,7 +710,8 @@ mod tests {
             AddModelResult::Denied {
                 needed: Some(300_000_000),
                 free: None,
-                domain: Some("cuda:0".to_string())
+                domain: Some("cuda:0".to_string()),
+                held_by: Vec::new(),
             }
         );
         let line = strip_ansi(&add_model_result_line("small.aimod", &result, &Ansi::new()));
@@ -645,19 +722,13 @@ mod tests {
     }
 
     #[test]
-    fn an_onnx_peak_plan_denial_reads_needs_the_peak_and_the_free_bytes() {
-        // ONNX on ORT's own arena is admitted at its peak plan: YOLOX-nano at 4 sessions is
-        // 1,625,423,128 B, and the 409 body carries that figure as the cuda:0 request.
-        let peak =
-            kapsl_engine_core::runtime::model::load_plan::onnx_arena_peak_bytes(3_702_598, 4);
-        assert_eq!(peak, 1_625_423_128);
-        let body = format!(
-            r#"{{"status":"denied","reason":"memory_admission","requested":[{{"domain":"cuda:0","bytes":{peak}}}]}}"#
-        );
+    fn a_cuda_denial_reads_needs_the_request_and_the_free_bytes() {
+        // The 409 body carries the bytes the load asked of cuda:0.
+        let body = r#"{"status":"denied","reason":"memory_admission","requested":[{"domain":"cuda:0","bytes":1625423128}]}"#;
         let view = parse_memory_view(STATS).expect("parse stats");
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &start_result(409, &body, Some(&view)),
+            &start_result(409, body, Some(&view)),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -667,7 +738,7 @@ mod tests {
         // A class budget narrower than the free bytes: no free figure, the budget is named.
         let line = strip_ansi(&add_model_result_line(
             "yolox-nano-cuda-0.aimod",
-            &start_result(409, &body, None),
+            &start_result(409, body, None),
             &Ansi::new(),
         ));
         assert_eq!(
@@ -680,7 +751,7 @@ mod tests {
     #[cfg(feature = "gpu-device-pool")]
     #[test]
     fn a_pool_floor_refusal_and_a_hidden_device_reach_the_cli_as_a_failure_reason() {
-        // Opt-in path: the pool refusal is a plain error, not a memory denial.
+        // The pool refusal is a plain error, not a memory denial.
         let reason = kapsl_engine_core::runtime::memory::pool_floor_refusal(
             0,
             268_435_456,

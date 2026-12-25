@@ -7,7 +7,6 @@
 
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
-use kapsl_engine_api::Engine;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,10 +18,13 @@ mod cancel;
 mod engine;
 mod ffi;
 mod host;
+#[cfg(unix)]
+pub(crate) mod imported_kv;
 mod instance;
 // Only a runtime with GPU pool authority gives a pack engine-owned KV.
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
 mod kv_native;
+mod lifecycle;
 mod stream;
 
 // Only `ffi` and `host` hold items used outside this module. The other
@@ -366,7 +368,7 @@ fn native_pack_engine(
     replica_id: u32,
     settings: &serde_json::Map<String, serde_json::Value>,
     kv: Option<kv_native::NativeKvHost>,
-) -> Result<Box<dyn Engine>, String> {
+) -> Result<NativePackedEngine, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
     // weaken the pack's exact initialization contract.
@@ -382,7 +384,7 @@ fn native_pack_engine(
         settings,
         kv,
     )?;
-    Ok(Box::new(NativePackedEngine { instance }))
+    Ok(NativePackedEngine::new(instance))
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ mkdir -p \
 
 cp "$repo_root/.github/scripts/package-linux-cuda-runtime.sh" \
   "$work_dir/.github/scripts/package-linux-cuda-runtime.sh"
+cp "$repo_root/.github/scripts/check-linux-abi-ceiling.py" \
+  "$work_dir/.github/scripts/check-linux-abi-ceiling.py"
 
 write_binary() {
   {

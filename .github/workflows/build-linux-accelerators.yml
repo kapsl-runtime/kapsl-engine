@@ -67,8 +67,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    # Ubuntu 22.04, except for the llama.cpp packs, which build on Rocky Linux
+    # 9 so they load on the RHEL 9 family too (release_build_inputs.py, #574).
     container:
-      image: nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04
+      image: ${{ matrix.image }}
     env:
       CARGO_BUILD_JOBS: "2"
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
@@ -79,13 +81,23 @@ jobs:
       LIBRARY_PATH: /usr/local/cuda/lib64/stubs:/usr/local/cuda/targets/x86_64-linux/lib/stubs
     steps:
       - name: Install CUDA build dependencies
+        if: matrix.distro == 'ubuntu2204'
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             binutils build-essential ca-certificates clang cmake curl file git libclang-dev libssl-dev openssl patchelf pkg-config python3 python3-pip
           rm -rf /var/lib/apt/lists/*
 
+      # The checkout needs git to leave a repository the later steps can read.
+      - name: Install git on Rocky Linux 9
+        if: matrix.distro == 'rockylinux9'
+        run: dnf -y install git-core
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rocky Linux 9 build dependencies
+        if: matrix.distro == 'rockylinux9'
+        run: .github/scripts/install-rocky-linux-9-build-deps.sh
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
@@ -94,7 +106,7 @@ jobs:
         if: matrix.component == 'engine'
         uses: ./.github/actions/cache-rust-build
         with:
-          key: release-linux-x86_64-cuda1263-ubuntu2204-${{ matrix.component }}
+          key: release-linux-x86_64-cuda1263-${{ matrix.distro }}-${{ matrix.component }}
           workspaces: kapsl-runtime -> ${{ matrix.target }}
 
       - name: Resolve certified llama.cpp integrations commit
@@ -134,7 +146,7 @@ jobs:
         if: startsWith(matrix.component, 'llama-')
         uses: ./.github/actions/cache-rust-build
         with:
-          key: release-linux-x86_64-cuda1263-ubuntu2204-${{ matrix.component }}
+          key: release-linux-x86_64-cuda1263-${{ matrix.distro }}-${{ matrix.component }}
           workspaces: kapsl-integrations-llama -> ../kapsl-runtime/${{ matrix.target }}
 
       - name: Build the CUDA runtime
@@ -221,6 +233,38 @@ jobs:
         env:
           KAPSL_SGLANG_INTEGRATIONS_DIR: kapsl-integrations-sglang
         run: .github/scripts/package-linux-sglang-backend.sh
+
+      - name: Resolve certified Transformers integrations commit
+        if: startsWith(matrix.component, 'transformers-')
+        id: transformers-integrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$(tr -d '\r\n' < .github/transformers-integration.lock)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "KAPSL_TRANSFORMERS_INTEGRATIONS_REF=$ref" >> "$GITHUB_ENV"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout certified Transformers adapter
+        if: startsWith(matrix.component, 'transformers-')
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kapsl-runtime/kapsl-integrations
+          ref: ${{ steps.transformers-integrations.outputs.ref }}
+          path: kapsl-integrations-transformers
+
+      - name: Verify certified Transformers integrations checkout
+        if: startsWith(matrix.component, 'transformers-')
+        run: .github/scripts/verify-transformers-integration-checkout.sh kapsl-integrations-transformers "$KAPSL_TRANSFORMERS_INTEGRATIONS_REF"
+
+      # The Transformers adapter is Python, so nothing is compiled: one pack
+      # per profile, with PyTorch's CPU-only build or its CUDA 13.0 build.
+      - name: Package the Transformers ${{ matrix.profile }} backend
+        if: startsWith(matrix.component, 'transformers-')
+        env:
+          KAPSL_TRANSFORMERS_INTEGRATIONS_DIR: kapsl-integrations-transformers
+          KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}
+        run: .github/scripts/package-linux-transformers-backend.sh
 
       - name: Resolve certified ORT integrations commit
         if: matrix.component == 'ort-cpu'
@@ -436,13 +480,6 @@ jobs:
           retention-days: 1
           overwrite: true
 
-      - name: Install llama.cpp build tools
-        if: matrix.llama && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            clang cmake file libclang-dev patchelf
-
       - name: Resolve certified llama.cpp integrations commit
         if: matrix.llama
         id: llama-integrations
@@ -465,8 +502,11 @@ jobs:
         if: matrix.llama
         run: .github/scripts/verify-llama-cpp-integration-checkout.sh kapsl-integrations-llama "$KAPSL_LLAMA_INTEGRATIONS_REF"
 
+      # On Linux the pack builds in a Rocky Linux 9 container, which installs
+      # its own build tools and toolchain, so that it loads on the RHEL 9
+      # family as well as Ubuntu 22.04 (engine #574).
       - name: Install certified llama.cpp packaging toolchain
-        if: matrix.llama
+        if: matrix.llama && runner.os != 'Linux'
         run: |
           set -euo pipefail
           toolchain="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kapsl-integrations-llama/rust-toolchain.toml | head -n 1)"
@@ -479,6 +519,10 @@ jobs:
           CMAKE_POSITION_INDEPENDENT_CODE: "ON"
         run: |
           set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            .github/scripts/package-llama-cpp-pack-on-rocky-linux-9.sh
+            exit 0
+          fi
           if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ] \
             && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
             export KAPSL_LLAMA_PACK_MACOS_SIGNING_HOOK="$PWD/.github/scripts/sign-macos-pack-libraries.sh"

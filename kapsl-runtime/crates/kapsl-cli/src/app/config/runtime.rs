@@ -4,8 +4,8 @@ use crate::app::cli::{AppliedPerformanceTuning, Args, PerformanceProfile};
 use crate::app::config::constants::{
     ALLOW_INSECURE_HTTP_ENV, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
     FAIL_FAST_ENV, IDLE_RELOAD_ENV, IDLE_UNLOAD_SECONDS_ENV, LOG_SENSITIVE_IDS_ENV,
-    MODEL_IDLE_UNLOAD_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV, RECLAIM_ON_PRESSURE_ENV,
-    TCP_AUTH_TOKEN_ENV,
+    MODEL_IDLE_UNLOAD_SECONDS_ENV, PREEMPT_GRACE_SECONDS_ENV, RECLAIM_IDLE_FLOOR_SECONDS_ENV,
+    RECLAIM_ON_PRESSURE_ENV, TCP_AUTH_TOKEN_ENV,
 };
 use crate::app::config::model_loading::ModelLoadingConfig;
 use crate::app::config::performance::apply_performance_profile;
@@ -19,8 +19,8 @@ use kapsl_engine_core::runtime::config::{
 };
 use kapsl_engine_core::runtime::env::{ALLOW_CLIENT_FORCE_CPU_ENV, LATENCY_SLOTS_PER_CALLER_ENV};
 use kapsl_engine_core::runtime::kv::KvControlConfig;
-use kapsl_engine_core::runtime::memory::DEFAULT_RECLAIM_IDLE_FLOOR;
-use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig, WorkerRunConfig};
+use kapsl_engine_core::runtime::memory::{DEFAULT_PREEMPT_GRACE, DEFAULT_RECLAIM_IDLE_FLOOR};
+use kapsl_engine_core::runtime::model::{IdleUnloadConfig, MemoryReclaimConfig};
 use kapsl_engine_core::runtime::serving::{
     parse_bind_ip, RuntimeTransportConfig, RuntimeTransportMode, DEFAULT_LATENCY_SLOTS_PER_CALLER,
 };
@@ -59,8 +59,6 @@ pub(crate) struct ResolvedRuntimeConfig {
     /// Stop when any startup model fails to load. The default keeps serving
     /// the models that loaded.
     pub(crate) startup_fail_fast: bool,
-    worker: bool,
-    worker_model_id: Option<u32>,
     startup_summary: RuntimeStartupSummary,
 }
 
@@ -100,7 +98,7 @@ impl ResolvedRuntimeConfig {
             )
             .into());
         }
-        self.model_loading.warn_deprecated();
+        super::removed_settings::warn_about_removed_variables();
         self.transport.validate_tcp_exposure()?;
         #[cfg(feature = "grpc-server")]
         if let Some(grpc) = &self.grpc {
@@ -191,20 +189,6 @@ impl ResolvedRuntimeConfig {
         self.model_paths = expand_run_bundles(&self.model_paths, device_info)?;
         Ok(())
     }
-
-    pub(crate) fn worker_config(&self) -> Result<Option<WorkerRunConfig>, String> {
-        if !self.worker {
-            return Ok(None);
-        }
-        let [model_path] = self.model_paths.as_slice() else {
-            return Err("worker mode expects exactly one --model".to_string());
-        };
-        Ok(Some(WorkerRunConfig::new(
-            self.worker_model_id.unwrap_or(0),
-            model_path.clone(),
-            self.transport.socket_path.clone(),
-        )))
-    }
 }
 
 pub(crate) fn resolve_runtime_config(
@@ -254,8 +238,7 @@ pub(crate) fn resolve_runtime_config(
         lease_ttl_ms: args.kv_control_lease_ttl_ms,
         shared_pool_profiles: args.kv_shared_pool_profile.clone(),
     };
-    let model_loading = ModelLoadingConfig::from_args(&args)
-        .map_err(|error| format!("Invalid model loading configuration: {error}"))?;
+    let model_loading = ModelLoadingConfig::from_args(&args);
     let idle_unload = IdleUnloadConfig {
         default_timeout: resolve_idle_unload(
             args.idle_unload_seconds,
@@ -275,6 +258,10 @@ pub(crate) fn resolve_runtime_config(
                 .as_deref(),
         )?,
         on_pressure: args.reclaim_on_pressure || env_flag(RECLAIM_ON_PRESSURE_ENV),
+        preempt_grace: resolve_preempt_grace(
+            args.preempt_grace_seconds,
+            std::env::var(PREEMPT_GRACE_SECONDS_ENV).ok().as_deref(),
+        )?,
     };
     let startup_fail_fast = args.fail_fast || env_flag(FAIL_FAST_ENV);
     let startup_summary = RuntimeStartupSummary {
@@ -313,8 +300,6 @@ pub(crate) fn resolve_runtime_config(
         idle_unload,
         reclaim,
         startup_fail_fast,
-        worker: args.worker,
-        worker_model_id: args.worker_model_id,
         startup_summary,
     })
 }
@@ -370,14 +355,43 @@ fn resolve_reclaim_idle_floor(
     flag_seconds: Option<u64>,
     env_value: Option<&str>,
 ) -> Result<Option<Duration>, String> {
+    resolve_reclaim_seconds(
+        flag_seconds,
+        env_value,
+        RECLAIM_IDLE_FLOOR_SECONDS_ENV,
+        DEFAULT_RECLAIM_IDLE_FLOOR,
+    )
+}
+
+/// Resolve how long the running requests of a model get to finish when the
+/// model is stopped for one of a higher priority weight. The flag wins over
+/// the environment; 0 from either never stops a model that is serving.
+fn resolve_preempt_grace(
+    flag_seconds: Option<u64>,
+    env_value: Option<&str>,
+) -> Result<Option<Duration>, String> {
+    resolve_reclaim_seconds(
+        flag_seconds,
+        env_value,
+        PREEMPT_GRACE_SECONDS_ENV,
+        DEFAULT_PREEMPT_GRACE,
+    )
+}
+
+/// A memory reclaim setting in whole seconds: the flag, else the value of
+/// the environment variable `env_name`, else `default`. 0 turns it off.
+fn resolve_reclaim_seconds(
+    flag_seconds: Option<u64>,
+    env_value: Option<&str>,
+    env_name: &str,
+    default: Duration,
+) -> Result<Option<Duration>, String> {
     let seconds = match (flag_seconds, env_value.map(str::trim)) {
         (Some(seconds), _) => seconds,
-        (None, None | Some("")) => return Ok(Some(DEFAULT_RECLAIM_IDLE_FLOOR)),
-        (None, Some(raw)) => raw.parse::<u64>().map_err(|_| {
-            format!(
-                "{RECLAIM_IDLE_FLOOR_SECONDS_ENV} must be a whole number of seconds, got {raw:?}"
-            )
-        })?,
+        (None, None | Some("")) => return Ok(Some(default)),
+        (None, Some(raw)) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("{env_name} must be a whole number of seconds, got {raw:?}"))?,
     };
     Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
 }
@@ -545,6 +559,26 @@ mod tests {
         assert_eq!(resolve_reclaim_idle_floor(None, Some("0")), Ok(None));
         let error = resolve_reclaim_idle_floor(None, Some("5m")).unwrap_err();
         assert!(error.contains(RECLAIM_IDLE_FLOOR_SECONDS_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_preempt_grace_defaults_to_thirty_seconds_and_zero_turns_it_off() {
+        assert_eq!(
+            resolve_preempt_grace(None, None),
+            Ok(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(
+            resolve_preempt_grace(None, Some("120")),
+            Ok(Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            resolve_preempt_grace(Some(5), Some("120")),
+            Ok(Some(Duration::from_secs(5)))
+        );
+        assert_eq!(resolve_preempt_grace(Some(0), Some("120")), Ok(None));
+        assert_eq!(resolve_preempt_grace(None, Some("0")), Ok(None));
+        let error = resolve_preempt_grace(None, Some("soon")).unwrap_err();
+        assert!(error.contains(PREEMPT_GRACE_SECONDS_ENV), "{error}");
     }
 
     #[test]

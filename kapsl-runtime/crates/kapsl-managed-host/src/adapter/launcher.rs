@@ -7,6 +7,7 @@
 
 use super::device_numbers::DeviceNumbers;
 use super::process::AdapterProcessSpec;
+use kapsl_engine_core::runtime::resources::Placement;
 use std::io::{self, Read, Write};
 use std::process::ExitStatus;
 
@@ -15,6 +16,11 @@ pub(crate) trait AdapterLauncher: Send + Sync {
     /// Start the adapter of `spec`. When this fails, nothing of the adapter
     /// is left running.
     fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter>;
+
+    /// Where the adapters this launcher starts run.
+    fn placement(&self) -> Placement {
+        Placement::Process
+    }
 }
 
 /// An adapter that was started, and the connection to it.
