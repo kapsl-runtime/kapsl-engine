@@ -2,22 +2,28 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub(crate) type ContextManifest = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<kapsl_core::HardwareRequirements>,
-    Option<serde_json::Value>,
-);
+/// What the `metadata.json` of a build context says. Every field is `None`
+/// when the context has no `metadata.json` or the file leaves it out.
+#[derive(Clone, Debug, Default)]
+pub struct ContextManifest {
+    pub project_name: Option<String>,
+    pub framework: Option<String>,
+    pub version: Option<String>,
+    pub model_file: Option<String>,
+    pub format: Option<String>,
+    pub model_type: Option<String>,
+    pub task: Option<String>,
+    pub hardware_requirements: Option<kapsl_core::HardwareRequirements>,
+    /// The package metadata, `metadata.serving` included.
+    pub metadata: Option<serde_json::Value>,
+}
 
-pub(crate) fn parse_context_manifest(context_dir: &Path) -> Result<ContextManifest, String> {
+/// Read the `metadata.json` of the build context `context_dir`, as a build
+/// of the context reads it.
+pub fn parse_context_manifest(context_dir: &Path) -> Result<ContextManifest, String> {
     let metadata_path = context_dir.join("metadata.json");
     if !metadata_path.exists() {
-        return Ok((None, None, None, None, None, None, None, None, None));
+        return Ok(ContextManifest::default());
     }
 
     let raw = fs::read_to_string(&metadata_path)
@@ -71,7 +77,7 @@ pub(crate) fn parse_context_manifest(context_dir: &Path) -> Result<ContextManife
 
     let metadata = obj.get("metadata").cloned();
 
-    Ok((
+    Ok(ContextManifest {
         project_name,
         framework,
         version,
@@ -81,7 +87,7 @@ pub(crate) fn parse_context_manifest(context_dir: &Path) -> Result<ContextManife
         task,
         hardware_requirements,
         metadata,
-    ))
+    })
 }
 
 pub(crate) fn create_source_metadata_if_missing(

@@ -5,11 +5,15 @@ use std::path::PathBuf;
 use clap::{ArgGroup, ValueEnum};
 
 use kapsl_backend_host::BundleRequest;
+use kapsl_engine_core::runtime::resources::Placement;
 use kapsl_packaging::OAuthProvider;
 
 use super::ServingBackendArg;
 
-#[derive(clap::Args, Debug)]
+// At a terminal, `kapsl build` asks what these options and the context's
+// metadata.json leave open (`package_build_flow`); the `Build` command's help
+// says so.
+#[derive(clap::Args, Clone, Debug)]
 #[command(next_help_heading = "Build Options")]
 pub(crate) struct BuildCommandArgs {
     /// Build context: a model directory (optionally with a metadata.json) or a bare model file
@@ -54,6 +58,13 @@ pub(crate) struct BuildCommandArgs {
     #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
+    /// Where the package's backend runs: native (inside the engine), process
+    /// (a process of its own) or container. Stored as
+    /// metadata.serving.placement; omitted, a backend runs where its pack is
+    /// made to run. `kapsl run --placement` replaces it for a load.
+    #[arg(long, value_name = "PLACEMENT", value_parser = Placement::parse)]
+    pub(crate) placement: Option<Placement>,
+
     /// Override the version string embedded in the package
     #[arg(long)]
     pub(crate) version: Option<String>,
@@ -61,6 +72,10 @@ pub(crate) struct BuildCommandArgs {
     /// Arbitrary JSON object merged into the package manifest metadata
     #[arg(long, value_name = "JSON")]
     pub(crate) metadata_json: Option<String>,
+
+    /// Take the preselected answer of every question instead of asking
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
 }
 
 #[derive(clap::Args, Debug)]

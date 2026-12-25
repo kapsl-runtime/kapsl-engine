@@ -5,7 +5,10 @@
 //! a backend.
 
 use crate::runtime::model::model_path::looks_like_model_file_path;
-use crate::runtime::model::{BackendRequest, BACKEND_METADATA_KEY, SERVING_METADATA_KEY};
+use crate::runtime::model::{
+    BackendRequest, BACKEND_METADATA_KEY, PLACEMENT_METADATA_KEY, SERVING_METADATA_KEY,
+};
+use crate::runtime::resources::Placement;
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::model_contract::effective_format;
@@ -112,23 +115,55 @@ pub fn apply_serving_backend_override(
     metadata: Option<serde_json::Value>,
     backend: Option<&BackendRequest>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let Some(backend) = backend else {
+    set_serving_value(
+        metadata,
+        BACKEND_METADATA_KEY,
+        backend.map(BackendRequest::as_str),
+        "--serving-backend",
+    )
+}
+
+/// Merge the placement `kapsl build --placement` names into an arbitrary
+/// package metadata object, as its `metadata.serving.placement`.
+pub fn apply_serving_placement_override(
+    metadata: Option<serde_json::Value>,
+    placement: Option<Placement>,
+) -> Result<Option<serde_json::Value>, String> {
+    set_serving_value(
+        metadata,
+        PLACEMENT_METADATA_KEY,
+        placement.map(Placement::as_str),
+        "--placement",
+    )
+}
+
+/// `metadata` with `metadata.serving.<key>` set to `value`, over what the
+/// metadata held there, and everything else kept. `None` leaves `metadata`
+/// as it is. `option` names the build option in the refusal of metadata that
+/// is not an object.
+fn set_serving_value(
+    metadata: Option<serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+    option: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(value) = value else {
         return Ok(metadata);
     };
 
     let mut metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
-    let metadata_object = metadata.as_object_mut().ok_or_else(|| {
-        "package metadata must be a JSON object when --serving-backend is used".to_string()
-    })?;
+    let metadata_object = metadata
+        .as_object_mut()
+        .ok_or_else(|| format!("package metadata must be a JSON object when {option} is used"))?;
     let serving = metadata_object
         .entry(SERVING_METADATA_KEY.to_string())
         .or_insert_with(|| serde_json::json!({}));
-    let serving_object = serving.as_object_mut().ok_or_else(|| {
-        "metadata.serving must be a JSON object when --serving-backend is used".to_string()
-    })?;
+    let serving_object = serving
+        .as_object_mut()
+        .ok_or_else(|| format!("metadata.serving must be a JSON object when {option} is used"))?;
     serving_object.insert(
-        BACKEND_METADATA_KEY.to_string(),
-        serde_json::Value::String(backend.as_str().to_string()),
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
     );
     Ok(Some(metadata))
 }
@@ -440,5 +475,51 @@ mod tests {
         assert_eq!(merged["owner"], "test");
         assert_eq!(merged["serving"]["max_context"], 4096);
         assert_eq!(merged["serving"]["backend"], "llama_cpp");
+    }
+
+    #[test]
+    fn a_build_placement_is_stored_beside_the_other_serving_metadata() {
+        let metadata = serde_json::json!({
+            "owner": "test",
+            "serving": {"backend": "llama-cpp", "placement": "native"}
+        });
+        let merged = apply_serving_placement_override(Some(metadata), Some(Placement::Process))
+            .expect("merge")
+            .expect("metadata");
+        assert_eq!(merged["owner"], "test");
+        assert_eq!(merged["serving"]["backend"], "llama-cpp");
+        assert_eq!(merged["serving"]["placement"], "process");
+
+        // The engine reads it back as the package's placement.
+        let mut manifest = manifest("gguf", "causal-lm", "generate");
+        manifest.metadata = Some(yaml_serde::to_value(&merged).expect("yaml metadata"));
+        assert_eq!(
+            crate::runtime::model::package_placement(&manifest),
+            Ok(Some(Placement::Process))
+        );
+
+        // Without metadata the option makes the serving object; without the
+        // option the metadata stays as it is.
+        let made = apply_serving_placement_override(None, Some(Placement::Container))
+            .expect("merge")
+            .expect("metadata");
+        assert_eq!(
+            made,
+            serde_json::json!({"serving": {"placement": "container"}})
+        );
+        assert_eq!(apply_serving_placement_override(None, None), Ok(None));
+
+        // Metadata that is no object is refused, naming the option.
+        assert_eq!(
+            apply_serving_placement_override(
+                Some(serde_json::json!({"serving": "native"})),
+                Some(Placement::Native)
+            ),
+            Err("metadata.serving must be a JSON object when --placement is used".to_string())
+        );
+        assert_eq!(
+            apply_serving_placement_override(Some(serde_json::json!([])), Some(Placement::Native)),
+            Err("package metadata must be a JSON object when --placement is used".to_string())
+        );
     }
 }

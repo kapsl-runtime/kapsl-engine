@@ -1,14 +1,10 @@
 use super::archive::{write_package_archive, PackageArchivePlan};
-use crate::context::{
-    default_model_type_for_format, infer_format_from_model_path, legacy_framework_for,
-    prompt_non_empty_with_default, prompt_provider_with_default, prompt_select_with_default,
-    prompt_task_for_model_type, resolve_axis_triple, AxisOverrides, FORMAT_OPTIONS,
-    MODEL_TYPE_OPTIONS,
-};
+use crate::context::{infer_format_from_model_path, resolve_axis_triple, AxisOverrides};
 use crate::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
-use kapsl_engine_core::runtime::model::apply_serving_backend_override;
-use kapsl_terminal::{run_with_loading, Ansi};
+use kapsl_engine_core::runtime::model::{
+    apply_serving_backend_override, apply_serving_placement_override,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -30,10 +26,9 @@ pub(crate) fn infer_framework_from_model_path(model_path: &Path) -> String {
     }
 }
 
-pub fn create_kapsl_package(
-    request: &PackageKapslRequest,
-    interactive_metadata_setup: bool,
-) -> Result<PackageKapslResponse, String> {
+/// Build a package of one model file. Nothing is asked: the guided
+/// `kapsl build` asks its questions before it calls this.
+pub fn create_kapsl_package(request: &PackageKapslRequest) -> Result<PackageKapslResponse, String> {
     let input_model_path = PathBuf::from(request.model_path.trim());
     if !input_model_path.exists() {
         return Err(format!(
@@ -63,7 +58,7 @@ pub fn create_kapsl_package(
         .ok_or_else(|| format!("Invalid model filename: {}", model_path.display()))?
         .to_string();
 
-    let mut project_name = request
+    let project_name = request
         .project_name
         .as_ref()
         .map(|name| name.trim())
@@ -85,7 +80,7 @@ pub fn create_kapsl_package(
         .map(str::to_string)
         .unwrap_or_else(|| infer_framework_from_model_path(&model_path));
 
-    let mut version = request
+    let version = request
         .version
         .as_ref()
         .map(|version| version.trim())
@@ -93,17 +88,17 @@ pub fn create_kapsl_package(
         .map(str::to_string)
         .unwrap_or_else(|| "1.0.0".to_string());
 
-    let mut hardware_requirements = kapsl_core::HardwareRequirements::default();
+    let hardware_requirements = kapsl_core::HardwareRequirements::default();
 
     // Orthogonal model axes (format / model_type / task). Populated from CLI
-    // overrides and/or the interactive flow; left None otherwise so the loader
-    // infers them from `framework`. See kapsl_core::ModelContract.
+    // overrides; left None otherwise so the loader infers them from
+    // `framework`. See kapsl_core::ModelContract.
     let mut format_axis: Option<String> = None;
     let mut model_type_axis: Option<String> = None;
     let mut task_axis: Option<String> = None;
 
-    // Non-interactive: --format / --model-type / --task fill the axes (and a
-    // consistent legacy `framework`) without prompting.
+    // --format / --model-type / --task fill the axes (and a consistent legacy
+    // `framework`).
     let axes = AxisOverrides {
         format: request.format.as_deref(),
         model_type: request.model_type.as_deref(),
@@ -119,108 +114,99 @@ pub fn create_kapsl_package(
     }
 
     // The model file's directory is where we persist a generated metadata.json so
-    // a subsequent build can be reproduced without re-prompting.
+    // a subsequent build can be reproduced from it.
     let source_metadata_path = model_path
         .parent()
         .map(|parent| parent.join("metadata.json"))
         .unwrap_or_else(|| PathBuf::from("metadata.json"));
     let should_create_source_metadata = !source_metadata_path.exists();
 
-    if should_create_source_metadata && interactive_metadata_setup {
-        let a = Ansi::new();
-        eprintln!(
-            "{}",
-            a.bold("No metadata.json found. Let's create one for this model.")
-        );
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        project_name = prompt_non_empty_with_default(&mut reader, "Project name", &project_name)?;
-        let format_default = format_axis
-            .as_deref()
-            .unwrap_or_else(|| infer_format_from_model_path(&model_path));
-        let format =
-            prompt_select_with_default(&mut reader, "Format", FORMAT_OPTIONS, format_default)?;
-        let model_type_default = model_type_axis
-            .as_deref()
-            .unwrap_or_else(|| default_model_type_for_format(&format));
-        let model_type = prompt_select_with_default(
-            &mut reader,
-            "Model type",
-            MODEL_TYPE_OPTIONS,
-            model_type_default,
-        )?;
-        let task = prompt_task_for_model_type(&mut reader, &model_type, task_axis.as_deref())?;
-        framework = legacy_framework_for(&format, &model_type, &task);
-        format_axis = Some(format);
-        model_type_axis = Some(model_type);
-        task_axis = Some(task);
-        version = prompt_non_empty_with_default(&mut reader, "Version", &version)?;
-        hardware_requirements.preferred_provider = prompt_provider_with_default(
-            &mut reader,
-            hardware_requirements.preferred_provider.as_deref(),
-        )?;
-        eprintln!();
+    let mut output_path = request
+        .output_path
+        .as_ref()
+        .map(|path| PathBuf::from(path.trim()))
+        .unwrap_or_else(|| PathBuf::from(format!("{}.aimod", project_name)));
+
+    if output_path.extension().and_then(|ext| ext.to_str()) != Some("aimod") {
+        output_path.set_extension("aimod");
     }
 
-    let package = move || -> Result<PackageKapslResponse, String> {
-        let mut output_path = request
-            .output_path
-            .as_ref()
-            .map(|path| PathBuf::from(path.trim()))
-            .unwrap_or_else(|| PathBuf::from(format!("{}.aimod", project_name)));
+    let created_at = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("System clock error: {}", e))?
+        .as_secs()
+        .to_string();
 
-        if output_path.extension().and_then(|ext| ext.to_str()) != Some("aimod") {
-            output_path.set_extension("aimod");
-        }
-
-        let created_at = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("System clock error: {}", e))?
-            .as_secs()
-            .to_string();
-
-        let metadata = match apply_serving_backend_override(
-            request.metadata.clone(),
-            request.serving_backend.as_ref(),
-        )? {
-            Some(metadata) => Some(
-                yaml_serde::to_value(metadata)
-                    .map_err(|e| format!("Failed to convert metadata payload: {}", e))?,
-            ),
-            None => None,
-        };
-
-        let manifest = Manifest {
-            project_name: project_name.clone(),
-            framework: framework.clone(),
-            version: version.clone(),
-            created_at,
-            model_file: model_file_name.clone(),
-            format: format_axis,
-            model_type: model_type_axis,
-            task: task_axis,
-            metadata,
-            hardware_requirements,
-            cron_jobs: Vec::new(),
-        };
-        write_package_archive(PackageArchivePlan {
-            output_path,
-            manifest,
-            entries: vec![(model_path, PathBuf::from(model_file_name))],
-            source_metadata_path: should_create_source_metadata.then_some(source_metadata_path),
-        })
+    let metadata =
+        apply_serving_backend_override(request.metadata.clone(), request.serving_backend.as_ref())?;
+    let metadata = match apply_serving_placement_override(metadata, request.placement)? {
+        Some(metadata) => Some(
+            yaml_serde::to_value(metadata)
+                .map_err(|e| format!("Failed to convert metadata payload: {}", e))?,
+        ),
+        None => None,
     };
 
-    // When prompting was shown above, the caller suppressed its spinner so the
-    // prompts stayed legible. Drive the spinner here, around the actual packaging.
-    if interactive_metadata_setup {
-        run_with_loading("Building package", package)
-    } else {
-        package()
-    }
+    let manifest = Manifest {
+        project_name: project_name.clone(),
+        framework: framework.clone(),
+        version: version.clone(),
+        created_at,
+        model_file: model_file_name.clone(),
+        format: format_axis,
+        model_type: model_type_axis,
+        task: task_axis,
+        metadata,
+        hardware_requirements,
+        cron_jobs: Vec::new(),
+    };
+    write_package_archive(PackageArchivePlan {
+        output_path,
+        manifest,
+        entries: vec![(model_path, PathBuf::from(model_file_name))],
+        source_metadata_path: should_create_source_metadata.then_some(source_metadata_path),
+    })
+}
+
+/// The files of a build context a package can be built from (`.onnx`,
+/// `.gguf` and `.safetensors`), sorted.
+pub fn model_files_in_context(context_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    context_model_files(context_dir).map(|(models, _)| models)
 }
 
 pub(crate) fn find_model_file_in_context(context_dir: &Path) -> Result<PathBuf, String> {
+    let (mut matches, unsupported_weights) = context_model_files(context_dir)?;
+    if matches.is_empty() {
+        if !unsupported_weights.is_empty() {
+            return Err(format!(
+                "Context {} contains unsupported model weights: {}. Export them to ONNX, GGUF, \
+                 or a supported SafeTensors deployment before building.",
+                context_dir.display(),
+                unsupported_weights
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        return Err(format!(
+            "No model file found in context {}. Pass --model explicitly.",
+            context_dir.display()
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(format!(
+            "Multiple model files found in context {}. Pass --model explicitly.",
+            context_dir.display()
+        ));
+    }
+    Ok(matches.remove(0))
+}
+
+/// The model files of a build context a package can be built from, and the
+/// weight files of frameworks no backend serves (`.pt`, `.pth`, `.pb`), each
+/// sorted.
+fn context_model_files(context_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut stack = vec![context_dir.to_path_buf()];
     let mut matches = Vec::new();
     let mut unsupported_weights = Vec::new();
@@ -254,30 +240,6 @@ pub(crate) fn find_model_file_in_context(context_dir: &Path) -> Result<PathBuf, 
     }
 
     matches.sort();
-    if matches.is_empty() {
-        unsupported_weights.sort();
-        if !unsupported_weights.is_empty() {
-            return Err(format!(
-                "Context {} contains unsupported model weights: {}. Export them to ONNX, GGUF, \
-                 or a supported SafeTensors deployment before building.",
-                context_dir.display(),
-                unsupported_weights
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        return Err(format!(
-            "No model file found in context {}. Pass --model explicitly.",
-            context_dir.display()
-        ));
-    }
-    if matches.len() > 1 {
-        return Err(format!(
-            "Multiple model files found in context {}. Pass --model explicitly.",
-            context_dir.display()
-        ));
-    }
-    Ok(matches.remove(0))
+    unsupported_weights.sort();
+    Ok((matches, unsupported_weights))
 }

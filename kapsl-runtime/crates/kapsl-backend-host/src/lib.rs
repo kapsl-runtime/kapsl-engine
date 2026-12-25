@@ -11,6 +11,7 @@
 //! - `pack_route`: the pack the signed index chooses for a model
 //! - `bundle`: offline bundles (`kapsl bundle`)
 //! - `selection`: `kapsl backend-plan`
+//! - `offers`: the backends the guided `kapsl build` offers for a model
 
 mod bundle;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod inventory_tests;
 mod kv_pool;
 mod manager;
 mod native;
+mod offers;
 mod pack_route;
 mod selection;
 #[cfg(test)]
@@ -28,6 +30,7 @@ mod test_package;
 pub use bundle::*;
 pub use manager::*;
 pub use native::*;
+pub use offers::{backends_serving, BackendOffer};
 pub use selection::*;
 
 /// `KAPSL_LAZY_BACKENDS` (default on) lets a model load install the signed

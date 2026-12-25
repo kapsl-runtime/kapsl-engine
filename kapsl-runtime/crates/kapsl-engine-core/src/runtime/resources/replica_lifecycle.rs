@@ -85,6 +85,47 @@ impl Placement {
             Self::Container => "in a container",
         }
     }
+
+    /// Whether `pack` can run in this placement, and why not: a pack that
+    /// brings a program of its own does not run inside the engine, a pack
+    /// whose manifest names a container image runs in that image, and a pack
+    /// that names none does not run in a container.
+    pub fn check_pack(self, pack: &PackManifest) -> Result<(), String> {
+        let name = || format!("{}/{}", pack.backend, pack.profile);
+        match self {
+            Self::Native if pack.execution_mode == ExecutionMode::Managed => Err(format!(
+                "backend pack {} brings a program of its own, which cannot run inside the \
+                 engine; its placement is `process` or `container`",
+                name()
+            )),
+            Self::Process if pack.container.is_some() => Err(format!(
+                "backend pack {} runs in the container image its manifest names; its \
+                 placement is `container`",
+                name()
+            )),
+            Self::Container if pack.container.is_none() => Err(format!(
+                "backend pack {} names no container image, so it does not run in a container",
+                name()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Every placement a load of `pack` can ask for, in the order of
+/// [`Placement::ALL`]: the ones [`Placement::check_pack`] lets it run in,
+/// where a pack that brings a library gets a process of its own only when the
+/// library can run there ([`library_runs_in_a_process`]).
+pub fn pack_placements(pack: &PackManifest) -> Vec<Placement> {
+    Placement::ALL
+        .into_iter()
+        .filter(|placement| placement.check_pack(pack).is_ok())
+        .filter(|placement| {
+            *placement != Placement::Process
+                || pack.execution_mode != ExecutionMode::Native
+                || library_runs_in_a_process(pack).is_ok()
+        })
+        .collect()
 }
 
 /// Whether a pack can run in a process of its own, started as the engine's

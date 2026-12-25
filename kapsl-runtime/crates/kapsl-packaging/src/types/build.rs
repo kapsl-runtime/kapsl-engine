@@ -1,4 +1,5 @@
 use kapsl_engine_core::runtime::model::BackendRequest;
+use kapsl_engine_core::runtime::resources::Placement;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -15,6 +16,10 @@ pub struct PackageKapslRequest {
     pub task: Option<String>,
     #[serde(default)]
     pub serving_backend: Option<BackendRequest>,
+    /// Stored as `metadata.serving.placement`: where the backend runs,
+    /// `native`, `process` or `container`.
+    #[serde(default)]
+    pub placement: Option<Placement>,
     pub version: Option<String>,
     pub metadata: Option<serde_json::Value>,
 }

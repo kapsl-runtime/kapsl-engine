@@ -276,6 +276,37 @@ fn test_build_cli_keeps_the_llama_cpp_name_as_typed() {
 }
 
 #[test]
+fn build_takes_a_placement_and_yes() {
+    use kapsl_engine_core::runtime::resources::Placement;
+
+    let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--placement", "process"])
+        .expect("build CLI");
+    let Some(KapslCommand::Build(args)) = cli.command else {
+        panic!("expected build command");
+    };
+    assert_eq!(args.placement, Some(Placement::Process));
+    assert!(!args.yes);
+
+    for yes in ["--yes", "-y"] {
+        let cli = Cli::try_parse_from(["kapsl", "build", yes]).expect("build CLI");
+        let Some(KapslCommand::Build(args)) = cli.command else {
+            panic!("expected build command");
+        };
+        assert!(args.yes);
+        assert_eq!(args.context, None);
+        assert_eq!(args.placement, None);
+    }
+
+    let error = Cli::try_parse_from(["kapsl", "build", "model.gguf", "--placement", "vm"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("`vm` is not a placement: expected `native`, `process` or `container`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let cli =
         Cli::try_parse_from(["kapsl", "run", "a.aimod", "--serving-backend", "vllm"]).unwrap();

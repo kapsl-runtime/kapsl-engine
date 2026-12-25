@@ -27,7 +27,9 @@ pub use kapsl_pack_manifest::PackManifest;
 pub use request::{
     backend_request_for, package_backend_request, package_placement, BackendRequest, BackendSource,
 };
-pub(in crate::runtime::model) use request::{BACKEND_METADATA_KEY, SERVING_METADATA_KEY};
+pub(in crate::runtime::model) use request::{
+    BACKEND_METADATA_KEY, PLACEMENT_METADATA_KEY, SERVING_METADATA_KEY,
+};
 pub use route::*;
 pub use selector::*;
 pub use settings::*;
