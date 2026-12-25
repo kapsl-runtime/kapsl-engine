@@ -71,10 +71,28 @@ kapsl run ./model.kapsl-bundle         # an offline bundle
 ```
 
 `kapsl --model ./model.aimod` (no subcommand) and the repeatable `--model`
-option work too. By default the runtime serves the HTTP API, the
-OpenAI-compatible API, the dashboard and metrics on `http://127.0.0.1:9095`,
-and the native inference protocol on the Unix socket `/tmp/kapsl.sock` (the
-named pipe `\\.\pipe\kapsl` on Windows).
+option work too; `kapsl` alone at a terminal prints the help. By default the
+runtime serves the HTTP API, the OpenAI-compatible API, the dashboard and
+metrics on `http://127.0.0.1:9095`, and the native inference protocol on the
+Unix socket `/tmp/kapsl.sock` (the named pipe `\\.\pipe\kapsl` on Windows).
+
+At a terminal, `kapsl run` with no model asks which to start, one question at
+a time, as `kapsl build` does: a `.aimod` package or `.kapsl-bundle` in the
+current directory, all of them, or none, to add models later with
+`kapsl add-model`. For the packages picked it then asks the serving backend
+(`auto` or a backend with a signed pack that serves the model) when the
+package does not name one, where it runs when the backend runs in more than
+one place, and the HTTP port. An option answers before the package's
+`metadata.serving`; a question either answers, or with only one answer, is
+not asked. With several models the backend and placement are asked for all of
+them together, since `--serving-backend` and `--placement` apply to each. Esc
+or Ctrl-C stops before anything starts. The run then shows what it starts and
+the command line that starts the same runtime without questions.
+
+A run that names its model asks nothing: what the package leaves open is
+`auto`. `--yes` asks nothing either, also typed before the command
+(`kapsl --yes run`), as the Docker images start every command. In a pipe, on
+CI or under a service nothing is asked.
 
 If a startup model fails to load, the runtime serves the others and lists the
 failed one as inactive, with the reason, in `GET /api/models`; it can be
@@ -99,6 +117,7 @@ The options used most often:
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput` or `latency`; tunes batching, transport and scheduler together, and explicit flags win |
 | `--fail-fast` | off | Stop when any startup model fails to load |
 | `--idle-unload-seconds <S>`, `--idle-reload` | off | Stop idle models to free memory, and reload them on the next request |
+| `-y`, `--yes` | off | Ask nothing at a terminal; also taken before the command, as in `kapsl --yes run` |
 
 [CLI flags](../kapsl-runtime/docs/configuration.md#cli-flags) lists every
 `kapsl run` option, and the rest of that page covers the environment
@@ -465,7 +484,7 @@ kapsl build ./model.gguf \
 | `--version <V>` | Package version (default `1.0.0`) |
 | `--metadata-json <JSON>` | JSON object merged into the package metadata |
 | `--framework <TAG>` | Deprecated combined tag; use `--format`, `--model-type` and `--task` |
-| `-y`, `--yes` | Ask nothing; take the answer each question marks first |
+| `-y`, `--yes` | Ask nothing; take the answer each question marks first. Also taken before the command, as in `kapsl --yes build` |
 
 [Model packaging](../kapsl-runtime/docs/model-packaging.md) covers package
 contents and the serving backend policy.

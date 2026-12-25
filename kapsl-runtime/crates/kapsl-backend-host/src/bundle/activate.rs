@@ -22,6 +22,14 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
+/// Whether `kapsl run` takes `path` as an offline bundle: its extension is
+/// `.kapsl-bundle`, in any case.
+pub fn is_offline_bundle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("kapsl-bundle"))
+}
+
 /// Resolve any bundle arguments to persistent embedded `.aimod` paths. Bundle
 /// caches remain valid for the lifetime of the server and across later runs.
 pub fn expand_run_bundles(
@@ -30,11 +38,7 @@ pub fn expand_run_bundles(
 ) -> Result<Vec<PathBuf>, DynError> {
     let mut resolved = Vec::new();
     for input in inputs {
-        if input
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("kapsl-bundle"))
-        {
+        if is_offline_bundle(input) {
             resolved.extend(activate_bundle(input, device_info)?);
         } else {
             resolved.push(input.clone());

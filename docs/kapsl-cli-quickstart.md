@@ -36,6 +36,11 @@ kapsl pull qwen3-4b            # saves ./qwen3-4b.aimod
 kapsl run ./qwen3-4b.aimod
 ```
 
+A run that names its model, as above, asks nothing. At a terminal,
+`kapsl run` with no model offers the packages in the current directory and
+asks the same way what the one picked leaves open (serving backend, where it
+runs, HTTP port); `--yes` asks nothing.
+
 On first use, `kapsl run` downloads, verifies and caches the backend the model
 needs. The runtime then listens on `http://127.0.0.1:9095`:
 

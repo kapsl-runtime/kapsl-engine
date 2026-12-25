@@ -25,5 +25,7 @@ ENV KAPSL_MODEL_DIR=/models
 
 EXPOSE 9095
 
-ENTRYPOINT ["kapsl"]
+# `--yes`: a container asks no questions, with a terminal (-t) or without;
+# `kapsl run` and `kapsl build` take what their options and packages say.
+ENTRYPOINT ["kapsl", "--yes"]
 CMD ["--help"]

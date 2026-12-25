@@ -2,7 +2,11 @@
 
 The runtime is configured with `kapsl run` flags and environment variables.
 Where both exist, the flag wins. `kapsl` without a subcommand is the same as
-`kapsl run`, and `kapsl run --help` lists every flag.
+`kapsl run`, except that `kapsl` alone at a terminal prints the help, and
+`kapsl run --help` lists every flag. At a terminal, `kapsl run` with no model
+asks which to start, then the serving backend, placement and HTTP port that
+its flags and the package leave open; see the
+[CLI user guide](../../docs/kapsl-cli-user-guide.md#run-models-kapsl-run).
 
 ## CLI flags
 
@@ -31,6 +35,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
+| `-y, --yes` | off | Ask nothing at a terminal; also taken before any command, as in `kapsl --yes run`. Without a terminal nothing is asked anyway. |
 
 ONNX models run on the `onnx` backend pack. It takes its ONNX Runtime
 settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,

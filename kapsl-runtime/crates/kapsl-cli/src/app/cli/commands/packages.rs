@@ -73,7 +73,7 @@ pub(crate) struct BuildCommandArgs {
     #[arg(long, value_name = "JSON")]
     pub(crate) metadata_json: Option<String>,
 
-    /// Take the preselected answer of every question instead of asking
+    /// Take the preselected answer of every question instead of asking.
     #[arg(short = 'y', long)]
     pub(crate) yes: bool,
 }

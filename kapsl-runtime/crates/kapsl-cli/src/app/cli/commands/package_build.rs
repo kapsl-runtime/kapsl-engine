@@ -2,6 +2,7 @@
 //! the context's metadata.json leave open (`package_build_flow`); then the
 //! package is built.
 
+use super::guided::may_ask;
 use super::package_build_flow::{guide_build, BuildSource};
 use super::package_output::print_build_summary;
 use crate::app::cli::BuildCommandArgs;
@@ -11,7 +12,7 @@ use kapsl_packaging::{
     create_kapsl_package, create_kapsl_package_from_context, AxisOverrides, ContextPackageRequest,
     PackageKapslRequest,
 };
-use kapsl_terminal::{prompt, run_with_loading};
+use kapsl_terminal::run_with_loading;
 use std::path::Path;
 
 fn context_package_request<'a>(
@@ -71,7 +72,7 @@ pub(crate) fn execute_build_command(mut args: BuildCommandArgs) -> Result<(), Dy
     };
     // In a pipe, on CI or with --yes, the build takes what it would take
     // anyway and asks nothing.
-    if !args.yes && prompt::can_ask() {
+    if may_ask(args.yes) {
         guide_build(&mut args, metadata.as_ref())?;
     }
 
