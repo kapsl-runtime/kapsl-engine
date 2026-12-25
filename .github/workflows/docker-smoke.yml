@@ -58,5 +58,16 @@ jobs:
             sleep 15
           done
 
+      # The image installs an older published release (KAPSL_SMOKE_VERSION),
+      # which predates `--yes`, so this runs its binary past the entrypoint
+      # and checks the entrypoint as written. A release's images carry that
+      # release's binary, which takes `--yes` before any command.
       - name: Run CPU image
-        run: docker run --rm kapsl-engine:pr-smoke --version
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint kapsl kapsl-engine:pr-smoke --version
+          entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' kapsl-engine:pr-smoke)"
+          if [ "$entrypoint" != '["kapsl","--yes"]' ]; then
+            echo "The image's entrypoint is $entrypoint, not [\"kapsl\",\"--yes\"]" >&2
+            exit 1
+          fi
