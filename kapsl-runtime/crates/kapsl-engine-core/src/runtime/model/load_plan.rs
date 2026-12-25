@@ -179,6 +179,28 @@ impl ModelLoadPlanner {
         model_path: &Path,
         options: Option<&ModelLoadOptions>,
     ) -> Result<ModelLoadPlan, DynError> {
+        self.prepare_reusing(
+            base_model_id,
+            runtime_model_id,
+            replica_id,
+            model_path,
+            options,
+            None,
+        )
+    }
+
+    /// [`Self::prepare`] for a model whose `.aimod` package an earlier load
+    /// unpacked: the plan reads `unpacked`'s files while the archive is
+    /// unchanged and they are still there.
+    pub(crate) fn prepare_reusing(
+        &self,
+        base_model_id: u32,
+        runtime_model_id: u32,
+        replica_id: u32,
+        model_path: &Path,
+        options: Option<&ModelLoadOptions>,
+        unpacked: Option<&crate::runtime::model::UnpackedPackage>,
+    ) -> Result<ModelLoadPlan, DynError> {
         build_model_load_plan(
             base_model_id,
             runtime_model_id,
@@ -188,6 +210,7 @@ impl ModelLoadPlanner {
             &self.defaults,
             options.unwrap_or(&self.defaults.options),
             self.packs.as_ref(),
+            unpacked,
         )
     }
 }
@@ -202,6 +225,10 @@ pub struct ModelLoadPlan {
     pub(super) absolute_path: PathBuf,
     pub(super) loader: PackageLoader,
     pub(super) model_file_path: PathBuf,
+    /// How the load got its model files.
+    pub(super) package_read: crate::runtime::model::PackageRead,
+    /// Where the `.aimod` package's files are, for the model's next load.
+    pub(super) unpacked: Option<crate::runtime::model::UnpackedPackage>,
     /// The backend pack that serves the load.
     pub(super) pack: PackRoute,
     pub(super) batch_size: usize,
@@ -232,6 +259,16 @@ impl ModelLoadPlan {
 
     pub fn manifest(&self) -> &Manifest {
         &self.loader.manifest
+    }
+
+    /// How the load got its model files.
+    pub(crate) fn package_read(&self) -> crate::runtime::model::PackageRead {
+        self.package_read
+    }
+
+    /// Where the `.aimod` package's files are, for the model's next load.
+    pub(crate) fn unpacked_package(&self) -> Option<&crate::runtime::model::UnpackedPackage> {
+        self.unpacked.as_ref()
     }
 
     /// The backend pack that serves this load.
@@ -280,6 +317,7 @@ pub(super) fn build_model_load_plan(
     defaults: &ModelLoadDefaults,
     options: &ModelLoadOptions,
     packs: Option<&PackRouting>,
+    unpacked: Option<&crate::runtime::model::UnpackedPackage>,
 ) -> Result<ModelLoadPlan, Box<dyn std::error::Error + Send + Sync>> {
     let absolute_path = model_path.canonicalize().map_err(|error| {
         format!(
@@ -289,7 +327,11 @@ pub(super) fn build_model_load_plan(
             std::env::current_dir().unwrap_or_default()
         )
     })?;
-    let policy_manifest = inspect_serving_manifest(&absolute_path).map_err(|error| {
+    // The files an earlier load of the model unpacked, the manifest
+    // included, while the archive is unchanged.
+    let unpacked = unpacked.filter(|package| package.still_serves(&absolute_path));
+    let manifest_source = unpacked.map_or(absolute_path.as_path(), |package| package.root());
+    let policy_manifest = inspect_serving_manifest(manifest_source).map_err(|error| {
         format!(
             "Failed to inspect serving backend policy for model {} replica {}: {}",
             base_model_id, replica_id, error
@@ -297,7 +339,12 @@ pub(super) fn build_model_load_plan(
     })?;
     let replica = format!("model {base_model_id} replica {replica_id}");
     let preflight_pack = resolve_load_backend(&policy_manifest, options, packs, &replica)?;
-    let mut loader = resolve_package_loader(&absolute_path, base_model_id)?;
+    let crate::runtime::model::ResolvedPackage {
+        mut loader,
+        model_file: model_file_path,
+        read: package_read,
+        unpacked,
+    } = resolve_package_loader(&absolute_path, base_model_id, unpacked)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
     // backend, pack download or memory lease. The typed error is not a memory
@@ -317,7 +364,6 @@ pub(super) fn build_model_load_plan(
             base_model_id,
         );
     }
-    let model_file_path = loader.get_model_path();
     let pack = resolve_load_backend(
         &loader.manifest,
         options,
@@ -409,6 +455,8 @@ pub(super) fn build_model_load_plan(
         replica_id,
         absolute_path,
         model_file_path,
+        package_read,
+        unpacked,
         pack,
         batch_size: defaults.batch_size,
         scheduler_queue_size: defaults.scheduler_queue_size,
