@@ -11,7 +11,7 @@ use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_core::runtime::memory::{
     MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
 };
-use kapsl_engine_core::runtime::model::{ModelManager, NoBackendPacks};
+use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::resources::{
     RuntimePressureState, RuntimeResources, RuntimeSamples,
 };
@@ -58,8 +58,7 @@ async fn test_system_routes_report_health_and_pressure_state() {
     ));
     let models = ModelManager::new(registry);
     let device_info = test_device_info();
-    let resources = RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared())
-        .expect("runtime resources");
+    let resources = RuntimeResources::new(device_info.as_ref()).expect("runtime resources");
     let mut memory_plan = MemoryPlan::new();
     memory_plan.push(MemoryClaim::runtime(
         MemoryDomain::Host,
@@ -201,8 +200,7 @@ async fn health_reports_a_model_whose_startup_load_failed() {
         "managed vLLM KV grant: memory authority rejected every candidate".to_string(),
     );
     let device_info = test_device_info();
-    let resources = RuntimeResources::new(device_info.as_ref(), NoBackendPacks::shared())
-        .expect("runtime resources");
+    let resources = RuntimeResources::new(device_info.as_ref()).expect("runtime resources");
     let runtime_samples = Arc::new(RwLock::new(RuntimeSamples::default()));
     let pressure_state = Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8));
     let routes = build_system_routes(

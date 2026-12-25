@@ -12,9 +12,7 @@ use kapsl_engine_api::{
     RequestMemoryAdmission, RequestMetadata, TensorDtype,
 };
 use kapsl_engine_core::runtime::memory::{KvLiveResize, KvServing, LiveResize};
-use kapsl_engine_core::runtime::model::{
-    InstalledPack, NoBackendPacks, PackSettings, SettingOverride,
-};
+use kapsl_engine_core::runtime::model::{InstalledPack, PackSettings, SettingOverride};
 use kapsl_engine_core::runtime::resources::{LifecycleStage, Placement};
 use kapsl_hal::device::DeviceInfo;
 use kapsl_kv_abi::KvCoordinator as _;
@@ -270,20 +268,17 @@ impl Fixture {
         )
         .unwrap()
         .host;
-        let resources = RuntimeResources::new(
-            &DeviceInfo {
-                cpu_cores: 1,
-                total_memory: 64 * 1024 * 1024,
-                os_type: "test".to_string(),
-                os_release: "test".to_string(),
-                has_cuda: false,
-                has_metal: false,
-                has_rocm: false,
-                has_directml: false,
-                devices: Vec::new(),
-            },
-            NoBackendPacks::shared(),
-        )
+        let resources = RuntimeResources::new(&DeviceInfo {
+            cpu_cores: 1,
+            total_memory: 64 * 1024 * 1024,
+            os_type: "test".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: false,
+            has_metal: false,
+            has_rocm: false,
+            has_directml: false,
+            devices: Vec::new(),
+        })
         .unwrap();
         Self {
             directory,

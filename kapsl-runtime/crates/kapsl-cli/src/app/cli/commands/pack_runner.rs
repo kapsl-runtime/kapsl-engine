@@ -7,7 +7,7 @@
 //! adapter. Nothing here is for a person to run.
 
 use crate::DynError;
-use kapsl_backend_host::{NativePackHost, SignedBackendPacks};
+use kapsl_backend_host::NativePackHost;
 use kapsl_core::Manifest;
 use kapsl_engine_api::Engine;
 #[cfg(feature = "gpu-device-pool")]
@@ -69,7 +69,7 @@ pub(crate) fn execute_pack_runner_command(args: PackRunnerCommandArgs) -> Result
     let descriptor = library_pack_descriptor(&manifest).map_err(|reason| {
         format!("backend pack {name} cannot run in a process of its own: {reason}")
     })?;
-    let resources = RuntimeResources::new(&devices(), SignedBackendPacks::shared())?;
+    let resources = RuntimeResources::new(&devices())?;
     let backend = LibraryPack {
         pack: InstalledPack {
             manifest,
