@@ -3,9 +3,11 @@ name = "kapsl-terminal"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "Terminal presentation for the kapsl command line: ANSI styling, the loading spinner and terminal detection"
+description = "Terminal presentation for the kapsl command line: ANSI styling, the loading spinner, questions and terminal detection"
 license = "Apache-2.0"
 publish = false
 
 [dependencies]
+# Reads one key at a time, Ctrl-C included, for the questions of `prompt`.
+console = "0.15"
 tracing = "0.1"

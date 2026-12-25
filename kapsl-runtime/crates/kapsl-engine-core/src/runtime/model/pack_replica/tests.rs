@@ -865,6 +865,43 @@ fn a_pack_in_a_container_image_runs_in_it() {
     );
 }
 
+/// The placements a pack offers are the ones its load accepts.
+#[test]
+fn a_pack_offers_the_placements_its_load_accepts() {
+    use crate::runtime::resources::pack_placements;
+
+    // A library runs inside the engine, and in a process of its own when
+    // nothing keeps it inside.
+    let library = pack("fake-native", "native", "cpu", |_| {});
+    assert_eq!(
+        pack_placements(&library),
+        [Placement::Native, Placement::Process]
+    );
+    // A library that takes the engine's device allocator stays inside.
+    let inside = pack("fake-native", "native", "cuda", |_| {});
+    assert_eq!(pack_placements(&inside), [Placement::Native]);
+    // A program runs in a process, or in the image its manifest names.
+    let program = pack("fake-managed", "managed", "cpu", |_| {});
+    assert_eq!(pack_placements(&program), [Placement::Process]);
+    let in_image = pack("fake-image", "managed", "cpu", |manifest| {
+        manifest["container"] = json!({
+            "image": format!("registry.example.com/fake@sha256:{}", "4".repeat(64)),
+            "image_bytes": 1
+        });
+    });
+    assert_eq!(pack_placements(&in_image), [Placement::Container]);
+
+    for (pack, offered) in [
+        (&library, [true, true, false]),
+        (&program, [false, true, false]),
+        (&in_image, [false, false, true]),
+    ] {
+        for (placement, offered) in Placement::ALL.into_iter().zip(offered) {
+            assert_eq!(placement.check_pack(pack).is_ok(), offered, "{placement:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_runs_where_its_load_asks() {
     let dir = tempfile::tempdir().unwrap();

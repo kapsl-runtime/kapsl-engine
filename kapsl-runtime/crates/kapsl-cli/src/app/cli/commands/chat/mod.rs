@@ -80,7 +80,7 @@ pub(crate) fn execute_chat_command(args: ChatCommandArgs) -> Result<(), DynError
         &available,
         client.base_url(),
         args.model.as_deref(),
-        stdin_is_terminal,
+        kapsl_terminal::prompt::can_ask(),
         "chat",
     )?;
     let conversation = Conversation::new(model, args.system);

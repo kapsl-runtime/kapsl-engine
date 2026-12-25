@@ -1,10 +1,9 @@
 //! Choosing one of the models a runtime has loaded: by the name given on the
-//! command line, or from a numbered list when a person is at the terminal.
+//! command line, or picked from a list when a person is at the terminal.
 
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_terminal::Ansi;
-use std::io::{BufRead, Write};
+use kapsl_terminal::prompt::{self, Choice, PromptError};
 
 /// The model `requested` names among `available`: the listed spelling when
 /// it is listed (names match case-insensitively, as the runtime resolves
@@ -26,18 +25,6 @@ pub(crate) fn match_model(available: &[String], requested: &str) -> Option<Strin
         .rsplit_once(':')
         .is_some_and(|(name, _)| available.iter().any(|n| n.eq_ignore_ascii_case(name)));
     (is_id || is_versioned).then(|| requested.to_string())
-}
-
-/// The model picked by an answer to the numbered list: its number or name.
-fn pick_model(available: &[String], answer: &str) -> Option<String> {
-    let answer = answer.trim();
-    match answer.parse::<usize>() {
-        Ok(number) if (1..=available.len()).contains(&number) => {
-            Some(available[number - 1].clone())
-        }
-        Ok(_) => None,
-        Err(_) => match_model(available, answer),
-    }
 }
 
 pub(crate) fn not_loaded(requested: &str, available: &[String]) -> String {
@@ -82,33 +69,17 @@ pub(crate) fn choose_model(
 }
 
 fn ask_for_model(available: &[String]) -> Result<String, DynError> {
-    let ansi = Ansi::new();
-    eprintln!("{}", ansi.bold("Models loaded in the runtime:"));
-    for (index, name) in available.iter().enumerate() {
-        eprintln!("  {:>2}  {}", index + 1, name);
-    }
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    loop {
-        eprint!("Model [1-{}]: ", available.len());
-        let _ = std::io::stderr().flush();
-        line.clear();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            return Err(dyn_error_from_message("No model chosen."));
-        }
-        match pick_model(available, &line) {
-            Some(model) => return Ok(model),
-            None => eprintln!(
-                "{}",
-                ansi.dim("Type a number from the list or a model name.")
-            ),
-        }
+    let choices: Vec<Choice> = available.iter().map(|name| Choice::new(name, "")).collect();
+    match prompt::select("Model loaded in the runtime", &choices, 0) {
+        Ok(picked) => Ok(available[picked].clone()),
+        Err(PromptError::Cancelled) => Err(dyn_error_from_message("No model chosen.")),
+        Err(PromptError::Io(error)) => Err(error.into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{match_model, not_loaded, pick_model};
+    use super::{match_model, not_loaded};
 
     fn loaded() -> Vec<String> {
         vec!["coder".to_string(), "qwen".to_string()]
@@ -130,15 +101,6 @@ mod tests {
         assert_eq!(match_model(&loaded(), "llama:1.0"), None);
         assert_eq!(match_model(&loaded(), "llama"), None);
         assert_eq!(match_model(&loaded(), "  "), None);
-    }
-
-    #[test]
-    fn the_picker_takes_a_number_or_a_name() {
-        assert_eq!(pick_model(&loaded(), "2\n").as_deref(), Some("qwen"));
-        assert_eq!(pick_model(&loaded(), "coder").as_deref(), Some("coder"));
-        assert_eq!(pick_model(&loaded(), "0"), None);
-        assert_eq!(pick_model(&loaded(), "3"), None);
-        assert_eq!(pick_model(&loaded(), ""), None);
     }
 
     #[test]

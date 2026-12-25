@@ -97,7 +97,7 @@ pub(crate) fn execute_try_command(args: TryCommandArgs) -> Result<(), DynError> 
         &names,
         client.base_url(),
         args.model.as_deref(),
-        stdin_is_terminal,
+        kapsl_terminal::prompt::can_ask(),
         "try",
     )?;
     let model = target::find_model(&models, &chosen)

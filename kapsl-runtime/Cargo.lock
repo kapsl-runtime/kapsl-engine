@@ -2774,6 +2774,7 @@ dependencies = [
 name = "kapsl-terminal"
 version = "0.1.0"
 dependencies = [
+ "console",
  "tracing",
 ]
 
