@@ -307,8 +307,11 @@ impl NativePackInstance {
         }
     }
 
+    /// Unload the model, waiting for the calls that run off the async
+    /// runtime's worker (engine #586): a stop unloads on a worker while
+    /// requests still run.
     pub(super) fn unload(&self) -> Result<(), EngineError> {
-        let _guard = self.exclusive_guard();
+        let _guard = self.wait_exclusive_guard();
         self.unload_guarded()
     }
 

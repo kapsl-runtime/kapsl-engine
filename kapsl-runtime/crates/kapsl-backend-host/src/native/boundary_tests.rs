@@ -589,6 +589,61 @@ async fn a_report_that_waits_for_the_pack_leaves_the_runtime_running() {
     assert_eq!(pool.bytes((7, 4)), 0);
 }
 
+/// A stop unloads the pack on a worker of the runtime while requests still
+/// run. The wait for them happens off the worker, like a report's: with one
+/// worker, a task beside it keeps running (engine #586).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_unload_that_waits_for_the_pack_leaves_the_runtime_running() {
+    let pool = Arc::new(FakePool::default());
+    let mut engine = engine(&pool, (7, 5), "wait-cancel").unwrap();
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let engine = Arc::new(engine);
+    let mut running = request();
+    let token = CancellationToken::new();
+    running.cancellation = Some(token.clone());
+    let instance = Arc::clone(&engine.instance);
+    let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+    wait_started(&engine.instance, 1).await;
+
+    // On the runtime's one worker: waits until the request ends.
+    let unloading = Arc::clone(&engine.instance);
+    let unloaded = tokio::spawn(async move { unloading.unload() });
+    // The test's own thread is not a worker of the runtime, and only a
+    // worker drives its timers: wait here without them, so a stalled worker
+    // fails the test instead of hanging it.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counting = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        loop {
+            counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let counted = ticks.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !unloaded.is_finished(),
+        "the unload did not wait for the pack"
+    );
+    token.cancel();
+    assert!(matches!(
+        inference.await.unwrap().unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(3), unloaded)
+        .await
+        .expect("the unload never finished")
+        .unwrap()
+        .unwrap();
+    ticker.abort();
+    assert!(
+        counted >= 10,
+        "the runtime ran {counted} ticks while an unload waited for the pack"
+    );
+    assert_eq!(pool.bytes((7, 5)), 0);
+}
+
 #[tokio::test]
 async fn dropping_a_live_stream_cancels_before_unload_reclaims_memory() {
     let pool = Arc::new(FakePool::default());
