@@ -92,21 +92,6 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 .github/scripts/preflight_release_environment.py --signing --vllm-integration
 
-  publish-backend-images:
-    name: Publish backend images after qualified installers
-    needs: [prepare-version, upload-release-assets, upload-r2]
-    if: >-
-      !cancelled() && needs.prepare-version.outputs.is_release == 'true' &&
-      needs.upload-release-assets.result == 'success' &&
-      needs.upload-r2.result == 'success'
-    permissions:
-      actions: read
-      contents: read
-      packages: write
-    uses: ./.github/workflows/publish-backend-images.yml
-    with:
-      version: ${{ needs.prepare-version.outputs.version }}
-
   publish-docker:
     name: Publish Docker images after qualified installers
     needs: [prepare-version, upload-release-assets, upload-r2]
@@ -379,13 +364,32 @@ jobs:
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
+  # The backend images the signed index names go public first: a release
+  # that names an image nobody can pull is not published.
+  publish-backend-images:
+    name: Publish backend images before the release
+    needs: [prepare-version, build-runtime-installers, build-cuda-runtime, release-conformance-gate]
+    if: >-
+      !cancelled() && needs.prepare-version.result == 'success' &&
+      needs.build-runtime-installers.result == 'success' &&
+      needs.build-cuda-runtime.result == 'success' &&
+      needs.release-conformance-gate.result == 'success'
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-backend-images.yml
+    with:
+      version: ${{ needs.prepare-version.outputs.version }}
+
   upload-release-assets:
     if: >-
       !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
       needs.build-runtime-installers.result == 'success' &&
       needs.build-cuda-runtime.result == 'success' &&
-      needs.release-conformance-gate.result == 'success'
-    needs: [build-runtime-installers, build-cuda-runtime, release-conformance-gate]
+      needs.release-conformance-gate.result == 'success' &&
+      needs.publish-backend-images.result == 'success'
+    needs: [build-runtime-installers, build-cuda-runtime, release-conformance-gate, publish-backend-images]
     runs-on: ubuntu-latest
     steps:
       - name: Download installer artifacts
@@ -455,12 +459,13 @@ jobs:
           files: github-release-assets/**
 
   upload-r2:
-    needs: [prepare-version, build-runtime-installers, build-cuda-runtime, release-conformance-gate]
+    needs: [prepare-version, build-runtime-installers, build-cuda-runtime, release-conformance-gate, publish-backend-images]
     if: >-
       !cancelled() && needs.prepare-version.result == 'success' &&
       needs.build-runtime-installers.result == 'success' &&
       needs.build-cuda-runtime.result == 'success' &&
-      needs.release-conformance-gate.result == 'success'
+      needs.release-conformance-gate.result == 'success' &&
+      needs.publish-backend-images.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

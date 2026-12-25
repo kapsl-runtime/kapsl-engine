@@ -116,7 +116,53 @@ def plan(environ, manifest, vllm_lock):
     return version, {"include": components(stable, cache_only)}
 
 
-def assemble(root, output, version, commit, stable):
+def image_records(paths):
+    """The images job backend-images staged, by `backend/profile`, from the
+    records build-backend-image.sh wrote. generate-backend-index.py checks
+    that each image is pinned by digest."""
+    records = {}
+    for path in paths:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        image, size = record.get("image"), record.get("image_bytes")
+        if not isinstance(image, str) or not image:
+            raise ValueError(f"{path.name} names no staged image")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+            raise ValueError(f"{path.name} names no image size")
+        key = f"{record.get('backend')}/{record.get('profile')}"
+        if key in records:
+            raise ValueError(f"Two image records for {key}")
+        records[key] = {"image": image, "image_bytes": size}
+    return records
+
+
+def place_images(templates, records):
+    """Name in each container pack's template the image it runs in.
+
+    package-managed-adapter-pack.py leaves {"image_record": "<backend>/<profile>"}
+    there, the pack whose image it is. Returns the templates whose image has
+    no record: that image failed to build or to stage, and those packs stay
+    out of the release."""
+    missing = []
+    for path in templates:
+        template = json.loads(path.read_text(encoding="utf-8"))
+        container = template.get("container")
+        if container is None:
+            continue
+        if not isinstance(container, dict) or set(container) != {"image_record"}:
+            raise ValueError(f"{path.name} names its container image before the release does")
+        image = records.get(container["image_record"])
+        if image is None:
+            missing.append(path)
+            continue
+        template["container"] = image
+        path.write_text(json.dumps(template, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return missing
+
+
+def assemble(root, output, version, commit, stable, images=None):
+    """Move the release's files from `root` to `output` once they all check
+    out. `images` holds the image records of job backend-images. Returns the
+    container packs left out because their image has no record."""
     if not VERSION.fullmatch(version) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Invalid release version or source commit")
     expected = {f"build-cuda-{name}-{commit}" for name in assembled_components(stable)}
@@ -160,22 +206,39 @@ def assemble(root, output, version, commit, stable):
                 raise ValueError(f"Archive checksum mismatch: {archive.name}")
         if not any(path.name.endswith(".tar.gz") for path in entries):
             raise ValueError("Component contains no archives")
+    records = image_records(sorted(images.glob("*.image.json"))) if images and images.is_dir() else {}
+    templates = [source for name, source in sorted(files.items()) if name.endswith(".manifest.json")]
+    left_out = []
+    for template in place_images(templates, records):
+        archive = template.name.removesuffix(".manifest.json")
+        for name in (archive, archive + ".sha256", template.name):
+            del files[name]
+        left_out.append(archive)
     # Validate everything before moving anything. Moving on the same filesystem
     # avoids doubling the multi-GB payload on disk during assembly.
     output.mkdir(parents=True, exist_ok=True)
     for name, source in files.items():
         source.replace(output / name)
+    return left_out
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assemble", type=Path)
+    parser.add_argument("--images", type=Path, help="the image records of job backend-images")
     parser.add_argument("--output", type=Path, default=Path("dist"))
     args = parser.parse_args()
     try:
         if args.assemble:
-            assemble(args.assemble, args.output, os.environ["RELEASE_VERSION"],
-                     os.environ["GITHUB_SHA"], flag(os.environ, "STABLE_RELEASE"))
+            left_out = assemble(args.assemble, args.output, os.environ["RELEASE_VERSION"],
+                                os.environ["GITHUB_SHA"], flag(os.environ, "STABLE_RELEASE"), args.images)
+            lines = [f"- `{archive}`: its image did not build or stage (job backend-images)"
+                     for archive in left_out]
+            if lines:
+                print("Container packs left out of the release:", *lines, sep="\n")
+                if os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+                        summary.write("\n".join(["### Container packs left out of the release", "", *lines, ""]))
         else:
             version, matrix = plan(os.environ, Path("kapsl-runtime/crates/kapsl-cli/Cargo.toml"),
                                    VLLM_INTEGRATION_LOCK)
