@@ -276,11 +276,13 @@ jobs:
   build-cuda-runtime:
     name: Build CUDA runtime and backend packs
     needs: prepare-version
-    # The reusable build must be allowed to read its same-run artifacts.
+    # The reusable build must be allowed to read its same-run artifacts, and
+    # to stage the backend images in the private kapsl-backend-staging.
     # Keep this grant scoped to the caller, not every beta/publication job.
     permissions:
       contents: read
       actions: read
+      packages: write
     uses: ./.github/workflows/build-linux-accelerators.yml
     with:
       version: ${{ needs.prepare-version.outputs.version }}
@@ -533,3 +535,17 @@ jobs:
           done
 
           echo "Deleted $deleted beta version(s); retained the newest $KEEP_LATEST plus $CURRENT_BETA_VERSION."
+
+  # As the stable pipeline publishes them, once this beta is out.
+  publish-backend-images:
+    name: Publish backend images
+    needs: [prepare-version, build-cuda-runtime, publish-beta-release]
+    if: >-
+      !cancelled() && needs.publish-beta-release.result == 'success'
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-backend-images.yml
+    with:
+      version: ${{ needs.prepare-version.outputs.version }}

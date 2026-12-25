@@ -92,6 +92,21 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 .github/scripts/preflight_release_environment.py --signing --vllm-integration
 
+  publish-backend-images:
+    name: Publish backend images after qualified installers
+    needs: [prepare-version, upload-release-assets, upload-r2]
+    if: >-
+      !cancelled() && needs.prepare-version.outputs.is_release == 'true' &&
+      needs.upload-release-assets.result == 'success' &&
+      needs.upload-r2.result == 'success'
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-backend-images.yml
+    with:
+      version: ${{ needs.prepare-version.outputs.version }}
+
   publish-docker:
     name: Publish Docker images after qualified installers
     needs: [prepare-version, upload-release-assets, upload-r2]
@@ -346,6 +361,12 @@ jobs:
   build-cuda-runtime:
     name: Build CUDA runtime and backend packs
     needs: prepare-version
+    # It reads its same-run artifacts and stages the backend images in the
+    # private kapsl-backend-staging.
+    permissions:
+      contents: read
+      actions: read
+      packages: write
     uses: ./.github/workflows/build-linux-accelerators.yml
     with:
       version: ${{ needs.prepare-version.outputs.version }}

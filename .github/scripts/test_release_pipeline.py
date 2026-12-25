@@ -316,7 +316,7 @@ class BuildPlanTests(TestCase):
         self.assertIn("KAPSL_TRANSFORMERS_PACK_PROFILE: ${{ matrix.profile }}", package)
         self.assertIn("run: .github/scripts/package-linux-transformers-backend.sh", package)
 
-    def test_every_managed_pack_gets_an_image_built_from_it(self):
+    def test_every_managed_pack_gets_an_image_published_from_it(self):
         # docker/backend/Dockerfile installs a pack's own bootstrap payload.
         # Every managed pack a release packages gets its image and no other
         # pack does: the contract runs only managed packs in a container.
@@ -325,18 +325,59 @@ class BuildPlanTests(TestCase):
                        if item["component"] in ("vllm", "sglang")
                        or item["component"].startswith("transformers-")}
             self.assertEqual(managed, {"vllm", "sglang", "transformers-cpu", "transformers-cu130"})
-        block = job(workflow("build-linux-accelerators"), "backend-images")
-        self.assertIn("needs: [prepare, components]", block)
-        self.assertIn("if: '!inputs.cache_only'", block)
-        # Not pushed and not used yet, so it cannot stop a release.
-        self.assertIn("continue-on-error: true", block)
-        self.assertNotIn("permissions:", block)
-        self.assertIn("name: build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
-        self.assertIn(".github/scripts/build-backend-image.sh", block)
+        # The pack build stages each image in a private repository, so its
+        # digest is known before the release is signed. Nothing installs the
+        # images yet, so a failed one does not stop a release.
+        staging = job(workflow("build-linux-accelerators"), "backend-images")
+        self.assertIn("needs: [prepare, components]", staging)
+        self.assertIn("if: '!inputs.cache_only'", staging)
+        self.assertIn("continue-on-error: true", staging)
+        self.assertIn("name: build-cuda-${{ matrix.component }}-${{ github.sha }}", staging)
+        login = step(staging, "Log in to ghcr.io")
+        self.assertIn("GH_TOKEN: ${{ github.token }}", login)
+        self.assertIn("--password-stdin", login)
+        stage = step(staging, "Build, check and stage the ${{ matrix.component }} image")
+        self.assertIn('KAPSL_BACKEND_IMAGE_PUSH: "1"', stage)
+        self.assertIn(".github/scripts/build-backend-image.sh", stage)
+        self.assertIn("name: backend-image-${{ matrix.component }}-${{ github.sha }}", staging)
         rows = re.findall(r"- \{component: ([\w-]+), archive: ([\w-]+), backend: (\w+), profile: ([\w-]+)\}",
-                          block)
+                          staging)
         self.assertEqual({row[0] for row in rows}, managed)
         script = (ROOT / ".github/scripts/build-backend-image.sh").read_text()
+        self.assertIn('staging="${KAPSL_BACKEND_IMAGE_STAGING_REPOSITORY:-$repository-staging}"', script)
+        self.assertIn('docker push --quiet "$staged_tag"', script)
+        # The record names the image the public repository will hold, by the
+        # digest it was staged with, as a container pack's manifest names it.
+        self.assertIn('image="\\"$repository@$digest\\""', script)
+        self.assertIn('"image": $image,', script)
+        # Once the release is out, publication copies the staged image as it
+        # is, so the digest stays the one the record names.
+        source = workflow("publish-backend-images")
+        self.assertIn("on:\n  workflow_call:\n", source)
+        copy = job(source, "copy")
+        self.assertIn("continue-on-error: true", copy)
+        self.assertIn("pattern: backend-image-*-${{ github.sha }}", copy)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step(copy, "Log in to ghcr.io"))
+        self.assertIn(".github/scripts/publish-backend-image.sh", copy)
+        self.assertNotIn("build-backend-image.sh", copy)
+        publish = (ROOT / ".github/scripts/publish-backend-image.sh").read_text()
+        self.assertIn("skopeo copy --quiet --preserve-digests", publish)
+        self.assertNotIn("publish-backend-images", workflow("release-build-cache"))
+        # Beta and stable publish them once their release is out, as they
+        # publish the engine image.
+        beta = job(workflow("beta-runtime-installers"), "publish-backend-images")
+        self.assertIn("needs: [prepare-version, build-cuda-runtime, publish-beta-release]", beta)
+        self.assertIn("!cancelled() && needs.publish-beta-release.result == 'success'", beta)
+        stable = job(workflow("release-runtime-installers"), "publish-backend-images")
+        for caller in (beta, stable):
+            self.assertIn("uses: ./.github/workflows/publish-backend-images.yml", caller)
+            self.assertIn("version: ${{ needs.prepare-version.outputs.version }}", caller)
+        # The pull request check stages and publishes one image the same way,
+        # to a registry on the runner.
+        check = workflow("backend-images")
+        self.assertIn("KAPSL_BACKEND_IMAGE_REPOSITORY: localhost:5000/kapsl-backend", check)
+        self.assertIn(".github/scripts/publish-backend-image.sh", check)
+        self.assertRegex(check, r"registry@sha256:[0-9a-f]{64}")
         for component, archive, backend, profile in rows:
             with self.subTest(component=component):
                 self.assertEqual(archive, f"kapsl-backend-{component}")
@@ -993,20 +1034,33 @@ class WorkflowTests(TestCase):
         # GitHub rejects the whole workflow before jobs start if a reusable
         # workflow asks for a permission omitted by its caller. actionlint's
         # syntax checks alone do not catch this cross-workflow contract.
-        required = dict(re.findall(
-            r"^  ([\w-]+): (read|write|none)$",
-            workflow("build-linux-accelerators").split("\njobs:", 1)[0], re.MULTILINE,
-        ))
-        self.assertEqual(required, {"contents": "read", "actions": "read"})
         levels = {"none": 0, "read": 1, "write": 2}
-        for caller, name in (
-            ("beta-runtime-installers", "build-cuda-runtime"),
-            ("release-runtime-installers", "build-cuda-runtime"),
-            ("release-build-cache", "warm"),
+        for reusable, requested, callers in (
+            ("build-linux-accelerators", {"contents": "read", "actions": "read", "packages": "write"}, (
+                ("beta-runtime-installers", "build-cuda-runtime"),
+                ("release-runtime-installers", "build-cuda-runtime"),
+                ("release-build-cache", "warm"),
+            )),
+            ("publish-backend-images", {"contents": "read", "actions": "read", "packages": "write"}, (
+                ("beta-runtime-installers", "publish-backend-images"),
+                ("release-runtime-installers", "publish-backend-images"),
+            )),
         ):
+            # What the workflow asks for, and what any of its jobs asks for.
+            head, jobs = workflow(reusable).split("\njobs:", 1)
+            required = dict(re.findall(r"^  ([\w-]+): (read|write|none)$", head, re.MULTILINE))
+            for block in re.findall(r"(?m)^    permissions:\n((?:      [\w-]+: \w+\n)+)", jobs):
+                for scope, permission in re.findall(r"([\w-]+): (read|write|none)", block):
+                    if levels[permission] > levels[required.get(scope, "none")]:
+                        required[scope] = permission
+            self.assertEqual(required, requested)
+            self.check_callers_grant(reusable, required, callers, levels)
+
+    def check_callers_grant(self, reusable, required, callers, levels):
+        for caller, name in callers:
             source = workflow(caller)
             block = job(source, name)
-            self.assertIn("uses: ./.github/workflows/build-linux-accelerators.yml", block)
+            self.assertIn(f"uses: ./.github/workflows/{reusable}.yml", block)
             if "    permissions:\n" in block:
                 grants = dict(re.findall(r"^      ([\w-]+): (read|write|none)$", block, re.MULTILINE))
             else:
@@ -1708,6 +1762,7 @@ class PublicationGateTests(TestCase):
             "upload-release-assets": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate"),
             "upload-r2": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate"),
             "publish-docker": ("upload-release-assets", "upload-r2"),
+            "publish-backend-images": ("upload-release-assets", "upload-r2"),
         }.items():
             with self.subTest(name):
                 block = job(source, name)
@@ -1720,7 +1775,8 @@ class PublicationGateTests(TestCase):
                 self.assertNotIn("always()", block)
                 self.assertNotIn("success() ||", block)
         self.assertIn("startsWith(github.ref, 'refs/tags/v') &&", job(source, "upload-release-assets"))
-        self.assertIn("needs.prepare-version.outputs.is_release == 'true' &&", job(source, "publish-docker"))
+        for name in ("publish-docker", "publish-backend-images"):
+            self.assertIn("needs.prepare-version.outputs.is_release == 'true' &&", job(source, name))
 
 
 if __name__ == "__main__":
