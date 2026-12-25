@@ -48,6 +48,10 @@ semver = "1.0"
 tempfile = "3.10"
 libloading = "0.8"
 
+# Installing a container pack pulls its image.
+[target.'cfg(target_os = "linux")'.dependencies]
+kapsl-docker = { path = "../kapsl-docker" }
+
 [dev-dependencies]
 # The host's tests use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }

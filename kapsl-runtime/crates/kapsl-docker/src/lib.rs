@@ -1,9 +1,13 @@
-//! The `docker` command line. Every call has a deadline: a Docker that does
-//! not answer must not hold up the engine.
+//! The `docker` command line as kapsl-engine uses it: kapsl-managed-host
+//! runs the containers of container packs in it, and kapsl-backend-host pulls
+//! their images when it installs the packs. Every call has a deadline: a
+//! Docker that does not answer must not hold up the engine.
+#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::{Duration, Instant};
@@ -25,7 +29,7 @@ const OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 /// What Docker says about a container that it lists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ContainerState {
+pub enum ContainerState {
     /// It was never started.
     Created,
     /// Its processes may exist.
@@ -35,7 +39,7 @@ pub(super) enum ContainerState {
 
 /// Runs `docker` commands.
 #[derive(Clone, Debug)]
-pub(crate) struct Docker {
+pub struct Docker {
     program: OsString,
 }
 
@@ -47,18 +51,18 @@ impl Default for Docker {
 }
 
 impl Docker {
-    pub(crate) fn at(program: impl Into<OsString>) -> Self {
+    pub fn at(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
         }
     }
 
-    pub(super) fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         Command::new(&self.program)
     }
 
     /// Run a `docker create` and return the id of the container.
-    pub(super) fn create(&self, create: Command, deadline: Duration) -> Result<String, String> {
+    pub fn create(&self, create: Command, deadline: Duration) -> Result<String, String> {
         let output = run(create, deadline)?;
         // Warnings go to the other stream; the id is the last line here.
         let id = output.lines().last().unwrap_or_default().trim();
@@ -69,7 +73,7 @@ impl Docker {
         }
     }
 
-    pub(super) fn state(&self, id: &str) -> Result<ContainerState, String> {
+    pub fn state(&self, id: &str) -> Result<ContainerState, String> {
         let output = self.query(&[
             "inspect",
             "--type",
@@ -94,7 +98,7 @@ impl Docker {
     /// Stop the container, kill it after `grace`, and remove it. Returns
     /// whether Docker no longer lists it. A Docker that does not answer
     /// proves nothing.
-    pub(super) fn remove(&self, id: &str, grace: Duration, label: &str) -> bool {
+    pub fn remove(&self, id: &str, grace: Duration, label: &str) -> bool {
         let seconds = grace.as_secs_f64().ceil().to_string();
         let mut stop = self.command();
         stop.args(["stop", "-t", &seconds, id]);
@@ -124,9 +128,36 @@ impl Docker {
     }
 
     /// Remove a container that was never started, as far as possible.
-    pub(super) fn discard(&self, container: &str) {
+    pub fn discard(&self, container: &str) {
         if let Err(error) = self.query(&["rm", "--force", "--volumes", container]) {
             log::debug!("removing the unused container {container}: {error}");
+        }
+    }
+
+    /// Whether Docker has the image. `docker image inspect` fails alike for
+    /// an image Docker does not have and for a Docker that cannot be reached,
+    /// so what it says tells the two apart.
+    pub fn has_image(&self, image: &str) -> Result<bool, String> {
+        match self.query(&["image", "inspect", "--format", "{{.Id}}", image]) {
+            Ok(_) => Ok(true),
+            Err(error) if error.to_ascii_lowercase().contains("no such image") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pull the image, by the digest it names.
+    pub fn pull(&self, image: &str, deadline: Duration) -> Result<(), String> {
+        let mut pull = self.command();
+        pull.args(["pull", "--quiet", image]);
+        run(pull, deadline).map(drop)
+    }
+
+    /// The folder Docker keeps its images in.
+    pub fn root_dir(&self) -> Result<PathBuf, String> {
+        let output = self.query(&["info", "--format", "{{.DockerRootDir}}"])?;
+        match output.trim() {
+            "" => Err("`docker info` named no root folder".to_string()),
+            root => Ok(PathBuf::from(root)),
         }
     }
 

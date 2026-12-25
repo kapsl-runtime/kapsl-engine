@@ -7,6 +7,7 @@
 use ed25519_dalek::VerifyingKey;
 use kapsl_engine_core::runtime::config::env_flag;
 use kapsl_engine_core::runtime::release::{backend_cache_root, runtime_release_version};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -16,6 +17,7 @@ mod checksums;
 mod command;
 mod extract;
 mod files;
+mod image;
 mod index;
 mod install;
 mod manifest;
@@ -91,6 +93,8 @@ struct BackendManagerConfig {
     offline: bool,
     trusted_keys: Vec<VerifyingKey>,
     allow_file_artifacts: bool,
+    /// The `docker` that pulls the images of container packs.
+    docker: OsString,
 }
 
 #[derive(Clone)]
@@ -120,6 +124,7 @@ impl BackendManager {
                 offline,
                 trusted_keys,
                 allow_file_artifacts: false,
+                docker: OsString::from("docker"),
             },
         })
     }
@@ -141,6 +146,7 @@ impl BackendManager {
                 offline,
                 trusted_keys: vec![trusted_key],
                 allow_file_artifacts: true,
+                docker: OsString::from("docker"),
             },
         }
     }

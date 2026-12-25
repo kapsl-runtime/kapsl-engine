@@ -586,7 +586,10 @@ refused with the reason:
   process on Linux only. A request or an answer that crosses to the process
   holds about 6 MB of tensor data at most.
 - A pack runs in a container only when its manifest names a container image,
-  and then only there: on Linux, with Docker.
+  and then only there: on Linux, with Docker. Installing the pack pulls the
+  image by the digest its signed manifest names, as `docker pull` would;
+  starting a model never pulls. Offline (`KAPSL_OFFLINE`), the image has to
+  be in Docker already (`docker pull` or `docker load` it).
 
 The process-isolation settings are another way to ask for `process`. With
 `KAPSL_LLM_ISOLATE_PROCESS=1`, or `metadata.llm.isolate_process_strict: true`

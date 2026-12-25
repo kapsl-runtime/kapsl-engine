@@ -178,6 +178,10 @@ pub(crate) struct BackendPackManifest {
     pub(crate) memory: BackendMemoryManifest,
     #[serde(default)]
     pub(crate) installer: BackendInstaller,
+    /// The image a container pack runs in, pinned by digest. Installing the
+    /// pack pulls it; starting the pack never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) container: Option<kapsl_pack_manifest::Container>,
     /// Optional hashes for security-sensitive installed files.
     #[serde(default)]
     pub(crate) files: BTreeMap<String, String>,

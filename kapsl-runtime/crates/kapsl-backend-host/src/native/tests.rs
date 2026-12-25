@@ -223,6 +223,7 @@ pub(super) fn test_manifest(accelerator_profile: &str, capabilities: u64) -> Nat
         signature: "signature".to_string(),
         memory: Default::default(),
         installer: Default::default(),
+        container: None,
         files_blake3: None,
         files: Default::default(),
         licenses: Vec::new(),
