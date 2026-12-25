@@ -326,8 +326,8 @@ class BuildPlanTests(TestCase):
                        or item["component"].startswith("transformers-")}
             self.assertEqual(managed, {"vllm", "sglang", "transformers-cpu", "transformers-cu130"})
         # The pack build stages each image in a private repository, so its
-        # digest is known before the release is signed. Nothing installs the
-        # images yet, so a failed one does not stop a release.
+        # digest is known before the release is signed. A failed one does not
+        # stop a release: the packs that run in it stay out.
         staging = job(workflow("build-linux-accelerators"), "backend-images")
         self.assertIn("needs: [prepare, components]", staging)
         self.assertIn("if: '!inputs.cache_only'", staging)
@@ -385,6 +385,34 @@ class BuildPlanTests(TestCase):
         # The base is pinned like every image a pack names: by digest.
         dockerfile = (ROOT / "docker/backend/Dockerfile").read_text()
         self.assertRegex(dockerfile, r"(?m)^ARG BASE_IMAGE=[^\s@]+@sha256:[0-9a-f]{64}$")
+        # The image holds the pack as the engine installs it on a host, with
+        # its backend-pack.json, where an adapter reads its profile.
+        self.assertIn('cp "$1/backend-pack.json" /opt/kapsl/backend/backend-pack.json', dockerfile)
+        self.assertIn("/opt/kapsl/backend/backend-pack.json", script)
+
+    def test_a_container_pack_names_the_image_the_run_staged(self):
+        # Each Transformers profile also ships the pack that runs it in its
+        # image. The assembly names the staged image in that pack's manifest,
+        # from the records of backend-images, before the index is signed.
+        packager = (ROOT / ".github/scripts/package-linux-transformers-backend.sh").read_text()
+        self.assertIn('container_archive_name="kapsl-backend-transformers-${profile}-container-'
+                      '${KAPSL_VERSION}-linux-x86_64.tar.gz"', packager)
+        self.assertIn('--container-template "dist/${container_archive_name}.manifest.json"', packager)
+        source = workflow("build-linux-accelerators")
+        assemble_job = job(source, "assemble")
+        self.assertIn("needs: [prepare, components, ort-gpu, cpu-packs, backend-images]", assemble_job)
+        # The job's condition does not wait for the images to succeed.
+        condition = " ".join(assemble_job.split("runs-on:")[0].split())
+        self.assertNotIn("needs.backend-images.result", condition)
+        records = step(assemble_job, "Download the image records of this run")
+        self.assertIn("continue-on-error: true", records)
+        self.assertIn("pattern: backend-image-*-${{ github.sha }}", records)
+        self.assertIn("merge-multiple: true", records)
+        self.assertIn("--images image-records",
+                      step(assemble_job, "Verify component set and assemble without duplicate filenames"))
+        # Assembly comes before signing.
+        self.assertLess(assemble_job.index("--images image-records"),
+                        assemble_job.index("generate-backend-index.py"))
 
     def test_the_llama_cpp_packs_build_on_the_oldest_supported_linux(self):
         # Linked on Ubuntu 22.04 they needed GLIBCXX_3.4.30, which the RHEL 9
@@ -621,6 +649,80 @@ class AssemblyTests(TestCase):
         original.symlink_to(target)
         with self.assertRaisesRegex(ValueError, "non-regular"):
             self.assemble()
+
+    def add_container_pack(self, profile="cpu"):
+        """The pack that runs transformers/<profile> in its image, as
+        package-managed-adapter-pack.py writes it."""
+        directory = self.root / f"build-cuda-transformers-{profile}-{self.commit}"
+        archive = directory / f"kapsl-backend-transformers-{profile}-container-{self.version}-linux-x86_64.tar.gz"
+        archive.write_bytes(b"container pack")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n")
+        template = {"backend": "transformers", "profile": f"{profile}-container",
+                    "container": {"image_record": f"transformers/{profile}"}}
+        archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(template))
+        return archive.name
+
+    def add_record(self, profile="cpu", **fields):
+        images = self.root.parent / "images"
+        images.mkdir(exist_ok=True)
+        record = {"tag": f"ghcr.io/kapsl-runtime/kapsl-backend:{self.version}-transformers-{profile}",
+                  "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64,
+                  "staged": "ghcr.io/kapsl-runtime/kapsl-backend-staging@sha256:" + "4" * 64,
+                  "backend": "transformers", "profile": profile, "image_bytes": 1234, **fields}
+        name = f"kapsl-backend-transformers-{profile}-{self.version}-linux-x86_64.tar.gz.image.json"
+        (images / name).write_text(json.dumps(record))
+        return images
+
+    def test_a_container_pack_gets_the_image_of_its_record(self):
+        archive = self.add_container_pack()
+        images = self.add_record()
+        left_out = build.assemble(self.root, self.output, self.version, self.commit, True, images)
+        self.assertEqual(left_out, [])
+        template = json.loads((self.output / (archive + ".manifest.json")).read_text())
+        self.assertEqual(template["container"], {
+            "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64, "image_bytes": 1234})
+        self.assertTrue((self.output / archive).is_file())
+        self.assertEqual(len(list(self.output.iterdir())), 41)
+
+    def test_a_container_pack_without_an_image_stays_out_of_the_release(self):
+        # backend-images failed for transformers-cu130 only: its container
+        # pack stays out, the rest of the release goes on.
+        cpu, cu130 = self.add_container_pack("cpu"), self.add_container_pack("cu130")
+        images = self.add_record("cpu")
+        left_out = build.assemble(self.root, self.output, self.version, self.commit, True, images)
+        self.assertEqual(left_out, [cu130])
+        self.assertTrue((self.output / cpu).is_file())
+        for name in (cu130, cu130 + ".sha256", cu130 + ".manifest.json"):
+            self.assertFalse((self.output / name).exists(), name)
+        # The 38 of the release and the three files of the cpu container pack.
+        self.assertEqual(len(list(self.output.iterdir())), 41)
+
+    def test_no_records_at_all_leaves_out_every_container_pack(self):
+        archive = self.add_container_pack()
+        left_out = build.assemble(self.root, self.output, self.version, self.commit, True,
+                                  self.root.parent / "no-records")
+        self.assertEqual(left_out, [archive])
+        self.assertEqual(len(list(self.output.iterdir())), 38)
+
+    def test_a_record_without_a_staged_image_or_a_second_record_is_refused(self):
+        self.add_container_pack()
+        images = self.add_record(image=None)
+        with self.assertRaisesRegex(ValueError, "names no staged image"):
+            build.assemble(self.root, self.output, self.version, self.commit, True, images)
+        self.assertFalse(self.output.exists())
+        self.add_record()
+        (images / "second.image.json").write_text(next(images.glob("*.image.json")).read_text())
+        with self.assertRaisesRegex(ValueError, "Two image records for transformers/cpu"):
+            build.assemble(self.root, self.output, self.version, self.commit, True, images)
+
+    def test_a_template_that_names_its_image_itself_is_refused(self):
+        archive = self.add_container_pack()
+        manifest = next(self.root.glob(f"*/{archive}.manifest.json"))
+        manifest.write_text(json.dumps({"container": {
+            "image": "ghcr.io/example/other@sha256:" + "5" * 64, "image_bytes": 1}}))
+        with self.assertRaisesRegex(ValueError, "names its container image before the release does"):
+            build.assemble(self.root, self.output, self.version, self.commit, True, self.add_record())
 
 
 class NativeCacheTests(TestCase):
@@ -947,7 +1049,7 @@ class WorkflowTests(TestCase):
         self.assertNotIn("id-token: write", source)
         self.assertIn("build-cuda-${{ matrix.component }}-${{ github.sha }}", block)
         assemble_job = job(source, "assemble")
-        self.assertIn("needs: [prepare, components, ort-gpu, cpu-packs]", assemble_job)
+        self.assertIn("needs: [prepare, components, ort-gpu, cpu-packs, backend-images]", assemble_job)
         self.assertIn("pattern: build-cuda-*-${{ github.sha }}", assemble_job)
         self.assertIn("merge-multiple: false", assemble_job)
         self.assertIn("name: runtime-cuda-linux-x86_64", assemble_job)

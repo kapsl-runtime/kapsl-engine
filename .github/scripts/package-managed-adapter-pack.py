@@ -19,10 +19,20 @@ from the certified kapsl-integrations checkout and then:
   package-managed-adapter-pack.py --package-script PACKAGE_PY --adapter BIN
       [--profile PROFILE] --kapsl-version V --payload PAYLOAD
       --installed-manifest NAME --template TEMPLATE
+      [--container-root DIR --container-template TEMPLATE]
 
 --profile is for a pack that comes in several profiles (the Transformers
 pack: cpu, cu130): it is handed to pack/package.py, which must answer with
 that profile.
+
+--container-root also lays out the pack that runs this one in its container
+image, profile <profile>-container. The image (docker/backend/Dockerfile)
+holds this pack as bootstrap.sh installs it, at /opt/kapsl/backend, so the
+container pack holds only an entrypoint that starts the image's, its payload
+manifest and the notices. Its template names the image to run as
+{"image_record": "<backend>/<profile>"}: the release puts the image of this
+pack there, by digest, once it is built (release_build_inputs.py), and the
+index generator refuses the pack until then.
 """
 
 from __future__ import annotations
@@ -44,6 +54,8 @@ KAPSL_LICENSES = (
     {"name": "Kapsl", "path": "licenses/LICENSE"},
     {"name": "Kapsl notices", "path": "licenses/NOTICE"},
 )
+# Where the container image of a pack holds the pack, installed.
+IMAGE_INSTALL_ROOT = "/opt/kapsl/backend"
 
 
 class PackError(Exception):
@@ -83,6 +95,52 @@ def installed_bytes(payload: Path, adapter_files: list[Path], extra: list[Path])
     return total + sum(path.stat().st_size for path in [*adapter_files, *extra])
 
 
+def container_pack(manifest: dict, root: Path, payload: Path, out: Path, template_path: Path) -> dict:
+    """Lay out the pack that runs `manifest`'s pack in its container image
+    and write its template. `root` holds the adapter's pack, `payload` the
+    Kapsl notices."""
+    entrypoint = manifest["entrypoint"]
+    profile = f"{manifest['profile']}-container"
+    payload_manifest = json.loads((root / PAYLOAD_MANIFEST).read_text(encoding="utf-8"))
+    payload_manifest["profile"] = profile
+    launcher = (
+        "#!/bin/sh\n"
+        "# Kapsl runs this in the pack's container image, which holds the pack as\n"
+        "# its bootstrap installs it.\n"
+        f'exec {IMAGE_INSTALL_ROOT}/{entrypoint} "$@"\n'
+    )
+    contents = {
+        entrypoint: (launcher.encode(), 0o755),
+        PAYLOAD_MANIFEST: ((json.dumps(payload_manifest, indent=2, sort_keys=True) + "\n").encode(), 0o644),
+    }
+    # The adapter's notices: the files at the top of its pack. Its code is in
+    # the image.
+    for name in manifest["files"]:
+        if "/" not in name and name not in contents:
+            contents[name] = ((root / name).read_bytes(), 0o644)
+    for notice in KAPSL_LICENSES:
+        contents[notice["path"]] = ((payload / notice["path"]).read_bytes(), 0o644)
+    for name, (data, mode) in contents.items():
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+    licenses = list(manifest["licenses"])
+    licenses.extend(notice for notice in KAPSL_LICENSES if notice not in licenses)
+    template = {
+        **manifest,
+        "profile": profile,
+        "installer": {"kind": "extract"},
+        "installed_bytes": sum(len(data) for data, _ in contents.values()),
+        "files": {name: hashlib.sha256(data).hexdigest() for name, (data, _) in sorted(contents.items())},
+        "licenses": licenses,
+        "container": {"image_record": f"{manifest['backend']}/{manifest['profile']}"},
+    }
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(json.dumps(template, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return template
+
+
 def package(args: argparse.Namespace) -> dict:
     payload: Path = args.payload
     for required in ("python/bin/python3.12", "wheels", "licenses/LICENSE", "licenses/NOTICE",
@@ -93,6 +151,11 @@ def package(args: argparse.Namespace) -> dict:
         raise PackError(f"{payload} already holds an adapter")
     if args.template.exists():
         raise PackError(f"refusing to overwrite {args.template}")
+    if (args.container_root is None) != (args.container_template is None):
+        raise PackError("--container-root and --container-template go together")
+    if args.container_root is not None:
+        if args.container_root.exists() or args.container_template.exists():
+            raise PackError(f"refusing to overwrite {args.container_root} or {args.container_template}")
 
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch)
@@ -120,6 +183,10 @@ def package(args: argparse.Namespace) -> dict:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
             adapter_files.append(target)
+        if args.container_root is not None:
+            container = container_pack(manifest, root, payload, args.container_root, args.container_template)
+            print(f"{container['backend']} {container['profile']}: entrypoint {container['entrypoint']}, "
+                  f"runs in the image of {container['container']['image_record']}")
 
     installed_manifest = payload / "installed-manifest.json"
     # What the bootstrap adds to the adapter's own files, as installed.
@@ -162,6 +229,9 @@ def main() -> int:
     parser.add_argument("--installed-manifest", required=True,
                         help="where bootstrap.sh installs installed-manifest.json, e.g. kapsl-vllm-backend.json")
     parser.add_argument("--template", type=Path, required=True, help="the release manifest template to write")
+    parser.add_argument("--container-root", type=Path,
+                        help="where to lay out the pack that runs this one in its container image")
+    parser.add_argument("--container-template", type=Path, help="that pack's release manifest template")
     args = parser.parse_args()
     try:
         template = package(args)

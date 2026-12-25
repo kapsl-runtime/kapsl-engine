@@ -19,6 +19,13 @@ from urllib.parse import urlsplit
 
 INDEX_DOMAIN = b"kapsl-backend-index-v1\0"
 ARTIFACT_DOMAIN = b"kapsl-backend-artifact-v1\0"
+# An image pinned by digest, as kapsl-pack-manifest takes one:
+# [registry[:port]/]repository@sha256:<64 lower-case hex digits>, no tag.
+PINNED_IMAGE = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?/)?"
+    r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*"
+    r"@sha256:[0-9a-f]{64}"
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -364,6 +371,47 @@ def validate_managed_contract(template: dict[str, Any], source: pathlib.Path) ->
     validate_contract_values(template.get("tasks"), "tasks", source)
 
 
+def validate_container(template: dict[str, Any], source: pathlib.Path) -> None:
+    """A pack that runs in a container image, checked as kapsl-pack-manifest
+    checks it: the engine refuses an index with an entry it refuses."""
+    container = template.get("container")
+    if container is None:
+        return
+    if not isinstance(container, dict) or not (
+        {"image", "image_bytes"} <= container.keys() <= {"image", "image_bytes", "shm_bytes"}
+    ):
+        raise SystemExit(
+            f"{source}: container must name image and image_bytes, and may name shm_bytes; "
+            "the release names the image of a container pack (release_build_inputs.py) before "
+            "it is signed"
+        )
+    image = container["image"]
+    if not isinstance(image, str) or len(image) > 512 or not PINNED_IMAGE.fullmatch(image):
+        raise SystemExit(
+            f"{source}: container.image must be an image pinned by digest, "
+            "[registry[:port]/]repository@sha256:<64 lower-case hex digits>, with no tag"
+        )
+    for field, required in (("image_bytes", True), ("shm_bytes", False)):
+        value = container.get(field)
+        if (required or value is not None) and (
+            not isinstance(value, int) or isinstance(value, bool) or value < 1
+        ):
+            raise SystemExit(f"{source}: container.{field} must be a positive integer")
+    if template.get("execution_mode") != "managed":
+        raise SystemExit(f"{source}: only a managed pack runs in a container")
+    if not str(template.get("platform", "")).startswith("linux-"):
+        raise SystemExit(f"{source}: a container pack runs on Linux only")
+    if template.get("installer", {"kind": "extract"}).get("kind") != "extract":
+        raise SystemExit(f"{source}: a container pack installs by extracting")
+    capabilities = template.get("capabilities")
+    if (isinstance(capabilities, dict) and capabilities.get("kv_participation") is True) or template.get(
+        "kv_mode"
+    ) == "shared_pool":
+        raise SystemExit(
+            f"{source}: a container pack cannot take part in the engine's KV memory yet"
+        )
+
+
 def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:
     if template.get("schema_version") != 1 or template.get("runtime_abi") != 1:
         raise SystemExit(f"{source}: only backend schema/ABI version 1 is publishable")
@@ -470,6 +518,7 @@ def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:
     priority = template.get("priority", 0)
     if not isinstance(priority, int) or isinstance(priority, bool):
         raise SystemExit(f"{source}: priority must be an integer")
+    validate_container(template, source)
 
 
 def main() -> None:

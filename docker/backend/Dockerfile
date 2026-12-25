@@ -4,7 +4,8 @@
 # (backend contract, "Running in a container"). The pack's own bootstrap.sh
 # installs its standalone Python and its offline wheelhouse at
 # /opt/kapsl/backend, as an install of the pack on a host does, so the image
-# holds the same certified versions as the pack.
+# holds the same certified versions as the pack. As on a host, the pack's
+# backend-pack.json goes next to them: an adapter reads its profile there.
 #
 # The image has no entrypoint of its own: the engine runs the pack's
 # entrypoint in it, as the engine's user, with no network and every
@@ -28,6 +29,7 @@ RUN --mount=type=bind,source=backends,target=/tmp/pack/backends,rw \
       exit 1; \
     fi; \
     "$1/bootstrap.sh" "$1" /opt/kapsl/backend; \
+    cp "$1/backend-pack.json" /opt/kapsl/backend/backend-pack.json; \
     site=/opt/kapsl/backend/lib/python3.12/site-packages; \
     test -d "$site"; \
     for part in nvidia torch; do \

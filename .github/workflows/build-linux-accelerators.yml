@@ -318,8 +318,9 @@ jobs:
   # ghcr.io/kapsl-runtime/kapsl-backend-staging. Once the release is out,
   # publish-backend-images.yml copies it, digest unchanged, to the public
   # ghcr.io/kapsl-runtime/kapsl-backend. The digest is known here, before the
-  # release is signed. On the runner itself, where Docker is. Nothing installs
-  # the images yet, so a failure here does not stop a release.
+  # release is signed, and assemble names it in the manifest of the pack that
+  # runs in the image. On the runner itself, where Docker is. A failure here
+  # does not stop a release: it ships without the packs that run in that image.
   backend-images:
     name: Build and stage the ${{ matrix.component }} image
     needs: [prepare, components]
@@ -625,9 +626,10 @@ jobs:
 
   assemble:
     name: Assemble and sign the CUDA release candidate
-    needs: [prepare, components, ort-gpu, cpu-packs]
+    needs: [prepare, components, ort-gpu, cpu-packs, backend-images]
     # ort-gpu runs for betas only (stable imports the signed ORT GPU packs),
-    # so a stable build goes on without it.
+    # so a stable build goes on without it. backend-images may fail: the
+    # release then leaves out the packs that run in the image it lacks.
     if: >-
       !cancelled() && !inputs.cache_only
       && needs.components.result == 'success'
@@ -649,11 +651,21 @@ jobs:
           path: release-parts
           merge-multiple: false
 
+      # The digest of each image the run staged. A container pack whose image
+      # has no record stays out of the release (see the job summary).
+      - name: Download the image records of this run
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: backend-image-*-${{ github.sha }}
+          path: image-records
+          merge-multiple: true
+
       - name: Verify component set and assemble without duplicate filenames
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           STABLE_RELEASE: ${{ inputs.stable_release }}
-        run: python3 .github/scripts/release_build_inputs.py --assemble release-parts --output dist
+        run: python3 .github/scripts/release_build_inputs.py --assemble release-parts --images image-records --output dist
 
       - name: Import immutable signed ORT backend packs
         if: inputs.stable_release
