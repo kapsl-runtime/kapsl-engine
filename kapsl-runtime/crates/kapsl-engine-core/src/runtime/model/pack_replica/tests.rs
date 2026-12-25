@@ -848,8 +848,10 @@ fn a_pack_in_a_container_image_runs_in_it() {
     // Its program is in the image, not on this system.
     assert_eq!(
         refusal(&planner, &on_image, Some(&asking(Placement::Process))),
-        "Backend selection rejected model 7 replica 0: backend pack fake-image/cpu runs in the \
-         container image its manifest names; its placement is `container`"
+        "Backend selection rejected model 7 replica 0: the package names backend `fake-image`, \
+         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
+         on linux-x86_64 (cpu); rejected: fake-image/cpu: runs with placement `container`, not \
+         `process`"
     );
 
     // A pack that brings its program without an image runs in a process.
@@ -860,8 +862,10 @@ fn a_pack_in_a_container_image_runs_in_it() {
     assert_eq!(plan.runs_in(), Placement::Process);
     assert_eq!(
         refusal(&planner, &on_program, Some(&asking(Placement::Container))),
-        "Backend selection rejected model 7 replica 0: backend pack fake-managed/cpu names no \
-         container image, so it does not run in a container"
+        "Backend selection rejected model 7 replica 0: the package names backend \
+         `fake-managed`, but none of its packs can serve format=kapsl-fake model_type=fake-echo \
+         task=generate on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement \
+         `process`, not `container`"
     );
 }
 
@@ -963,9 +967,10 @@ async fn a_replica_runs_where_its_load_asks() {
         hosts_asked(&planner, &device_info, &inside, None)
             .await
             .unwrap_err(),
-        "Backend selection rejected model 7 replica 0: backend pack fake-managed/cpu brings a \
-         program of its own, which cannot run inside the engine; its placement is `process` or \
-         `container`"
+        "Backend selection rejected model 7 replica 0: the package names backend `fake-managed`, \
+         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
+         on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement `process`, not \
+         `native`"
     );
 
     // A pack that names no container image does not run in a container.
@@ -978,8 +983,10 @@ async fn a_replica_runs_where_its_load_asks() {
         )
         .await
         .unwrap_err(),
-        "Backend selection rejected model 7 replica 0: backend pack fake-native/cpu names no \
-         container image, so it does not run in a container"
+        "Backend selection rejected model 7 replica 0: the package names backend `fake-native`, \
+         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
+         on linux-x86_64 (cpu); rejected: fake-native/cpu: runs with placement `native` or \
+         `process`, not `container`"
     );
 
     // A placement the engine does not know is refused with the ones it knows.

@@ -566,6 +566,7 @@ fn resolve_load_backend(
         .route_load(
             manifest,
             options.serving_backend.as_ref(),
+            options.placement,
             &options.pack_settings,
         )
         .map_err(|refusal| match refusal {

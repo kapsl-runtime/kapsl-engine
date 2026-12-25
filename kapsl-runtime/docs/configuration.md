@@ -564,10 +564,11 @@ A backend runs in one of three places:
 | `container` | in a container, which the engine starts, supervises and stops |
 
 Without a setting, a backend runs where its pack is made to run: a pack that
-brings a library (llama.cpp, ONNX Runtime) inside the engine, and a pack that
-brings its own program (vLLM, SGLang) in a process, or in the container image
-its manifest names. The package field
-`metadata.serving.placement` asks for another placement:
+brings a library (llama.cpp, ONNX Runtime) inside the engine, a pack that
+brings its own program (vLLM, SGLang) in a process, and a pack whose manifest
+names a container image in that image. A backend that has packs of both kinds
+runs outside a container unless the load asks for `container`. The package
+field `metadata.serving.placement` asks for another placement:
 
 ```yaml
 metadata:
@@ -581,8 +582,8 @@ metadata:
 load, in place of the package.
 
 A model is served the same way in every placement. Not every pack runs in
-every placement, and a load that asks for one its pack cannot run in is
-refused with the reason:
+every placement. A load that asks for a placement gets a pack of its backend
+that runs there, and is refused with the reason when none does:
 
 - A pack that brings its own program does not run inside the engine.
 - A pack that brings a library runs in a process unless it takes its device
