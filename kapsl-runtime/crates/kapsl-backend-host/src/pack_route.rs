@@ -24,8 +24,9 @@ impl RoutedPack {
 /// Choose the backend pack of `manifest` on `target` from the signed index of
 /// `manager`.
 ///
-/// `requested` is the backend a load request names. Nothing is installed, and
-/// the settings of a load play no part in the choice.
+/// `requested` is the backend a load request names. The package's placement
+/// counts, as for a load that asks for none. Nothing is installed, and the
+/// settings of a load play no part in the choice.
 pub(crate) fn routed_pack(
     manager: &BackendManager,
     target: &BackendTarget,
@@ -36,7 +37,7 @@ pub(crate) fn routed_pack(
     let selector = BackendSelector::new(target.clone(), manager.runtime_version())?;
     let routing = PackRouting::new(catalog.clone(), selector);
     let route = routing
-        .route_load(manifest, requested, &[])
+        .route_load(manifest, requested, None, &[])
         .map_err(|refusal| refusal.to_string())?;
     let (_, entry) = catalog.signed_entry(&route.decision.selected)?;
     Ok(RoutedPack { route, entry })

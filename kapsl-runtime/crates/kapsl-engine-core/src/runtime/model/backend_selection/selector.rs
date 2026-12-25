@@ -4,6 +4,7 @@ use super::{
     compare_pack_versions, AcceleratorPreference, BackendAccelerator, BackendRequest,
     BackendSource, BackendTarget, PackHostNeeds,
 };
+use crate::runtime::resources::Placement;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, PackManifest};
 use semver::{Version, VersionReq};
@@ -52,13 +53,14 @@ enum Rejection {
 /// Chooses the backend pack of a load for one host and one engine version.
 ///
 /// It reads only what pack manifests declare: the ids, what the pack serves,
-/// where it runs and its priority, and the accelerator builds the package
-/// asks for.
+/// where it runs and its priority, and the accelerator builds and the
+/// placement the load asks for.
 #[derive(Clone, Debug)]
 pub struct BackendSelector {
     target: BackendTarget,
     runtime_version: Version,
     accelerators: AcceleratorPreference,
+    placement: Option<Placement>,
 }
 
 impl BackendSelector {
@@ -70,6 +72,7 @@ impl BackendSelector {
             target,
             runtime_version,
             accelerators: AcceleratorPreference::default(),
+            placement: None,
         })
     }
 
@@ -86,6 +89,16 @@ impl BackendSelector {
         }
     }
 
+    /// This selector for a load that asks to run in `placement`. A pack
+    /// whose manifest names a container image runs only in it, and a pack
+    /// that names none never runs in a container. `None` asks for nothing.
+    pub fn placing(&self, placement: Option<Placement>) -> Self {
+        Self {
+            placement,
+            ..self.clone()
+        }
+    }
+
     /// Choose among `packs` the one that serves `contract` for `request`.
     ///
     /// A request that names a backend considers only the packs with that id
@@ -95,6 +108,11 @@ impl BackendSelector {
     /// same priority are ordered by pack version. Packs that stay level, and
     /// equally ranked packs of different backends, are refused as
     /// ambiguous: the engine does not guess.
+    ///
+    /// A load that asks for a placement gets only the packs that run there
+    /// (see [`Self::placing`]). One that asks for none gets a pack that runs
+    /// outside a container before one that runs in a container image, so a
+    /// container pack serves it only when its backend has nothing else.
     ///
     /// A pack built for the CPU needs no accelerator, so it also runs on a
     /// host that has one. There it serves a package that asks for the CPU,
@@ -325,6 +343,20 @@ impl BackendSelector {
 
     /// Why `pack` cannot run here, whatever it serves. `None` when it can.
     fn host_rejection(&self, pack: &PackManifest) -> Option<Rejection> {
+        match self.placement {
+            Some(Placement::Container) if !in_image(pack) => {
+                return Some(Rejection::Host(
+                    "names no container image to run with placement `container`".to_string(),
+                ));
+            }
+            Some(placement) if placement != Placement::Container && in_image(pack) => {
+                return Some(Rejection::Host(format!(
+                    "runs in the container image its manifest names, so not with placement `{}`",
+                    placement.as_str()
+                )));
+            }
+            _ => {}
+        }
         let profile = pack.accelerator_profile;
         if profile == AcceleratorProfile::Tensorrt && !self.accelerators.names(profile) {
             return Some(Rejection::Host(
@@ -405,6 +437,7 @@ impl BackendSelector {
     fn rank(&self, left: &PackManifest, right: &PackManifest) -> Ordering {
         self.position(left)
             .cmp(&self.position(right))
+            .then_with(|| in_image(left).cmp(&in_image(right)))
             .then_with(|| right.priority.cmp(&left.priority))
             .then_with(|| compare_pack_versions(&right.pack_version, &left.pack_version))
             .then_with(|| left.backend.cmp(&right.backend))
@@ -412,10 +445,11 @@ impl BackendSelector {
     }
 
     /// Whether nothing the manifests declare ranks `pack` below `selected`.
-    /// Only the package's order and `priority` rank one backend against
-    /// another.
+    /// Only the package's order, whether a pack runs in a container image,
+    /// and `priority` rank one backend against another.
     fn level(&self, pack: &PackManifest, selected: &PackManifest) -> bool {
         self.position(pack) == self.position(selected)
+            && in_image(pack) == in_image(selected)
             && pack.priority == selected.priority
             && (pack.backend != selected.backend
                 || compare_pack_versions(&pack.pack_version, &selected.pack_version)
@@ -429,6 +463,11 @@ fn identity(pack: &PackManifest) -> String {
 
 fn built_for_cpu(pack: &PackManifest) -> bool {
     pack.accelerator_profile == AcceleratorProfile::Cpu
+}
+
+/// Whether `pack` runs in the container image its manifest names.
+fn in_image(pack: &PackManifest) -> bool {
+    pack.container.is_some()
 }
 
 /// How a message names the request.

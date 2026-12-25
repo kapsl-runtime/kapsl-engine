@@ -378,7 +378,8 @@ pub(super) fn build_model_load_plan(
         .into());
     }
     // Where the replica runs: what the load asks, else what the package
-    // asks. A pack that brings a program has no library to load into the
+    // asks. Selection took only packs that run there, in a container image
+    // or not. A pack that brings a program has no library to load into the
     // engine.
     let placement = match options.placement {
         Some(asked) => Some(asked),
@@ -390,25 +391,6 @@ pub(super) fn build_model_load_plan(
         return Err(format!(
             "Backend selection rejected {replica}: backend pack {} brings a program of its own, \
              which cannot run inside the engine; its placement is `process` or `container`",
-            pack.pack_name()
-        )
-        .into());
-    }
-    // A pack whose manifest names an image brings its program in it, and a
-    // pack that names none has nothing to run in a container.
-    let in_image = pack.pack().container.is_some();
-    if placement == Some(Placement::Process) && in_image {
-        return Err(format!(
-            "Backend selection rejected {replica}: backend pack {} runs in the container \
-             image its manifest names; its placement is `container`",
-            pack.pack_name()
-        )
-        .into());
-    }
-    if placement == Some(Placement::Container) && !in_image {
-        return Err(format!(
-            "Backend selection rejected {replica}: backend pack {} names no container \
-             image, so it does not run in a container",
             pack.pack_name()
         )
         .into());
@@ -590,6 +572,7 @@ fn resolve_load_backend(
         .route_load(
             manifest,
             options.serving_backend.as_ref(),
+            options.placement,
             &options.pack_settings,
         )
         .map_err(|refusal| match refusal {

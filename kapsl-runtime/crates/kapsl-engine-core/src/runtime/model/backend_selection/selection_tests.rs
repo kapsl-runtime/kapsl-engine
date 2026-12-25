@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::resources::Placement;
 use kapsl_core::loader::Manifest;
 use kapsl_core::ModelContract;
 use kapsl_pack_manifest::{ExecutionMode, PackManifest};
@@ -863,6 +864,131 @@ fn equally_ranked_packs_are_refused_as_ambiguous() {
              alpha/cu124, alpha/cu126; name one backend, or give the packs distinct priorities"
         )
     );
+}
+
+// --- The placement ---
+
+/// `pack`, run in a container image. A container pack takes no part in the
+/// engine's KV memory.
+fn in_container(manifest: &mut Value) {
+    manifest["container"] = json!({
+        "image": format!("ghcr.io/example/alpha@sha256:{}", "4".repeat(64)),
+        "image_bytes": 1
+    });
+    manifest["capabilities"]["kv_participation"] = json!(false);
+}
+
+#[test]
+fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cu12-container", in_container),
+    ];
+    let chosen = |placement, request: &BackendRequest| {
+        selector(cuda_host())
+            .placing(placement)
+            .select(&packs, &causal_lm(), request, BackendSource::LoadRequest)
+            .map(|decision| decision.selected.profile().to_string())
+    };
+    for request in [BackendRequest::Auto, named("alpha")] {
+        // Asking for nothing keeps the pack that runs outside a container:
+        // the two are not level.
+        assert_eq!(chosen(None, &request).unwrap(), "cu12");
+        assert_eq!(chosen(Some(Placement::Process), &request).unwrap(), "cu12");
+        assert_eq!(
+            chosen(Some(Placement::Container), &request).unwrap(),
+            "cu12-container"
+        );
+    }
+
+    // A placement none of the packs runs in is refused, with the reason.
+    let outside = [pack("alpha", "cu12", |_| {})];
+    assert_eq!(
+        selector(cuda_host())
+            .placing(Some(Placement::Container))
+            .select(
+                &outside,
+                &causal_lm(),
+                &named("alpha"),
+                BackendSource::LoadRequest
+            )
+            .unwrap_err(),
+        format!(
+            "the load request names backend `alpha`, but none of its packs can serve {SERVES}; \
+             rejected: alpha/cu12: names no container image to run with placement `container`"
+        )
+    );
+    let inside = [pack("alpha", "cu12-container", in_container)];
+    for placement in [Placement::Process, Placement::Native] {
+        assert_eq!(
+            selector(cuda_host())
+                .placing(Some(placement))
+                .select(
+                    &inside,
+                    &causal_lm(),
+                    &BackendRequest::Auto,
+                    BackendSource::Auto
+                )
+                .unwrap_err(),
+            format!(
+                "automatic backend selection found no backend pack that can serve {SERVES}; \
+                 rejected: alpha/cu12-container: runs in the container image its manifest \
+                 names, so not with placement `{}`",
+                placement.as_str()
+            )
+        );
+    }
+    // A backend that has only a container pack still gets it when the load
+    // asks for nothing.
+    let decision = selector(cuda_host())
+        .select(
+            &inside,
+            &causal_lm(),
+            &BackendRequest::Auto,
+            BackendSource::Auto,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cu12-container");
+}
+
+#[test]
+fn a_container_load_does_not_fall_back_to_the_cpu_of_an_accelerated_backend() {
+    // The backend has a CUDA build, outside a container only: a container
+    // load on a CUDA host does not land on its CPU container pack.
+    let packs = [
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cpu-container", |manifest| {
+            on_accelerator(manifest, "cpu");
+            in_container(manifest);
+        }),
+    ];
+    let error = selector(cuda_host())
+        .placing(Some(Placement::Container))
+        .select(
+            &packs,
+            &causal_lm(),
+            &named("alpha"),
+            BackendSource::LoadRequest,
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("alpha/cpu-container: is built for the CPU, and a load on a cuda host"),
+        "{error}"
+    );
+    // A package that asks for the CPU gets it.
+    let mut manifest = package("");
+    manifest.hardware_requirements.preferred_provider = Some("cpu".to_string());
+    let decision = selector(cuda_host())
+        .preferring(AcceleratorPreference::of(&manifest))
+        .placing(Some(Placement::Container))
+        .select(
+            &packs,
+            &causal_lm(),
+            &named("alpha"),
+            BackendSource::LoadRequest,
+        )
+        .unwrap();
+    assert_eq!(decision.selected.profile(), "cpu-container");
 }
 
 // --- The settings ---
