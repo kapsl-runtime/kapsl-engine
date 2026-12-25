@@ -424,21 +424,21 @@ impl ManagedReplica {
                 state.phase = Phase::Restarting(reason.clone());
                 (self.current(), state.loaded.clone())
             };
-            log::error!("{}: {reason}; stopping its process group", self.label());
+            log::error!("{}: {reason}; stopping its adapter", self.label());
             // The requests the adapter was working on fail when its
             // connection closes, and what they hold is released.
             if !failed.stop() {
                 self.give_up(
                     format!(
-                        "{reason}; its process group could not be proven gone, so its memory \
-                         stays charged"
+                        "{reason}; its adapter could not be proven gone, so its memory stays \
+                         charged"
                     ),
                     false,
                 );
                 return false;
             }
-            // With its group gone the adapter's connection ends, and nothing
-            // of the old adapter is in flight any more.
+            // With the adapter gone its connection ends, and nothing of it is
+            // in flight any more.
             let closed_by = Instant::now() + CLOSE_WAIT;
             while failed.channel().closed_reason().is_none() && Instant::now() < closed_by {
                 std::thread::sleep(Duration::from_millis(5));

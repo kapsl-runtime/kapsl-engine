@@ -12,6 +12,9 @@
 //! `Engine` of a replica and the host the runtime asks for such engines.
 
 mod channel;
+#[cfg(target_os = "linux")]
+mod container;
+mod device_numbers;
 mod elastic_memory;
 mod engine;
 mod gauges;

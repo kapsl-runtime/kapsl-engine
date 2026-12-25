@@ -24,7 +24,9 @@ kapsl-kv-abi = "0.6.4"
 # The protocol a managed pack's adapter speaks.
 kapsl-managed-abi = "=0.2.0"
 # The signed manifest an adapter is checked against.
-kapsl-pack-manifest = "=0.1.0"
+kapsl-pack-manifest = "=0.2.0"
+# The engine's device inventory names the GPUs a container is given.
+kapsl-hal = "=0.4.1"
 parking_lot = "0.12"
 tokio = { version = "1.0", features = ["full"] }
 log = "0.4"
@@ -38,8 +40,6 @@ libc = "0.2"
 [dev-dependencies]
 # The tests use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
-# The tests describe devices, read their own metrics registry and write
-# model directories.
-kapsl-hal = "=0.4.1"
+# The tests read their own metrics registry and write model directories.
 prometheus = "0.14"
 tempfile = "3.10"

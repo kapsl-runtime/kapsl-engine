@@ -2,8 +2,10 @@
 //!
 //! The session, the supervisor and the replica know an adapter only by these
 //! traits. Where it runs is the business of the launcher that started it: a
-//! process group of this system, see [`super::process`].
+//! process group of this system, see [`super::process`], or a container, see
+//! [`super::container`].
 
+use super::device_numbers::DeviceNumbers;
 use super::process::AdapterProcessSpec;
 use kapsl_engine_core::runtime::resources::Placement;
 use std::io::{self, Read, Write};
@@ -28,6 +30,8 @@ pub(crate) struct LaunchedAdapter {
     pub(crate) answers: Box<dyn Read + Send>,
     /// The adapter's standard input, where commands go.
     pub(crate) commands: Box<dyn Write + Send>,
+    /// How the adapter numbers its devices where it runs.
+    pub(crate) devices: DeviceNumbers,
 }
 
 /// A running adapter and everything it started. Dropping it stops it.
