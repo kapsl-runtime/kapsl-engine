@@ -286,7 +286,7 @@ impl ModelLoadPlan {
     /// else where its pack is made to run.
     pub fn runs_in(&self) -> Placement {
         self.placement
-            .unwrap_or_else(|| Placement::of_pack(self.pack.pack().execution_mode))
+            .unwrap_or_else(|| Placement::of_manifest(self.pack.pack()))
     }
 
     /// Whether the replica's backend runs out of the engine process and
@@ -390,6 +390,25 @@ pub(super) fn build_model_load_plan(
         return Err(format!(
             "Backend selection rejected {replica}: backend pack {} brings a program of its own, \
              which cannot run inside the engine; its placement is `process` or `container`",
+            pack.pack_name()
+        )
+        .into());
+    }
+    // A pack whose manifest names an image brings its program in it, and a
+    // pack that names none has nothing to run in a container.
+    let in_image = pack.pack().container.is_some();
+    if placement == Some(Placement::Process) && in_image {
+        return Err(format!(
+            "Backend selection rejected {replica}: backend pack {} runs in the container \
+             image its manifest names; its placement is `container`",
+            pack.pack_name()
+        )
+        .into());
+    }
+    if placement == Some(Placement::Container) && !in_image {
+        return Err(format!(
+            "Backend selection rejected {replica}: backend pack {} names no container \
+             image, so it does not run in a container",
             pack.pack_name()
         )
         .into());

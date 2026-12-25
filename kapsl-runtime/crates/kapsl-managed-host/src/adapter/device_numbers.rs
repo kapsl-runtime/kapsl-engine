@@ -4,7 +4,8 @@
 //! An adapter in a container sees only its replica's GPUs, numbered from 0.
 //! The engine charges memory to its own device ids, so every id is converted
 //! where a message enters or leaves the connection: the devices an adapter is
-//! bound to, the memory it is granted and the memory it reports.
+//! bound to, the memory it is granted (also by a resize), the memory it
+//! reports and the elastic memory it asks for.
 
 use kapsl_engine_api::{MemoryDomain, MemoryReport};
 use kapsl_managed_abi::{Command, Response};
@@ -45,24 +46,32 @@ impl DeviceNumbers {
             Command::Load { admission, .. }
             | Command::Infer { admission, .. }
             | Command::InferBatch { admission, .. }
-            | Command::InferStream { admission, .. } => renumber(&mut admission.limits, number),
+            | Command::InferStream { admission, .. }
+            | Command::ResizeMemory { admission } => renumber(&mut admission.limits, number),
             _ => Ok(()),
         }
     }
 
     /// Write the engine's ids into an answer of the adapter.
     pub(super) fn to_engine(&self, response: &mut Response) -> Result<(), String> {
-        let (Self::FromZero(devices), Response::Memory { report }) = (self, response) else {
+        let Self::FromZero(devices) = self else {
             return Ok(());
         };
-        renumber(report, |number| {
+        let number = |number: usize| {
             devices.get(number).copied().ok_or_else(|| {
                 format!(
                     "the adapter reported memory on CUDA device {number}, and it has {}",
                     devices.len()
                 )
             })
-        })
+        };
+        match response {
+            Response::Memory { report } => renumber(report, number),
+            Response::MemoryDemand { allocations } => allocations
+                .iter_mut()
+                .try_for_each(|allocation| renumber_domain(&mut allocation.domain, &number)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -73,23 +82,32 @@ fn renumber(
     report: &mut MemoryReport,
     number: impl Fn(usize) -> Result<usize, String>,
 ) -> Result<(), String> {
-    for allocation in &mut report.allocations {
-        match &mut allocation.domain {
-            MemoryDomain::Cuda { device_id } => *device_id = number(*device_id)?,
-            MemoryDomain::HostPinned {
-                provider,
-                device_id: Some(device_id),
-            }
-            | MemoryDomain::HostMapped {
-                provider,
-                device_id: Some(device_id),
-            }
-            | MemoryDomain::Provider {
-                provider,
-                device_id: Some(device_id),
-            } if provider.eq_ignore_ascii_case(CUDA) => *device_id = number(*device_id)?,
-            _ => {}
+    report
+        .allocations
+        .iter_mut()
+        .try_for_each(|allocation| renumber_domain(&mut allocation.domain, &number))
+}
+
+/// Replace the id of the CUDA device a memory domain names, if it names one.
+fn renumber_domain(
+    domain: &mut MemoryDomain,
+    number: &impl Fn(usize) -> Result<usize, String>,
+) -> Result<(), String> {
+    match domain {
+        MemoryDomain::Cuda { device_id } => *device_id = number(*device_id)?,
+        MemoryDomain::HostPinned {
+            provider,
+            device_id: Some(device_id),
         }
+        | MemoryDomain::HostMapped {
+            provider,
+            device_id: Some(device_id),
+        }
+        | MemoryDomain::Provider {
+            provider,
+            device_id: Some(device_id),
+        } if provider.eq_ignore_ascii_case(CUDA) => *device_id = number(*device_id)?,
+        _ => {}
     }
     Ok(())
 }
@@ -98,7 +116,7 @@ fn renumber(
 mod tests {
     use super::*;
     use kapsl_engine_api::MemoryAllocationClass;
-    use kapsl_managed_abi::{Admission, DeviceAssignment, Initialize};
+    use kapsl_managed_abi::{Admission, DeviceAssignment, ElasticAllocation, Initialize};
 
     fn pinned(provider: &str, device_id: usize) -> MemoryDomain {
         MemoryDomain::HostPinned {
@@ -170,6 +188,42 @@ mod tests {
     }
 
     #[test]
+    fn elastic_memory_names_the_same_devices_on_both_sides() {
+        let numbers = DeviceNumbers::FromZero(vec![3, 1]);
+
+        let mut command = Command::ResizeMemory {
+            admission: Admission {
+                grant_id: "grant".to_string(),
+                request_ids: Vec::new(),
+                limits: report(&ENGINE),
+            },
+        };
+        numbers.to_adapter(&mut command).unwrap();
+        assert!(matches!(
+            command,
+            Command::ResizeMemory { admission } if admission.limits == report(&ADAPTER)
+        ));
+
+        let demand = |domain: &MemoryDomain| ElasticAllocation {
+            allocation_id: "batch".to_string(),
+            domain: domain.clone(),
+            steps: vec![1, 2],
+            held: 1,
+            required: 1,
+            wanted: 2,
+        };
+        let mut response = Response::MemoryDemand {
+            allocations: ADAPTER.iter().map(demand).collect(),
+        };
+        numbers.to_engine(&mut response).unwrap();
+        let Response::MemoryDemand { allocations } = response else {
+            panic!("the response changed its kind");
+        };
+        let domains: Vec<MemoryDomain> = allocations.into_iter().map(|row| row.domain).collect();
+        assert_eq!(domains, ENGINE.to_vec());
+    }
+
+    #[test]
     fn the_adapter_is_bound_to_devices_numbered_from_zero() {
         let mut command = Command::Initialize {
             config: Initialize {
@@ -185,6 +239,7 @@ mod tests {
                 manifest: serde_json::json!({}),
                 options: Default::default(),
                 kv_connection: None,
+                elastic_memory: false,
             },
         };
         DeviceNumbers::FromZero(vec![3, 1])

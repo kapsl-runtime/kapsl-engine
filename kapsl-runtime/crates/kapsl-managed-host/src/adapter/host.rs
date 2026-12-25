@@ -22,7 +22,7 @@ use kapsl_engine_core::runtime::memory::{
     KvGrowthDemand, KvTrimCandidate, LiveResize, MemoryDomain, MemoryOwner,
 };
 use kapsl_engine_core::runtime::resources::{
-    PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources, TearDown,
+    PackHost, PackReplicaRequest, Placement, ReplicaLifecycle, RuntimeResources, TearDown,
 };
 use kapsl_hal::device::Device;
 use kapsl_kv_abi::KvMemoryDomain;
@@ -380,6 +380,16 @@ fn kv_memory_domains(devices: &[DeviceAssignment]) -> BTreeSet<KvMemoryDomain> {
 impl PackHost for ManagedPackHost {
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Managed
+    }
+
+    /// A process of this system, and on Linux a container, for a pack whose
+    /// manifest names its image (`container_launcher`).
+    fn runs_in(&self, placement: Placement) -> bool {
+        match placement {
+            Placement::Process => true,
+            Placement::Container => cfg!(target_os = "linux"),
+            Placement::Native => false,
+        }
     }
 
     /// Start the pack's adapter for the replica, check it against the signed

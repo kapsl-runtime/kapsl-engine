@@ -560,7 +560,8 @@ A backend runs in one of three places:
 
 Without a setting, a backend runs where its pack is made to run: a pack that
 brings a library (llama.cpp, ONNX Runtime) inside the engine, and a pack that
-brings its own program (vLLM, SGLang) in a process. The package field
+brings its own program (vLLM, SGLang) in a process, or in the container image
+its manifest names. The package field
 `metadata.serving.placement` asks for another placement:
 
 ```yaml
@@ -584,7 +585,8 @@ refused with the reason:
   the engine, as the CUDA profile of the llama.cpp pack does, runs in a
   process on Linux only. A request or an answer that crosses to the process
   holds about 6 MB of tensor data at most.
-- No pack runs in a container yet.
+- A pack runs in a container only when its manifest names a container image,
+  and then only there: on Linux, with Docker.
 
 The process-isolation settings are another way to ask for `process`. With
 `KAPSL_LLM_ISOLATE_PROCESS=1`, or `metadata.llm.isolate_process_strict: true`

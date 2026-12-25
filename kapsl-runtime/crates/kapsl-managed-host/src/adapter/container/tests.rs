@@ -192,6 +192,7 @@ impl Pack {
     fn spec(&self) -> AdapterProcessSpec {
         AdapterProcessSpec {
             entrypoint: self.path("pack/adapter"),
+            arguments: Vec::new(),
             working_dir: self.path("replica"),
             log_path: self.path("replica/adapter.log"),
             environment: vec![("KAPSL_TEST_VALUE".into(), "a secret".into())],

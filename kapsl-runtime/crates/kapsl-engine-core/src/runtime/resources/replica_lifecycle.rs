@@ -67,6 +67,16 @@ impl Placement {
         }
     }
 
+    /// Where `pack` runs when its load does not ask: in the container image
+    /// its manifest names, else where a pack of its mode runs.
+    pub fn of_manifest(pack: &PackManifest) -> Self {
+        if pack.container.is_some() {
+            Self::Container
+        } else {
+            Self::of_pack(pack.execution_mode)
+        }
+    }
+
     /// Where a backend in this placement runs, as the end of a sentence.
     pub fn described(self) -> &'static str {
         match self {

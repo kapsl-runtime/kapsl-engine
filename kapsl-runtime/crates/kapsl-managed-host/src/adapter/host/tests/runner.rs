@@ -243,6 +243,7 @@ impl AdapterLauncher for RunnerThreads {
             adapter: Box::new(RunnerThread { ended }),
             answers: Box::new(answers),
             commands: Box::new(commands),
+            devices: Default::default(),
         })
     }
 }

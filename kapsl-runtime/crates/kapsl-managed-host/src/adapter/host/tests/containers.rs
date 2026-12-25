@@ -67,7 +67,7 @@ async fn a_model_is_served_from_the_packs_container() {
     );
     assert!(arguments.contains(&mount), "{mount}: {arguments:?}");
 
-    assert_eq!(fixture.host.shutdown_model(MODEL), Ok(1));
+    assert_eq!(tear_down_model(&fixture.host, MODEL), Ok(1));
     assert_eq!(docker.containers(), 0);
     assert!(engine.actual_memory().allocations.is_empty());
 }
@@ -93,11 +93,11 @@ async fn the_memory_of_a_container_stays_charged_while_docker_lists_it() {
     let engine = fixture.serving(json!({})).await;
 
     docker.set("keeps", true);
-    assert!(fixture.host.shutdown_model(MODEL).is_err());
+    assert!(tear_down_model(&fixture.host, MODEL).is_err());
     assert_eq!(host_bytes(&*engine), 4096);
 
     docker.set("keeps", false);
-    assert_eq!(fixture.host.shutdown_model(MODEL), Ok(1));
+    assert_eq!(tear_down_model(&fixture.host, MODEL), Ok(1));
     assert_eq!(docker.containers(), 0);
     assert!(engine.actual_memory().allocations.is_empty());
 }

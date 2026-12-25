@@ -25,6 +25,7 @@ use super::process::{
 };
 use super::session::blocking;
 use docker::ContainerState;
+use kapsl_engine_core::runtime::resources::Placement;
 use parking_lot::Mutex;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -56,6 +57,10 @@ pub(crate) struct ContainerLauncher {
 impl AdapterLauncher for ContainerLauncher {
     fn launch(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
         blocking(|| self.create_and_start(spec))
+    }
+
+    fn placement(&self) -> Placement {
+        Placement::Container
     }
 }
 
@@ -168,7 +173,10 @@ impl ContainerLauncher {
         for (key, value) in &spec.environment {
             create.arg("--env").arg(key).env(key, value);
         }
-        create.arg(&self.image).arg(PROTOCOL_ARGUMENT);
+        create
+            .arg(&self.image)
+            .args(&spec.arguments)
+            .arg(PROTOCOL_ARGUMENT);
         Ok(create)
     }
 }
