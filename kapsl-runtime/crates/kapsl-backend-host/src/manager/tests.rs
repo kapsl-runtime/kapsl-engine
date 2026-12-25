@@ -77,7 +77,9 @@ fn write_pack_archive(path: &Path, payload: &BackendPayloadManifest) {
     builder.finish().unwrap();
 }
 
-fn fixture() -> (
+/// A signed one-pack index, a manager that installs from it, the pack and its
+/// signing key.
+pub(super) fn fixture() -> (
     tempfile::TempDir,
     BackendManager,
     BackendPackManifest,
@@ -118,6 +120,7 @@ fn fixture() -> (
         signature: sign_artifact(&signing, &digest),
         memory: BackendMemoryManifest::default(),
         installer: BackendInstaller::Extract,
+        container: None,
         files_blake3: None,
         files: BTreeMap::from([("bin/python".to_string(), executable_digest)]),
         licenses: Vec::new(),

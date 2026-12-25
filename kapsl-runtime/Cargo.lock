@@ -2377,6 +2377,7 @@ dependencies = [
  "futures",
  "kapsl-backend-abi",
  "kapsl-core",
+ "kapsl-docker",
  "kapsl-engine-api",
  "kapsl-engine-core",
  "kapsl-hal",
@@ -2434,6 +2435,13 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "yaml_serde",
+]
+
+[[package]]
+name = "kapsl-docker"
+version = "0.1.0"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -2624,6 +2632,7 @@ dependencies = [
  "async-trait",
  "futures",
  "kapsl-core",
+ "kapsl-docker",
  "kapsl-engine-api",
  "kapsl-engine-core",
  "kapsl-hal",

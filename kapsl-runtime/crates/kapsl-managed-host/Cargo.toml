@@ -37,6 +37,10 @@ futures = "0.3"
 async-trait = "0.1"
 libc = "0.2"
 
+# The `docker` client that runs the containers of container packs.
+[target.'cfg(target_os = "linux")'.dependencies]
+kapsl-docker = { path = "../kapsl-docker" }
+
 [dev-dependencies]
 # The tests use constructors and probes the core keeps for tests.
 kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }

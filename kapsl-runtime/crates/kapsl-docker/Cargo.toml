@@ -1,0 +1,11 @@
+[package]
+name = "kapsl-docker"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "The `docker` command line as kapsl-engine uses it: the containers of container packs and their images"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+log = "0.4"

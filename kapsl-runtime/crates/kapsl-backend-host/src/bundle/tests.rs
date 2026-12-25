@@ -102,6 +102,7 @@ fn bundle_manager_fixture() -> (tempfile::TempDir, BackendManager) {
         signature: sign_artifact(&signing, &digest),
         memory: BackendMemoryManifest::default(),
         installer: BackendInstaller::Extract,
+        container: None,
         files_blake3: None,
         files: BTreeMap::from([("bin/python".to_string(), sha256_bytes(b"#!/bin/sh\n"))]),
         licenses: Vec::new(),

@@ -40,6 +40,10 @@ impl BackendManager {
         })?;
 
         self.cleanup_stale_install_stages(pack)?;
+        // Before the pack's files, so that a host without the image's Docker
+        // fails before the download. Also for an installed pack: Docker may
+        // have removed the image since.
+        self.ensure_container_image(pack)?;
         if self.installed_pack_is_valid(pack)? {
             let _ = fs2::FileExt::unlock(&lock);
             return Ok(final_path);

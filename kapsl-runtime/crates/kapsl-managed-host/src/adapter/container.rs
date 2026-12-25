@@ -10,12 +10,11 @@
 //! an id and runs nothing, and removing that id is final: a start that is
 //! still on its way then finds nothing to start.
 
-mod docker;
 mod gpus;
 mod model_files;
 
-pub(crate) use docker::Docker;
 pub(crate) use gpus::ContainerGpus;
+pub(crate) use kapsl_docker::Docker;
 pub(crate) use model_files::{model_mounts, Mount};
 
 use super::device_numbers::DeviceNumbers;
@@ -24,7 +23,7 @@ use super::process::{
     archive_diagnostics, open_log, spawn_connected, AdapterProcessSpec, PROTOCOL_ARGUMENT,
 };
 use super::session::blocking;
-use docker::ContainerState;
+use kapsl_docker::ContainerState;
 use kapsl_engine_core::runtime::resources::Placement;
 use parking_lot::Mutex;
 use std::io;
