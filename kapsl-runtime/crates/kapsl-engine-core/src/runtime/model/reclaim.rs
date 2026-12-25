@@ -11,21 +11,23 @@
 //! - opt-in pressure: the GPU above the high watermark, or a process outside
 //!   Kapsl squeezing it (`--reclaim-on-pressure`).
 //!
-//! An idle model unloaded here is marked like an idle-unloaded one, so with
-//! `--idle-reload` the next request for it loads it again.
+//! A model stopped here is marked preempted, with what it was stopped for:
+//! its requests are refused with that reason and a retry hint, and it is
+//! loaded again once the memory it held is free. A model stopped for
+//! pressure also waits until loading it keeps its device under the low
+//! watermark, so it does not bring the pressure back.
 //!
 //! The load of a model may also take the memory of a model of a lower
 //! priority weight that is serving (`--preempt-grace-seconds`). That model
 //! is drained: closed to new requests, its running requests given the grace
-//! period and then cancelled, and stopped. It is marked preempted, its
-//! requests are refused with that reason, and it is loaded again once the
-//! memory it held is free.
+//! period and then cancelled, and stopped.
 
 use crate::notice::RepeatingNotice;
 use crate::runtime::memory::{
     add_domain_bytes, domains_share_capacity, plan_reclaim, KvGrowthDemand, MemoryAdmissionFailure,
-    MemoryDomain, MemoryDomainSnapshot, MemoryHolder, MemorySnapshot, ReclaimAction, ReclaimModel,
-    ReclaimPlan, ReclaimReplica, ReclaimStep, ReclaimTrigger, DEFAULT_RELOAD_ESTIMATE,
+    MemoryDomain, MemoryDomainSnapshot, MemoryHolder, MemorySnapshot, PressureCause, ReclaimAction,
+    ReclaimModel, ReclaimPlan, ReclaimReplica, ReclaimStep, ReclaimTrigger, StoppedFor,
+    DEFAULT_RELOAD_ESTIMATE,
 };
 use crate::runtime::model::activity::ModelActivity;
 use crate::runtime::model::lifecycle::idle_model_and_replicas;
@@ -65,9 +67,13 @@ const RELEASE_SETTLE_POLL: Duration = Duration::from_millis(50);
 /// How long cancelled requests get to end before a drained model is stopped
 /// under them.
 const DRAIN_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the models stopped for a higher weight are looked at, to load
-/// those whose memory is free again.
+/// How often the models stopped to make room are looked at, to load those
+/// whose memory is free again.
 const PREEMPTED_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
+/// How long after a model load pressure is put down to that load: long
+/// enough for the memory the new model takes for its first requests to
+/// show in the sampled device use.
+const LOAD_PRESSURE_WINDOW: Duration = Duration::from_secs(120);
 
 /// One step of a plan that ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +267,46 @@ pub(crate) fn has_room_for(resources: &RuntimeResources, bytes: &[(MemoryDomain,
     missing_bytes(bytes, &memory.snapshot(), &grantable).is_empty()
 }
 
+/// Whether the memory budget has room for `bytes` now and taking them
+/// leaves every GPU at or below the low watermark: what a model stopped
+/// for pressure needs, so that loading it does not bring the pressure back.
+pub(crate) fn has_room_under_pressure_watermark(
+    resources: &RuntimeResources,
+    bytes: &[(MemoryDomain, usize)],
+) -> bool {
+    let memory = resources.memory();
+    let grantable = |domain: &MemoryDomain, available: usize| -> usize {
+        memory.grantable_bytes(domain, available)
+    };
+    let snapshot = memory.snapshot();
+    missing_bytes(bytes, &snapshot, &grantable).is_empty()
+        && stays_under_low_watermark(&snapshot, bytes, &grantable)
+}
+
+/// Whether adding `bytes` keeps each GPU they land on at or below the low
+/// watermark. A process outside Kapsl that holds GPU memory has lowered the
+/// budget by that much already.
+fn stays_under_low_watermark(
+    snapshot: &MemorySnapshot,
+    bytes: &[(MemoryDomain, usize)],
+    grantable: &impl Fn(&MemoryDomain, usize) -> usize,
+) -> bool {
+    let mut added = Vec::new();
+    for (domain, bytes) in bytes {
+        add_domain_bytes(&mut added, domain, *bytes);
+    }
+    added.iter().all(|(device, bytes)| {
+        let Some(domain) = snapshot.domain(device) else {
+            return true;
+        };
+        if !matches!(domain.domain, MemoryDomain::Cuda { .. }) || domain.budget_bytes == 0 {
+            return true;
+        }
+        pressure_used_bytes(domain, grantable).saturating_add(*bytes)
+            <= watermark_bytes(domain.budget_bytes, PRESSURE_LOW_WATERMARK_PERCENT)
+    })
+}
+
 /// Everything the replicas of `model_id` hold now, per domain.
 fn held_bytes(
     model_id: u32,
@@ -402,7 +448,7 @@ fn describe(step: &ReclaimStep, kv_blocks_reached: Option<u64>) -> String {
         ReclaimAction::RemoveReplica { replica_id, .. } => {
             format!("removed replica {replica_id}")
         }
-        ReclaimAction::StopModel => "stopped the model".to_string(),
+        ReclaimAction::StopModel { .. } => "stopped the model".to_string(),
         ReclaimAction::DrainModel { for_model } => {
             format!("was drained and stopped for model {for_model}")
         }
@@ -476,7 +522,7 @@ async fn run_step(
                 .map(|_| None)
                 .map_err(|error| error.to_string())
         }
-        ReclaimAction::StopModel => {
+        ReclaimAction::StopModel { stopped_for } => {
             let _lifecycle = models
                 .try_lock_lifecycle(model_id)
                 .ok_or_else(|| "a lifecycle operation is running".to_string())?;
@@ -494,12 +540,21 @@ async fn run_step(
             if !activity.try_claim_idle(Duration::ZERO, Instant::now()) {
                 return Err("a request is in flight".to_string());
             }
-            models.begin_idle_unload(model_id);
+            // From here its requests are refused with the reason, and once
+            // stopped it is loaded again when its memory is free.
+            models.begin_preemption(
+                model_id,
+                Preempted {
+                    stopped_for: *stopped_for,
+                    held: held_bytes(model_id, models, resources),
+                },
+            );
             match idle_model_and_replicas(model_id, models, resources) {
                 Ok(_) => Ok(None),
                 Err(error) => {
-                    models.cancel_idle_unload(model_id);
+                    // Open first, as a drain does.
                     activity.release_idle_claim();
+                    models.cancel_preemption(model_id);
                     Err(error)
                 }
             }
@@ -525,7 +580,7 @@ async fn run_step(
             models.begin_preemption(
                 model_id,
                 Preempted {
-                    by_model: *for_model,
+                    stopped_for: StoppedFor::Model(*for_model),
                     held: held_bytes(model_id, models, resources),
                 },
             );
@@ -770,6 +825,12 @@ pub(crate) async fn reclaim_for_kv_growth(
 /// Release memory on devices under pressure. Unlike a demand, a partial
 /// plan still runs: any memory given back helps whatever is squeezing the
 /// GPU.
+///
+/// No model is stopped while a model load runs: the load was admitted under
+/// the weight rules, and stopping a model for the memory it takes would undo
+/// them. Pressure soon after a load is put down to that load: it takes only
+/// what the load could have taken from the other models, and the last model
+/// it stops is the one that loaded.
 pub(crate) async fn reclaim_for_pressure(
     models: &ModelManager,
     resources: &RuntimeResources,
@@ -784,12 +845,28 @@ pub(crate) async fn reclaim_for_pressure(
     if need.is_empty() {
         return Vec::new();
     }
-    let inputs = reclaim_models(models, resources, &snapshot, Instant::now());
+    let now = Instant::now();
+    let mut policy = models.reclaim_config().policy();
+    let after_load = if models.loads_running() {
+        policy.pressure_may_unload = false;
+        None
+    } else {
+        models
+            .newest_load(LOAD_PRESSURE_WINDOW, now)
+            .and_then(|model_id| {
+                let priority_weight = *resources.priority().model_weights().get(&model_id)?;
+                Some(PressureCause {
+                    model_id,
+                    priority_weight,
+                })
+            })
+    };
+    let inputs = reclaim_models(models, resources, &snapshot, now);
     let plan = plan_reclaim(
         &inputs,
         &need,
-        ReclaimTrigger::Pressure,
-        &models.reclaim_config().policy(),
+        ReclaimTrigger::Pressure { after_load },
+        &policy,
     );
     if plan.steps.is_empty() {
         return Vec::new();
@@ -810,7 +887,7 @@ pub struct MemoryReclaimTaskConfig {
 }
 
 /// Serve refused KV growth, return the idle tails of elastic KV pools, load
-/// again the models that were stopped for a higher weight, and with
+/// again the models that were stopped to make room, and with
 /// `--reclaim-on-pressure` check pressure every few seconds. Ends when
 /// neither growth nor pressure has anything left to do.
 pub fn spawn_memory_reclaim_task(config: MemoryReclaimTaskConfig) -> tokio::task::JoinHandle<()> {
@@ -1069,6 +1146,39 @@ mod tests {
             ..MemorySnapshot::default()
         };
         assert!(!pressure_relieved(&squeezed, &devices, &as_is));
+    }
+
+    #[test]
+    fn a_model_stopped_for_pressure_fits_only_under_the_low_watermark() {
+        let budget = 100 * GIB;
+        let cuda = MemoryDomain::Cuda { device_id: 0 };
+        let at = |used_gib: usize| MemorySnapshot {
+            domains: vec![cuda_domain(budget, budget - used_gib * GIB)],
+            ..MemorySnapshot::default()
+        };
+        let held = [(cuda.clone(), 10 * GIB)];
+        // There is room for it at 80 %, but loading it there takes the device
+        // to 90 %: above the low watermark, so pressure would soon stop it
+        // again.
+        assert!(missing_bytes(&held, &at(80), &as_is).is_empty());
+        assert!(!stays_under_low_watermark(&at(80), &held, &as_is));
+        assert!(stays_under_low_watermark(&at(75), &held, &as_is));
+        // Use beyond a squeezed budget counts.
+        let squeezed = MemorySnapshot {
+            domains: vec![squeezed_domain(4 * GIB, 6 * GIB)],
+            ..MemorySnapshot::default()
+        };
+        assert!(!stays_under_low_watermark(
+            &squeezed,
+            &[(cuda, GIB)],
+            &as_is
+        ));
+        // Host memory has no watermark.
+        assert!(stays_under_low_watermark(
+            &at(80),
+            &[(MemoryDomain::Host, 10 * GIB)],
+            &as_is
+        ));
     }
 
     #[test]

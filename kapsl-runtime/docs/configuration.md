@@ -21,6 +21,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--state-dir <DIR>` | none | Holds `rag-data/`, `extensions/`, `extensions-config/`, and `auth-store.json`. Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH`. |
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput`, or `latency`. Sets the four scheduler flags below unless you set them yourself; `balanced` and `throughput` also select `hybrid` transport, `latency` selects `socket`. |
 | `--batch-size`, `--scheduler-queue-size`, `--scheduler-max-micro-batch`, `--scheduler-queue-delay-ms` | `4`, `256`, `4`, `2` | Batching and per-priority queue limits (the `standard` profile uses these values). |
+| `--max-queue-wait-seconds <S>` | off | Load shedding: refuse a request that waits longer than this for its turn, with `503` and `Retry-After`. See [Load shedding](#load-shedding). |
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
 | `--serving-backend <B>` | package's | Backend for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
@@ -142,6 +143,43 @@ llama.cpp context in the process, including GPU models. On a GPU host where no
 model starts on the CPU Kapsl does not set it, so set it yourself before
 loading a GGUF model on the CPU later. `RAYON_NUM_THREADS` sizes the separate
 pool that runs `force_cpu` requests.
+
+### Load shedding
+
+By default a request waits until it is served, however long that takes: in
+the scheduler's queue, or inside a backend that takes the OpenAI wire, such
+as vLLM or SGLang. Under sustained overload every request is answered, but
+late. With a maximum queue wait, Kapsl refuses the requests that cannot start
+in time, so the others keep their latency and clients know to come back:
+
+```bash
+kapsl run model.aimod --max-queue-wait-seconds 10
+```
+
+- A model then runs only as many requests at once as its backend serves
+  together: the batch size the backend reports (for vLLM and SGLang the most
+  sequences they run at once), times its healthy replicas. The others wait
+  for a turn, latency-critical requests first, then in arrival order.
+- A request that gets no turn within the wait is refused with HTTP `503`, a
+  `Retry-After` header and a message that says how many requests run and
+  wait. `Retry-After` is the time the requests in front of it are likely to
+  take, from the recent time a request holds its turn, between 1 and 300
+  seconds. Native transports get the same refusal as an overload error.
+- `0` turns it off. `kapsl add-model --max-queue-wait-seconds` and the
+  `max_queue_wait_seconds` field of `POST /api/models/start` set it for one
+  model. A package sets its own default in `metadata.scheduler`:
+
+```yaml
+scheduler:
+  max_queue_wait_seconds: 10
+  # Requests one replica runs at once, when the backend's batch size is not
+  # the right number, for example for an ONNX model with several sessions.
+  max_in_flight: 8
+```
+
+The load's setting wins over the package's. A wrong value in the package
+fails the load. When the gate is on, the log has one
+`✓ Start gate for model N` line with the turns per replica.
 
 ### Idle model unloading
 
@@ -271,9 +309,10 @@ is used before a higher-weight one. Among equal weights Kapsl first unloads
 the model whose reload costs least: longest idle, quickest to load (load times
 are measured), most memory freed. If everything it could release together
 would not be enough, it releases nothing and the load fails. Models with a
-running load, stop, swap, or scale operation are skipped. An unloaded model is
-marked like an idle-unloaded one (`idle` in `kapsl list`; reloads with
-`--idle-reload`). Each release is logged at `warn` with a `[memory-reclaim]`
+running load, stop, swap, or scale operation are skipped. A model stopped
+this way is preempted, as one stopped while serving is (see below): its
+requests get HTTP 503 with `Retry-After`, no request loads it again, and Kapsl
+loads it again once the memory it held is free. Each release is logged at `warn` with a `[memory-reclaim]`
 prefix. When a KV pool should grow and cannot, the reason is logged at `info`,
 at most once a minute. When a load cannot fit, the log line names the models
 that hold the memory, each with its weight and whether it is serving. So do
@@ -313,10 +352,22 @@ fails when the idle models do not free enough.
 
 With `--reclaim-on-pressure` (or `KAPSL_RECLAIM_ON_PRESSURE=1`), Kapsl checks
 every 5 seconds whether a GPU is above 92% of its budget or squeezed by a
-process outside Kapsl. If so it trims idle KV pools, then unloads idle models,
-lowest weight first and regardless of the idle floor, until use is back at
-85%, then waits 30 seconds before releasing again. Unlike a load, pressure
-releases what it can even when that is not enough.
+process outside Kapsl. If so it trims idle KV pools, then unloads models that
+have served no request for `--reclaim-idle-floor-seconds` (with `0`, any idle
+model), lowest weight first, until use is back at 85%, then waits 30 seconds
+before releasing again. Unlike a load, pressure releases what it can even
+when that is not enough.
+
+- While a model loads, pressure only trims KV pools.
+- In the two minutes after a model has loaded, pressure is put down to that
+  model: it trims and unloads only models of that model's weight or lower,
+  and if that is not enough it stops the model that loaded, unless a request
+  runs on it. A model of a higher weight keeps serving.
+- A model stopped for pressure is preempted: its requests get HTTP 503 with
+  `Retry-After` and the reason `model_preempted`, also with `--idle-reload`.
+  Kapsl loads it again once the memory it held is free and loading it keeps
+  the GPU at or below 85%. `kapsl list` shows it as `preempted (pressure)`,
+  and `GET /api/models` reports `stopped_for_pressure: true`.
 
 Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
 [FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own

@@ -745,6 +745,7 @@ impl ManagedReplica {
             Some(report) => report,
             None => self.planned_memory(model_path)?,
         };
+        let loading = Instant::now();
         session
             .load(model_path, self.grant(&session, Vec::new(), limits))
             .await?;
@@ -755,6 +756,12 @@ impl ManagedReplica {
             }
             tokio::time::sleep(KV_ACTIVATION_POLL).await;
         };
+        log::info!(
+            "{} loaded the model in {:.1}s; its KV memory was ready {:.1}s later",
+            self.label(),
+            loaded_at.duration_since(loading).as_secs_f64(),
+            loaded_at.elapsed().as_secs_f64()
+        );
         let reports = ModelReports::read(&session)?;
         let mut state = self.state.lock();
         if let Some(reason) = self.unavailable(&state.phase) {

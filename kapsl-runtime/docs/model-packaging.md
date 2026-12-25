@@ -181,3 +181,8 @@ Unpacked weights go to a content-addressed cache, `.kapsl-model-cache/` next
 to the `.aimod` by default. `KAPSL_MODEL_CACHE_DIR`, the size limits, and the
 free-space reserve are in
 [Configuration](configuration.md#storage-registry-and-extensions).
+
+The first load of a model unpacks its `.aimod`. Later loads of the same model
+read the files from the cache instead: an idle reload, a reload after memory
+reclaim, and a new replica. They unpack the archive again only when its size
+or modification time changed, or when files of it are gone from the cache.

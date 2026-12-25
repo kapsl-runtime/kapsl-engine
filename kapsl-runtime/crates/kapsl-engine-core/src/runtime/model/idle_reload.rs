@@ -6,7 +6,9 @@
 //! using it) the request fails with an error that says so, and the model
 //! stays stopped until a later request can load it.
 
-use crate::runtime::memory::{DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure};
+use crate::runtime::memory::{
+    DeviceMemoryUnavailable, DevicePoolError, MemoryAdmissionFailure, StoppedFor,
+};
 use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::ModelRuntime;
@@ -24,8 +26,8 @@ use std::time::{Duration, Instant};
 /// load is attempted. A denied load is not free, and during a long training
 /// run every inference request would otherwise retry it.
 pub(crate) const IDLE_RELOAD_RETRY_SECONDS: u64 = 10;
-/// The retry hint for a model that is stopped for a higher weight: about
-/// how often the runtime looks whether it can load it again.
+/// The retry hint for a model that is stopped to make room: about how often
+/// the runtime looks whether it can load it again.
 pub(crate) const PREEMPTED_RETRY_SECONDS: u64 = 15;
 
 /// A loaded model that is ready to install.
@@ -40,9 +42,9 @@ pub enum IdleReloadError {
     MemoryUnavailable { message: String },
     /// The load failed for another reason.
     Failed { message: String },
-    /// The model was stopped while it served, for a model of a higher
-    /// priority weight. No request loads it again; the runtime does once
-    /// the memory is free.
+    /// The model was stopped to make room: for another model, or for memory
+    /// pressure. No request loads it again; the runtime does once the memory
+    /// is free.
     Preempted { message: String },
 }
 
@@ -83,12 +85,16 @@ impl IdleReloadError {
     }
 
     /// What a request gets for a model that is stopped, or is being
-    /// drained, for `by_model`.
-    pub(crate) fn preempted(model_id: u32, by_model: u32) -> Self {
+    /// stopped or drained, to make room.
+    pub(crate) fn preempted(model_id: u32, stopped_for: StoppedFor) -> Self {
+        let room = match stopped_for {
+            StoppedFor::Model(by_model) => format!("to make room for model {by_model}"),
+            StoppedFor::Pressure => "to relieve memory pressure on its device".to_string(),
+        };
         Self::Preempted {
             message: format!(
-                "model {model_id} was stopped to make room for model {by_model}, which has a higher priority weight. \
-                 It is loaded again when that memory is free. Retry later."
+                "model {model_id} was stopped {room}. It is loaded again when that memory is \
+                 free. Retry later."
             ),
         }
     }
@@ -274,8 +280,20 @@ impl IdleReloader {
 
     async fn reload(&self, model_id: u32) -> ReloadResult {
         // Serializes with the idle unloader, explicit start/stop/remove, hot
-        // swap, and autoscaling for this model.
-        let _lifecycle = self.models.lock_lifecycle(model_id).await;
+        // swap, and autoscaling for this model. Waiting for one of those is
+        // said, so that a slow stop does not look like a silent wake.
+        let waiting = Instant::now();
+        let _lifecycle = match self.models.try_lock_lifecycle(model_id) {
+            Some(lifecycle) => lifecycle,
+            None => {
+                log::info!(
+                    "[idle-reload] model {model_id} waits for a stop, start or swap of it that \
+                     is running"
+                );
+                self.models.lock_lifecycle(model_id).await
+            }
+        };
+        let waited = waiting.elapsed();
         if self.models.contains_pool(model_id) {
             return Ok(());
         }
@@ -299,8 +317,11 @@ impl IdleReloader {
                 self.models.install_loaded(model_id, path, pool, handles);
                 let _ = registry.set_status(model_id, ModelStatus::Active);
                 log::info!(
-                    "[idle-reload] model {} is loaded again after {:.1}s",
+                    "[idle-reload] model {} is loaded again after {:.1}s: {:.1}s waiting for \
+                     its lifecycle lock, then {:.1}s loading",
                     model_id,
+                    waiting.elapsed().as_secs_f64(),
+                    waited.as_secs_f64(),
                     started.elapsed().as_secs_f64()
                 );
                 Ok(())

@@ -120,10 +120,13 @@ pub(crate) fn build_model_reader_routes(
             /// whether the next request loads it again.
             idle_unloaded: bool,
             reloads_on_request: bool,
-            /// The model of a higher priority weight this one is stopped
-            /// for, or is being drained for; the runtime loads it again
-            /// when there is room. `null` for every other model.
+            /// The model this one is stopped for, or is being drained for;
+            /// the runtime loads it again when there is room. `null` for
+            /// every other model.
             preempted_by: Option<u32>,
+            /// The model is stopped for memory pressure on its device; the
+            /// runtime loads it again when that is over.
+            stopped_for_pressure: bool,
             /// Idle timeout that applies to this model, if any.
             idle_unload_seconds: Option<u64>,
             /// Why the model's last load failed, for example a startup model
@@ -239,6 +242,7 @@ pub(crate) fn build_model_reader_routes(
             let idle_unloaded = models_for_list.is_idle_unloaded(model.base_model_id);
             let reloads_on_request = models_for_list.reloads_on_request(model.base_model_id);
             let preempted_by = models_for_list.preempted_by(model.base_model_id);
+            let stopped_for_pressure = models_for_list.stopped_for_pressure(model.base_model_id);
             let idle_unload_seconds = models_for_list
                 .idle_timeout(model.base_model_id)
                 .map(|timeout| timeout.as_secs());
@@ -273,6 +277,7 @@ pub(crate) fn build_model_reader_routes(
                 idle_unloaded,
                 reloads_on_request,
                 preempted_by,
+                stopped_for_pressure,
                 idle_unload_seconds,
                 load_error,
                 backend_pack,
@@ -324,9 +329,12 @@ pub(crate) fn build_model_reader_routes(
                     /// whether the next request loads it again.
                     idle_unloaded: bool,
                     reloads_on_request: bool,
-                    /// The model of a higher priority weight this one is
-                    /// stopped for, or is being drained for.
+                    /// The model this one is stopped for, or is being
+                    /// drained for.
                     preempted_by: Option<u32>,
+                    /// The model is stopped for memory pressure on its
+                    /// device.
+                    stopped_for_pressure: bool,
                     /// Idle timeout that applies to this model, if any.
                     idle_unload_seconds: Option<u64>,
                     /// Why the model's last load failed; `null` once it has
@@ -449,6 +457,8 @@ pub(crate) fn build_model_reader_routes(
                         let reloads_on_request =
                             models_for_get.reloads_on_request(model.base_model_id);
                         let preempted_by = models_for_get.preempted_by(model.base_model_id);
+                        let stopped_for_pressure =
+                            models_for_get.stopped_for_pressure(model.base_model_id);
                         let idle_unload_seconds = models_for_get
                             .idle_timeout(model.base_model_id)
                             .map(|timeout| timeout.as_secs());
@@ -482,6 +492,7 @@ pub(crate) fn build_model_reader_routes(
                             idle_unloaded,
                             reloads_on_request,
                             preempted_by,
+                            stopped_for_pressure,
                             idle_unload_seconds,
                             load_error,
                             backend_pack,

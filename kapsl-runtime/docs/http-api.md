@@ -117,10 +117,13 @@ no such pack serves fails when it is given pack settings.
 
 `GET /api/models` lists each model with its status. A model that failed at
 startup is `inactive` with `load_error`; an idle-stopped one has
-`idle_unloaded: true` and `reloads_on_request`. A model that is stopped for one
-of a higher priority weight, or is still finishing its requests before that
+`idle_unloaded: true` and `reloads_on_request`. A model that is stopped to
+make room for another model, or is still finishing its requests before that
 stop, has `preempted_by` with that model's ID
-([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
+([Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving));
+one stopped for memory pressure has `stopped_for_pressure: true`
+([Under memory pressure](configuration.md#under-memory-pressure)). Requests for
+either get HTTP 503 with `Retry-After` until Kapsl has loaded it again.
 `backend_pack` names the backend pack that serves a loaded model (`backend`, `profile`, `version`,
 `execution_mode`); it is `null` for a model that is not loaded. `replica`
 says where the backend of that replica runs (`placement`: `native`, `process`
@@ -217,6 +220,14 @@ turns media payloads off.
 `POST /api/models/:id/infer/stream` takes the same body and answers with
 Server-Sent Events: one `data: {"text": "<token>", "shape": [...], "dtype": "..."}`
 event per generated token, then `data: [DONE]`.
+
+### Busy models
+
+A model with a maximum queue wait (`--max-queue-wait-seconds`, see
+[Load shedding](configuration.md#load-shedding)) refuses a request that does not
+start within it: `503` with a `Retry-After` header, on these routes and the
+OpenAI ones. Other overload refusals stay `429`. `POST /api/models/start` takes
+`max_queue_wait_seconds` for the model it starts; `0` turns the wait off.
 
 ## RAG query
 

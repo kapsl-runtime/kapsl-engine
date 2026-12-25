@@ -154,6 +154,11 @@ pub(crate) fn build_model_lifecycle_routes(
         /// the ones the package holds for it. `null` removes a setting.
         #[serde(default)]
         pack_settings: serde_json::Map<String, serde_json::Value>,
+        /// The longest a request of this model waits for its turn before it
+        /// is refused with 503 and `Retry-After`, in place of the package's
+        /// `metadata.scheduler.max_queue_wait_seconds`; 0 turns it off.
+        /// Omitted means the package decides, and without it requests wait.
+        max_queue_wait_seconds: Option<f64>,
     }
 
     /// `?wait=true` holds the response until the load is admitted and active,
@@ -200,6 +205,20 @@ pub(crate) fn build_model_lifecycle_routes(
                         StatusCode::BAD_REQUEST,
                     );
                 }
+                let Ok(max_queue_wait) = req
+                    .max_queue_wait_seconds
+                    .map(std::time::Duration::try_from_secs_f64)
+                    .transpose()
+                else {
+                    return warp::reply::with_status(
+                        warp::reply::json(&ErrorResponse {
+                            error: "`max_queue_wait_seconds` must be a number of seconds, 0 or \
+                                    more"
+                                .to_string(),
+                        }),
+                        StatusCode::BAD_REQUEST,
+                    );
+                };
 
                 // Assign ID if missing
                 let (model_id, auto_assigned) = match req.model_id {
@@ -281,6 +300,7 @@ pub(crate) fn build_model_lifecycle_routes(
                     req.serving_backend,
                     req.placement,
                     pack_settings,
+                    max_queue_wait,
                 );
                 log::info!(
                     "Attempting to start model {} from path: {:?}",
