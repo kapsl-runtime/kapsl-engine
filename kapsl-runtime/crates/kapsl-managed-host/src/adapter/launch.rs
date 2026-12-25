@@ -130,6 +130,7 @@ impl Launch {
     /// Start the adapter, check it against the signed manifest and
     /// initialize it. An adapter that fails either is stopped.
     pub(crate) fn start(&self) -> Result<AdapterSession, String> {
+        let started = std::time::Instant::now();
         let owner = InstanceIdentity {
             instance_id: format!(
                 "kapsl-{}-{}-{}-{}",
@@ -152,6 +153,11 @@ impl Launch {
             session.stop();
             return Err(error);
         }
+        log::info!(
+            "{} started, matched its signed manifest and initialized in {:.1}s",
+            self.label(),
+            started.elapsed().as_secs_f64()
+        );
         Ok(session)
     }
 }

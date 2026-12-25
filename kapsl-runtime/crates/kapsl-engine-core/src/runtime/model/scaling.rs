@@ -114,30 +114,36 @@ impl ModelRuntime {
         let planner = Arc::clone(&self.load_planner);
         let options = self.models.load_options(base_model_id);
         let package_path = model_path.to_path_buf();
-        run_off_runtime("replica load planning", move || {
-            planner.prepare(
+        let unpacked = self.models.unpacked_package(base_model_id);
+        let plan = run_off_runtime("replica load planning", move || {
+            planner.prepare_reusing(
                 base_model_id,
                 unique_id,
                 replica_id,
                 &package_path,
                 options.as_ref(),
+                unpacked.as_ref(),
             )
         })
-        .await
+        .await?;
+        self.models
+            .keep_unpacked_package(base_model_id, plan.unpacked_package().cloned());
+        Ok(plan)
     }
 }
 
 /// Runs blocking lifecycle work on the blocking pool instead of the calling
 /// async worker.
 ///
-/// Planning a replica opens its package, which unpacks the whole archive:
-/// about twenty seconds for a 3 GB model. The autoscaler's timer wakes it on
-/// the worker that was polling the runtime's I/O and timer driver, and a
-/// worker with a single task does not wake a sleeping peer to take the driver
-/// over. Blocking there stops every socket and timer in the process until the
-/// work returns. That includes the KV control socket, whose clients give up
-/// after two seconds, so a busy vLLM replica lost its leases and died whenever
-/// a second replica was being prepared.
+/// Planning a replica opens its package, which unpacks the whole archive
+/// unless an earlier load's files can be read: about twenty seconds for a
+/// 3 GB model. The autoscaler's timer wakes it on the worker that was polling
+/// the runtime's I/O and timer driver, and a worker with a single task does
+/// not wake a sleeping peer to take the driver over. Blocking there stops
+/// every socket and timer in the process until the work returns. That
+/// includes the KV control socket, whose clients give up after two seconds,
+/// so a busy vLLM replica lost its leases and died whenever a second replica
+/// was being prepared.
 async fn run_off_runtime<T, F>(what: &'static str, work: F) -> Result<T, DynError>
 where
     T: Send + 'static,
