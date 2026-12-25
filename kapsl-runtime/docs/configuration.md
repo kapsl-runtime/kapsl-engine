@@ -21,6 +21,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 | `--state-dir <DIR>` | none | Holds `rag-data/`, `extensions/`, `extensions-config/`, and `auth-store.json`. Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH`. |
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput`, or `latency`. Sets the four scheduler flags below unless you set them yourself; `balanced` and `throughput` also select `hybrid` transport, `latency` selects `socket`. |
 | `--batch-size`, `--scheduler-queue-size`, `--scheduler-max-micro-batch`, `--scheduler-queue-delay-ms` | `4`, `256`, `4`, `2` | Batching and per-priority queue limits (the `standard` profile uses these values). |
+| `--max-queue-wait-seconds <S>` | off | Load shedding: refuse a request that waits longer than this for its turn, with `503` and `Retry-After`. See [Load shedding](#load-shedding). |
 | `--topology <T>`, `--tp-degree <N>` | `data-parallel`, `1` | `data-parallel`, `tensor-parallel`, `pipeline-parallel`, or `mixed`. |
 | `--serving-backend <B>` | package's | Backend for the models given on the command line, in place of `metadata.serving.backend`. See [Serving backend policy](#serving-backend-policy). |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves those models, on top of the package's. Repeatable. See [Serving backend policy](#serving-backend-policy). |
@@ -142,6 +143,43 @@ llama.cpp context in the process, including GPU models. On a GPU host where no
 model starts on the CPU Kapsl does not set it, so set it yourself before
 loading a GGUF model on the CPU later. `RAYON_NUM_THREADS` sizes the separate
 pool that runs `force_cpu` requests.
+
+### Load shedding
+
+By default a request waits until it is served, however long that takes: in
+the scheduler's queue, or inside a backend that takes the OpenAI wire, such
+as vLLM or SGLang. Under sustained overload every request is answered, but
+late. With a maximum queue wait, Kapsl refuses the requests that cannot start
+in time, so the others keep their latency and clients know to come back:
+
+```bash
+kapsl run model.aimod --max-queue-wait-seconds 10
+```
+
+- A model then runs only as many requests at once as its backend serves
+  together: the batch size the backend reports (for vLLM and SGLang the most
+  sequences they run at once), times its healthy replicas. The others wait
+  for a turn, latency-critical requests first, then in arrival order.
+- A request that gets no turn within the wait is refused with HTTP `503`, a
+  `Retry-After` header and a message that says how many requests run and
+  wait. `Retry-After` is the time the requests in front of it are likely to
+  take, from the recent time a request holds its turn, between 1 and 300
+  seconds. Native transports get the same refusal as an overload error.
+- `0` turns it off. `kapsl add-model --max-queue-wait-seconds` and the
+  `max_queue_wait_seconds` field of `POST /api/models/start` set it for one
+  model. A package sets its own default in `metadata.scheduler`:
+
+```yaml
+scheduler:
+  max_queue_wait_seconds: 10
+  # Requests one replica runs at once, when the backend's batch size is not
+  # the right number, for example for an ONNX model with several sessions.
+  max_in_flight: 8
+```
+
+The load's setting wins over the package's. A wrong value in the package
+fails the load. When the gate is on, the log has one
+`✓ Start gate for model N` line with the turns per replica.
 
 ### Idle model unloading
 

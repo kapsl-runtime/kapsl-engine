@@ -62,6 +62,11 @@ pub struct ModelLoadOptions {
     /// The operator's settings for the backend pack that serves this load,
     /// on top of the ones the package holds for it.
     pub(crate) pack_settings: Vec<SettingOverride>,
+    /// The longest a request of this model waits for its turn before it is
+    /// refused, replacing the package's
+    /// `metadata.scheduler.max_queue_wait_seconds`; zero turns the wait off.
+    /// `None` lets the package decide.
+    pub(crate) max_queue_wait: Option<std::time::Duration>,
 }
 
 impl ModelLoadOptions {
@@ -72,7 +77,15 @@ impl ModelLoadOptions {
             serving_backend: None,
             placement: None,
             pack_settings: Vec::new(),
+            max_queue_wait: None,
         }
+    }
+
+    /// Refuse a request that waits longer than `wait` for its turn, in place
+    /// of the package's wait; zero turns it off.
+    pub fn with_max_queue_wait(mut self, wait: Option<std::time::Duration>) -> Self {
+        self.max_queue_wait = wait;
+        self
     }
 
     /// Ask for `backend` instead of the package's own serving backend.
@@ -104,6 +117,7 @@ impl ModelLoadOptions {
         serving_backend: Option<BackendRequest>,
         placement: Option<Placement>,
         pack_settings: Vec<SettingOverride>,
+        max_queue_wait: Option<std::time::Duration>,
     ) -> Self {
         let same_backend = serving_backend.is_none() || serving_backend == self.serving_backend;
         let mut settings = self.pack_settings;
@@ -116,6 +130,7 @@ impl ModelLoadOptions {
             serving_backend: serving_backend.or(self.serving_backend),
             placement: placement.or(self.placement),
             pack_settings: settings,
+            max_queue_wait: max_queue_wait.or(self.max_queue_wait),
         }
     }
 }
@@ -194,6 +209,9 @@ pub struct ModelLoadPlan {
     pub(super) scheduler_max_micro_batch: usize,
     pub(super) scheduler_queue_delay_ms: u64,
     pub(super) queue_overflow_policy: kapsl_scheduler::QueueOverflowPolicy,
+    /// The model's start gate, when the load or the package sets a maximum
+    /// queue wait.
+    pub(super) start_gate: Option<crate::runtime::serving::StartGateSettings>,
     pub(super) priority_weight: u32,
     pub(super) worker_tp_degree: usize,
     pub(super) use_pipeline_backend: bool,
@@ -219,6 +237,12 @@ impl ModelLoadPlan {
     /// The backend pack that serves this load.
     pub fn pack_route(&self) -> &PackRoute {
         &self.pack
+    }
+
+    /// The model's start gate, when the load or the package sets a maximum
+    /// queue wait.
+    pub fn start_gate(&self) -> Option<crate::runtime::serving::StartGateSettings> {
+        self.start_gate
     }
 
     /// Where the replica's backend runs: where the load or the package asks,
@@ -333,6 +357,9 @@ pub(super) fn build_model_load_plan(
     .map_err(|error| format!("Backend selection rejected {replica}: {error}"))?;
     let queue_overflow_policy = resolve_queue_overflow_policy(&loader.manifest);
     log_queue_policy_caveat(queue_overflow_policy);
+    let start_gate =
+        crate::runtime::config::resolve_start_gate(&loader.manifest, options.max_queue_wait)
+            .map_err(|error| format!("Cannot load {replica}: {error}"))?;
     let (scheduler_max_micro_batch, scheduler_queue_delay_ms) =
         resolve_scheduler_tuning_for_framework(
             &loader.manifest,
@@ -388,6 +415,7 @@ pub(super) fn build_model_load_plan(
         scheduler_max_micro_batch,
         scheduler_queue_delay_ms,
         queue_overflow_policy,
+        start_gate,
         priority_weight,
         worker_tp_degree,
         use_pipeline_backend,
@@ -724,16 +752,21 @@ mod load_options_tests {
             .with_serving_backend(Some(BackendRequest::Pack("vllm".to_string())))
             .with_placement(Some(Placement::Process))
             .with_pack_settings(settings(&["threads=4", "batch=8"]))
+            .with_max_queue_wait(Some(std::time::Duration::from_secs(10)))
     }
 
     #[test]
     fn a_request_replaces_only_the_options_it_names() {
-        let same = kept().overridden_by(None, None, None, None, Vec::new());
+        let same = kept().overridden_by(None, None, None, None, Vec::new(), None);
         assert_eq!(same.topology, "tensor-parallel");
         assert_eq!(same.tp_degree, 2);
         assert_eq!(same.serving_backend, kept().serving_backend);
         assert_eq!(same.placement, Some(Placement::Process));
         assert_eq!(same.pack_settings, kept().pack_settings);
+        assert_eq!(
+            same.max_queue_wait,
+            Some(std::time::Duration::from_secs(10))
+        );
 
         let named = kept().overridden_by(
             None,
@@ -741,20 +774,29 @@ mod load_options_tests {
             None,
             Some(Placement::Container),
             settings(&["threads=6"]),
+            Some(std::time::Duration::ZERO),
         );
         assert_eq!(named.tp_degree, 4);
         assert_eq!(named.placement, Some(Placement::Container));
         assert_eq!(named.pack_settings, settings(&["batch=8", "threads=6"]));
+        assert_eq!(named.max_queue_wait, Some(std::time::Duration::ZERO));
     }
 
     #[test]
     fn pack_settings_are_kept_only_for_the_same_backend() {
         let vllm = kept().serving_backend;
-        let same = kept().overridden_by(None, None, vllm, None, Vec::new());
+        let same = kept().overridden_by(None, None, vllm, None, Vec::new(), None);
         assert_eq!(same.pack_settings, kept().pack_settings);
 
         let sglang = Some(BackendRequest::Pack("sglang".to_string()));
-        let other = kept().overridden_by(None, None, sglang.clone(), None, settings(&["batch=2"]));
+        let other = kept().overridden_by(
+            None,
+            None,
+            sglang.clone(),
+            None,
+            settings(&["batch=2"]),
+            None,
+        );
         assert_eq!(other.serving_backend, sglang);
         assert_eq!(other.pack_settings, settings(&["batch=2"]));
     }

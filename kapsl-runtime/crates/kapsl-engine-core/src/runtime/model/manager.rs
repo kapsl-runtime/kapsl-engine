@@ -28,6 +28,9 @@ pub(crate) struct ModelEntry {
     /// The signed manifest of the backend pack that serves the load, for a
     /// model on a pack chosen from the pack manifests. Gone with the load.
     serving_pack: Option<Arc<PackManifest>>,
+    /// The load's start gate, when the operator or the package set a
+    /// maximum queue wait. Gone with the load.
+    start_gate: Option<Arc<crate::runtime::serving::StartGate>>,
     lifecycle: Arc<AsyncMutex<()>>,
     /// Request activity of the installed load; present exactly when `pool` is.
     activity: Option<Arc<ModelActivity>>,
@@ -64,6 +67,7 @@ impl ModelEntry {
             pool: None,
             swap_handles: Vec::new(),
             serving_pack: None,
+            start_gate: None,
             lifecycle: Arc::new(AsyncMutex::new(())),
             activity: None,
             load_options: None,
@@ -671,6 +675,33 @@ impl ModelManager {
             .serving_pack = Some(pack);
     }
 
+    /// Record the start gate of the load of `model_id` that was just made;
+    /// `None` when it has none.
+    pub(crate) fn set_start_gate(
+        &self,
+        model_id: u32,
+        gate: Option<Arc<crate::runtime::serving::StartGate>>,
+    ) {
+        self.entries
+            .write()
+            .entry(model_id)
+            .or_insert_with(ModelEntry::empty)
+            .start_gate = gate;
+    }
+
+    /// The start gate of `model_id`'s load. `None` for a model that has
+    /// none, or is not loaded.
+    pub(crate) fn start_gate(
+        &self,
+        model_id: u32,
+    ) -> Option<Arc<crate::runtime::serving::StartGate>> {
+        self.entries
+            .read()
+            .get(&model_id)
+            .filter(|entry| entry.pool.is_some())
+            .and_then(|entry| entry.start_gate.clone())
+    }
+
     /// The signed manifest of the backend pack that serves `model_id`.
     /// `None` for a model that is not loaded.
     pub fn serving_pack(&self, model_id: u32) -> Option<Arc<PackManifest>> {
@@ -730,6 +761,7 @@ impl ModelManager {
         entry.pool = None;
         entry.swap_handles.clear();
         entry.serving_pack = None;
+        entry.start_gate = None;
         entry.activity = None;
         entry.idle_unloaded = stopped_for_idle.then_some(IdleUnloaded { reload_on_request });
     }
