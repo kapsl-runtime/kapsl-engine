@@ -315,9 +315,9 @@ jobs:
   # The container image of each managed pack, built from the pack this run
   # packaged (docker/backend/Dockerfile), run the way the engine starts a
   # container pack, and pushed to the private
-  # ghcr.io/kapsl-runtime/kapsl-backend-staging. Once the release is out,
-  # publish-backend-images.yml copies it, digest unchanged, to the public
-  # ghcr.io/kapsl-runtime/kapsl-backend. The digest is known here, before the
+  # ghcr.io/kapsl-runtime/kapsl-backend-staging. Just before the release is
+  # published, publish-backend-images.yml copies it, digest unchanged, to the
+  # public ghcr.io/kapsl-runtime/kapsl-backend. The digest is known here, before the
   # release is signed, and assemble names it in the manifest of the pack that
   # runs in the image. On the runner itself, where Docker is. A failure here
   # does not stop a release: it ships without the packs that run in that image.
@@ -666,6 +666,28 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           STABLE_RELEASE: ${{ inputs.stable_release }}
         run: python3 .github/scripts/release_build_inputs.py --assemble release-parts --images image-records --output dist
+
+      # The records this release was assembled with. publish-backend-images.yml
+      # copies exactly these images to the public repository before the
+      # release is published, so every image the signed index names can be
+      # pulled. RECORDS lists them, and is there even when no image was built.
+      - name: Keep the image records of this release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p image-records
+          find image-records -maxdepth 1 -name '*.image.json' -printf '%f\n' | sort > "$RUNNER_TEMP/RECORDS"
+          mv "$RUNNER_TEMP/RECORDS" image-records/RECORDS
+          cat image-records/RECORDS
+
+      - name: Upload the image records of this release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-backend-image-records-${{ github.sha }}
+          path: image-records/
+          if-no-files-found: error
+          retention-days: ${{ inputs.stable_release && 7 || 1 }}
+          overwrite: true
 
       - name: Import immutable signed ORT backend packs
         if: inputs.stable_release

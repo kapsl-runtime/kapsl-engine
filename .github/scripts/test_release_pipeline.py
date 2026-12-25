@@ -350,24 +350,32 @@ class BuildPlanTests(TestCase):
         # digest it was staged with, as a container pack's manifest names it.
         self.assertIn('image="\\"$repository@$digest\\""', script)
         self.assertIn('"image": $image,', script)
-        # Once the release is out, publication copies the staged image as it
-        # is, so the digest stays the one the record names.
+        # Before the release is published, publication copies the images the
+        # release was signed with, as they are, so the digest stays the one
+        # the record names. It is required: a release whose index names an
+        # image nobody can pull is not published.
         source = workflow("publish-backend-images")
         self.assertIn("on:\n  workflow_call:\n", source)
         copy = job(source, "copy")
-        self.assertIn("continue-on-error: true", copy)
-        self.assertIn("pattern: backend-image-*-${{ github.sha }}", copy)
+        self.assertNotIn("continue-on-error", copy)
+        self.assertIn("name: signed-backend-image-records-${{ github.sha }}", copy)
+        self.assertNotIn("pattern:", copy)
+        self.assertIn("mapfile -t records < records/RECORDS", copy)
         self.assertIn("GH_TOKEN: ${{ github.token }}", step(copy, "Log in to ghcr.io"))
         self.assertIn(".github/scripts/publish-backend-image.sh", copy)
         self.assertNotIn("build-backend-image.sh", copy)
         publish = (ROOT / ".github/scripts/publish-backend-image.sh").read_text()
         self.assertIn("skopeo copy --quiet --preserve-digests", publish)
         self.assertNotIn("publish-backend-images", workflow("release-build-cache"))
-        # Beta and stable publish them once their release is out, as they
-        # publish the engine image.
-        beta = job(workflow("beta-runtime-installers"), "publish-backend-images")
-        self.assertIn("needs: [prepare-version, build-cuda-runtime, publish-beta-release]", beta)
-        self.assertIn("!cancelled() && needs.publish-beta-release.result == 'success'", beta)
+        # A beta is published only once its images are (the stable pipeline:
+        # PublicationGateTests).
+        beta_source = workflow("beta-runtime-installers")
+        beta = job(beta_source, "publish-backend-images")
+        self.assertIn("needs: [prepare-version, build-runtime-installers, build-cuda-runtime]", beta)
+        beta_release = job(beta_source, "publish-beta-release")
+        self.assertIn("publish-backend-images",
+                      re.search(r"(?m)^    needs: \[(.*)\]$", beta_release)[1].split(", "))
+        self.assertNotIn("    if:", beta_release.split("runs-on:")[0])
         stable = job(workflow("release-runtime-installers"), "publish-backend-images")
         for caller in (beta, stable):
             self.assertIn("uses: ./.github/workflows/publish-backend-images.yml", caller)
@@ -413,6 +421,15 @@ class BuildPlanTests(TestCase):
         # Assembly comes before signing.
         self.assertLess(assemble_job.index("--images image-records"),
                         assemble_job.index("generate-backend-index.py"))
+        # It keeps the records it assembled with, for the copy to the public
+        # repository; RECORDS is there even when no image was built.
+        kept = step(assemble_job, "Keep the image records of this release")
+        self.assertIn("image-records/RECORDS", kept)
+        self.assertLess(assemble_job.index("--images image-records"),
+                        assemble_job.index("Keep the image records of this release"))
+        upload = step(assemble_job, "Upload the image records of this release")
+        self.assertIn("name: signed-backend-image-records-${{ github.sha }}", upload)
+        self.assertIn("if-no-files-found: error", upload)
 
     def test_the_llama_cpp_packs_build_on_the_oldest_supported_linux(self):
         # Linked on Ubuntu 22.04 they needed GLIBCXX_3.4.30, which the RHEL 9
@@ -1861,10 +1878,13 @@ class PublicationGateTests(TestCase):
     def test_publication_follows_the_gate_result_only(self):
         source = workflow("release-runtime-installers")
         for name, required in {
-            "upload-release-assets": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate"),
-            "upload-r2": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate"),
+            "upload-release-assets": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate",
+                                      "publish-backend-images"),
+            "upload-r2": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate",
+                          "publish-backend-images"),
             "publish-docker": ("upload-release-assets", "upload-r2"),
-            "publish-backend-images": ("upload-release-assets", "upload-r2"),
+            # The images the signed index names go public before the release.
+            "publish-backend-images": ("build-runtime-installers", "build-cuda-runtime", "release-conformance-gate"),
         }.items():
             with self.subTest(name):
                 block = job(source, name)
@@ -1877,8 +1897,7 @@ class PublicationGateTests(TestCase):
                 self.assertNotIn("always()", block)
                 self.assertNotIn("success() ||", block)
         self.assertIn("startsWith(github.ref, 'refs/tags/v') &&", job(source, "upload-release-assets"))
-        for name in ("publish-docker", "publish-backend-images"):
-            self.assertIn("needs.prepare-version.outputs.is_release == 'true' &&", job(source, name))
+        self.assertIn("needs.prepare-version.outputs.is_release == 'true' &&", job(source, "publish-docker"))
 
 
 if __name__ == "__main__":

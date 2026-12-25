@@ -1,12 +1,14 @@
 name: Publish backend images
 
-# Publishes the container images of the managed packs of a release that is
-# out. The pack build (build-linux-accelerators.yml, job backend-images)
-# built and checked each image and pushed it to the private
-# ghcr.io/kapsl-runtime/kapsl-backend-staging. This copies it, digest
-# unchanged, to ghcr.io/kapsl-runtime/kapsl-backend, a public package, as
-# <version>-<backend>-<profile>. The beta and stable pipelines call it once
-# their release is published, as they publish the engine image.
+# Publishes the container images of the managed packs of a release, just
+# before the release itself. The pack build (build-linux-accelerators.yml,
+# job backend-images) built and checked each image and pushed it to the
+# private ghcr.io/kapsl-runtime/kapsl-backend-staging; its job assemble signed
+# the backend index with the records of those images. This copies each of
+# them, digest unchanged, to ghcr.io/kapsl-runtime/kapsl-backend, a public
+# package, as <version>-<backend>-<profile>. The beta and stable pipelines
+# publish their release only after it succeeds, so the index never names an
+# image nobody can pull.
 on:
   workflow_call:
     inputs:
@@ -25,20 +27,16 @@ jobs:
     name: Publish the backend images
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # Nothing installs the images yet, so a failure here does not undo a
-    # release that is already out.
-    continue-on-error: true
     env:
       KAPSL_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download the image records of this run
+      - name: Download the image records the release was signed with
         uses: actions/download-artifact@v4
         with:
-          pattern: backend-image-*-${{ github.sha }}
+          name: signed-backend-image-records-${{ github.sha }}
           path: records
-          merge-multiple: true
 
       - name: Install skopeo
         shell: bash
@@ -54,17 +52,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          records=(records/*.image.json)
+          # An image whose build failed has no record, and the release left
+          # its container packs out; every record listed is copied.
+          mapfile -t records < records/RECORDS
           for record in "${records[@]}"; do
-            .github/scripts/publish-backend-image.sh "$record"
+            .github/scripts/publish-backend-image.sh "records/$record"
           done
           if [ "${#records[@]}" -gt 0 ]; then
-            { echo '```json'; cat "${records[@]}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          # Every managed pack has an image; a missing record is one whose
-          # build failed in the pack build.
-          if [ "${#records[@]}" -ne 4 ]; then
-            echo "Expected the images of 4 managed packs, found ${#records[@]} records" >&2
-            exit 1
+            { echo '```json'; (cd records && cat "${records[@]}"); echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No backend image was built; the release has no container packs." >> "$GITHUB_STEP_SUMMARY"
           fi
