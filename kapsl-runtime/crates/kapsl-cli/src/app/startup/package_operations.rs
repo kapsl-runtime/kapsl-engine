@@ -26,8 +26,7 @@ impl PackageOperations for PackagingOperations {
     }
 
     fn package(&self, request: &PackageKapslRequest) -> Result<PackageKapslResponse, String> {
-        // A request over HTTP has nobody to answer a metadata prompt.
-        create_kapsl_package(request, false)
+        create_kapsl_package(request)
     }
 
     fn push(&self, request: &PushKapslRequest) -> Result<PushKapslResponse, String> {

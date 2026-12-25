@@ -366,8 +366,9 @@ for session pools `kapsl_backend_session_pool_*`, by `backend` and `model`.
 ```
 
 Optional fields: `output_path`, `project_name`, `format`, `model_type`,
-`task`, `serving_backend`, `version`, `metadata`, and the deprecated
-`framework`.
+`task`, `serving_backend`, `placement` (`native`, `process` or `container`,
+stored as `metadata.serving.placement`), `version`, `metadata`, and the
+deprecated `framework`.
 
 `POST /api/engine/push`:
 

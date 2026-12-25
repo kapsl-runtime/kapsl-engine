@@ -571,8 +571,9 @@ metadata:
     placement: process
 ```
 
-`--placement` on `kapsl run` and `kapsl add-model` (or `placement` in
-`POST /api/models/start`) asks for that load, in place of the package.
+`kapsl build --placement` writes it. `--placement` on `kapsl run` and
+`kapsl add-model` (or `placement` in `POST /api/models/start`) asks for that
+load, in place of the package.
 
 A model is served the same way in every placement. Not every pack runs in
 every placement, and a load that asks for one its pack cannot run in is

@@ -3,11 +3,6 @@
 use std::borrow::Cow;
 use std::io::IsTerminal;
 
-/// Whether standard input is a terminal, so that a question can be asked.
-pub fn cli_stdin_is_tty() -> bool {
-    std::io::stdin().is_terminal()
-}
-
 /// Whether standard output is a terminal, as opposed to a pipe or a file.
 pub fn stdout_is_terminal() -> bool {
     std::io::stdout().is_terminal()

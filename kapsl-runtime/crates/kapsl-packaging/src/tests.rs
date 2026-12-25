@@ -1,16 +1,16 @@
 use crate::{
-    create_kapsl_package, create_kapsl_package_from_context, find_model_file_in_context,
-    prompt_model_file_with_default, prompt_non_empty_with_default, prompt_provider_with_default,
-    prompt_with_default, resolve_axis_triple, AxisOverrides, ContextPackageRequest,
+    build_contract, create_kapsl_package, create_kapsl_package_from_context,
+    find_model_file_in_context, model_files_in_context, parse_context_manifest,
+    resolve_axis_triple, AxisOverrides, ContextManifest, ContextPackageRequest,
     PackageKapslRequest, TempDirGuard,
 };
 use kapsl_core::model_contract::effective_format;
-use kapsl_core::PackageLoader;
+use kapsl_core::{ModelContract, PackageLoader};
 use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, package_backend_request, BackendRequest,
+    inspect_serving_manifest, package_backend_request, package_placement, BackendRequest,
 };
+use kapsl_engine_core::runtime::resources::Placement;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 fn file_build_request(model_path: &Path, output_path: &Path) -> PackageKapslRequest {
@@ -23,6 +23,7 @@ fn file_build_request(model_path: &Path, output_path: &Path) -> PackageKapslRequ
         model_type: None,
         task: None,
         serving_backend: None,
+        placement: None,
         version: None,
         metadata: None,
     }
@@ -35,7 +36,7 @@ fn test_file_build_infers_safetensors_instead_of_pytorch_or_onnx() {
     let output_path = temp_dir.path().join("model.aimod");
     fs::write(&model_path, b"dummy model").expect("model file");
 
-    let response = create_kapsl_package(&file_build_request(&model_path, &output_path), false)
+    let response = create_kapsl_package(&file_build_request(&model_path, &output_path))
         .expect("safetensors package");
     assert_eq!(response.framework, "safetensors");
 
@@ -53,7 +54,7 @@ fn test_file_build_rejects_pytorch_weights_before_creating_package() {
         let output_path = temp_dir.path().join("model.aimod");
         fs::write(&model_path, b"dummy model").expect("model file");
 
-        let error = create_kapsl_package(&file_build_request(&model_path, &output_path), false)
+        let error = create_kapsl_package(&file_build_request(&model_path, &output_path))
             .expect_err("PyTorch build must fail closed");
         assert!(
             error.contains("unsupported framework"),
@@ -76,19 +77,26 @@ fn test_file_build_packages_a_model_for_a_backend_pack() {
         metadata: Some(serde_json::json!({
             "serving": { "backend": "fake-native", "fake-native": { "stream_chunks": 2 } }
         })),
+        placement: Some(Placement::Process),
         ..file_build_request(&model_path, &output_path)
     };
 
     // The engine names no backend for this format: the package only has to
     // state its contract, and a backend pack is chosen where it is loaded.
-    let response = create_kapsl_package(&request, false).expect("package for a backend pack");
+    let response = create_kapsl_package(&request).expect("package for a backend pack");
     assert_eq!(response.framework, "kapsl-fake");
     let manifest = inspect_serving_manifest(&output_path).expect("packaged manifest");
     assert_eq!(manifest.format.as_deref(), Some("kapsl-fake"));
     assert_eq!(manifest.model_type.as_deref(), Some("fake-echo"));
     assert_eq!(manifest.task.as_deref(), Some("generate"));
+    assert_eq!(package_placement(&manifest), Ok(Some(Placement::Process)));
     let metadata = manifest.metadata.expect("package metadata");
     assert_eq!(metadata["serving"]["backend"].as_str(), Some("fake-native"));
+    assert_eq!(metadata["serving"]["placement"].as_str(), Some("process"));
+    assert_eq!(
+        metadata["serving"]["fake-native"]["stream_chunks"].as_i64(),
+        Some(2)
+    );
 
     // An axis that no pack manifest could list is refused before a package
     // is written.
@@ -97,7 +105,7 @@ fn test_file_build_packages_a_model_for_a_backend_pack() {
         format: Some("Not A Format".to_string()),
         ..file_build_request(&model_path, &refused)
     };
-    let error = create_kapsl_package(&request, false).expect_err("invalid format");
+    let error = create_kapsl_package(&request).expect_err("invalid format");
     assert!(error.contains("is not a contract value"), "{error}");
     assert!(!refused.exists(), "invalid package must not be created");
 }
@@ -113,6 +121,44 @@ fn test_context_auto_discovery_reports_unsupported_weights() {
         "unexpected: {error}"
     );
     assert!(error.contains("model.pt"), "unexpected: {error}");
+}
+
+#[test]
+fn test_context_lists_every_model_file_it_could_package() {
+    let temp_dir = TempDirGuard::new("kapsl-build-context-choices").expect("temp dir");
+    let context_dir = temp_dir.path();
+    fs::create_dir_all(context_dir.join("onnx")).expect("nested directory");
+    fs::write(context_dir.join("model.gguf"), b"dummy model").expect("gguf file");
+    fs::write(context_dir.join("onnx/model.onnx"), b"dummy model").expect("onnx file");
+    fs::write(context_dir.join("weights.pt"), b"dummy model").expect("PyTorch file");
+    fs::write(context_dir.join("README.md"), b"notes").expect("other file");
+
+    let listed = model_files_in_context(context_dir).expect("model files");
+    assert_eq!(
+        listed,
+        [
+            context_dir.join("model.gguf"),
+            context_dir.join("onnx").join("model.onnx")
+        ]
+    );
+    // Without --model a build cannot choose between them.
+    let error = find_model_file_in_context(context_dir).unwrap_err();
+    assert!(error.contains("Multiple model files"), "{error}");
+
+    // Nothing in the context names one yet.
+    let manifest = parse_context_manifest(context_dir).expect("no metadata.json");
+    assert_eq!(manifest.model_file, None);
+    assert_eq!(manifest.project_name, None);
+    fs::write(
+        context_dir.join("metadata.json"),
+        r#"{"project_name": "chosen", "model_file": "model.gguf", "task": "generate"}"#,
+    )
+    .expect("metadata file");
+    let manifest = parse_context_manifest(context_dir).expect("metadata.json");
+    assert_eq!(manifest.project_name.as_deref(), Some("chosen"));
+    assert_eq!(manifest.model_file.as_deref(), Some("model.gguf"));
+    assert_eq!(manifest.task.as_deref(), Some("generate"));
+    assert_eq!(manifest.format, None);
 }
 
 #[test]
@@ -197,6 +243,7 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
     let llama_cpp = BackendRequest::Pack("llama_cpp".to_string());
     let response = create_kapsl_package_from_context(ContextPackageRequest {
         serving_backend_override: Some(&llama_cpp),
+        placement_override: Some(Placement::Process),
         axes: AxisOverrides {
             format: Some("gguf"),
             model_type: Some("causal-lm"),
@@ -217,10 +264,12 @@ fn test_context_build_embeds_serving_backend_without_overwriting_source_manifest
         package_backend_request(&inspected).expect("inspected backend"),
         Some(llama_cpp)
     );
+    assert_eq!(package_placement(&inspected), Ok(Some(Placement::Process)));
     let metadata = inspected.metadata.expect("package metadata");
     assert_eq!(metadata["owner"].as_str(), Some("test"));
     assert_eq!(metadata["serving"]["max_context"].as_i64(), Some(4096));
     assert_eq!(metadata["serving"]["backend"].as_str(), Some("llama_cpp"));
+    assert_eq!(metadata["serving"]["placement"].as_str(), Some("process"));
 }
 
 #[test]
@@ -362,78 +411,6 @@ fn test_context_build_keeps_every_shard_of_a_split_model() {
 }
 
 #[test]
-fn test_prompt_with_default_falls_back_on_empty_input() {
-    let mut reader = Cursor::new(b"\n".to_vec());
-    let value = prompt_with_default(&mut reader, "Version", "1.0.0").expect("prompt");
-    assert_eq!(value, "1.0.0");
-}
-
-#[test]
-fn test_prompt_with_default_trims_provided_value() {
-    let mut reader = Cursor::new(b"  custom-name  \n".to_vec());
-    let value = prompt_with_default(&mut reader, "Project name", "kapsl-model").expect("prompt");
-    assert_eq!(value, "custom-name");
-}
-
-#[test]
-fn test_prompt_non_empty_retries_until_value_provided() {
-    // First line is whitespace-only (rejected), second line is accepted.
-    let mut reader = Cursor::new(b"   \nactual-framework\n".to_vec());
-    let value = prompt_non_empty_with_default(&mut reader, "Framework", "").expect("prompt");
-    assert_eq!(value, "actual-framework");
-}
-
-#[test]
-fn test_prompt_provider_defaults_to_cpu_on_empty_input() {
-    let mut reader = Cursor::new(b"\n".to_vec());
-    let value = prompt_provider_with_default(&mut reader, None).expect("prompt");
-    assert_eq!(value.as_deref(), Some("cpu"));
-}
-
-#[test]
-fn test_prompt_provider_uses_existing_default_on_empty_input() {
-    let mut reader = Cursor::new(b"\n".to_vec());
-    let value = prompt_provider_with_default(&mut reader, Some("cuda")).expect("prompt");
-    assert_eq!(value.as_deref(), Some("cuda"));
-}
-
-#[test]
-fn test_prompt_model_file_rejects_missing_then_accepts_existing() {
-    let temp_dir = TempDirGuard::new("kapsl-prompt-model-file").expect("temp dir");
-    let context_dir = temp_dir.path();
-    fs::write(context_dir.join("model.onnx"), b"dummy model").expect("model file");
-
-    // First line points at a non-existent file (rejected), second is valid.
-    let mut reader = Cursor::new(b"missing.onnx\nmodel.onnx\n".to_vec());
-    let resolved =
-        prompt_model_file_with_default(&mut reader, context_dir, "model.onnx").expect("prompt");
-    assert_eq!(
-        resolved.canonicalize().expect("resolved"),
-        context_dir
-            .join("model.onnx")
-            .canonicalize()
-            .expect("model")
-    );
-}
-
-#[test]
-fn test_prompt_aborts_on_end_of_input_instead_of_looping() {
-    // Regression: an exhausted reader (or Ctrl-D) must abort, never spin a
-    // retry loop forever. Only invalid input is provided, then EOF.
-    let temp_dir = TempDirGuard::new("kapsl-prompt-eof").expect("temp dir");
-    let context_dir = temp_dir.path();
-    let mut reader = Cursor::new(b"does-not-exist.onnx\n".to_vec());
-    let result = prompt_model_file_with_default(&mut reader, context_dir, "also-missing.onnx");
-    assert!(
-        result.is_err(),
-        "EOF after invalid input must error, not hang"
-    );
-
-    let mut reader = Cursor::new(Vec::new());
-    assert!(prompt_with_default(&mut reader, "Anything", "default").is_err());
-}
-
-#[test]
 fn test_resolve_axis_triple_fills_defaults_and_legacy_framework() {
     let ax =
         |f: Option<&'static str>, m: Option<&'static str>, t: Option<&'static str>| AxisOverrides {
@@ -505,5 +482,57 @@ fn test_resolve_axis_triple_fills_defaults_and_legacy_framework() {
             "generate".into(),
             "kapsl-fake".into()
         )
+    );
+}
+
+#[test]
+fn test_build_contract_is_the_contract_a_loader_reads_of_the_build() {
+    let contract = |format: &str, model_type: &str, task: &str| ModelContract {
+        format: format.to_string(),
+        model_type: model_type.to_string(),
+        task: task.to_string(),
+    };
+    let nothing = ContextManifest::default();
+    let untyped = AxisOverrides::default();
+
+    // Nothing typed and no metadata.json: the model file's framework.
+    assert_eq!(
+        build_contract(Path::new("m.gguf"), None, &nothing, untyped),
+        contract("gguf", "causal-lm", "generate")
+    );
+    assert_eq!(
+        build_contract(Path::new("m.onnx"), None, &nothing, untyped),
+        contract("onnx", "opaque", "forward")
+    );
+    // A typed axis fills the others as the build does.
+    let embed = AxisOverrides {
+        task: Some("embed"),
+        ..AxisOverrides::default()
+    };
+    assert_eq!(
+        build_contract(Path::new("m.onnx"), None, &nothing, embed),
+        contract("onnx", "embedding", "embed")
+    );
+    // A legacy framework in metadata.json, and --framework over it.
+    let legacy = ContextManifest {
+        framework: Some("llm".to_string()),
+        ..ContextManifest::default()
+    };
+    assert_eq!(
+        build_contract(Path::new("m.onnx"), None, &legacy, untyped),
+        contract("onnx", "causal-lm", "generate")
+    );
+    assert_eq!(
+        build_contract(Path::new("m.onnx"), Some("onnx"), &legacy, untyped),
+        contract("onnx", "opaque", "forward")
+    );
+    // The axes metadata.json declares.
+    let declared = ContextManifest {
+        model_type: Some("embedding".to_string()),
+        ..ContextManifest::default()
+    };
+    assert_eq!(
+        build_contract(Path::new("m.onnx"), None, &declared, untyped),
+        contract("onnx", "embedding", "embed")
     );
 }
