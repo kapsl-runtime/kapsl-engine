@@ -41,10 +41,11 @@ pub(crate) enum KapslCommand {
     Run(Args),
     /// Package a model file or directory into a portable .aimod archive
     ///
-    /// At a terminal, `kapsl build` asks what its options leave open, each
-    /// question with the answer it would take marked first, then prints the
-    /// command line that builds the same package without questions. --yes
-    /// takes the marked answers; in a pipe or on CI nothing is asked.
+    /// At a terminal, `kapsl build` asks what its options and the context's
+    /// metadata.json leave open, each question with the answer it would take
+    /// marked first, then prints the command line that builds the same
+    /// package without questions. --yes takes the marked answers; in a pipe
+    /// or on CI nothing is asked.
     Build(BuildCommandArgs),
     /// Create a self-contained model and backend bundle for offline deployment
     Bundle(BundleCommandArgs),

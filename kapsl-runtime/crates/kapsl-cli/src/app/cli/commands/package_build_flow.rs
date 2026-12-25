@@ -1,10 +1,13 @@
 //! The guided `kapsl build`. At a terminal, the build asks what its options
-//! leave open, one question at a time, as `npx create-next-app` does: the
-//! model file, the project name, the model's format, type and task, the
-//! serving backend, where it runs and the output path. Each question has the
-//! answer the build would take without it marked first. Then the build shows
-//! what it will build and the command line that builds the same package
-//! without questions.
+//! and the context's metadata.json leave open, one question at a time, as
+//! `npx create-next-app` does: the model file, the project name, the model's
+//! format, type and task, the serving backend, where it runs and the output
+//! path. A flag answers before metadata.json, and metadata.json before what
+//! the build detects; a question either answers is not asked, so a folder
+//! whose metadata.json answers everything builds without a question. Each
+//! question asked has the answer the build would take without it marked
+//! first. Then the build shows what it will build, every value included, and
+//! the command line that builds the same package without questions.
 //!
 //! The plain functions here decide which questions are asked, with which
 //! answers; only [`guide_build`] talks to the terminal.
@@ -59,10 +62,114 @@ impl BuildSource {
     }
 }
 
-/// Ask what `args` leaves open and fill it in, so that the build that follows
-/// asks nothing, then show the build and its command line. `metadata` is the
-/// `--metadata-json` of the build. Nothing is asked of a build that cannot
-/// start: it then fails as it would without questions.
+/// The answers of a build before anything is asked: each from its flag, else
+/// from the context's metadata.json. `None` is a question still open.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Given {
+    /// The model file: of a model-file build, or of a context by `--model`
+    /// or metadata.json's `model_file`.
+    model: Option<PathBuf>,
+    project_name: Option<String>,
+    /// Whether a legacy framework (`--framework`, else metadata.json's)
+    /// says the format, model type and task in its own way.
+    framework: bool,
+    format: Option<String>,
+    model_type: Option<String>,
+    task: Option<String>,
+    serving_backend: Option<BackendRequest>,
+    placement: Option<Placement>,
+}
+
+/// One question of the guided build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Question {
+    ModelFile,
+    ProjectName,
+    Format,
+    ModelType,
+    Task,
+    ServingBackend,
+    Placement,
+}
+
+/// What the flags of `args` and the context's `manifest` answer, a flag
+/// first. `metadata` is the package metadata the build takes:
+/// `--metadata-json`, else metadata.json's. A model-file build reads no
+/// metadata.json, so `manifest` is empty for it.
+fn given(
+    source: &BuildSource,
+    args: &BuildCommandArgs,
+    manifest: &ContextManifest,
+    metadata: Option<&serde_json::Value>,
+) -> Given {
+    fn named(value: &Option<String>) -> Option<String> {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+    Given {
+        model: match source {
+            BuildSource::ModelFile(model) => Some(model.clone()),
+            BuildSource::Context(_) => args
+                .model
+                .clone()
+                .or_else(|| named(&manifest.model_file).map(PathBuf::from)),
+        },
+        project_name: named(&args.project_name).or_else(|| named(&manifest.project_name)),
+        framework: named(&args.framework).is_some() || named(&manifest.framework).is_some(),
+        format: named(&args.format).or_else(|| named(&manifest.format)),
+        model_type: named(&args.model_type).or_else(|| named(&manifest.model_type)),
+        task: named(&args.task).or_else(|| named(&manifest.task)),
+        serving_backend: args
+            .serving_backend
+            .clone()
+            .or_else(|| metadata.and_then(serving_backend_of)),
+        placement: args.placement.or_else(|| metadata.and_then(placement_of)),
+    }
+}
+
+/// The questions `given` leaves open, in the order they are asked. One is
+/// asked only when there is something to choose: the model file between
+/// several, the format when the extension does not fix it, the task among
+/// several, the placement where the backend runs in several (never under
+/// `auto`, which leaves it to the load). A framework answers the format,
+/// model type and task. The output path is not on the list: it is asked
+/// only along with another question.
+fn open_questions(given: &Given) -> Vec<Question> {
+    let mut open = Vec::new();
+    if given.model.is_none() {
+        open.push(Question::ModelFile);
+    }
+    if given.project_name.is_none() {
+        open.push(Question::ProjectName);
+    }
+    if !given.framework {
+        for (answer, question) in [
+            (&given.format, Question::Format),
+            (&given.model_type, Question::ModelType),
+            (&given.task, Question::Task),
+        ] {
+            if answer.is_none() {
+                open.push(question);
+            }
+        }
+    }
+    if given.serving_backend.is_none() {
+        open.push(Question::ServingBackend);
+    }
+    if given.placement.is_none() && given.serving_backend != Some(BackendRequest::Auto) {
+        open.push(Question::Placement);
+    }
+    open
+}
+
+/// Ask what `args` and the context's metadata.json leave open and fill it
+/// into `args`, so that the build that follows asks nothing, then show the
+/// build and its command line. `metadata` is the `--metadata-json` of the
+/// build. Nothing is asked of a build that cannot start: it then fails as it
+/// would without questions.
 pub(super) fn guide_build(
     args: &mut BuildCommandArgs,
     metadata: Option<&serde_json::Value>,
@@ -77,117 +184,143 @@ pub(super) fn guide_build(
         _ => return Ok(()),
     };
     // --metadata-json replaces the metadata of metadata.json.
-    let package_metadata = metadata.or(manifest.metadata.as_ref());
+    let given = given(
+        &source,
+        args,
+        &manifest,
+        metadata.or(manifest.metadata.as_ref()),
+    );
+    let open = open_questions(&given);
     let mut asked = false;
 
-    let model_path = match &source {
-        BuildSource::ModelFile(model) => model.clone(),
-        BuildSource::Context(context) => match args.model.clone() {
-            // The build looks a relative --model up in the context first.
-            Some(model) if context.join(&model).is_file() => context.join(model),
-            Some(model) => model,
-            None => {
-                let files = context_model_files(context)?;
-                match model_file_default(&files, manifest.model_file.as_deref()) {
-                    Some(default) => {
-                        let choices: Vec<Choice> =
-                            files.iter().map(|file| Choice::new(file, "")).collect();
-                        let picked = ask(prompt::select("Model file", &choices, default))?;
-                        asked = true;
-                        args.model = Some(PathBuf::from(&files[picked]));
-                        // With CONTEXT left out, --model alone would build
-                        // the file without its directory: name the context.
-                        if args.context.is_none() {
-                            args.context = Some(context.clone());
-                        }
-                        context.join(&files[picked])
+    // The model file, as the build finds it, and as the command line names
+    // it in the context.
+    let (model_path, model_named) = match (&source, given.model.clone()) {
+        (BuildSource::ModelFile(model), _) => (model.clone(), None),
+        // The build looks a relative model file up in the context first.
+        (BuildSource::Context(context), Some(model)) if context.join(&model).is_file() => {
+            (context.join(&model), Some(model))
+        }
+        (BuildSource::Context(_), Some(model)) => (model.clone(), Some(model)),
+        (BuildSource::Context(context), None) => {
+            let files = context_model_files(context)?;
+            let picked = match files.as_slice() {
+                // No model file to package: the build says so.
+                [] => return Ok(()),
+                [only] => only.clone(),
+                several => {
+                    let choices: Vec<Choice> =
+                        several.iter().map(|file| Choice::new(file, "")).collect();
+                    let picked = ask(prompt::select("Model file", &choices, 0))?;
+                    asked = true;
+                    args.model = Some(PathBuf::from(&several[picked]));
+                    // With CONTEXT left out, --model alone would build the
+                    // file without its directory: name the context.
+                    if args.context.is_none() {
+                        args.context = Some(context.clone());
                     }
-                    None => match manifest
-                        .model_file
-                        .as_deref()
-                        .or(files.first().map(String::as_str))
-                    {
-                        Some(file) => context.join(file),
-                        None => PathBuf::new(),
-                    },
+                    several[picked].clone()
                 }
-            }
-        },
+            };
+            (context.join(&picked), Some(PathBuf::from(picked)))
+        }
     };
     if !model_path.is_file() {
-        // No model file to package: the build says so.
         return Ok(());
     }
 
-    if args.project_name.is_none() {
-        let default = default_project_name(&source, &manifest);
-        args.project_name = Some(ask(prompt::input("Project name", &default, not_empty))?);
-        asked = true;
-    }
-
-    // The model's format, type and task. A deprecated --framework says them
-    // in its own way, so they are asked only without it.
-    let detected = build_contract(
-        &model_path,
-        args.framework.as_deref(),
-        &manifest,
-        AxisOverrides {
-            format: args.format.as_deref(),
-            model_type: args.model_type.as_deref(),
-            task: args.task.as_deref(),
-        },
-    );
-    let axes_open = args.framework.is_none();
-    let format = match (&args.format, fixed_format(&model_path)) {
-        (Some(format), _) => format.clone(),
-        (None, Some(format)) => format.to_string(),
-        (None, None) if axes_open => {
-            asked = true;
-            ask(prompt::input("Format", &detected.format, not_empty))?
-        }
-        (None, None) => detected.format.clone(),
-    };
-    let model_type = match &args.model_type {
-        Some(model_type) => model_type.clone(),
+    let project_name = match given.project_name.clone() {
+        Some(name) => name,
         None => {
-            let default = model_type_default(&detected, &format, args.task.as_deref());
-            if axes_open {
+            let default = default_project_name(&source);
+            let name = ask(prompt::input("Project name", &default, not_empty))?;
+            asked = true;
+            args.project_name = Some(name.clone());
+            name
+        }
+    };
+
+    // The model's format, type and task. A framework says them in its own
+    // way, so they are asked only without one, and then only those that
+    // neither a flag nor metadata.json gives.
+    let contract = if given.framework {
+        build_contract(
+            &model_path,
+            args.framework.as_deref(),
+            &manifest,
+            AxisOverrides {
+                format: args.format.as_deref(),
+                model_type: args.model_type.as_deref(),
+                task: args.task.as_deref(),
+            },
+        )
+    } else {
+        let detected = build_contract(
+            &model_path,
+            None,
+            &manifest,
+            AxisOverrides {
+                format: given.format.as_deref(),
+                model_type: given.model_type.as_deref(),
+                task: given.task.as_deref(),
+            },
+        );
+        let mut asked_axis = false;
+        let format = match (&given.format, fixed_format(&model_path)) {
+            (Some(format), _) => format.clone(),
+            (None, Some(format)) => format.to_string(),
+            (None, None) => {
+                asked_axis = true;
+                ask(prompt::input("Format", &detected.format, not_empty))?
+            }
+        };
+        let model_type = match &given.model_type {
+            Some(model_type) => model_type.clone(),
+            None => {
+                let default = model_type_default(&detected, &format, given.task.as_deref());
                 let (choices, marked) = model_type_choices(&default);
                 let picked = ask(prompt::select("Model type", &choices, marked))?;
-                asked = true;
+                asked_axis = true;
                 choices[picked].label.clone()
-            } else {
-                default
             }
-        }
-    };
-    let task = match &args.task {
-        Some(task) => task.clone(),
-        None => {
-            let hint = (model_type == detected.model_type).then_some(detected.task.as_str());
-            let (choices, marked) = task_choices(&model_type, hint);
-            if axes_open && choices.len() > 1 {
-                let picked = ask(prompt::select("Task", &choices, marked))?;
-                asked = true;
-                choices[picked].label.clone()
-            } else {
-                choices[marked].label.clone()
+        };
+        let task = match &given.task {
+            Some(task) => task.clone(),
+            None => {
+                let hint = (model_type == detected.model_type).then_some(detected.task.as_str());
+                let (choices, marked) = task_choices(&model_type, hint);
+                if choices.len() > 1 {
+                    let picked = ask(prompt::select("Task", &choices, marked))?;
+                    asked_axis = true;
+                    choices[picked].label.clone()
+                } else {
+                    choices[marked].label.clone()
+                }
             }
+        };
+        // A typed axis makes the build fill the others from their defaults,
+        // not from metadata.json: the build gets all three.
+        let typed = args.format.is_some() || args.model_type.is_some() || args.task.is_some();
+        if asked_axis || typed {
+            args.format = Some(format.clone());
+            args.model_type = Some(model_type.clone());
+            args.task = Some(task.clone());
         }
-    };
-    if axes_open {
-        args.format = Some(format.clone());
-        args.model_type = Some(model_type.clone());
-        args.task = Some(task.clone());
-    }
-    let contract = ModelContract {
-        format,
-        model_type,
-        task,
+        asked |= asked_axis;
+        ModelContract {
+            format,
+            model_type,
+            task,
+        }
     };
 
-    let names_backend = matches!(args.serving_backend, Some(BackendRequest::Pack(_)));
-    if args.serving_backend.is_none() || (names_backend && args.placement.is_none()) {
+    let backend_open = open.contains(&Question::ServingBackend);
+    let placement_open = open.contains(&Question::Placement);
+    let names_backend = given
+        .serving_backend
+        .as_ref()
+        .is_some_and(|backend| backend.pack_id().is_some());
+    if backend_open || (names_backend && placement_open) {
         let offers = match run_with_loading("Reading the backend packs", || {
             backends_serving(&contract).map_err(|error| error.to_string())
         }) {
@@ -200,18 +333,15 @@ pub(super) fn guide_build(
                 None
             }
         };
-        if args.serving_backend.is_none() {
-            let detected = package_metadata.and_then(serving_backend_of);
+        if backend_open {
             let backend = match &offers {
                 Some(offers) => {
-                    let (choices, marked) =
-                        backend_choices(offers, detected.as_ref(), args.placement);
-                    let picked = ask(prompt::select("Serving backend", &choices, marked))?;
+                    let choices = backend_choices(offers, given.placement);
+                    let picked = ask(prompt::select("Serving backend", &choices, 0))?;
                     BackendRequest::parse(&choices[picked].label).map_err(dyn_error_from_message)?
                 }
                 None => {
-                    let default = detected.as_ref().map_or("auto", BackendRequest::as_str);
-                    let typed = ask(prompt::input("Serving backend", default, |answer| {
+                    let typed = ask(prompt::input("Serving backend", "auto", |answer| {
                         BackendRequest::parse(answer).map(|_| ())
                     }))?;
                     BackendRequest::parse(&typed).map_err(dyn_error_from_message)?
@@ -220,45 +350,48 @@ pub(super) fn guide_build(
             asked = true;
             args.serving_backend = Some(backend);
         }
-        if let (None, Some(offers), Some(backend)) =
-            (args.placement, &offers, &args.serving_backend)
-        {
-            let detected = package_metadata.and_then(placement_of);
-            if let Some((placements, marked)) = placement_choices(offers, backend, detected) {
+        let backend = args
+            .serving_backend
+            .clone()
+            .or(given.serving_backend.clone());
+        if let (true, Some(offers), Some(backend)) = (placement_open, &offers, backend) {
+            if let Some(placements) = placement_choices(offers, &backend) {
                 let choices: Vec<Choice> = placements
                     .iter()
                     .map(|placement| Choice::new(placement.as_str(), placement.described()))
                     .collect();
-                let picked = ask(prompt::select("Placement", &choices, marked))?;
+                let picked = ask(prompt::select("Placement", &choices, 0))?;
                 asked = true;
                 args.placement = Some(placements[picked]);
             }
         }
     }
 
+    if !asked {
+        // Flags and metadata.json answered every question: the build runs
+        // as it would without questions.
+        return Ok(());
+    }
     if args.output.is_none() {
-        let project_name = args.project_name.as_deref().unwrap_or("kapsl-model");
-        let default = default_output(&source, project_name);
+        let default = default_output(&source, &project_name);
         let output = ask(prompt::input(
             "Output",
             &default.to_string_lossy(),
             not_empty,
         ))?;
         args.output = Some(PathBuf::from(output));
-        asked = true;
     }
 
-    if asked {
-        let ansi = Ansi::new();
-        eprintln!();
-        for line in summary_lines(args, &model_path, &contract) {
-            eprintln!("  {line}");
-        }
-        eprintln!();
-        eprintln!("  {}", ansi.dim("The same build without questions:"));
-        eprintln!("  {}", equivalent_command(args));
-        eprintln!();
+    let shown = shown_build(args, &source, &given, model_named, project_name, &contract);
+    let ansi = Ansi::new();
+    eprintln!();
+    for line in summary_lines(&shown, &model_path, &contract) {
+        eprintln!("  {line}");
     }
+    eprintln!();
+    eprintln!("  {}", ansi.dim("The same build without questions:"));
+    eprintln!("  {}", equivalent_command(&shown));
+    eprintln!();
     Ok(())
 }
 
@@ -290,32 +423,10 @@ fn context_model_files(context: &Path) -> Result<Vec<String>, DynError> {
         .collect())
 }
 
-/// Which of a context's model `files` the model file question marks first:
-/// the one metadata.json names, else the first. `None` when there is nothing
-/// to choose: the context holds one model file or none.
-fn model_file_default(files: &[String], named: Option<&str>) -> Option<usize> {
-    if files.len() < 2 {
-        return None;
-    }
-    let named = named.map(|named| named.trim().trim_start_matches("./"));
-    Some(
-        named
-            .and_then(|named| files.iter().position(|file| file == named))
-            .unwrap_or(0),
-    )
-}
-
-/// The project name a build takes without `--project-name`: metadata.json's,
-/// else the name of the context directory or of the model file.
-fn default_project_name(source: &BuildSource, manifest: &ContextManifest) -> String {
-    let named = manifest
-        .project_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    if let Some(name) = named {
-        return name.to_string();
-    }
+/// The project name a build takes when neither `--project-name` nor
+/// metadata.json names one: the name of the context directory or of the
+/// model file.
+fn default_project_name(source: &BuildSource) -> String {
     let found = match source {
         BuildSource::Context(context) => context
             .canonicalize()
@@ -367,7 +478,7 @@ fn model_type_choices(default: &str) -> (Vec<Choice>, usize) {
     let marked = match choices.iter().position(|choice| choice.label == default) {
         Some(index) => index,
         None => {
-            choices.insert(0, Choice::new(default, "from metadata.json"));
+            choices.insert(0, Choice::new(default, ""));
             0
         }
     };
@@ -389,64 +500,35 @@ fn task_choices(model_type: &str, detected: Option<&str>) -> (Vec<Choice>, usize
     (choices, marked)
 }
 
-/// The backends to pick from: `auto`, then each backend with a pack that
-/// serves the model, in `placement` when one is given. Marked first is the
-/// backend the package's metadata names, else `auto`; a named backend no
-/// pack offers is a choice too.
-fn backend_choices(
-    offers: &[BackendOffer],
-    detected: Option<&BackendRequest>,
-    placement: Option<Placement>,
-) -> (Vec<Choice>, usize) {
-    let offers: Vec<&BackendOffer> = offers
-        .iter()
-        .filter(|offer| placement.is_none_or(|placement| offer.placements.contains(&placement)))
-        .collect();
+/// The backends to pick from, `auto` first and marked: then each backend
+/// with a pack that serves the model, in `placement` when one is given.
+fn backend_choices(offers: &[BackendOffer], placement: Option<Placement>) -> Vec<Choice> {
     let mut choices = vec![Choice::new(
         BackendRequest::Auto.as_str(),
         "the engine picks the pack that fits the host it runs on",
     )];
-    choices.extend(offers.iter().map(|offer| {
-        Choice::new(
-            offer.backend.as_str(),
-            format!("runs {}", placements_named(&offer.placements)),
-        )
-    }));
-    let marked = match detected.and_then(BackendRequest::pack_id) {
-        None => 0,
-        Some(id) => match offers.iter().position(|offer| offer.is_named(id)) {
-            Some(index) => index + 1,
-            None => {
-                choices.push(Choice::new(id, "from the package metadata"));
-                choices.len() - 1
-            }
-        },
-    };
-    (choices, marked)
+    choices.extend(
+        offers
+            .iter()
+            .filter(|offer| placement.is_none_or(|placement| offer.placements.contains(&placement)))
+            .map(|offer| {
+                Choice::new(
+                    offer.backend.as_str(),
+                    format!("runs {}", placements_named(&offer.placements)),
+                )
+            }),
+    );
+    choices
 }
 
-/// The placements to pick from for `backend`, and which is marked first:
-/// `detected` when the backend runs there, else the first. `None` when there
-/// is nothing to choose: under `auto` the pack is chosen where the model is
-/// loaded, and a backend whose packs run in one placement runs there anyway.
-fn placement_choices(
-    offers: &[BackendOffer],
-    backend: &BackendRequest,
-    detected: Option<Placement>,
-) -> Option<(Vec<Placement>, usize)> {
+/// The placements to pick from for `backend`, the first marked. `None` when
+/// there is nothing to choose: under `auto` the pack is chosen where the
+/// model is loaded, and a backend whose packs run in one placement runs there
+/// anyway.
+fn placement_choices(offers: &[BackendOffer], backend: &BackendRequest) -> Option<Vec<Placement>> {
     let id = backend.pack_id()?;
     let placements = &offers.iter().find(|offer| offer.is_named(id))?.placements;
-    if placements.len() < 2 {
-        return None;
-    }
-    let marked = detected
-        .and_then(|detected| {
-            placements
-                .iter()
-                .position(|placement| *placement == detected)
-        })
-        .unwrap_or(0);
-    Some((placements.clone(), marked))
+    (placements.len() > 1).then(|| placements.clone())
 }
 
 /// `native or process`, for a backend's note.
@@ -493,6 +575,38 @@ fn default_output(source: &BuildSource, project_name: &str) -> PathBuf {
         BuildSource::Context(context) => context.join(file),
         BuildSource::ModelFile(_) => PathBuf::from(file),
     }
+}
+
+/// `args` with every value of the build filled in, those of metadata.json
+/// and the detected ones included, for the summary and the command line.
+/// `model` is the model file as the command line names it in a context.
+fn shown_build(
+    args: &BuildCommandArgs,
+    source: &BuildSource,
+    given: &Given,
+    model: Option<PathBuf>,
+    project_name: String,
+    contract: &ModelContract,
+) -> BuildCommandArgs {
+    let mut shown = args.clone();
+    if let BuildSource::Context(context) = source {
+        shown.context = Some(context.clone());
+        shown.model = shown.model.or(model);
+    }
+    shown.project_name = Some(project_name);
+    // --framework says the format, model type and task its own way.
+    if shown.framework.is_none() {
+        shown.format = Some(contract.format.clone());
+        shown.model_type = Some(contract.model_type.clone());
+        shown.task = Some(contract.task.clone());
+    }
+    shown.serving_backend = shown.serving_backend.or(given.serving_backend.clone());
+    shown.placement = shown.placement.or(given.placement);
+    if shown.output.is_none() {
+        let project_name = shown.project_name.as_deref().unwrap_or("kapsl-model");
+        shown.output = Some(default_output(source, project_name));
+    }
+    shown
 }
 
 /// What the build will build, for the person to check before it does.
@@ -624,14 +738,164 @@ mod tests {
         }
     }
 
+    /// The `metadata.json` a build of `model.gguf` writes, with a backend
+    /// and a placement: it answers every question.
+    fn set_up_metadata() -> serde_json::Value {
+        serde_json::json!({
+            "project_name": "qwen",
+            "framework": "gguf",
+            "version": "1.0.0",
+            "model_file": "model.gguf",
+            "format": "gguf",
+            "model_type": "causal-lm",
+            "task": "generate",
+            "metadata": {"serving": {"backend": "llama-cpp", "placement": "native"}}
+        })
+    }
+
+    fn manifest_of(metadata: &serde_json::Value) -> ContextManifest {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("metadata.json"),
+            serde_json::to_vec(metadata).unwrap(),
+        )
+        .unwrap();
+        parse_context_manifest(directory.path()).unwrap()
+    }
+
     #[test]
-    fn the_model_file_is_asked_only_between_several() {
-        let files = vec!["a/model.onnx".to_string(), "model.gguf".to_string()];
-        assert_eq!(model_file_default(&files, None), Some(0));
-        assert_eq!(model_file_default(&files, Some("./model.gguf")), Some(1));
-        assert_eq!(model_file_default(&files, Some("missing.gguf")), Some(0));
-        assert_eq!(model_file_default(&files[..1], None), None);
-        assert_eq!(model_file_default(&[], None), None);
+    fn a_folder_whose_metadata_answers_everything_is_asked_nothing() {
+        let context = BuildSource::Context(PathBuf::from("."));
+        let manifest = manifest_of(&set_up_metadata());
+        let given = given(
+            &context,
+            &build_args(&[]),
+            &manifest,
+            manifest.metadata.as_ref(),
+        );
+        assert_eq!(
+            given,
+            Given {
+                model: Some(PathBuf::from("model.gguf")),
+                project_name: Some("qwen".to_string()),
+                framework: true,
+                format: Some("gguf".to_string()),
+                model_type: Some("causal-lm".to_string()),
+                task: Some("generate".to_string()),
+                serving_backend: Some(BackendRequest::Pack("llama-cpp".to_string())),
+                placement: Some(Placement::Native),
+            }
+        );
+        assert!(open_questions(&given).is_empty());
+
+        // The whole guided build: nothing is asked and nothing changes, so
+        // the build runs as it would without questions.
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("model.gguf"), b"GGUF").unwrap();
+        std::fs::write(directory.path().join("other.gguf"), b"GGUF").unwrap();
+        std::fs::write(
+            directory.path().join("metadata.json"),
+            serde_json::to_vec(&set_up_metadata()).unwrap(),
+        )
+        .unwrap();
+        let context = directory.path().to_string_lossy().into_owned();
+        let mut args = build_args(&[context.as_str()]);
+        guide_build(&mut args, None).expect("guided build");
+        assert_eq!(args.model, None);
+        assert_eq!(args.project_name, None);
+        assert_eq!(args.format, None);
+        assert_eq!(args.serving_backend, None);
+        assert_eq!(args.placement, None);
+        assert_eq!(args.output, None);
+    }
+
+    #[test]
+    fn only_what_flags_and_metadata_leave_open_is_asked() {
+        let context = BuildSource::Context(PathBuf::from("."));
+        // metadata.json names the model file, format and backend; no
+        // framework, so the model type and task are open.
+        let manifest = manifest_of(&serde_json::json!({
+            "model_file": "model.gguf",
+            "format": "gguf",
+            "metadata": {"serving": {"backend": "llama-cpp"}}
+        }));
+        let metadata = manifest.metadata.as_ref();
+        let none = build_args(&[]);
+        assert_eq!(
+            open_questions(&given(&context, &none, &manifest, metadata)),
+            [
+                Question::ProjectName,
+                Question::ModelType,
+                Question::Task,
+                Question::Placement
+            ]
+        );
+        // A flag answers too, and before metadata.json.
+        let flags = build_args(&[
+            "--project-name",
+            "mine",
+            "--model-type",
+            "embedding",
+            "--serving-backend",
+            "auto",
+        ]);
+        let answered = given(&context, &flags, &manifest, metadata);
+        assert_eq!(answered.project_name.as_deref(), Some("mine"));
+        assert_eq!(answered.model_type.as_deref(), Some("embedding"));
+        assert_eq!(answered.serving_backend, Some(BackendRequest::Auto));
+        // Under auto the load chooses the placement.
+        assert_eq!(open_questions(&answered), [Question::Task]);
+        // --metadata-json replaces metadata.json's metadata.
+        let replaced = serde_json::json!({"serving": {"backend": "vllm", "placement": "process"}});
+        let answered = given(&context, &none, &manifest, Some(&replaced));
+        assert_eq!(
+            answered.serving_backend,
+            Some(BackendRequest::Pack("vllm".to_string()))
+        );
+        assert_eq!(answered.placement, Some(Placement::Process));
+
+        // A legacy framework answers the format, model type and task.
+        let legacy = manifest_of(&serde_json::json!({"framework": "llm"}));
+        assert_eq!(
+            open_questions(&given(&context, &none, &legacy, None)),
+            [
+                Question::ModelFile,
+                Question::ProjectName,
+                Question::ServingBackend,
+                Question::Placement
+            ]
+        );
+        // So does --framework; an empty answer answers nothing.
+        let empty = manifest_of(&serde_json::json!({"project_name": " "}));
+        let framework = build_args(&["--framework", "onnx"]);
+        assert_eq!(
+            open_questions(&given(&context, &framework, &empty, None)),
+            [
+                Question::ModelFile,
+                Question::ProjectName,
+                Question::ServingBackend,
+                Question::Placement
+            ]
+        );
+
+        // A model-file build has its model file and reads no metadata.json.
+        let file = BuildSource::ModelFile(PathBuf::from("model.gguf"));
+        assert_eq!(
+            open_questions(&given(
+                &file,
+                &build_args(&["model.gguf"]),
+                &ContextManifest::default(),
+                None
+            )),
+            [
+                Question::ProjectName,
+                Question::Format,
+                Question::ModelType,
+                Question::Task,
+                Question::ServingBackend,
+                Question::Placement
+            ]
+        );
     }
 
     #[test]
@@ -700,29 +964,14 @@ mod tests {
             ),
             offer("vllm", &[], &[Placement::Process]),
         ];
-        let (choices, marked) = backend_choices(&offers, None, None);
+        let choices = backend_choices(&offers, None);
         assert_eq!(labels(&choices), ["auto", "llama-cpp", "vllm"]);
         assert_eq!(choices[1].note, "runs native or process");
         assert_eq!(choices[2].note, "runs process");
-        assert_eq!(marked, 0);
-
-        // The package's backend is marked, by an alias too.
-        let named = BackendRequest::parse("llama_cpp").unwrap();
-        assert_eq!(backend_choices(&offers, Some(&named), None).1, 1);
-        let auto = BackendRequest::Auto;
-        assert_eq!(backend_choices(&offers, Some(&auto), None).1, 0);
-        // A backend no pack offers stays a choice.
-        let unknown = BackendRequest::parse("vendor.backend-1").unwrap();
-        let (choices, marked) = backend_choices(&offers, Some(&unknown), None);
-        assert_eq!(
-            labels(&choices),
-            ["auto", "llama-cpp", "vllm", "vendor.backend-1"]
-        );
-        assert_eq!(marked, 3);
         // --placement keeps the backends that run there.
-        let (choices, _) = backend_choices(&offers, None, Some(Placement::Native));
+        let choices = backend_choices(&offers, Some(Placement::Native));
         assert_eq!(labels(&choices), ["auto", "llama-cpp"]);
-        let (choices, _) = backend_choices(&offers, None, Some(Placement::Container));
+        let choices = backend_choices(&offers, Some(Placement::Container));
         assert_eq!(labels(&choices), ["auto"]);
     }
 
@@ -741,31 +990,24 @@ mod tests {
                 &[Placement::Process, Placement::Container],
             ),
         ];
+        // A backend is found by an alias too.
         let llama = BackendRequest::parse("llama_cpp").unwrap();
         assert_eq!(
-            placement_choices(&offers, &llama, None),
-            Some((vec![Placement::Native, Placement::Process], 0))
+            placement_choices(&offers, &llama),
+            Some(vec![Placement::Native, Placement::Process])
         );
-        assert_eq!(
-            placement_choices(&offers, &llama, Some(Placement::Process)),
-            Some((vec![Placement::Native, Placement::Process], 1))
-        );
-        // A placement the backend does not run in is not marked.
         let transformers = BackendRequest::parse("transformers").unwrap();
         assert_eq!(
-            placement_choices(&offers, &transformers, Some(Placement::Native)),
-            Some((vec![Placement::Process, Placement::Container], 0))
+            placement_choices(&offers, &transformers),
+            Some(vec![Placement::Process, Placement::Container])
         );
         // vllm runs in a process only, auto leaves the choice to the load,
         // and a backend no pack offers has nothing to choose from.
         let vllm = BackendRequest::parse("vllm").unwrap();
-        assert_eq!(placement_choices(&offers, &vllm, None), None);
-        assert_eq!(
-            placement_choices(&offers, &BackendRequest::Auto, None),
-            None
-        );
+        assert_eq!(placement_choices(&offers, &vllm), None);
+        assert_eq!(placement_choices(&offers, &BackendRequest::Auto), None);
         let unknown = BackendRequest::parse("nobody").unwrap();
-        assert_eq!(placement_choices(&offers, &unknown, None), None);
+        assert_eq!(placement_choices(&offers, &unknown), None);
 
         assert_eq!(placements_named(&[Placement::Process]), "process");
         assert_eq!(
@@ -775,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn the_package_metadata_names_the_marked_backend_and_placement() {
+    fn the_package_metadata_names_the_backend_and_placement() {
         let metadata = serde_json::json!({
             "serving": {"backend": "Llama_CPP", "placement": "process"}
         });
@@ -802,33 +1044,19 @@ mod tests {
 
     #[test]
     fn the_defaults_are_what_the_build_takes() {
-        let named = ContextManifest {
-            project_name: Some(" qwen ".to_string()),
-            ..ContextManifest::default()
-        };
         let model = BuildSource::ModelFile(PathBuf::from("missing/model.gguf"));
-        assert_eq!(default_project_name(&model, &named), "qwen");
         // A file that cannot be found has no name to take.
-        assert_eq!(
-            default_project_name(&model, &ContextManifest::default()),
-            "kapsl-model"
-        );
+        assert_eq!(default_project_name(&model), "kapsl-model");
         let directory = tempfile::tempdir().unwrap();
         let context = directory.path().join("my-model");
         std::fs::create_dir(&context).unwrap();
         let file = context.join("tiny.gguf");
         std::fs::write(&file, b"GGUF").unwrap();
         assert_eq!(
-            default_project_name(
-                &BuildSource::Context(context.clone()),
-                &ContextManifest::default()
-            ),
+            default_project_name(&BuildSource::Context(context.clone())),
             "my-model"
         );
-        assert_eq!(
-            default_project_name(&BuildSource::ModelFile(file), &ContextManifest::default()),
-            "tiny"
-        );
+        assert_eq!(default_project_name(&BuildSource::ModelFile(file)), "tiny");
 
         assert_eq!(
             default_output(&BuildSource::Context(context.clone()), "qwen"),
@@ -861,36 +1089,56 @@ mod tests {
     }
 
     #[test]
-    fn the_answers_make_a_summary_and_one_command_line() {
+    fn the_summary_and_command_line_show_every_value() {
+        // Only the output was asked; the rest comes from metadata.json.
+        let source = BuildSource::Context(PathBuf::from("./models/qwen"));
+        let manifest = manifest_of(&set_up_metadata());
         let mut args = build_args(&["./models/qwen"]);
-        args.model = Some(PathBuf::from("model.gguf"));
-        args.project_name = Some("qwen".to_string());
-        args.format = Some("gguf".to_string());
-        args.model_type = Some("causal-lm".to_string());
-        args.task = Some("generate".to_string());
-        args.serving_backend = Some(BackendRequest::parse("llama-cpp").unwrap());
-        args.placement = Some(Placement::Process);
+        let given = given(&source, &args, &manifest, manifest.metadata.as_ref());
         args.output = Some(PathBuf::from("./qwen.aimod"));
+        let served = contract("gguf", "causal-lm", "generate");
+        let shown = shown_build(
+            &args,
+            &source,
+            &given,
+            given.model.clone(),
+            "qwen".to_string(),
+            &served,
+        );
         assert_eq!(
-            equivalent_command(&args),
+            equivalent_command(&shown),
             "kapsl build ./models/qwen --model model.gguf --project-name qwen --format gguf \
              --model-type causal-lm --task generate --serving-backend llama-cpp \
-             --placement process --output ./qwen.aimod --yes"
+             --placement native --output ./qwen.aimod --yes"
         );
-        let served = contract("gguf", "causal-lm", "generate");
         assert_eq!(
-            summary_lines(&args, Path::new("./models/qwen/model.gguf"), &served),
+            summary_lines(&shown, Path::new("./models/qwen/model.gguf"), &served),
             [
                 "Model    model.gguf",
                 "Serves   gguf causal-lm, generate",
-                "Backend  llama-cpp, process",
+                "Backend  llama-cpp, native",
                 "Package  ./qwen.aimod",
             ]
         );
-        args.serving_backend = Some(BackendRequest::Auto);
-        args.placement = None;
+
+        // The default output is shown, and --framework stands for the axes.
+        let args = build_args(&["model.gguf", "--framework", "gguf"]);
+        let file = BuildSource::ModelFile(PathBuf::from("model.gguf"));
+        let shown = shown_build(
+            &args,
+            &file,
+            &Given::default(),
+            None,
+            "model".to_string(),
+            &served,
+        );
         assert_eq!(
-            summary_lines(&args, Path::new("model.gguf"), &served)[2],
+            equivalent_command(&shown),
+            "kapsl build model.gguf --project-name model --framework gguf --output model.aimod \
+             --yes"
+        );
+        assert_eq!(
+            summary_lines(&shown, Path::new("model.gguf"), &served)[2],
             "Backend  auto, chosen when the model is loaded"
         );
 

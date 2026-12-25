@@ -1,5 +1,6 @@
-//! `kapsl build`: at a terminal, the guided build asks what the options leave
-//! open (`package_build_flow`); then the package is built.
+//! `kapsl build`: at a terminal, the guided build asks what the options and
+//! the context's metadata.json leave open (`package_build_flow`); then the
+//! package is built.
 
 use super::package_build_flow::{guide_build, BuildSource};
 use super::package_output::print_build_summary;

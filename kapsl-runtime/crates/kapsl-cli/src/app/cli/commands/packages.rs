@@ -10,9 +10,10 @@ use kapsl_packaging::OAuthProvider;
 
 use super::ServingBackendArg;
 
-// At a terminal, `kapsl build` asks what these options leave open
-// (`package_build_flow`); the `Build` command's help says so.
-#[derive(clap::Args, Debug)]
+// At a terminal, `kapsl build` asks what these options and the context's
+// metadata.json leave open (`package_build_flow`); the `Build` command's help
+// says so.
+#[derive(clap::Args, Clone, Debug)]
 #[command(next_help_heading = "Build Options")]
 pub(crate) struct BuildCommandArgs {
     /// Build context: a model directory (optionally with a metadata.json) or a bare model file
