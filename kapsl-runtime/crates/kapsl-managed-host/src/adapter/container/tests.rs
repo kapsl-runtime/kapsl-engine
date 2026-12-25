@@ -386,6 +386,8 @@ fn a_client_that_is_gone_does_not_mean_that_the_adapter_is() {
     let adapter = ContainerAdapter {
         docker: launcher.docker.clone(),
         id,
+        name,
+        image: launcher.image.clone(),
         label: spec.label.clone(),
         stop_grace: spec.stop_grace,
         state: Mutex::new(AdapterState {
