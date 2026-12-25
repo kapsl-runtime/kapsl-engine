@@ -294,8 +294,9 @@ kapsl show 3 --json          # the model's GET /api/models/{id} response
 ```
 
 Name the model as with `kapsl chat`: by name, `name:version` or ID; with
-several loaded and none named, the command asks. It prints, in short
-sections:
+several loaded and none named, the command asks at a terminal. With `--yes`,
+also typed before the command (`kapsl --yes show`), or in a pipe, it names the
+loaded models and stops instead. It prints, in short sections:
 
 - the model: ID, name, version, format, model type and task, and the
   package it was loaded from;
@@ -319,7 +320,7 @@ sections:
 ```
 
 Piped or redirected, the same lines are plain text. Options: the connection
-options, `--json`, and `--timeout-ms` (default `30000`).
+options, `--json`, `--timeout-ms` (default `30000`) and `-y`, `--yes`.
 
 ## Chat with a model (`kapsl chat`)
 
@@ -400,7 +401,8 @@ first values and largest value. Models that take image or audio input, or
 model-specific tensors (`forward`, `detect`, `transcribe`), need
 `--input-json`. Chat models are pointed at `kapsl chat`.
 
-Name the model as with `kapsl chat`. Inputs follow the model name; without
+Name the model as with `kapsl chat`; with `--yes` and several models loaded,
+name one, as the command does not ask which. Inputs follow the model name; without
 any, each piped line is one input. At a terminal with no inputs it starts a
 session with one input per line; for a rerank model, type the query, then one
 document per line, and an empty line ranks them. `/help` lists the commands
@@ -416,6 +418,7 @@ to standard error.
 | `--input-json <FILE>` | | Request body for `POST /api/models/{id}/infer` |
 | `--json` | off | Print the runtime's JSON response |
 | `--timeout-ms <MS>` | `600000` | Wait for each answer, including a model reloading or waiting for memory |
+| `-y`, `--yes` | off | Do not ask which model: with several loaded and none named, name them and stop. Also taken before the command, as in `kapsl --yes try` |
 
 Plus the connection options; a reader token is enough.
 

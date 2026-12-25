@@ -6,6 +6,7 @@
 //! the same lines are plain text; `--json` prints the model's
 //! `GET /api/models/{id}` response.
 
+use super::guided::may_ask;
 use super::model_choice::choose_listed_model;
 use super::model_client::fetch_memory_view;
 use super::model_list::{fetch_models, print_api_json, status_look, ListedModel};
@@ -22,7 +23,7 @@ use std::time::Duration;
 pub(crate) struct ShowCommandArgs {
     /// Model to show: its name, `name:version`, or id (see `kapsl list`).
     /// Optional when only one model is loaded; otherwise an interactive
-    /// session asks.
+    /// session asks, unless --yes is given.
     #[arg(value_name = "MODEL")]
     pub(crate) model: Option<String>,
 
@@ -36,6 +37,12 @@ pub(crate) struct ShowCommandArgs {
     /// HTTP request timeout (ms)
     #[arg(long, default_value_t = 30000, value_name = "MS")]
     pub(crate) timeout_ms: u64,
+
+    /// Do not ask which model: with several loaded and none named, name them
+    /// and stop, as in a pipe. Before the command, as in `kapsl --yes show`,
+    /// it is this --yes.
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
 }
 
 pub(crate) fn execute_show_command(args: ShowCommandArgs) -> Result<(), DynError> {
@@ -46,7 +53,7 @@ pub(crate) fn execute_show_command(args: ShowCommandArgs) -> Result<(), DynError
         &models,
         client.base_url(),
         args.model.as_deref(),
-        kapsl_terminal::prompt::can_ask(),
+        may_ask(args.yes),
         "show",
     )?;
     let body = fetch_model(&client, chosen.id).map_err(api_error)?;
@@ -191,7 +198,7 @@ fn model_section(model: &ListedModel) -> Section {
             rows.push(Row::plain(key, value.as_str()));
         }
     }
-    if let Some(path) = &model.package_path {
+    if let Some(path) = &model.serving.package_path {
         rows.push(Row::plain("package", path.as_str()));
     }
     Section {
@@ -202,7 +209,7 @@ fn model_section(model: &ListedModel) -> Section {
 
 /// The backend pack that serves the model; none while it is not loaded.
 fn pack_section(model: &ListedModel) -> Section {
-    let rows = match &model.backend_pack {
+    let rows = match &model.serving.backend_pack {
         Some(pack) => vec![
             Row::or_dash("backend", &pack.backend),
             Row::or_dash("profile", &pack.profile),
@@ -228,7 +235,7 @@ fn pack_section(model: &ListedModel) -> Section {
 /// device and the memory lease.
 fn placement_section(model: &ListedModel, memory: Option<usize>) -> Section {
     let mut rows = vec![Row::or_dash("placement", model.placement())];
-    if let Some(replica) = &model.replica {
+    if let Some(replica) = &model.serving.replica {
         if let Some(pid) = replica.pid {
             rows.push(Row::plain("pid", pid.to_string()));
         }
@@ -272,15 +279,15 @@ fn status_section(model: &ListedModel, decorated: bool) -> Section {
             None => Row::or_dash("health", ""),
         },
     ];
-    if let Some(replica) = &model.replica {
-        if let Some(stage) = &replica.stage {
-            rows.push(Row::plain("stage", stage.as_str()));
+    if let Some(replica) = &model.serving.replica {
+        if !replica.stage.is_empty() {
+            rows.push(Row::plain("stage", replica.stage.as_str()));
         }
         if let Some(reason) = &replica.reason {
             rows.push(Row::new("reason", reason.as_str(), Style::Yellow));
         }
     }
-    if let Some(error) = &model.load_error {
+    if let Some(error) = &model.serving.load_error {
         rows.push(Row::new("load error", error.as_str(), Style::Red));
     }
     Section {
@@ -601,6 +608,10 @@ mod tests {
         assert_eq!(args.connection.auth_token.as_deref(), Some("secret"));
         assert_eq!(args.timeout_ms, 2500);
         assert!(args.json);
+        assert!(!args.yes);
+        for yes in ["--yes", "-y"] {
+            assert!(parse(&[yes]).yes);
+        }
 
         let defaults = parse(&[]);
         assert!(defaults.model.is_none());

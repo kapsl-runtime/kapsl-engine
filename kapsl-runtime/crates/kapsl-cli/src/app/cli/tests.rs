@@ -378,6 +378,22 @@ fn yes_is_taken_before_any_command() {
         assert!(args.yes);
         assert!(args.input.is_empty() && args.model.is_empty());
 
+        // `kapsl --yes show` and `kapsl --yes try` do not ask which model:
+        // with several loaded and none named, they name them and stop.
+        let cli = Cli::try_parse_from(["kapsl", yes, "show"]).unwrap();
+        let Some(KapslCommand::Show(args)) = cli.into_command() else {
+            panic!("expected show command");
+        };
+        assert!(args.yes);
+        assert_eq!(args.model, None);
+        let cli = Cli::try_parse_from(["kapsl", yes, "try", "bge", "a cat"]).unwrap();
+        let Some(KapslCommand::Try(args)) = cli.into_command() else {
+            panic!("expected try command");
+        };
+        assert!(args.yes);
+        assert_eq!(args.model.as_deref(), Some("bge"));
+        assert_eq!(args.inputs, vec!["a cat"]);
+
         // The other commands take it too, and the help still shows, as the
         // engine images start with `kapsl --yes --help`.
         let cli = Cli::try_parse_from(["kapsl", yes, "list", "--json"]).unwrap();
@@ -386,11 +402,21 @@ fn yes_is_taken_before_any_command() {
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 
-    // Without it, a build at a terminal asks, and a model named `run` after
-    // the command is a model.
+    // Without it, a build at a terminal asks, and so do `show` and `try`
+    // without a model; a model named `run` after the command is a model.
     let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf"]).unwrap();
     let Some(KapslCommand::Build(args)) = cli.into_command() else {
         panic!("expected build command");
+    };
+    assert!(!args.yes);
+    let cli = Cli::try_parse_from(["kapsl", "show"]).unwrap();
+    let Some(KapslCommand::Show(args)) = cli.into_command() else {
+        panic!("expected show command");
+    };
+    assert!(!args.yes);
+    let cli = Cli::try_parse_from(["kapsl", "try"]).unwrap();
+    let Some(KapslCommand::Try(args)) = cli.into_command() else {
+        panic!("expected try command");
     };
     assert!(!args.yes);
     let argv = ["kapsl", "run", "--yes", "run"].map(str::to_string);

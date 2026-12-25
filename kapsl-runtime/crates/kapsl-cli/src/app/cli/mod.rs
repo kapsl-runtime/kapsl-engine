@@ -38,13 +38,17 @@ pub(crate) struct Cli {
 impl Cli {
     /// The command typed, with a `--yes` typed before it, as in
     /// `kapsl --yes build`, given to it: the engine images start every
-    /// command that way, so a container never asks. `kapsl --yes run` needs
-    /// nothing here: the runtime reads its command line again, `--yes` with
-    /// it.
+    /// command that way, so a container never asks. `build` asks its
+    /// questions, and `show` and `try` which model, only without it.
+    /// `kapsl --yes run` needs nothing here: the runtime reads its command
+    /// line again, `--yes` with it.
     pub(crate) fn into_command(self) -> Option<KapslCommand> {
         let Self { mut command, run } = self;
-        if let Some(KapslCommand::Build(build)) = &mut command {
-            build.yes |= run.yes;
+        match &mut command {
+            Some(KapslCommand::Build(args)) => args.yes |= run.yes,
+            Some(KapslCommand::Show(args)) => args.yes |= run.yes,
+            Some(KapslCommand::Try(args)) => args.yes |= run.yes,
+            _ => {}
         }
         command
     }

@@ -15,6 +15,7 @@ mod session;
 mod target;
 mod tensor;
 
+use super::guided::may_ask;
 use super::model_choice::choose_listed_model;
 use super::runtime_client::RuntimeConnectionArgs;
 use crate::app::error::dyn_error_from_message;
@@ -30,7 +31,7 @@ use std::time::Duration;
 pub(crate) struct TryCommandArgs {
     /// Model to try: its name, `name:version`, or id (see `kapsl list`).
     /// Optional when only one model is loaded; otherwise an interactive
-    /// session asks.
+    /// session asks, unless --yes is given.
     // Positionals sort by display order, then name, after the options.
     #[arg(value_name = "MODEL", display_order = 1000)]
     pub(crate) model: Option<String>,
@@ -64,6 +65,12 @@ pub(crate) struct TryCommandArgs {
     /// reloaded or waiting for memory
     #[arg(long, default_value_t = 600000, value_name = "MS")]
     pub(crate) timeout_ms: u64,
+
+    /// Do not ask which model: with several loaded and none named, name them
+    /// and stop, as in a pipe. Before the command, as in `kapsl --yes try`,
+    /// it is this --yes.
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
 }
 
 pub(crate) fn execute_try_command(args: TryCommandArgs) -> Result<(), DynError> {
@@ -96,7 +103,7 @@ pub(crate) fn execute_try_command(args: TryCommandArgs) -> Result<(), DynError> 
         &models,
         client.base_url(),
         args.model.as_deref(),
-        kapsl_terminal::prompt::can_ask(),
+        may_ask(args.yes),
         "try",
     )?;
     let mode = target::mode_for(model, request_body.is_some()).map_err(dyn_error_from_message)?;
@@ -157,6 +164,11 @@ mod tests {
         assert!(args.json);
         assert_eq!(args.connection.http_port, 9095);
         assert_eq!(args.timeout_ms, 600000);
+        assert!(!args.yes);
+        // --yes is an option, not an input.
+        let asks_nothing = parse(&["bge", "-y", "a cat"]);
+        assert!(asks_nothing.yes);
+        assert_eq!(asks_nothing.inputs, vec!["a cat"]);
 
         let rerank = parse(&["jina", "--query", "pandas", "doc one", "doc two"]);
         assert_eq!(rerank.query.as_deref(), Some("pandas"));
