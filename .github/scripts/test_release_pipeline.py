@@ -389,6 +389,74 @@ class BuildPlanTests(TestCase):
                 build.plan(self.values, self.manifest, self.lock)
 
 
+class RockyBuildDependencyTests(TestCase):
+    """dnf_install in install-rocky-linux-9-build-deps.sh, run with a stub dnf."""
+
+    SCRIPT = ROOT / ".github/scripts/install-rocky-linux-9-build-deps.sh"
+    STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "$DNF_LOG"
+if [ "$1 $2" = "-y install" ]; then
+  [ "$(grep -c '^-y install' "$DNF_LOG")" -gt "$DNF_FAILURES" ] || exit 1
+fi
+exit 0
+"""
+
+    def install(self, root, failures, epel_release=True):
+        binary = root / "bin"
+        binary.mkdir()
+        (binary / "dnf").write_text(self.STUB)
+        (binary / "dnf").chmod(0o755)
+        repos = root / "repos"
+        repos.mkdir()
+        if epel_release:
+            (repos / "epel.repo").write_text("[epel]\n")
+        log = root / "dnf.log"
+        log.touch()
+        # Sourced, the script defines its functions and does not run main.
+        run = subprocess.run(
+            ["bash", "-c", 'source "$1"; epel_repo="$2/epel.repo"; '
+             'epel_main_site_repo="$2/epel-main-site.repo"; retry_delay_seconds=0; '
+             'dnf_install patchelf', "test", self.SCRIPT.as_posix(), repos.as_posix()],
+            env=os.environ | {"PATH": str(binary) + os.pathsep + os.environ["PATH"],
+                              "DNF_LOG": str(log), "DNF_FAILURES": str(failures)},
+            capture_output=True, text=True, check=False)
+        return run, log.read_text().splitlines(), repos / "epel-main-site.repo"
+
+    def test_an_install_that_works_runs_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, calls, main_site = self.install(Path(directory), failures=0)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(calls, ["-y install patchelf"])
+        self.assertFalse(main_site.exists())
+
+    def test_a_failed_install_takes_epel_from_its_main_site(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, calls, main_site = self.install(Path(directory), failures=1)
+            repo = main_site.read_text()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(calls, ["-y install patchelf", "clean metadata",
+                                 "config-manager --set-disabled epel", "-y install patchelf"])
+        self.assertIn("Taking EPEL from dl.fedoraproject.org", run.stderr)
+        self.assertIn("baseurl=https://dl.fedoraproject.org/pub/epel/9/Everything/$basearch/\n", repo)
+        self.assertIn("gpgcheck=1\n", repo)
+        self.assertIn("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9\n", repo)
+
+    def test_an_install_before_epel_release_retries_the_same_repositories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, calls, main_site = self.install(Path(directory), failures=1, epel_release=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(calls, ["-y install patchelf", "clean metadata", "-y install patchelf"])
+        self.assertFalse(main_site.exists())
+
+    def test_an_install_that_keeps_failing_stops_after_three_tries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, calls, _ = self.install(Path(directory), failures=5)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(calls.count("-y install patchelf"), 3)
+        self.assertEqual(calls.count("config-manager --set-disabled epel"), 1)
+        self.assertIn("dnf install failed 3 times: patchelf", run.stderr)
+
+
 class AssemblyTests(TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
