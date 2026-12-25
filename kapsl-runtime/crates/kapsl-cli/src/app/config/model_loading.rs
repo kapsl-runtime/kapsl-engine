@@ -31,7 +31,8 @@ impl ModelLoadingConfig {
                 options: ModelLoadOptions::new(args.topology.clone(), args.tp_degree)
                     .with_serving_backend(args.serving_backend.clone())
                     .with_placement(args.placement)
-                    .with_pack_settings(args.pack_setting.clone()),
+                    .with_pack_settings(args.pack_setting.clone())
+                    .with_max_queue_wait(args.max_queue_wait_seconds),
             },
             offline: args.offline,
         }

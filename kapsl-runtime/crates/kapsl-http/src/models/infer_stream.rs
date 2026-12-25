@@ -8,7 +8,7 @@ use crate::rag_service::{
 };
 use crate::reply::{
     idle_reload_error_response, log_refused_request, reply_into_response,
-    status_code_for_engine_error,
+    status_code_for_engine_error, with_retry_after,
 };
 use futures::StreamExt;
 use kapsl_auth::ApiCaller;
@@ -225,7 +225,10 @@ pub(crate) fn build_model_infer_stream_route(
                             status.as_u16(),
                             error
                         );
-                        return Ok(json_error(status, error.to_string()));
+                        return Ok(with_retry_after(
+                            json_error(status, error.to_string()),
+                            &error,
+                        ));
                     }
                 };
 

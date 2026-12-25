@@ -3,7 +3,10 @@ use crate::runtime::resources::{ModelTelemetry, ResourcePressure, RuntimePressur
 use crate::runtime::serving::admission::{
     AdmittedPriority, LatencyBudget, DEFAULT_LATENCY_SLOTS_PER_CALLER,
 };
-use crate::runtime::serving::inference::{validate_openai_wire_generation_cap, InferenceService};
+use crate::runtime::serving::inference::{
+    validate_openai_wire_generation_cap, InferenceService, StartGate, StartGateSettings,
+    StartRefused,
+};
 use crate::runtime::serving::priority::RequestLoad;
 use futures::StreamExt;
 use kapsl_auth::ApiCaller;
@@ -16,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::runtime::memory::StoppedFor;
 use crate::runtime::model::{IdleUnloadConfig, LoadedModel, Preempted};
 use crate::runtime::resources::RuntimePressureConfig;
 use kapsl_auth::ApiPrincipal;
@@ -606,7 +610,7 @@ async fn without_idle_reload_a_stopped_model_is_not_loaded_again() {
 
 fn stopped_for_model_nine() -> Preempted {
     Preempted {
-        by_model: 9,
+        stopped_for: StoppedFor::Model(9),
         held: Vec::new(),
     }
 }
@@ -645,6 +649,51 @@ async fn no_request_reloads_a_model_that_is_stopped_for_a_higher_weight() {
     assert!(service
         .scheduler_for_transport(&local_caller(), MODEL_ID)
         .is_some());
+}
+
+#[tokio::test]
+async fn a_model_stopped_for_pressure_is_refused_with_a_retry_hint() {
+    // Before #572 such a model was marked idle-unloaded: without idle
+    // reload it answered "not loaded", and with it a request loaded it
+    // straight back into the pressure.
+    let (service, models, loads) = idle_unloaded_service(Ok(()));
+    models.begin_preemption(
+        MODEL_ID,
+        Preempted {
+            stopped_for: StoppedFor::Pressure,
+            held: Vec::new(),
+        },
+    );
+    models.stop_runtime(MODEL_ID);
+
+    assert_eq!(models.stopped_for(MODEL_ID), Some(StoppedFor::Pressure));
+    assert_eq!(
+        models.preempted_by(MODEL_ID),
+        None,
+        "no model took its room"
+    );
+    let refusal = service
+        .ensure_loaded(MODEL_ID)
+        .await
+        .expect_err("stopped for pressure");
+    assert!(matches!(refusal, IdleReloadError::Preempted { .. }));
+    assert_eq!(refusal.retry_after_seconds(), Some(15));
+    assert!(refusal.to_string().contains("memory pressure"), "{refusal}");
+    let error = service
+        .infer(
+            MODEL_ID,
+            request(10),
+            admitted(Priority::LatencyCritical),
+            false,
+        )
+        .await
+        .expect_err("stopped for pressure");
+    assert!(matches!(error, EngineError::ResourceExhausted { .. }));
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    assert!(models
+        .preempted_models()
+        .iter()
+        .any(|(model_id, _)| *model_id == MODEL_ID));
 }
 
 /// Runs until its request is cancelled, like a long generation.
@@ -762,6 +811,107 @@ async fn a_request_that_a_drain_cancels_fails_with_the_reason_its_model_was_stop
         "{error}"
     );
     assert!(error.to_string().contains("room for model 9"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_gets_no_turn_within_the_wait_is_refused_with_a_hint() {
+    let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let engine: EngineHandle = Arc::new(UntilCancelledEngine {
+        entered: entered.clone(),
+    });
+    let scheduler = Arc::new(Scheduler::new(vec![engine], 1, 1, 8, true, 1, 0, None));
+    let pool = ReplicaPool::new();
+    pool.add_replica(0, scheduler);
+    models.install_loaded(
+        MODEL_ID,
+        PathBuf::from("/test/model"),
+        Arc::new(pool),
+        vec![],
+    );
+    models.set_start_gate(
+        MODEL_ID,
+        Some(StartGate::new(
+            MODEL_ID,
+            StartGateSettings {
+                max_wait: Duration::from_millis(200),
+                max_in_flight: Some(1),
+            },
+            64,
+        )),
+    );
+    let pressure = ResourcePressure::new(
+        Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8)),
+        pressure_config(),
+    );
+    let service = InferenceService::new(
+        models.clone(),
+        pressure,
+        Arc::new(ModelTelemetry::default()),
+    );
+    let run_until_cancelled = |token: kapsl_engine_api::CancellationToken| {
+        let service = service.clone();
+        let mut request = request(10);
+        request.cancellation = Some(token);
+        tokio::spawn(async move {
+            service
+                .infer(MODEL_ID, request, admitted(Priority::Throughput), false)
+                .await
+        })
+    };
+
+    // One request holds the only turn.
+    let first = kapsl_engine_api::CancellationToken::new();
+    let running = run_until_cancelled(first.clone());
+    entered.notified().await;
+
+    let refused = service
+        .infer(
+            MODEL_ID,
+            request(10),
+            admitted(Priority::LatencyCritical),
+            false,
+        )
+        .await
+        .expect_err("no turn within 200 ms");
+    let refusal = StartRefused::of(&refused).expect("refused at the gate");
+    assert_eq!(
+        (refusal.model_id, refusal.running, refusal.ahead),
+        (MODEL_ID, 1, 0)
+    );
+    assert!(refusal.waited >= Duration::from_millis(200));
+    assert!(refusal.retry_after_seconds >= 1);
+    assert!(refused.is_overloaded());
+
+    // The turn comes back when the request ends.
+    first.cancel();
+    running
+        .await
+        .expect("the request task ended")
+        .expect_err("cancelled");
+    let next = kapsl_engine_api::CancellationToken::new();
+    let served = run_until_cancelled(next.clone());
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the next request got the turn");
+    next.cancel();
+    let _ = served.await;
+
+    // Without a gate nothing waits for a turn.
+    models.set_start_gate(MODEL_ID, None);
+    let third = kapsl_engine_api::CancellationToken::new();
+    let held = run_until_cancelled(third.clone());
+    entered.notified().await;
+    let free = kapsl_engine_api::CancellationToken::new();
+    let beside = run_until_cancelled(free.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !beside.is_finished(),
+        "it waits in the scheduler, not refused"
+    );
+    third.cancel();
+    free.cancel();
+    let _ = (held.await, beside.await);
 }
 
 #[tokio::test]

@@ -2,6 +2,9 @@
 
 ## Prerequisites
 
+- On Linux, glibc 2.34 and the libstdc++ of GCC 11 or newer: Ubuntu 22.04,
+  Debian 12, RHEL, Rocky Linux and AlmaLinux 9, and later releases. The
+  runtime and its llama.cpp and ONNX Runtime packs need nothing newer.
 - GPU drivers only for GPU backends. Accelerator packs carry their user-space
   libraries (CUDA 12, cuDNN 9, TensorRT 10); only the NVIDIA driver is a host
   requirement, and it must support CUDA 13.0 for managed vLLM and SGLang.

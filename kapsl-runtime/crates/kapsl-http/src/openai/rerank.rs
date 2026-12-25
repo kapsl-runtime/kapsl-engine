@@ -17,7 +17,7 @@
 use super::types::openai_error;
 use crate::auth::reader_caller;
 use crate::openai::{ensure_model_loaded, parse_priority_header, priority_header, resolve_model};
-use crate::reply::{reply_into_response, status_code_for_engine_error};
+use crate::reply::{reply_into_response, status_code_for_engine_error, with_retry_after};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use kapsl_auth::{ApiCaller, AuthService};
@@ -329,7 +329,7 @@ async fn handle_rerank(
             } else {
                 "server_error"
             };
-            return openai_error(status, error.to_string(), error_type);
+            return with_retry_after(openai_error(status, error.to_string(), error_type), &error);
         }
     };
     let scores = match decode_scores(&output, request.documents.len()) {

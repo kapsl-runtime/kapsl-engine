@@ -114,6 +114,7 @@ Key run flags:
 - `--scheduler-queue-size` (default `256`).
 - `--scheduler-max-micro-batch` (default `4`).
 - `--scheduler-queue-delay-ms` (default `2`).
+- `--max-queue-wait-seconds <SECONDS>` (default off): load shedding. A model runs only as many requests at once as its backend serves together, and a request that waits longer than this for its turn is refused with `503` and `Retry-After`. Replaces the package's `metadata.scheduler.max_queue_wait_seconds`; `0` turns it off. See [Load shedding](docs/configuration.md#load-shedding).
 - `--performance-profile <auto|standard|balanced|throughput|latency>` (default `auto`).
 - `--topology` and `--tp-degree` for parallel topology hints.
 - `--state-dir <PATH>`: root directory for runtime state (rag-data, extensions, extensions-config, auth-store.json). Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH` when set.
@@ -124,7 +125,7 @@ Key run flags:
 - `--fail-fast` (default off): stop the runtime when any model given at startup fails to load. Without it Kapsl serves the models that loaded and lists a failed one as `inactive` in `GET /api/models`, with the reason in `load_error`; it still exits when no model loads. Also read from `KAPSL_FAIL_FAST`.
 - `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
 - `--preempt-grace-seconds <SECONDS>` (default 30): when a model cannot load for lack of memory and the idle models do not free enough, Kapsl also stops models of a lower priority weight that are serving. Such a model takes no new requests (HTTP 503 with `Retry-After`), its running requests get this long to finish and are then cancelled, and it is loaded again when the memory is free. `0` never stops a model that is serving. Also read from `KAPSL_PREEMPT_GRACE_SECONDS`. See [Stopping a model that is serving](docs/configuration.md#stopping-a-model-that-is-serving).
-- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
+- `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Only models idle for `--reclaim-idle-floor-seconds` are unloaded; right after a model loads, pressure takes only from models of its weight or lower and stops the new model last. A model stopped for pressure answers 503 with `Retry-After` until Kapsl loads it again. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
 ONNX Runtime settings are the `onnx` pack's `onnx_tuning` setting: set it in
 the package (`metadata.serving.onnx.onnx_tuning`) or with
@@ -142,7 +143,7 @@ The scheduler uses an internal `WorkQueue` per GPU worker with a fixed capacity 
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest queued request is evicted (and receives an overload error); the new request is enqueued. |
 
-The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
+The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. To refuse requests that wait too long rather than queue them, use `--max-queue-wait-seconds` ([Load shedding](docs/configuration.md#load-shedding)): a refused request gets `503` with `Retry-After`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
 
 Performance profile tuning (applies only when related flags are not explicitly passed):
 
