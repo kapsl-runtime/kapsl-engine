@@ -9,6 +9,7 @@
 use super::device_numbers::DeviceNumbers;
 use super::launcher::{AdapterLauncher, LaunchedAdapter, RunningAdapter};
 use crate::child_output::drain_child_output;
+use kapsl_engine_core::runtime::resources::RunningBackend;
 use parking_lot::Mutex;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -164,12 +165,6 @@ impl AdapterProcess {
         );
         Ok((process, answers, commands))
     }
-
-    /// The adapter's process id, which is also the id of its process group.
-    #[cfg(all(test, unix))]
-    pub(crate) fn id(&self) -> u32 {
-        self.id
-    }
 }
 
 impl RunningAdapter for AdapterProcess {
@@ -195,6 +190,11 @@ impl RunningAdapter for AdapterProcess {
             }
             true
         }
+    }
+
+    /// The adapter's process, whose ID is also the ID of its process group.
+    fn running(&self) -> Option<RunningBackend> {
+        Some(RunningBackend::Process { pid: self.id })
     }
 }
 

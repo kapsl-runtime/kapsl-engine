@@ -65,6 +65,9 @@ pub(crate) enum KapslCommand {
     AddModel(AddModelCommandArgs),
     /// List models loaded in a running Kapsl Engine
     List(ListCommandArgs),
+    /// Show one model in a running Kapsl Engine: its package, its backend
+    /// pack, and where and how that backend runs
+    Show(ShowCommandArgs),
     /// Chat with a model in a running Kapsl Engine, or answer one prompt
     Chat(ChatCommandArgs),
     /// Send inputs to an embedding, rerank or classification model in a running Kapsl Engine

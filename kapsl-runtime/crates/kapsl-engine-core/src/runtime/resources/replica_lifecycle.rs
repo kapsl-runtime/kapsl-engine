@@ -209,6 +209,36 @@ impl LifecycleStage {
     }
 }
 
+/// What the backend of a replica runs in outside the engine process, as a
+/// person finds it on the machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunningBackend {
+    /// A process of this system. Where the system has process groups, the
+    /// group of the backend's processes has the same ID.
+    Process { pid: u32 },
+    /// A container.
+    Container {
+        /// The name the engine gave the container.
+        name: String,
+        /// The ID Docker gave the container.
+        id: String,
+        /// The container's image, as the pack's signed manifest names it: by
+        /// digest.
+        image: String,
+    },
+}
+
+/// What the runtime tells of one replica.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaStatus {
+    /// Where the replica's backend runs.
+    pub placement: Placement,
+    /// Where the replica is in its life.
+    pub stage: LifecycleStage,
+    /// What its backend runs in, see [`ReplicaLifecycle::running`].
+    pub running: Option<RunningBackend>,
+}
+
 /// What idling a replica or tearing it down came to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TearDown {
@@ -235,6 +265,14 @@ pub trait ReplicaLifecycle: Send + Sync {
 
     /// Where the replica is in its life.
     fn stage(&self) -> LifecycleStage;
+
+    /// The process or the container the replica's backend runs in, while it
+    /// runs there. `None` for a backend inside the engine process, which
+    /// runs in nothing of its own, and while no backend of the replica runs:
+    /// it is restarting, failed or stopped.
+    fn running(&self) -> Option<RunningBackend> {
+        None
+    }
 
     /// Give back the memory of a replica whose model serves nothing and is
     /// expected to serve again. The placement keeps what makes the next

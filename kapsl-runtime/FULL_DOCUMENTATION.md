@@ -92,6 +92,7 @@ Defaults:
 - `kapsl run ...`
 - `kapsl add-model ...`
 - `kapsl list ...`
+- `kapsl show ...`
 - `kapsl remove-model ...`
 - `kapsl build ...`
 - `kapsl push ...`

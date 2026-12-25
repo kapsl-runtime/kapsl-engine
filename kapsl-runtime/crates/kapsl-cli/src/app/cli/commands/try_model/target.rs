@@ -28,39 +28,6 @@ impl Mode {
     }
 }
 
-/// The names of the models to choose from: one per primary entry (replicas
-/// share their primary's name), sorted.
-pub(super) fn model_names(models: &[ListedModel]) -> Vec<String> {
-    let mut names: Vec<String> = models
-        .iter()
-        .filter(|model| is_primary(model))
-        .map(|model| model.name.clone())
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// The listed model `chosen` names: by name (as the model choice spells
-/// it), by `name:version`, or by id.
-pub(super) fn find_model<'a>(models: &'a [ListedModel], chosen: &str) -> Option<&'a ListedModel> {
-    let primaries = || models.iter().filter(|model| is_primary(model));
-    if let Ok(id) = chosen.parse::<u32>() {
-        if let Some(model) = models.iter().find(|model| model.id == id) {
-            return Some(model);
-        }
-    }
-    if let Some(model) = primaries().find(|model| model.name.eq_ignore_ascii_case(chosen)) {
-        return Some(model);
-    }
-    let (name, version) = chosen.rsplit_once(':')?;
-    primaries().find(|model| model.name.eq_ignore_ascii_case(name) && model.version == version)
-}
-
-fn is_primary(model: &ListedModel) -> bool {
-    model.base_model_id.is_none_or(|base| base == model.id)
-}
-
 /// How to try `model`, or why `kapsl try` cannot. `--input-json` sends its
 /// body to any model.
 pub(super) fn mode_for(model: &ListedModel, has_input_json: bool) -> Result<Mode, String> {
@@ -102,7 +69,7 @@ pub(super) fn mode_for(model: &ListedModel, has_input_json: bool) -> Result<Mode
 
 #[cfg(test)]
 mod tests {
-    use super::{find_model, mode_for, model_names, Mode};
+    use super::{mode_for, Mode};
     use crate::app::cli::commands::model_list::ListedModel;
 
     fn model(id: u32, name: &str, task: Option<&str>) -> ListedModel {
@@ -113,23 +80,6 @@ mod tests {
             json["task"] = serde_json::json!(task);
         }
         serde_json::from_value(json).unwrap()
-    }
-
-    #[test]
-    fn replicas_do_not_repeat_their_primary() {
-        let mut replica = model(5, "bge", Some("embed"));
-        replica.base_model_id = Some(1);
-        let models = vec![
-            model(1, "bge", Some("embed")),
-            replica,
-            model(2, "jina", None),
-        ];
-        assert_eq!(model_names(&models), vec!["bge", "jina"]);
-        assert_eq!(find_model(&models, "BGE").unwrap().id, 1);
-        assert_eq!(find_model(&models, "bge:1").unwrap().id, 1);
-        assert_eq!(find_model(&models, "2").unwrap().name, "jina");
-        assert!(find_model(&models, "bge:9").is_none());
-        assert!(find_model(&models, "missing").is_none());
     }
 
     #[test]

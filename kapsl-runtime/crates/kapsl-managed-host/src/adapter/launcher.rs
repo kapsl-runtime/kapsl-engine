@@ -7,7 +7,7 @@
 
 use super::device_numbers::DeviceNumbers;
 use super::process::AdapterProcessSpec;
-use kapsl_engine_core::runtime::resources::Placement;
+use kapsl_engine_core::runtime::resources::{Placement, RunningBackend};
 use std::io::{self, Read, Write};
 use std::process::ExitStatus;
 
@@ -45,4 +45,10 @@ pub(crate) trait RunningAdapter: Send + Sync {
     /// Returns whether all of it is proven gone. `false` means something may
     /// still hold the replica's memory, so the caller must not free it.
     fn stop(&self) -> bool;
+
+    /// The process or the container the adapter was started in, as a person
+    /// finds it on the machine. `None` for an adapter that runs in neither.
+    fn running(&self) -> Option<RunningBackend> {
+        None
+    }
 }

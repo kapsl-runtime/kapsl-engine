@@ -41,6 +41,14 @@ fn spawn(spec: &AdapterProcessSpec) -> (AdapterProcess, ChildStdout, ChildStdin)
     }
 }
 
+/// The adapter's process group, which has the ID of its process.
+fn group_of(process: &AdapterProcess) -> i32 {
+    match process.running() {
+        Some(RunningBackend::Process { pid }) => pid as i32,
+        other => panic!("the adapter runs in no process: {other:?}"),
+    }
+}
+
 fn wait_for_exit(process: &AdapterProcess) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -94,7 +102,7 @@ fn stopping_the_adapter_stops_the_processes_it_started() {
     let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
-    let group = process.id() as i32;
+    let group = group_of(&process);
     assert!(process_group_alive(group));
 
     let started = Instant::now();
@@ -119,7 +127,7 @@ fn an_adapter_that_ignores_the_stop_signal_is_killed() {
     let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
-    let group = process.id() as i32;
+    let group = group_of(&process);
 
     assert!(process.stop());
     assert!(!process_group_alive(group));
@@ -133,7 +141,7 @@ fn dropping_the_adapter_stops_its_group() {
     let (process, answers, _commands) = spawn(&spec);
     let mut answers = BufReader::new(answers).lines();
     assert_eq!(answers.next().unwrap().unwrap(), "started");
-    let group = process.id() as i32;
+    let group = group_of(&process);
     drop(process);
     assert!(!process_group_alive(group));
 }

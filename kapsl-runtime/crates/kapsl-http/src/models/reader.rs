@@ -1,8 +1,9 @@
 use crate::reply::reply_into_response;
 use kapsl_core::ModelInfo;
+use kapsl_engine_core::paths::display_path;
 use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::resources::{
-    update_throughput, LifecycleStage, ModelTelemetry, Placement,
+    update_throughput, LifecycleStage, ModelTelemetry, ReplicaStatus, RunningBackend,
 };
 use kapsl_scheduler::ReplicaScheduler;
 use serde::Serialize;
@@ -34,10 +35,10 @@ impl ServingPack {
     }
 }
 
-/// Asks the runtime where the backend of a model's replica runs and where
-/// the replica is in its life, by the model's ID and the replica's.
-pub(crate) type ReplicaStateLookup =
-    Arc<dyn Fn(u32, u32) -> Option<(Placement, LifecycleStage)> + Send + Sync>;
+/// Asks the runtime where the backend of a model's replica runs, where the
+/// replica is in its life and what its backend runs in, by the model's ID and
+/// the replica's.
+pub(crate) type ReplicaStateLookup = Arc<dyn Fn(u32, u32) -> Option<ReplicaStatus> + Send + Sync>;
 
 /// One replica of a model, as the model listings show it.
 #[derive(Serialize)]
@@ -49,12 +50,42 @@ struct ReplicaView {
     stage: &'static str,
     /// Why it is restarting or failed; `null` in every other stage.
     reason: Option<String>,
+    /// The ID of the process its backend runs in, while a `process`
+    /// replica's backend runs; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    /// The container its backend runs in, while a `container` replica's
+    /// backend runs; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container: Option<ContainerView>,
+}
+
+/// The container the backend of a replica runs in.
+#[derive(Serialize)]
+struct ContainerView {
+    /// The name the engine gave it.
+    name: String,
+    /// The ID Docker gave it.
+    id: String,
+    /// Its image, as the pack's manifest names it: by digest.
+    image: String,
 }
 
 impl ReplicaView {
     /// `None` for a model that is not loaded.
     fn of(replica_state: &ReplicaStateLookup, model: &ModelInfo) -> Option<Self> {
-        let (placement, stage) = replica_state(model.base_model_id, model.replica_id)?;
+        let ReplicaStatus {
+            placement,
+            stage,
+            running,
+        } = replica_state(model.base_model_id, model.replica_id)?;
+        let (pid, container) = match running {
+            Some(RunningBackend::Process { pid }) => (Some(pid), None),
+            Some(RunningBackend::Container { name, id, image }) => {
+                (None, Some(ContainerView { name, id, image }))
+            }
+            None => (None, None),
+        };
         Some(Self {
             placement: placement.as_str(),
             stage: stage.as_str(),
@@ -62,8 +93,18 @@ impl ReplicaView {
                 LifecycleStage::Restarting(reason) | LifecycleStage::Failed(reason) => Some(reason),
                 _ => None,
             },
+            pid,
+            container,
         })
     }
+}
+
+/// The package a model was loaded from, as a person writes its path; `None`
+/// when the runtime does not know it.
+fn package_path_of(models: &ModelManager, model: &ModelInfo) -> Option<String> {
+    models
+        .model_path(model.base_model_id)
+        .map(|path| display_path(&path))
 }
 
 pub(crate) struct ModelReaderRoutesConfig {
@@ -132,6 +173,9 @@ pub(crate) fn build_model_reader_routes(
             /// Why the model's last load failed, for example a startup model
             /// that did not fit. `null` once it has loaded.
             load_error: Option<String>,
+            /// The package the model was loaded from; `null` when the
+            /// runtime does not know it.
+            package_path: Option<String>,
             /// The backend pack that serves the model; `null` for a model
             /// that is not loaded.
             backend_pack: Option<ServingPack>,
@@ -247,6 +291,7 @@ pub(crate) fn build_model_reader_routes(
                 .idle_timeout(model.base_model_id)
                 .map(|timeout| timeout.as_secs());
             let load_error = models_for_list.load_error(model.base_model_id);
+            let package_path = package_path_of(&models_for_list, &model);
             let backend_pack = ServingPack::of(&models_for_list, model.base_model_id);
             let replica = ReplicaView::of(&replica_state_for_list, &model);
             statuses.push(ModelStatus {
@@ -280,6 +325,7 @@ pub(crate) fn build_model_reader_routes(
                 stopped_for_pressure,
                 idle_unload_seconds,
                 load_error,
+                package_path,
                 backend_pack,
                 replica,
             });
@@ -340,6 +386,9 @@ pub(crate) fn build_model_reader_routes(
                     /// Why the model's last load failed; `null` once it has
                     /// loaded.
                     load_error: Option<String>,
+                    /// The package the model was loaded from; `null` when the
+                    /// runtime does not know it.
+                    package_path: Option<String>,
                     /// The backend pack that serves the model; `null` for a
                     /// model that is not loaded.
                     backend_pack: Option<ServingPack>,
@@ -463,6 +512,7 @@ pub(crate) fn build_model_reader_routes(
                             .idle_timeout(model.base_model_id)
                             .map(|timeout| timeout.as_secs());
                         let load_error = models_for_get.load_error(model.base_model_id);
+                        let package_path = package_path_of(&models_for_get, &model);
                         let backend_pack = ServingPack::of(&models_for_get, model.base_model_id);
                         let replica = ReplicaView::of(&replica_state_for_get, &model);
                         let status = ModelDetailStatus {
@@ -495,6 +545,7 @@ pub(crate) fn build_model_reader_routes(
                             stopped_for_pressure,
                             idle_unload_seconds,
                             load_error,
+                            package_path,
                             backend_pack,
                             replica,
                         };
@@ -515,12 +566,29 @@ mod tests {
     use super::{build_model_reader_routes, ModelReaderRoutesConfig, ReplicaStateLookup};
     use kapsl_core::{ModelInfo, ModelRegistry};
     use kapsl_engine_core::runtime::model::ModelManager;
-    use kapsl_engine_core::runtime::resources::{LifecycleStage, ModelTelemetry, Placement};
+    use kapsl_engine_core::runtime::resources::{
+        LifecycleStage, ModelTelemetry, Placement, ReplicaStatus, RunningBackend,
+    };
     use std::sync::Arc;
 
-    /// The model list of a runtime with one model, ID 3, whose replicas are
-    /// in `replica_state`.
-    async fn listed(replica_state: ReplicaStateLookup) -> serde_json::Value {
+    /// The reader routes of a runtime whose models are in `models` and whose
+    /// replicas are in `replica_state`.
+    fn routes(
+        models: Arc<ModelManager>,
+        replica_state: ReplicaStateLookup,
+    ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+        build_model_reader_routes(ModelReaderRoutesConfig {
+            models,
+            shared_metrics: kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(
+                prometheus::Registry::new(),
+            )),
+            telemetry: Arc::new(ModelTelemetry::default()),
+            replica_state,
+        })
+    }
+
+    /// A runtime with one model, ID 3.
+    fn echo_model() -> Arc<ModelManager> {
         let registry = Arc::new(ModelRegistry::new());
         registry.register(ModelInfo::new(
             3,
@@ -531,14 +599,16 @@ mod tests {
             "all".to_string(),
             "/models/echo/model.onnx".to_string(),
         ));
-        let routes = build_model_reader_routes(ModelReaderRoutesConfig {
-            models: ModelManager::new(registry),
-            shared_metrics: kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(
-                prometheus::Registry::new(),
-            )),
-            telemetry: Arc::new(ModelTelemetry::default()),
-            replica_state,
-        });
+        ModelManager::new(registry)
+    }
+
+    /// The model list and the page of model 3, after checking that both
+    /// say the same of its replica and its package.
+    async fn list_and_page(
+        models: Arc<ModelManager>,
+        replica_state: ReplicaStateLookup,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let routes = routes(models, replica_state);
         let mut answers = Vec::new();
         for path in ["/api/models", "/api/models/3"] {
             let response = warp::test::request()
@@ -549,9 +619,33 @@ mod tests {
             assert_eq!(response.status(), 200, "{path}");
             answers.push(serde_json::from_slice::<serde_json::Value>(response.body()).unwrap());
         }
-        // The list and the model's own page say the same of its replica.
-        assert_eq!(answers[0][0]["replica"], answers[1]["replica"]);
-        answers.remove(1)
+        let page = answers.pop().unwrap();
+        let list = answers.pop().unwrap();
+        for field in ["replica", "package_path"] {
+            assert_eq!(list[0][field], page[field], "{field}");
+        }
+        (list, page)
+    }
+
+    /// The model list of a runtime with one model, ID 3, whose replicas are
+    /// in `replica_state`.
+    async fn listed(replica_state: ReplicaStateLookup) -> serde_json::Value {
+        let (list, _) = list_and_page(echo_model(), replica_state).await;
+        list[0].clone()
+    }
+
+    fn replica(
+        placement: Placement,
+        stage: LifecycleStage,
+        running: Option<RunningBackend>,
+    ) -> ReplicaStateLookup {
+        Arc::new(move |_, _| {
+            Some(ReplicaStatus {
+                placement,
+                stage: stage.clone(),
+                running: running.clone(),
+            })
+        })
     }
 
     #[tokio::test]
@@ -560,22 +654,56 @@ mod tests {
         let seen = Arc::clone(&asked);
         let ready = listed(Arc::new(move |model_id, replica_id| {
             seen.lock().unwrap().push((model_id, replica_id));
-            Some((Placement::Process, LifecycleStage::Ready))
+            Some(ReplicaStatus {
+                placement: Placement::Process,
+                stage: LifecycleStage::Ready,
+                running: Some(RunningBackend::Process { pid: 4242 }),
+            })
         }))
         .await;
         assert_eq!(
             ready["replica"],
-            serde_json::json!({ "placement": "process", "stage": "ready", "reason": null })
+            serde_json::json!({
+                "placement": "process",
+                "stage": "ready",
+                "reason": null,
+                "pid": 4242
+            })
         );
         // Each page asked for the replica of the entry it shows.
         assert_eq!(*asked.lock().unwrap(), [(3, 0), (3, 0)]);
 
-        let restarting = listed(Arc::new(|_, _| {
-            Some((
-                Placement::Container,
-                LifecycleStage::Restarting("the backend exited".to_string()),
-            ))
-        }))
+        let in_container = listed(replica(
+            Placement::Container,
+            LifecycleStage::Ready,
+            Some(RunningBackend::Container {
+                name: "kapsl-17-1a2b-0".to_string(),
+                id: "4".repeat(64),
+                image: "ghcr.io/kapsl-runtime/kapsl-backend@sha256:abc".to_string(),
+            }),
+        ))
+        .await;
+        assert_eq!(
+            in_container["replica"],
+            serde_json::json!({
+                "placement": "container",
+                "stage": "ready",
+                "reason": null,
+                "container": {
+                    "name": "kapsl-17-1a2b-0",
+                    "id": "4".repeat(64),
+                    "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:abc"
+                }
+            })
+        );
+
+        // A backend that is not running has no process or container, and a
+        // native one never has: the fields are left out, as before.
+        let restarting = listed(replica(
+            Placement::Container,
+            LifecycleStage::Restarting("the backend exited".to_string()),
+            None,
+        ))
         .await;
         assert_eq!(
             restarting["replica"],
@@ -585,10 +713,33 @@ mod tests {
                 "reason": "the backend exited"
             })
         );
+        let native = listed(replica(Placement::Native, LifecycleStage::Ready, None)).await;
+        assert_eq!(
+            native["replica"],
+            serde_json::json!({ "placement": "native", "stage": "ready", "reason": null })
+        );
 
         // No pack host runs a replica of a model that is not loaded.
         let stopped = listed(Arc::new(|_, _| None)).await;
         assert!(stopped.as_object().unwrap()["replica"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_model_names_the_package_it_was_loaded_from() {
+        let unknown = listed(Arc::new(|_, _| None)).await;
+        assert!(unknown.as_object().unwrap()["package_path"].is_null());
+
+        let models = echo_model();
+        models.record_load_failure(
+            3,
+            Some(std::path::PathBuf::from("/models/echo.aimod")),
+            "does not fit".to_string(),
+        );
+        let (_, page) = list_and_page(models, Arc::new(|_, _| None)).await;
+        // The package, not the model file the registry lists.
+        assert_eq!(page["package_path"], "/models/echo.aimod");
+        assert_eq!(page["model_path"], "/models/echo/model.onnx");
+        assert_eq!(page["load_error"], "does not fit");
     }
 
     /// `kapsl try` picks its request from these fields, so a model that lost
@@ -613,14 +764,7 @@ mod tests {
                 Some("audio".to_string()),
             ),
         );
-        let routes = build_model_reader_routes(ModelReaderRoutesConfig {
-            models: ModelManager::new(registry),
-            shared_metrics: kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(
-                prometheus::Registry::new(),
-            )),
-            telemetry: Arc::new(ModelTelemetry::default()),
-            replica_state: Arc::new(|_, _| None),
-        });
+        let routes = routes(ModelManager::new(registry), Arc::new(|_, _| None));
         let response = warp::test::request()
             .method("GET")
             .path("/api/models")

@@ -130,7 +130,30 @@ says where the backend of that replica runs (`placement`: `native`, `process`
 or `container`, see [Where a backend runs](configuration.md#where-a-backend-runs))
 and where the replica is in its life (`stage`: `starting`, `ready`,
 `restarting`, `idle`, `stopping`, `gone` or `failed`, with the `reason` when
-it is restarting or failed); it is `null` for a model that is not loaded. A model
+it is restarting or failed); it is `null` for a model that is not loaded.
+While its backend runs, a `process` replica also has the `pid` of the
+backend's process, and a `container` replica has `container`: its `name`,
+its Docker `id` and its `image` as the pack's manifest names it, by digest.
+Both are left out for a `native` replica and while the backend is
+restarting, failed or stopped. For example:
+
+```json
+{"placement": "process", "stage": "ready", "reason": null, "pid": 48213}
+```
+
+```json
+{
+  "placement": "container", "stage": "ready", "reason": null,
+  "container": {
+    "name": "kapsl-812-18f3a9c2b1d4e000-0",
+    "id": "4f1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d5e4f30211a0b9c8d7e6f5a4b3",
+    "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:<digest>"
+  }
+}
+```
+
+`package_path` is the package the model was loaded from, `null` when the
+runtime does not know it; `model_path` is the model file inside it. A model
 gets no more replicas than its backend pack's manifest allows
 (`limits.replicas`). The scaling policy body and its
 defaults are in [Model Packaging](model-packaging.md#auto-scaling-policy).

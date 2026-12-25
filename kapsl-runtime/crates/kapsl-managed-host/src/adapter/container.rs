@@ -24,7 +24,7 @@ use super::process::{
 };
 use super::session::blocking;
 use kapsl_docker::ContainerState;
-use kapsl_engine_core::runtime::resources::Placement;
+use kapsl_engine_core::runtime::resources::{Placement, RunningBackend};
 use parking_lot::Mutex;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -93,6 +93,8 @@ impl ContainerLauncher {
         let adapter = ContainerAdapter {
             docker: self.docker.clone(),
             id,
+            name,
+            image: self.image.clone(),
             label: spec.label.clone(),
             stop_grace: spec.stop_grace,
             state: Mutex::new(AdapterState {
@@ -198,6 +200,9 @@ fn container_name() -> String {
 struct ContainerAdapter {
     docker: Docker,
     id: String,
+    name: String,
+    /// The image, as the pack's manifest names it.
+    image: String,
     label: String,
     stop_grace: Duration,
     state: Mutex<AdapterState>,
@@ -234,6 +239,14 @@ impl RunningAdapter for ContainerAdapter {
 
     fn stop(&self) -> bool {
         blocking(|| self.stop_and_remove())
+    }
+
+    fn running(&self) -> Option<RunningBackend> {
+        Some(RunningBackend::Container {
+            name: self.name.clone(),
+            id: self.id.clone(),
+            image: self.image.clone(),
+        })
     }
 }
 

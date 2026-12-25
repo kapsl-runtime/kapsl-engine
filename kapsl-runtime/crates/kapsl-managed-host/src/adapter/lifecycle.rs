@@ -7,7 +7,7 @@
 
 use super::replica::ManagedReplica;
 use kapsl_engine_core::runtime::resources::{
-    LifecycleStage, Placement, ReplicaLifecycle, TearDown,
+    LifecycleStage, Placement, ReplicaLifecycle, RunningBackend, TearDown,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -57,6 +57,10 @@ impl ReplicaLifecycle for ManagedLifecycle {
 
     fn stage(&self) -> LifecycleStage {
         self.replica.stage()
+    }
+
+    fn running(&self) -> Option<RunningBackend> {
+        self.replica.running()
     }
 
     /// Stop the adapter and everything it started. Nothing of a process is
