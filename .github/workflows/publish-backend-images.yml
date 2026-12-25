@@ -1,0 +1,70 @@
+name: Publish backend images
+
+# Publishes the container images of the managed packs of a release that is
+# out. The pack build (build-linux-accelerators.yml, job backend-images)
+# built and checked each image and pushed it to the private
+# ghcr.io/kapsl-runtime/kapsl-backend-staging. This copies it, digest
+# unchanged, to ghcr.io/kapsl-runtime/kapsl-backend, a public package, as
+# <version>-<backend>-<profile>. The beta and stable pipelines call it once
+# their release is published, as they publish the engine image.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The published release version
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  packages: write
+
+jobs:
+  copy:
+    name: Publish the backend images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Nothing installs the images yet, so a failure here does not undo a
+    # release that is already out.
+    continue-on-error: true
+    env:
+      KAPSL_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download the image records of this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: backend-image-*-${{ github.sha }}
+          path: records
+          merge-multiple: true
+
+      - name: Install skopeo
+        shell: bash
+        run: command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+
+      - name: Log in to ghcr.io
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Copy each image to its release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          records=(records/*.image.json)
+          for record in "${records[@]}"; do
+            .github/scripts/publish-backend-image.sh "$record"
+          done
+          if [ "${#records[@]}" -gt 0 ]; then
+            { echo '```json'; cat "${records[@]}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Every managed pack has an image; a missing record is one whose
+          # build failed in the pack build.
+          if [ "${#records[@]}" -ne 4 ]; then
+            echo "Expected the images of 4 managed packs, found ${#records[@]} records" >&2
+            exit 1
+          fi

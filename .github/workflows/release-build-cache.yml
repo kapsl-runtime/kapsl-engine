@@ -20,6 +20,12 @@ concurrency:
 jobs:
   warm:
     if: github.ref == 'refs/heads/main'
+    # GitHub checks a reusable workflow's permissions before any job runs, so
+    # this grants what the image job asks for, though cache_only skips it.
+    permissions:
+      contents: read
+      actions: read
+      packages: write
     uses: ./.github/workflows/build-linux-accelerators.yml
     with:
       cache_only: true

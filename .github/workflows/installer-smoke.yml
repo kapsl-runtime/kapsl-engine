@@ -96,6 +96,7 @@ on:
       - ".github/scripts/test-managed-transformers-release-contract.sh"
       - ".github/transformers-integration.lock"
       - ".github/scripts/build-backend-image.sh"
+      - ".github/scripts/publish-backend-image.sh"
       - "docker/backend/**"
       - ".github/scripts/managed_vllm_gpu_conformance.py"
       - ".github/scripts/test_managed_vllm_gpu_conformance.py"
@@ -109,6 +110,7 @@ on:
       - ".github/workflows/beta-runtime-installers.yml"
       - ".github/workflows/build-linux-accelerators.yml"
       - ".github/workflows/release-build-cache.yml"
+      - ".github/workflows/publish-backend-images.yml"
       - ".github/actions/cache-rust-build/**"
       - ".github/scripts/release_build_inputs.py"
       - ".github/scripts/preflight_release_environment.py"
@@ -286,6 +288,7 @@ jobs:
           bash -n .github/scripts/verify-transformers-integration-checkout.sh
           bash -n .github/scripts/test-managed-transformers-release-contract.sh
           bash -n .github/scripts/build-backend-image.sh
+          bash -n .github/scripts/publish-backend-image.sh
           bash -n .github/scripts/test-generate-backend-index.sh
           bash -n .github/scripts/verify-public-backend-release.sh
           python3 -m py_compile .github/scripts/generate-backend-index.py

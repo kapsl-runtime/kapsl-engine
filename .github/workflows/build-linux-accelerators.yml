@@ -313,16 +313,24 @@ jobs:
           overwrite: true
 
   # The container image of each managed pack, built from the pack this run
-  # packaged (docker/backend/Dockerfile) and run the way the engine starts a
-  # container pack. On the runner itself, where Docker is. The images are not
-  # pushed yet and nothing uses them, so a failure here does not stop a release.
+  # packaged (docker/backend/Dockerfile), run the way the engine starts a
+  # container pack, and pushed to the private
+  # ghcr.io/kapsl-runtime/kapsl-backend-staging. Once the release is out,
+  # publish-backend-images.yml copies it, digest unchanged, to the public
+  # ghcr.io/kapsl-runtime/kapsl-backend. The digest is known here, before the
+  # release is signed. On the runner itself, where Docker is. Nothing installs
+  # the images yet, so a failure here does not stop a release.
   backend-images:
-    name: Build the ${{ matrix.component }} image
+    name: Build and stage the ${{ matrix.component }} image
     needs: [prepare, components]
     if: '!inputs.cache_only'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -359,14 +367,33 @@ jobs:
           name: build-cuda-${{ matrix.component }}-${{ github.sha }}
           path: ${{ env.KAPSL_BACKEND_IMAGE_WORK_DIR }}/pack
 
-      - name: Build and check the ${{ matrix.component }} image
+      - name: Log in to ghcr.io
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build, check and stage the ${{ matrix.component }} image
+        shell: bash
+        env:
+          KAPSL_BACKEND_IMAGE_PUSH: "1"
         run: |
           set -euo pipefail
           .github/scripts/build-backend-image.sh \
             "$KAPSL_BACKEND_IMAGE_WORK_DIR/pack/${{ matrix.archive }}-${KAPSL_VERSION}-linux-x86_64.tar.gz" \
             "${{ matrix.backend }}" "${{ matrix.profile }}"
           { echo '```json'; cat dist/*.image.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The record names the image by digest, for publication and for the
+      # manifest of a container pack.
+      - name: Keep the image record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-image-${{ matrix.component }}-${{ github.sha }}
+          path: dist/*.image.json
+          if-no-files-found: error
+          retention-days: ${{ inputs.stable_release && 7 || 1 }}
+          overwrite: true
 
   # The ONNX Runtime CUDA and TensorRT packs of a beta. They run on the host, not
   # in the CUDA container: the pinned integrations tooling collects the CUDA and
