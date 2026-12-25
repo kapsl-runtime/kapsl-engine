@@ -35,24 +35,40 @@ pub(crate) struct Cli {
     pub(crate) run: Args,
 }
 
+impl Cli {
+    /// The command typed, with a `--yes` typed before it, as in
+    /// `kapsl --yes build`, given to it: the engine images start every
+    /// command that way, so a container never asks. `kapsl --yes run` needs
+    /// nothing here: the runtime reads its command line again, `--yes` with
+    /// it.
+    pub(crate) fn into_command(self) -> Option<KapslCommand> {
+        let Self { mut command, run } = self;
+        if let Some(KapslCommand::Build(build)) = &mut command {
+            build.yes |= run.yes;
+        }
+        command
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum KapslCommand {
     /// Start the inference server and load one or more model packages
     ///
-    /// At a terminal, `kapsl run` asks what its options and the packages'
-    /// metadata leave open: the model when none is named (a package or
-    /// bundle in the current directory, or none), the serving backend and
-    /// where it runs, and the HTTP port. It then prints the command line that
-    /// starts the same runtime without questions. --yes or KAPSL_YES asks
-    /// nothing; in a pipe, on CI or under a service nothing is asked.
+    /// At a terminal, `kapsl run` with no model asks which to start (a
+    /// package or bundle in the current directory, or none), then the serving
+    /// backend and where it runs when neither the options nor the package's
+    /// metadata names them, and the HTTP port. It then prints the command
+    /// line that starts the same runtime without questions. A run that names
+    /// its model asks nothing, nor does one with --yes, in a pipe, on CI or
+    /// under a service.
     Run(Args),
     /// Package a model file or directory into a portable .aimod archive
     ///
     /// At a terminal, `kapsl build` asks what its options and the context's
     /// metadata.json leave open, each question with the answer it would take
     /// marked first, then prints the command line that builds the same
-    /// package without questions. --yes or KAPSL_YES takes the marked
-    /// answers; in a pipe or on CI nothing is asked.
+    /// package without questions. --yes takes the marked answers; in a pipe
+    /// or on CI nothing is asked.
     Build(BuildCommandArgs),
     /// Create a self-contained model and backend bundle for offline deployment
     Bundle(BundleCommandArgs),

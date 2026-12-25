@@ -3,22 +3,20 @@
 //! placement questions, and the command line that does the same without
 //! questions.
 
-use crate::app::config::constants::YES_ENV;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_backend_host::BackendOffer;
-use kapsl_engine_core::runtime::config::env_flag;
 use kapsl_engine_core::runtime::model::BackendRequest;
 use kapsl_engine_core::runtime::resources::Placement;
 use kapsl_terminal::prompt::{self, Choice, PromptError};
 use kapsl_terminal::{run_with_loading, Ansi};
 
-/// Whether a command may ask its questions: not with `--yes` (`yes`) or
-/// `KAPSL_YES`, and only when standard input and standard error are both
-/// terminals. Anywhere else, in a pipe, on CI or under a service, a command
-/// asks nothing and does what it did before it had questions.
+/// Whether a command may ask its questions: not with `--yes` (`yes`), and
+/// only when standard input and standard error are both terminals. Anywhere
+/// else, in a pipe, on CI or under a service, a command asks nothing and does
+/// what it did before it had questions.
 pub(crate) fn may_ask(yes: bool) -> bool {
-    !yes && !env_flag(YES_ENV) && prompt::can_ask()
+    !yes && prompt::can_ask()
 }
 
 /// The answer of a question, or the error that ends the command: Esc or

@@ -3,9 +3,9 @@
 The runtime is configured with `kapsl run` flags and environment variables.
 Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 `kapsl run`, except that `kapsl` alone at a terminal prints the help, and
-`kapsl run --help` lists every flag. At a terminal, `kapsl run` asks for the
-model, serving backend, placement and HTTP port that its flags and the
-packages leave open; see the
+`kapsl run --help` lists every flag. At a terminal, `kapsl run` with no model
+asks which to start, then the serving backend, placement and HTTP port that
+its flags and the package leave open; see the
 [CLI user guide](../../docs/kapsl-cli-user-guide.md#run-models-kapsl-run).
 
 ## CLI flags
@@ -35,7 +35,7 @@ packages leave open; see the
 | `--reclaim-idle-floor-seconds`, `--preempt-grace-seconds`, `--reclaim-on-pressure` | `300`, `30`, off | See [Releasing memory when it is short](#releasing-memory-when-it-is-short). |
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
-| `-y, --yes` | off | Ask nothing at a terminal (`KAPSL_YES=1`). Without a terminal nothing is asked anyway. |
+| `-y, --yes` | off | Ask nothing at a terminal; also taken before any command, as in `kapsl --yes run`. Without a terminal nothing is asked anyway. |
 
 ONNX models run on the `onnx` backend pack. It takes its ONNX Runtime
 settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
@@ -91,7 +91,6 @@ variables is set; a removed flag is refused as an unknown argument.
 | `KAPSL_LLM_ISOLATE_PROCESS` | `1` runs the backend of each model whose pack brings a library in a process of its own, as `placement: process` does; `0` turns that off even when the package asks for it. See [Where a backend runs](#where-a-backend-runs). |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Reject `media` payloads; clients must send tensors. |
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
-| `KAPSL_YES` | `1` asks no questions at a terminal, as `--yes` does for `kapsl run` and `kapsl build`. The Docker images set it. |
 
 Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 `KAPSL_LAZY_BACKENDS`, and index and key overrides) are listed in

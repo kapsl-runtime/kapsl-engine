@@ -39,10 +39,7 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn run() -> Result<(), DynError> {
     let raw_argv: Vec<String> = std::env::args().collect();
-    let Cli {
-        command,
-        run: _legacy_run_args,
-    } = Cli::parse_from(&raw_argv);
+    let command = Cli::parse_from(&raw_argv).into_command();
     if !matches!(command, Some(KapslCommand::Run(_)) | None) {
         observability::init()?;
     }
@@ -73,8 +70,9 @@ async fn run() -> Result<(), DynError> {
 
     let runtime_argv = runtime_argv_from_invocation(&raw_argv);
     let (mut args, matches) = parse_runtime_args_and_matches(&runtime_argv)?;
-    // At a terminal the run asks what its options and packages leave open;
-    // in a pipe, under a service or with --yes it asks nothing.
+    // At a terminal a run that names no model asks which to start, and what
+    // its options and packages leave open; in a pipe, under a service or with
+    // --yes it asks nothing.
     if may_ask(args.yes) {
         let port_given = arg_user_supplied(&matches, "metrics_port");
         let typed = runtime_argv.get(1..).unwrap_or_default();

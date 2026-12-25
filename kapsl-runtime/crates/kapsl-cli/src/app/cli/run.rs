@@ -243,8 +243,9 @@ pub(crate) struct Args {
     pub(crate) kv_compression_bits: Option<u8>,
 
     /// Ask nothing and start with what the options and the packages say, as
-    /// in a pipe or under a service. Without it, `kapsl run` at a terminal
-    /// asks what they leave open. Also read from KAPSL_YES.
+    /// in a pipe or under a service. Without it, `kapsl run` with no model
+    /// asks at a terminal. Before a command, as in `kapsl --yes build`, it is
+    /// that command's --yes.
     #[arg(short = 'y', long)]
     pub(crate) yes: bool,
 }

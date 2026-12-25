@@ -21,6 +21,3 @@ pub(crate) const FAIL_FAST_ENV: &str = "KAPSL_FAIL_FAST";
 pub(crate) const RECLAIM_IDLE_FLOOR_SECONDS_ENV: &str = "KAPSL_RECLAIM_IDLE_FLOOR_SECONDS";
 pub(crate) const RECLAIM_ON_PRESSURE_ENV: &str = "KAPSL_RECLAIM_ON_PRESSURE";
 pub(crate) const PREEMPT_GRACE_SECONDS_ENV: &str = "KAPSL_PREEMPT_GRACE_SECONDS";
-
-// Questions at the terminal: `--yes` of `kapsl run` and `kapsl build`.
-pub(crate) const YES_ENV: &str = "KAPSL_YES";

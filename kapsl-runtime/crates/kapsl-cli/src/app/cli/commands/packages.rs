@@ -74,7 +74,6 @@ pub(crate) struct BuildCommandArgs {
     pub(crate) metadata_json: Option<String>,
 
     /// Take the preselected answer of every question instead of asking.
-    /// Also read from KAPSL_YES.
     #[arg(short = 'y', long)]
     pub(crate) yes: bool,
 }

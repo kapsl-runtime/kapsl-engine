@@ -17,13 +17,18 @@ pub(crate) fn parse_runtime_args_and_matches(
     Ok((args, matches))
 }
 
+/// The command line the runtime reads: the invocation without its `run`
+/// command word, which may follow a `--yes` typed before the command
+/// (`kapsl --yes run ...`, as the engine images start every command).
 pub(crate) fn runtime_argv_from_invocation(raw_argv: &[String]) -> Vec<String> {
-    if matches!(raw_argv.get(1).map(String::as_str), Some("run")) {
-        let mut runtime_argv = Vec::with_capacity(raw_argv.len().saturating_sub(1));
-        runtime_argv.push(raw_argv[0].clone());
-        runtime_argv.extend(raw_argv.iter().skip(2).cloned());
-        runtime_argv
-    } else {
-        raw_argv.to_vec()
+    let before_command = raw_argv
+        .iter()
+        .skip(1)
+        .take_while(|word| matches!(word.as_str(), "-y" | "--yes"))
+        .count();
+    let mut runtime_argv = raw_argv.to_vec();
+    if raw_argv.get(1 + before_command).map(String::as_str) == Some("run") {
+        runtime_argv.remove(1 + before_command);
     }
+    runtime_argv
 }

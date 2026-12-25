@@ -1,18 +1,20 @@
-//! The guided `kapsl run`. At a terminal, the run asks what its options and
-//! the packages leave open, one question at a time, as the guided
-//! `kapsl build` does: the model when none is named, the serving backend and
-//! where it runs, and the HTTP port. An option answers before the package's
-//! `metadata.serving`, and the package before the default; a question either
-//! answers is not asked, nor one with a single answer. The port is asked only
-//! along with another question, so a run whose options and packages answer
-//! everything starts without a question, as before. Then the run shows what
-//! it starts and the command line that starts the same runtime without
+//! The guided `kapsl run`. At a terminal, a run that names no model asks
+//! which to start, one question at a time, as the guided `kapsl build` does:
+//! a package or bundle in the current directory, or none. Then, for the
+//! packages picked, the serving backend and where it runs, and the HTTP port.
+//! An option answers before the package's `metadata.serving`; a question
+//! either answers is not asked, nor one with a single answer. Then the run
+//! shows what it starts and the command line that starts the same runtime
+//! without questions.
+//!
+//! A run that names its model on the command line asks nothing: what the
+//! options and the package leave open is `auto`, as before the run had
 //! questions.
 //!
-//! `--serving-backend` and `--placement` apply to every model given on the
-//! command line, so with several models those questions are asked for all of
-//! them at once: only when none of their packages names an answer, and only
-//! with the answers that suit them all.
+//! `--serving-backend` and `--placement` apply to every model of the run, so
+//! with several models picked those questions are asked for all of them at
+//! once: only when none of their packages names an answer, and only with the
+//! answers that suit them all.
 //!
 //! The plain functions here decide which questions are asked, with which
 //! answers; only [`guide_run`] talks to the terminal.
@@ -116,18 +118,19 @@ enum Question {
     Port,
 }
 
-/// The questions `given` and the models of the run (`inputs`) leave open, in
-/// the order they are asked. The serving backend is open when neither an
-/// option nor a package names one; the placement when neither names one and
-/// no model runs under `auto`, which leaves the placement to the load.
-/// Neither is asked of a run with an offline bundle. The port is open only
-/// along with another question.
-fn open_questions(given: &Given, inputs: &[RunInput]) -> Vec<Question> {
-    let mut open = Vec::new();
-    if !given.models {
-        open.push(Question::Model);
+/// The questions of a run, in the order they are asked. A run whose command
+/// line (`given`) names a model is asked nothing. One that names none is
+/// asked the model; then, for the models picked (`picked`), the serving
+/// backend when neither an option nor a package names one, and the placement
+/// when neither names one and no model runs under `auto`, which leaves the
+/// placement to the load. Neither is asked of a run with an offline bundle.
+/// Last the HTTP port, unless `--metrics-port` is given.
+fn open_questions(given: &Given, picked: &[RunInput]) -> Vec<Question> {
+    if given.models {
+        return Vec::new();
     }
-    let packages: Option<Vec<(&Option<BackendRequest>, &Option<Placement>)>> = inputs
+    let mut open = vec![Question::Model];
+    let packages: Option<Vec<(&Option<BackendRequest>, &Option<Placement>)>> = picked
         .iter()
         .map(|input| match input {
             RunInput::Package {
@@ -151,14 +154,15 @@ fn open_questions(given: &Given, inputs: &[RunInput]) -> Vec<Question> {
             open.push(Question::Placement);
         }
     }
-    if !given.port && !open.is_empty() {
+    if !given.port {
         open.push(Question::Port);
     }
     open
 }
 
-/// Ask what `args` and its packages leave open and fill it into `args`, so
-/// that the run that follows asks nothing, then show the run and its command
+/// Ask the model of a run whose command line names none, then what the
+/// options and the packages picked leave open, and fill it into `args`, so
+/// that the run that follows asks nothing; then show the run and its command
 /// line. `typed` is what was typed after `kapsl run`, and `port_given` says
 /// whether it gives `--metrics-port`. Esc or Ctrl-C ends the command before
 /// anything starts.
@@ -168,39 +172,35 @@ pub(crate) fn guide_run(
     port_given: bool,
 ) -> Result<(), DynError> {
     let given = Given::of(args, port_given);
-    let mut asked = false;
-
-    // The models, when the command line names none: the packages and
-    // bundles in the current directory. With none there the run starts with
-    // no model, as before.
-    let mut picked = Vec::new();
-    if open_questions(&given, &[]).contains(&Question::Model) {
-        let found = run_inputs_in(Path::new("."));
-        let noted: Vec<(String, String)> = found
-            .iter()
-            .map(|file| {
-                let path = Path::new(file);
-                (file.clone(), RunInput::read(path).note(path))
-            })
-            .collect();
-        let choices = model_choices(&noted);
-        if choices.len() > 1 {
-            let index = ask(prompt::select("Model to run", &choices, 0))?;
-            asked = true;
-            picked = models_picked(&found, index);
-            args.input.clone_from(&picked);
-        }
+    if open_questions(&given, &[]).is_empty() {
+        // The command line names the model: the run starts as it did before
+        // it had questions.
+        return Ok(());
     }
+    // The packages and bundles in the current directory. With none there the
+    // run starts with no model, as before.
+    let found = run_inputs_in(Path::new("."));
+    if found.is_empty() {
+        return Ok(());
+    }
+    let read: Vec<RunInput> = found
+        .iter()
+        .map(|file| RunInput::read(Path::new(file)))
+        .collect();
+    let noted: Vec<(String, String)> = found
+        .iter()
+        .zip(&read)
+        .map(|(file, input)| (file.clone(), input.note(Path::new(file))))
+        .collect();
+    let index = ask(prompt::select("Model to run", &model_choices(&noted), 0))?;
+    let picked: Vec<PathBuf> = models_picked(&found, index)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let inputs = models_picked(&read, index);
+    args.input.clone_from(&picked);
 
-    let models = run_models(args);
-    let inputs: Vec<RunInput> = models.iter().map(|model| RunInput::read(model)).collect();
-    let open = open_questions(
-        &Given {
-            models: true,
-            ..given.clone()
-        },
-        &inputs,
-    );
+    let open = open_questions(&given, &inputs);
     let backend_open = open.contains(&Question::ServingBackend);
     let placement_open = open.contains(&Question::Placement);
     if backend_open || placement_open {
@@ -235,7 +235,6 @@ pub(crate) fn guide_run(
                 let choices = backend_choices(&common_offers(&placed), None);
                 if choices.len() > 1 {
                     let index = ask(prompt::select("Serving backend", &choices, 0))?;
-                    asked = true;
                     // `auto` is what the run takes without the question.
                     args.serving_backend = match BackendRequest::parse(&choices[index].label)
                         .map_err(dyn_error_from_message)?
@@ -257,19 +256,12 @@ pub(crate) fn guide_run(
                 if let Some(placements) = run_placement_choices(&backends) {
                     let choices = placement_answers(&placements);
                     let index = ask(prompt::select("Placement", &choices, 0))?;
-                    asked = true;
                     args.placement = Some(placements[index]);
                 }
             }
         }
     }
-
-    if !asked {
-        // The options and the packages answered every question: the run
-        // starts as it would without questions.
-        return Ok(());
-    }
-    if !given.port {
+    if open.contains(&Question::Port) {
         let port = ask(prompt::input(
             "HTTP port",
             &args.metrics_port.to_string(),
@@ -282,7 +274,7 @@ pub(crate) fn guide_run(
 
     let ansi = Ansi::new();
     eprintln!();
-    for line in summary_lines(args, &models, &inputs) {
+    for line in summary_lines(args, &picked, &inputs) {
         eprintln!("  {line}");
     }
     eprintln!();
@@ -306,12 +298,6 @@ fn port_check(answer: &str) -> Result<(), String> {
         Ok(port) if port > 0 => Ok(()),
         _ => Err("A port is a number from 1 to 65535.".to_string()),
     }
-}
-
-/// The models a run loads, in the order it loads them: `--model`, then the
-/// positional ones.
-fn run_models(args: &Args) -> Vec<PathBuf> {
-    args.model.iter().chain(&args.input).cloned().collect()
 }
 
 /// The packages and offline bundles in `directory` that a run can start
@@ -355,13 +341,12 @@ fn model_choices(found: &[(String, String)]) -> Vec<Choice> {
     choices
 }
 
-/// The models the answer at `index` of [`model_choices`] names.
-fn models_picked(found: &[String], index: usize) -> Vec<PathBuf> {
+/// What the answer at `index` of [`model_choices`] picks of what was `found`
+/// in the directory: one of them, all of them, or none.
+fn models_picked<T: Clone>(found: &[T], index: usize) -> Vec<T> {
     match found.get(index) {
-        Some(file) => vec![PathBuf::from(file)],
-        None if index == found.len() && found.len() > 1 => {
-            found.iter().map(PathBuf::from).collect()
-        }
+        Some(one) => vec![one.clone()],
+        None if index == found.len() && found.len() > 1 => found.to_vec(),
         None => Vec::new(),
     }
 }
@@ -525,84 +510,84 @@ mod tests {
     }
 
     #[test]
-    fn a_run_whose_options_and_packages_answer_everything_is_asked_nothing() {
-        let named = package(Some("llama-cpp"), Some(Placement::Native));
-        // The package names its backend and placement; the port is not asked
-        // on its own.
-        assert!(open_questions(&given(&["qwen.aimod"]), &[named]).is_empty());
-        // Options answer for a package that names nothing.
+    fn a_run_that_names_its_model_is_asked_nothing() {
+        // What the package leaves open is auto, as before the run had
+        // questions, and the port is not asked on its own.
         let open = package(None, None);
-        let options = given(&[
-            "qwen.aimod",
-            "--serving-backend",
-            "vllm",
-            "--placement",
-            "process",
-        ]);
-        assert!(open_questions(&options, &[open.clone()]).is_empty());
-        // Under auto the load chooses the placement.
-        let auto = given(&["qwen.aimod", "--serving-backend", "auto"]);
-        assert!(open_questions(&auto, &[open.clone()]).is_empty());
-        assert!(open_questions(&given(&["qwen.aimod"]), &[package(Some("auto"), None)]).is_empty());
-        // An offline bundle brings its backends.
+        for named in [
+            &["qwen.aimod"][..],
+            &["--model", "qwen.aimod"],
+            &["qwen.aimod", "--placement", "process"],
+            &["--", "qwen.aimod"],
+        ] {
+            assert!(open_questions(&given(named), &[]).is_empty(), "{named:?}");
+            assert!(
+                open_questions(&given(named), &[open.clone()]).is_empty(),
+                "{named:?}"
+            );
+        }
         assert!(open_questions(&given(&["qwen.kapsl-bundle"]), &[RunInput::Fixed]).is_empty());
-        assert!(open_questions(
-            &given(&["a.aimod", "b.kapsl-bundle"]),
-            &[open, RunInput::Fixed]
-        )
-        .is_empty());
     }
 
     #[test]
-    fn only_what_options_and_packages_leave_open_is_asked() {
-        // No model named: the model, and the port along with it.
-        assert_eq!(
-            open_questions(&given(&[]), &[]),
-            [Question::Model, Question::Port]
-        );
+    fn a_run_that_names_no_model_asks_what_options_and_packages_leave_open() {
+        use super::Question::{Model, Port, ServingBackend};
+        let placement = Question::Placement;
+        // Nothing picked yet: the model, and the port along with it.
+        assert_eq!(open_questions(&given(&[]), &[]), [Model, Port]);
         assert_eq!(
             open_questions(&given(&["--metrics-port", "8080"]), &[]),
-            [Question::Model]
+            [Model]
         );
+        // A package picked that names nothing.
         let open = package(None, None);
         assert_eq!(
-            open_questions(&given(&["qwen.aimod"]), &[open.clone()]),
-            [
-                Question::ServingBackend,
-                Question::Placement,
-                Question::Port
-            ]
+            open_questions(&given(&[]), &[open.clone()]),
+            [Model, ServingBackend, placement, Port]
         );
-        // The package names its backend, not where it runs.
+        // The package names its backend and where it runs, or its backend
+        // only.
+        let named = package(Some("llama-cpp"), Some(Placement::Native));
+        assert_eq!(open_questions(&given(&[]), &[named]), [Model, Port]);
         let llama = package(Some("llama-cpp"), None);
         assert_eq!(
-            open_questions(&given(&["qwen.aimod"]), &[llama.clone()]),
-            [Question::Placement, Question::Port]
+            open_questions(&given(&[]), &[llama.clone()]),
+            [Model, placement, Port]
         );
         // An option stands over the package.
-        let vllm = given(&["qwen.aimod", "--serving-backend", "vllm"]);
+        let vllm = given(&["--serving-backend", "vllm"]);
         assert_eq!(
             open_questions(&vllm, &[llama.clone()]),
-            [Question::Placement, Question::Port]
+            [Model, placement, Port]
         );
-        let placed = given(&["qwen.aimod", "--placement", "process"]);
+        let placed = given(&["--placement", "process"]);
         assert_eq!(
             open_questions(&placed, &[open.clone()]),
-            [Question::ServingBackend, Question::Port]
+            [Model, ServingBackend, Port]
+        );
+        let both = given(&["--serving-backend", "vllm", "--placement", "process"]);
+        assert_eq!(open_questions(&both, &[open.clone()]), [Model, Port]);
+        // Under auto the load chooses the placement.
+        let auto = given(&["--serving-backend", "auto"]);
+        assert_eq!(open_questions(&auto, &[open.clone()]), [Model, Port]);
+        assert_eq!(
+            open_questions(&given(&[]), &[package(Some("auto"), None)]),
+            [Model, Port]
+        );
+        // An offline bundle brings its backends.
+        assert_eq!(
+            open_questions(&given(&[]), &[open.clone(), RunInput::Fixed]),
+            [Model, Port]
         );
         // --serving-backend would replace what one package names for the
         // other too, so the backend is asked only when no package names one.
         assert_eq!(
-            open_questions(&given(&["a.aimod", "b.aimod"]), &[open.clone(), llama]),
-            [Question::Placement, Question::Port]
+            open_questions(&given(&[]), &[open.clone(), llama]),
+            [Model, placement, Port]
         );
         assert_eq!(
-            open_questions(&given(&["a.aimod", "b.aimod"]), &[open.clone(), open]),
-            [
-                Question::ServingBackend,
-                Question::Placement,
-                Question::Port
-            ]
+            open_questions(&given(&[]), &[open.clone(), open]),
+            [Model, ServingBackend, placement, Port]
         );
     }
 
@@ -713,17 +698,14 @@ mod tests {
             ["A.KAPSL-BUNDLE", "b.aimod", "all", "none"]
         );
         assert_eq!(choices[2].note, "the 2 above");
-        assert_eq!(models_picked(&found, 1), [PathBuf::from("b.aimod")]);
-        assert_eq!(
-            models_picked(&found, 2),
-            [PathBuf::from("A.KAPSL-BUNDLE"), PathBuf::from("b.aimod")]
-        );
+        assert_eq!(models_picked(&found, 1), ["b.aimod"]);
+        assert_eq!(models_picked(&found, 2), ["A.KAPSL-BUNDLE", "b.aimod"]);
         assert!(models_picked(&found, 3).is_empty());
-        // One file: it, or no model. Nothing found: no question.
+        // One file: it, or no model.
         let one = &noted[1..];
         assert_eq!(labels(&model_choices(one)), ["b.aimod", "none"]);
+        assert_eq!(models_picked(&found[1..], 0), ["b.aimod"]);
         assert!(models_picked(&found[1..], 1).is_empty());
-        assert_eq!(labels(&model_choices(&[])), ["none"]);
     }
 
     #[test]
@@ -776,7 +758,7 @@ mod tests {
         );
         let inputs = [package(None, None)];
         assert_eq!(
-            summary_lines(&args, &run_models(&args), &inputs),
+            summary_lines(&args, &picked, &inputs),
             [
                 "Model    qwen.aimod · llama-cpp, native",
                 "API      http://127.0.0.1:8080",
@@ -785,18 +767,20 @@ mod tests {
 
         // What an option answered stays where it was typed, and what the
         // package answers is not said again.
-        let typed: Vec<String> = ["a.aimod", "--placement", "process", "--http-bind", "::1"]
+        let typed: Vec<String> = ["--placement", "process", "--http-bind", "::1"]
             .map(str::to_string)
             .to_vec();
-        let args = run_args(&["a.aimod", "--placement", "process", "--http-bind", "::1"]);
+        let mut args = run_args(&["--placement", "process", "--http-bind", "::1"]);
         let given = Given::of(&args, false);
+        let picked = vec![PathBuf::from("a.aimod")];
+        args.input.clone_from(&picked);
         assert_eq!(
-            equivalent_command(&typed, &[], &answer_words(&given, &args)),
+            equivalent_command(&typed, &picked, &answer_words(&given, &args)),
             "kapsl run a.aimod --placement process --http-bind ::1 --metrics-port 9095 --yes"
         );
         let inputs = [package(Some("vllm"), None)];
         assert_eq!(
-            summary_lines(&args, &run_models(&args), &inputs),
+            summary_lines(&args, &picked, &inputs),
             [
                 "Model    a.aimod · vllm, process",
                 "API      http://[::1]:9095",
@@ -813,18 +797,18 @@ mod tests {
                 "API      http://127.0.0.1:9095",
             ]
         );
-        let typed: Vec<String> = ["--", "my model.aimod"].map(str::to_string).to_vec();
+        let typed: Vec<String> = ["--offline", "--"].map(str::to_string).to_vec();
         assert_eq!(
             equivalent_command(
                 &typed,
-                &[],
+                &[PathBuf::from("my model.aimod")],
                 &["--metrics-port".to_string(), "9095".to_string()]
             ),
-            "kapsl run --metrics-port 9095 --yes -- 'my model.aimod'"
+            "kapsl run 'my model.aimod' --offline --metrics-port 9095 --yes --"
         );
         assert_eq!(
             summary_lines(
-                &run_args(&["x.kapsl-bundle"]),
+                &args,
                 &[PathBuf::from("x.kapsl-bundle")],
                 &[RunInput::Fixed]
             )[0],

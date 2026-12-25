@@ -91,7 +91,6 @@ const HELP_ENV_VARS: &[(&str, &str)] = &[
     ("KAPSL_REMOTE_URL", "Default remote registry URL"),
     ("KAPSL_REMOTE_TOKEN", "Bearer token for push/pull"),
     ("KAPSL_OFFLINE", "Disable lazy-backend network access"),
-    ("KAPSL_YES", "Ask no questions at a terminal, as --yes does"),
     ("KAPSL_BACKEND_CACHE_DIR", "Lazy backend cache root"),
     (
         "KAPSL_TCP_AUTH_TOKEN",

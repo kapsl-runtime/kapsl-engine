@@ -26,13 +26,12 @@ RUN set -eux; \
 
 RUN mkdir -p /models /data
 ENV KAPSL_MODEL_DIR=/models
-# A container asks no questions, with a terminal (-t) or without: `kapsl run`
-# and `kapsl build` take what their options and packages say.
-ENV KAPSL_YES=1
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 EXPOSE 9095
 
-ENTRYPOINT ["kapsl"]
+# `--yes`: a container asks no questions, with a terminal (-t) or without;
+# `kapsl run` and `kapsl build` take what their options and packages say.
+ENTRYPOINT ["kapsl", "--yes"]
 CMD ["--help"]

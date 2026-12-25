@@ -340,6 +340,67 @@ fn run_takes_yes_to_ask_nothing() {
 }
 
 #[test]
+fn yes_is_taken_before_any_command() {
+    for yes in ["--yes", "-y"] {
+        // `kapsl --yes build`: the build asks nothing.
+        let cli = Cli::try_parse_from(["kapsl", yes, "build", "model.gguf"]).unwrap();
+        let Some(KapslCommand::Build(args)) = cli.into_command() else {
+            panic!("expected build command");
+        };
+        assert!(args.yes);
+        assert_eq!(args.context, Some(PathBuf::from("model.gguf")));
+
+        // `kapsl --yes run`: the runtime reads the command line again without
+        // `run`, --yes with it.
+        for model in [&["a.aimod"][..], &["--model", "a.aimod"]] {
+            let mut argv = vec!["kapsl".to_string(), yes.to_string(), "run".to_string()];
+            argv.extend(model.iter().map(|word| word.to_string()));
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert!(matches!(cli.command, Some(KapslCommand::Run(_))));
+            let runtime_argv = super::runtime_argv_from_invocation(&argv);
+            assert_eq!(runtime_argv[..2], ["kapsl", yes]);
+            let (args, _) = super::parse_runtime_args_and_matches(&runtime_argv).unwrap();
+            assert!(args.yes);
+            assert_eq!(
+                args.model.iter().chain(&args.input).collect::<Vec<_>>(),
+                [&PathBuf::from("a.aimod")]
+            );
+        }
+
+        // `kapsl --yes` alone starts the runtime, asking nothing.
+        let cli = Cli::try_parse_from(["kapsl", yes]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.run.yes);
+        let argv = ["kapsl", yes].map(str::to_string);
+        let (args, _) =
+            super::parse_runtime_args_and_matches(&super::runtime_argv_from_invocation(&argv))
+                .unwrap();
+        assert!(args.yes);
+        assert!(args.input.is_empty() && args.model.is_empty());
+
+        // The other commands take it too, and the help still shows, as the
+        // engine images start with `kapsl --yes --help`.
+        let cli = Cli::try_parse_from(["kapsl", yes, "list", "--json"]).unwrap();
+        assert!(matches!(cli.into_command(), Some(KapslCommand::List(_))));
+        let help = Cli::try_parse_from(["kapsl", yes, "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    // Without it, a build at a terminal asks, and a model named `run` after
+    // the command is a model.
+    let cli = Cli::try_parse_from(["kapsl", "build", "model.gguf"]).unwrap();
+    let Some(KapslCommand::Build(args)) = cli.into_command() else {
+        panic!("expected build command");
+    };
+    assert!(!args.yes);
+    let argv = ["kapsl", "run", "--yes", "run"].map(str::to_string);
+    assert_eq!(
+        super::runtime_argv_from_invocation(&argv),
+        ["kapsl", "--yes", "run"]
+    );
+}
+
+#[test]
 fn run_and_add_model_take_a_serving_backend_for_the_load() {
     let cli =
         Cli::try_parse_from(["kapsl", "run", "a.aimod", "--serving-backend", "vllm"]).unwrap();
