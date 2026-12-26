@@ -13,7 +13,6 @@ members = [
 ]
 exclude = [
     "patches/esaxx-rs",
-    "patches/kapsl-pack-manifest",
     "tests/native-adapter",
 ]
 
@@ -24,5 +23,3 @@ rust-version = "1.92"
 
 [patch.crates-io]
 esaxx-rs = { path = "patches/esaxx-rs" }
-# TEMPORARY: until kapsl-pack-manifest 0.3.0 is published (kapsl-sdk#326).
-kapsl-pack-manifest = { path = "patches/kapsl-pack-manifest" }
