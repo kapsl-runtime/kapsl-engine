@@ -1,3 +1,4 @@
+use crate::model_views::{ContainerView, ModelServingView, ReplicaView, ServingPack};
 use crate::reply::reply_into_response;
 use kapsl_core::ModelInfo;
 use kapsl_engine_core::paths::display_path;
@@ -12,15 +13,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use warp::Filter;
 
-/// The backend pack that serves a model, as the model listings show it.
-#[derive(Serialize)]
-struct ServingPack {
-    backend: String,
-    profile: String,
-    version: String,
-    execution_mode: &'static str,
-}
-
 impl ServingPack {
     /// `None` for a model that is not loaded, and for one that no backend
     /// pack chosen from the pack manifests serves.
@@ -30,7 +22,7 @@ impl ServingPack {
             backend: pack.backend.clone(),
             profile: pack.profile.clone(),
             version: pack.pack_version.clone(),
-            execution_mode: pack.execution_mode.as_str(),
+            execution_mode: pack.execution_mode.as_str().to_string(),
         })
     }
 }
@@ -39,37 +31,6 @@ impl ServingPack {
 /// replica is in its life and what its backend runs in, by the model's ID and
 /// the replica's.
 pub(crate) type ReplicaStateLookup = Arc<dyn Fn(u32, u32) -> Option<ReplicaStatus> + Send + Sync>;
-
-/// One replica of a model, as the model listings show it.
-#[derive(Serialize)]
-struct ReplicaView {
-    /// Where its backend runs: `native`, `process` or `container`.
-    placement: &'static str,
-    /// `starting`, `ready`, `restarting`, `idle`, `stopping`, `gone` or
-    /// `failed`.
-    stage: &'static str,
-    /// Why it is restarting or failed; `null` in every other stage.
-    reason: Option<String>,
-    /// The ID of the process its backend runs in, while a `process`
-    /// replica's backend runs; left out otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pid: Option<u32>,
-    /// The container its backend runs in, while a `container` replica's
-    /// backend runs; left out otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    container: Option<ContainerView>,
-}
-
-/// The container the backend of a replica runs in.
-#[derive(Serialize)]
-struct ContainerView {
-    /// The name the engine gave it.
-    name: String,
-    /// The ID Docker gave it.
-    id: String,
-    /// Its image, as the pack's manifest names it: by digest.
-    image: String,
-}
 
 impl ReplicaView {
     /// `None` for a model that is not loaded.
@@ -87,8 +48,8 @@ impl ReplicaView {
             None => (None, None),
         };
         Some(Self {
-            placement: placement.as_str(),
-            stage: stage.as_str(),
+            placement: placement.as_str().to_string(),
+            stage: stage.as_str().to_string(),
             reason: match stage {
                 LifecycleStage::Restarting(reason) | LifecycleStage::Failed(reason) => Some(reason),
                 _ => None,
@@ -96,6 +57,26 @@ impl ReplicaView {
             pid,
             container,
         })
+    }
+}
+
+impl ModelServingView {
+    /// What both model routes write of `model` after its health.
+    fn of(models: &ModelManager, replica_state: &ReplicaStateLookup, model: &ModelInfo) -> Self {
+        let base_model_id = model.base_model_id;
+        Self {
+            idle_unloaded: models.is_idle_unloaded(base_model_id),
+            reloads_on_request: models.reloads_on_request(base_model_id),
+            preempted_by: models.preempted_by(base_model_id),
+            stopped_for_pressure: models.stopped_for_pressure(base_model_id),
+            idle_unload_seconds: models
+                .idle_timeout(base_model_id)
+                .map(|timeout| timeout.as_secs()),
+            load_error: models.load_error(base_model_id),
+            package_path: package_path_of(models, model),
+            backend_pack: ServingPack::of(models, base_model_id),
+            replica: ReplicaView::of(replica_state, model),
+        }
     }
 }
 
@@ -157,31 +138,8 @@ pub(crate) fn build_model_reader_routes(
             p99_latency_ms: f64,
             time_to_first_token_ms: f64,
             healthy: bool,
-            /// The idle unloader stopped this model; `reloads_on_request` says
-            /// whether the next request loads it again.
-            idle_unloaded: bool,
-            reloads_on_request: bool,
-            /// The model this one is stopped for, or is being drained for;
-            /// the runtime loads it again when there is room. `null` for
-            /// every other model.
-            preempted_by: Option<u32>,
-            /// The model is stopped for memory pressure on its device; the
-            /// runtime loads it again when that is over.
-            stopped_for_pressure: bool,
-            /// Idle timeout that applies to this model, if any.
-            idle_unload_seconds: Option<u64>,
-            /// Why the model's last load failed, for example a startup model
-            /// that did not fit. `null` once it has loaded.
-            load_error: Option<String>,
-            /// The package the model was loaded from; `null` when the
-            /// runtime does not know it.
-            package_path: Option<String>,
-            /// The backend pack that serves the model; `null` for a model
-            /// that is not loaded.
-            backend_pack: Option<ServingPack>,
-            /// Where the backend of this replica runs and where the replica
-            /// is in its life; `null` for a model that is not loaded.
-            replica: Option<ReplicaView>,
+            #[serde(flatten)]
+            serving: ModelServingView,
         }
 
         let model_infos = models_for_list.registry().list();
@@ -283,17 +241,7 @@ pub(crate) fn build_model_reader_routes(
                 .with_label_values(&[&model_id_str])
                 .get();
 
-            let idle_unloaded = models_for_list.is_idle_unloaded(model.base_model_id);
-            let reloads_on_request = models_for_list.reloads_on_request(model.base_model_id);
-            let preempted_by = models_for_list.preempted_by(model.base_model_id);
-            let stopped_for_pressure = models_for_list.stopped_for_pressure(model.base_model_id);
-            let idle_unload_seconds = models_for_list
-                .idle_timeout(model.base_model_id)
-                .map(|timeout| timeout.as_secs());
-            let load_error = models_for_list.load_error(model.base_model_id);
-            let package_path = package_path_of(&models_for_list, &model);
-            let backend_pack = ServingPack::of(&models_for_list, model.base_model_id);
-            let replica = ReplicaView::of(&replica_state_for_list, &model);
+            let serving = ModelServingView::of(&models_for_list, &replica_state_for_list, &model);
             statuses.push(ModelStatus {
                 info: model,
                 active_inferences: active,
@@ -319,15 +267,7 @@ pub(crate) fn build_model_reader_routes(
                 p99_latency_ms,
                 time_to_first_token_ms,
                 healthy,
-                idle_unloaded,
-                reloads_on_request,
-                preempted_by,
-                stopped_for_pressure,
-                idle_unload_seconds,
-                load_error,
-                package_path,
-                backend_pack,
-                replica,
+                serving,
             });
         }
 
@@ -371,31 +311,8 @@ pub(crate) fn build_model_reader_routes(
                     onnx_session_pool_waits_total: u64,
                     onnx_session_pool_wait_seconds_total: f64,
                     healthy: bool,
-                    /// The idle unloader stopped this model; `reloads_on_request` says
-                    /// whether the next request loads it again.
-                    idle_unloaded: bool,
-                    reloads_on_request: bool,
-                    /// The model this one is stopped for, or is being
-                    /// drained for.
-                    preempted_by: Option<u32>,
-                    /// The model is stopped for memory pressure on its
-                    /// device.
-                    stopped_for_pressure: bool,
-                    /// Idle timeout that applies to this model, if any.
-                    idle_unload_seconds: Option<u64>,
-                    /// Why the model's last load failed; `null` once it has
-                    /// loaded.
-                    load_error: Option<String>,
-                    /// The package the model was loaded from; `null` when the
-                    /// runtime does not know it.
-                    package_path: Option<String>,
-                    /// The backend pack that serves the model; `null` for a
-                    /// model that is not loaded.
-                    backend_pack: Option<ServingPack>,
-                    /// Where the backend of this replica runs and where the
-                    /// replica is in its life; `null` for a model that is not
-                    /// loaded.
-                    replica: Option<ReplicaView>,
+                    #[serde(flatten)]
+                    serving: ModelServingView,
                 }
 
                 #[derive(Serialize)]
@@ -502,19 +419,8 @@ pub(crate) fn build_model_reader_routes(
                             0.0
                         };
 
-                        let idle_unloaded = models_for_get.is_idle_unloaded(model.base_model_id);
-                        let reloads_on_request =
-                            models_for_get.reloads_on_request(model.base_model_id);
-                        let preempted_by = models_for_get.preempted_by(model.base_model_id);
-                        let stopped_for_pressure =
-                            models_for_get.stopped_for_pressure(model.base_model_id);
-                        let idle_unload_seconds = models_for_get
-                            .idle_timeout(model.base_model_id)
-                            .map(|timeout| timeout.as_secs());
-                        let load_error = models_for_get.load_error(model.base_model_id);
-                        let package_path = package_path_of(&models_for_get, &model);
-                        let backend_pack = ServingPack::of(&models_for_get, model.base_model_id);
-                        let replica = ReplicaView::of(&replica_state_for_get, &model);
+                        let serving =
+                            ModelServingView::of(&models_for_get, &replica_state_for_get, &model);
                         let status = ModelDetailStatus {
                             info: model,
                             active_inferences: active,
@@ -539,15 +445,7 @@ pub(crate) fn build_model_reader_routes(
                             onnx_session_pool_waits_total,
                             onnx_session_pool_wait_seconds_total,
                             healthy,
-                            idle_unloaded,
-                            reloads_on_request,
-                            preempted_by,
-                            stopped_for_pressure,
-                            idle_unload_seconds,
-                            load_error,
-                            package_path,
-                            backend_pack,
-                            replica,
+                            serving,
                         };
 
                         warp::reply::json(&status)
@@ -564,6 +462,7 @@ pub(crate) fn build_model_reader_routes(
 #[cfg(test)]
 mod tests {
     use super::{build_model_reader_routes, ModelReaderRoutesConfig, ReplicaStateLookup};
+    use crate::model_views::ModelServingView;
     use kapsl_core::{ModelInfo, ModelRegistry};
     use kapsl_engine_core::runtime::model::ModelManager;
     use kapsl_engine_core::runtime::resources::{
@@ -740,6 +639,170 @@ mod tests {
         assert_eq!(page["package_path"], "/models/echo.aimod");
         assert_eq!(page["model_path"], "/models/echo/model.onnx");
         assert_eq!(page["load_error"], "does not fit");
+    }
+
+    /// What a client such as `kapsl show` reads of a model is what the routes
+    /// wrote: the serving fields of both parse back into the value they were
+    /// written from.
+    #[tokio::test]
+    async fn a_client_reads_back_the_serving_fields_both_routes_write() {
+        let models = echo_model();
+        models.record_load_failure(
+            3,
+            Some(std::path::PathBuf::from("/models/echo.aimod")),
+            "does not fit".to_string(),
+        );
+        let replica_state = replica(
+            Placement::Container,
+            LifecycleStage::Ready,
+            Some(RunningBackend::Container {
+                name: "kapsl-17-1a2b-0".to_string(),
+                id: "4".repeat(64),
+                image: "ghcr.io/kapsl-runtime/kapsl-backend@sha256:abc".to_string(),
+            }),
+        );
+        let model = models.registry().get(3).unwrap();
+        let written = ModelServingView::of(&models, &replica_state, &model);
+        // A value with something in it, not an empty one that reads back
+        // whatever was written.
+        assert_eq!(written.load_error.as_deref(), Some("does not fit"));
+        let container = written
+            .replica
+            .as_ref()
+            .and_then(|replica| replica.container.as_ref());
+        assert_eq!(
+            container.map(|container| container.name.as_str()),
+            Some("kapsl-17-1a2b-0")
+        );
+
+        let (list, page) = list_and_page(models, replica_state).await;
+        for entry in [&list[0], &page] {
+            let read: ModelServingView = serde_json::from_value(entry.clone()).unwrap();
+            assert_eq!(read, written);
+        }
+    }
+
+    /// The keys of a JSON object, in the order they are written.
+    struct Keys(Vec<String>);
+
+    impl<'de> serde::Deserialize<'de> for Keys {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct InOrder;
+
+            impl<'de> serde::de::Visitor<'de> for InOrder {
+                type Value = Keys;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Keys, A::Error> {
+                    let mut keys = Vec::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        keys.push(key);
+                    }
+                    Ok(Keys(keys))
+                }
+            }
+
+            deserializer.deserialize_map(InOrder)
+        }
+    }
+
+    /// Both routes write a model's fields in one order: its registry entry,
+    /// its metrics, its health, then the serving fields they share.
+    #[tokio::test]
+    async fn both_routes_write_a_models_fields_in_their_order() {
+        let routes = routes(
+            echo_model(),
+            replica(Placement::Native, LifecycleStage::Ready, None),
+        );
+        let mut bodies = Vec::new();
+        for path in ["/api/models", "/api/models/3"] {
+            let response = warp::test::request()
+                .method("GET")
+                .path(path)
+                .reply(&routes)
+                .await;
+            assert_eq!(response.status(), 200, "{path}");
+            bodies.push(response.body().to_vec());
+        }
+        let list = serde_json::from_slice::<Vec<Keys>>(&bodies[0])
+            .unwrap()
+            .remove(0)
+            .0;
+        let page = serde_json::from_slice::<Keys>(&bodies[1]).unwrap().0;
+
+        const REGISTRY_ENTRY: [&str; 11] = [
+            "id",
+            "name",
+            "version",
+            "framework",
+            "device",
+            "optimization_level",
+            "loaded_at",
+            "model_path",
+            "status",
+            "replica_id",
+            "base_model_id",
+        ];
+        const METRICS: [&str; 17] = [
+            "queue_depth",
+            "memory_usage",
+            "gpu_utilization",
+            "throughput",
+            "prompt_tokens_total",
+            "generated_tokens_total",
+            "generated_tokens_per_sec",
+            "total_tokens_per_sec",
+            "decode_steps_total",
+            "decode_tokens_evaluated_total",
+            "avg_tokens_evaluated_per_decode_step",
+            "kv_partial_reuse_hits_total",
+            "kv_partial_reuse_tokens_saved_total",
+            "onnx_session_pool_total",
+            "onnx_session_pool_idle",
+            "onnx_session_pool_waits_total",
+            "onnx_session_pool_wait_seconds_total",
+        ];
+        const SERVING: [&str; 10] = [
+            "healthy",
+            "idle_unloaded",
+            "reloads_on_request",
+            "preempted_by",
+            "stopped_for_pressure",
+            "idle_unload_seconds",
+            "load_error",
+            "package_path",
+            "backend_pack",
+            "replica",
+        ];
+        let listed: Vec<&str> = [
+            &REGISTRY_ENTRY[..],
+            &["active_inferences", "total_inferences"][..],
+            &METRICS[..],
+            &["avg_latency_ms", "p99_latency_ms", "time_to_first_token_ms"][..],
+            &SERVING[..],
+        ]
+        .concat();
+        let paged: Vec<&str> = [
+            &REGISTRY_ENTRY[..],
+            &[
+                "active_inferences",
+                "total_inferences",
+                "successful_inferences",
+                "failed_inferences",
+            ][..],
+            &METRICS[..],
+            &SERVING[..],
+        ]
+        .concat();
+        assert_eq!(list, listed);
+        assert_eq!(page, paged);
     }
 
     /// `kapsl try` picks its request from these fields, so a model that lost

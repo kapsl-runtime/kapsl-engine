@@ -13,57 +13,18 @@ use crate::app::cli::ListCommandArgs;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
+use kapsl_http::model_views::ModelServingView;
 use kapsl_terminal::{Align, Cell, Output, Style, Table};
 use std::borrow::Cow;
 use std::time::Duration;
 
-/// The replica of a model in `GET /api/models`.
-#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-pub(super) struct ListedReplica {
-    /// Where its backend runs: `native`, `process` or `container`.
-    pub(super) placement: String,
-    /// Where the replica is in its life: `starting`, `ready`, `restarting`,
-    /// `idle`, `stopping`, `gone` or `failed`.
-    #[serde(default)]
-    pub(super) stage: Option<String>,
-    /// Why it is restarting or failed.
-    #[serde(default)]
-    pub(super) reason: Option<String>,
-    /// The process its backend runs in, while a `process` replica runs.
-    #[serde(default)]
-    pub(super) pid: Option<u32>,
-    /// The container its backend runs in, while a `container` replica runs.
-    #[serde(default)]
-    pub(super) container: Option<ListedContainer>,
-}
-
-/// The container the backend of a replica runs in.
-#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-pub(super) struct ListedContainer {
-    #[serde(default)]
-    pub(super) name: String,
-    #[serde(default)]
-    pub(super) id: String,
-    /// The image, as the pack's manifest names it: by digest.
-    #[serde(default)]
-    pub(super) image: String,
-}
-
-/// The backend pack that serves a model in `GET /api/models`.
-#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-pub(super) struct ListedPack {
-    pub(super) backend: String,
-    #[serde(default)]
-    pub(super) profile: String,
-    #[serde(default)]
-    pub(super) version: String,
-    /// `native` for a pack that brings a library, `managed` for one that
-    /// brings a program of its own.
-    #[serde(default)]
-    pub(super) execution_mode: String,
-}
-
-/// A model in `GET /api/models`, and in `GET /api/models/{id}`.
+/// A model in `GET /api/models`, and in `GET /api/models/{id}`: what the
+/// commands read of its registry entry and its health, and the serving
+/// fields in the type the runtime writes them from.
+///
+/// The registry entry is `kapsl_core::ModelInfo`, which is read here field by
+/// field, each with a default, so that an engine that does not report a field
+/// or reports a status this command does not know still lists its models.
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct ListedModel {
     pub(super) id: u32,
@@ -80,32 +41,6 @@ pub(super) struct ListedModel {
     status: String,
     #[serde(default)]
     pub(super) healthy: Option<bool>,
-    /// The idle unloader stopped this model.
-    #[serde(default)]
-    idle_unloaded: bool,
-    /// The next request for an idle-unloaded model loads it again.
-    #[serde(default)]
-    reloads_on_request: bool,
-    /// The model this one is stopped for, or is being drained for.
-    #[serde(default)]
-    preempted_by: Option<u32>,
-    /// The model is stopped, or is being stopped, for memory pressure.
-    #[serde(default)]
-    stopped_for_pressure: bool,
-    /// Why the last load failed; the runtime clears it once the model loads.
-    #[serde(default)]
-    pub(super) load_error: Option<String>,
-    /// The package the model was loaded from, when the runtime knows it.
-    #[serde(default)]
-    pub(super) package_path: Option<String>,
-    /// The backend pack that serves the model; nothing for a model that is
-    /// not loaded, and from a runtime that does not report it.
-    #[serde(default)]
-    pub(super) backend_pack: Option<ListedPack>,
-    /// Where the backend of this entry runs; nothing for a model that is
-    /// not loaded, and from a runtime that does not report it.
-    #[serde(default)]
-    pub(super) replica: Option<ListedReplica>,
     /// The entry this one is a replica of; equal to `id` for a primary.
     #[serde(default)]
     pub(super) base_model_id: Option<u32>,
@@ -120,6 +55,10 @@ pub(super) struct ListedModel {
     /// Input front-end the package asks for: `vision` or `audio`.
     #[serde(default)]
     pub(super) preprocess: Option<String>,
+    /// Whether it is stopped and why, its package, the backend pack that
+    /// serves it and where that backend runs.
+    #[serde(flatten)]
+    pub(super) serving: ModelServingView,
 }
 
 impl ListedModel {
@@ -127,7 +66,8 @@ impl ListedModel {
     /// make room, and one whose load failed are told apart from one that was
     /// stopped explicitly.
     pub(super) fn display_status(&self) -> Cow<'_, str> {
-        if let Some(by_model) = self.preempted_by {
+        let serving = &self.serving;
+        if let Some(by_model) = serving.preempted_by {
             // Still loaded while its running requests finish.
             return Cow::Owned(if self.status == "inactive" {
                 format!("preempted by {by_model}")
@@ -135,14 +75,14 @@ impl ListedModel {
                 format!("draining for {by_model}")
             });
         }
-        if self.stopped_for_pressure {
+        if serving.stopped_for_pressure {
             return Cow::Borrowed(if self.status == "inactive" {
                 "preempted (pressure)"
             } else {
                 "stopping (pressure)"
             });
         }
-        Cow::Borrowed(match (self.idle_unloaded, self.reloads_on_request) {
+        Cow::Borrowed(match (serving.idle_unloaded, serving.reloads_on_request) {
             (true, true) => "idle (reloads)",
             (true, false) => "idle",
             (false, _) if self.failed_to_load() => "failed",
@@ -151,13 +91,14 @@ impl ListedModel {
     }
 
     fn failed_to_load(&self) -> bool {
-        self.status == "inactive" && self.load_error.is_some()
+        self.status == "inactive" && self.serving.load_error.is_some()
     }
 
     /// `native`, `process` or `container`; empty when the model has no
     /// replica.
     pub(super) fn placement(&self) -> &str {
-        self.replica
+        self.serving
+            .replica
             .as_ref()
             .map_or("", |replica| replica.placement.as_str())
     }
@@ -165,9 +106,12 @@ impl ListedModel {
     /// `backend/profile` of the pack that serves the model; empty when it is
     /// not loaded.
     fn backend(&self) -> String {
-        self.backend_pack.as_ref().map_or_else(String::new, |pack| {
-            format!("{}/{}", pack.backend, pack.profile)
-        })
+        self.serving
+            .backend_pack
+            .as_ref()
+            .map_or_else(String::new, |pack| {
+                format!("{}/{}", pack.backend, pack.profile)
+            })
     }
 
     /// The format column: `format`, or for a runtime that reports none, the
@@ -290,7 +234,7 @@ fn render_model_list(
                 a.red("✗"),
                 a.bold(&model.name),
                 a.dim(&format!("(id={})", model.id)),
-                a.dim(model.load_error.as_deref().unwrap_or_default())
+                a.dim(model.serving.load_error.as_deref().unwrap_or_default())
             )
         })
         .collect();
@@ -386,14 +330,13 @@ pub(crate) fn execute_list_command(args: ListCommandArgs) -> Result<(), DynError
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        parse_listed_models, render_model_list, status_look, ListedModel, ListedPack, ListedReplica,
-    };
+    use super::{parse_listed_models, render_model_list, status_look, ListedModel};
     use crate::app::cli::commands::model_client::{parse_memory_view, MemoryView};
     use crate::app::cli::commands::runtime_client::RuntimeConnectionArgs;
     use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand, ListCommandArgs};
     use clap::Parser;
+    use kapsl_http::model_views::{ContainerView, ModelServingView, ReplicaView, ServingPack};
     use kapsl_terminal::Output;
 
     fn listed_model(id: u32, name: &str) -> ListedModel {
@@ -406,29 +349,26 @@ mod tests {
             device: "CUDA".to_string(),
             status: "active".to_string(),
             healthy: Some(true),
-            idle_unloaded: false,
-            reloads_on_request: false,
-            preempted_by: None,
-            stopped_for_pressure: false,
-            load_error: None,
-            package_path: None,
-            backend_pack: Some(ListedPack {
-                backend: "llama-cpp".to_string(),
-                profile: "cuda12".to_string(),
-                version: "0.3.4".to_string(),
-                execution_mode: "native".to_string(),
-            }),
-            replica: Some(ListedReplica {
-                placement: "native".to_string(),
-                stage: Some("ready".to_string()),
-                reason: None,
-                pid: None,
-                container: None,
-            }),
             base_model_id: Some(id),
             model_type: Some("causal-lm".to_string()),
             task: Some("generate".to_string()),
             preprocess: None,
+            serving: ModelServingView {
+                backend_pack: Some(ServingPack {
+                    backend: "llama-cpp".to_string(),
+                    profile: "cuda12".to_string(),
+                    version: "0.3.4".to_string(),
+                    execution_mode: "native".to_string(),
+                }),
+                replica: Some(ReplicaView {
+                    placement: "native".to_string(),
+                    stage: "ready".to_string(),
+                    reason: None,
+                    pid: None,
+                    container: None,
+                }),
+                ..ModelServingView::default()
+            },
         }
     }
 
@@ -509,7 +449,80 @@ mod tests {
         assert_eq!(models[0].id, 7);
         assert_eq!(models[0].name, "qwen");
         assert_eq!(models[0].healthy, Some(true));
-        assert_eq!(models[0].load_error, None);
+        assert_eq!(models[0].serving, ModelServingView::default());
+    }
+
+    /// What `kapsl list` reads of a model is what the runtime writes of it:
+    /// its registry entry, its health and its serving fields, at the top
+    /// level of one object as both model routes write them.
+    #[test]
+    fn a_model_reads_back_as_the_runtime_writes_it() {
+        let registry_entry = kapsl_core::ModelInfo::new_replica(
+            7,
+            1,
+            3,
+            "bge".to_string(),
+            "2".to_string(),
+            "transformers".to_string(),
+            "cuda".to_string(),
+            "all".to_string(),
+            "/var/lib/kapsl/extract/bge/model".to_string(),
+        )
+        .with_model_axes(
+            Some("safetensors".to_string()),
+            Some("embedding".to_string()),
+            Some("embed".to_string()),
+            None,
+        );
+        let serving = ModelServingView {
+            idle_unload_seconds: Some(300),
+            package_path: Some("/models/bge.aimod".to_string()),
+            backend_pack: Some(ServingPack {
+                backend: "transformers".to_string(),
+                profile: "cu130-container".to_string(),
+                version: "0.3.4".to_string(),
+                execution_mode: "managed".to_string(),
+            }),
+            replica: Some(ReplicaView {
+                placement: "container".to_string(),
+                stage: "ready".to_string(),
+                reason: None,
+                pid: None,
+                container: Some(ContainerView {
+                    name: "kapsl-812-18f3a9c2b1d4e000-0".to_string(),
+                    id: "4f1d2c3b4a59".to_string(),
+                    image: "ghcr.io/kapsl-runtime/kapsl-backend@sha256:0123abcd".to_string(),
+                }),
+            }),
+            ..ModelServingView::default()
+        };
+        let mut entry = serde_json::to_value(&registry_entry).unwrap();
+        entry["active_inferences"] = serde_json::json!(2);
+        entry["healthy"] = serde_json::json!(true);
+        for (key, value) in serde_json::to_value(&serving).unwrap().as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+
+        let models =
+            parse_listed_models(&serde_json::json!([entry]).to_string()).expect("parse model list");
+        assert_eq!(
+            models,
+            [ListedModel {
+                id: 7,
+                name: "bge".to_string(),
+                version: "2".to_string(),
+                format: Some("safetensors".to_string()),
+                framework: "transformers".to_string(),
+                device: "cuda".to_string(),
+                status: "active".to_string(),
+                healthy: Some(true),
+                base_model_id: Some(3),
+                model_type: Some("embedding".to_string()),
+                task: Some("embed".to_string()),
+                preprocess: None,
+                serving,
+            }]
+        );
     }
 
     #[test]
@@ -676,13 +689,13 @@ mod tests {
         summarizer.status = "loading".to_string();
         summarizer.healthy = None;
         // No pack serves a model until it has loaded.
-        summarizer.backend_pack = None;
+        summarizer.serving.backend_pack = None;
         let mut too_big = listed_model(5, "assistant-7b");
         too_big.status = "inactive".to_string();
         too_big.healthy = None;
-        too_big.load_error = Some("needs 5.30 GB, 1.09 GB free".to_string());
-        too_big.backend_pack = None;
-        too_big.replica = None;
+        too_big.serving.load_error = Some("needs 5.30 GB, 1.09 GB free".to_string());
+        too_big.serving.backend_pack = None;
+        too_big.serving.replica = None;
 
         let output = render_model_list(
             &[too_big, summarizer, listed_model(1, "chat")],

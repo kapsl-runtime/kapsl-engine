@@ -9,6 +9,9 @@
 //! What the adapter cannot do itself it asks for through a trait the
 //! application implements: [`engine::PackageOperations`] for the packaging
 //! routes.
+//!
+//! [`model_views`] holds the types the model routes write, which clients
+//! such as `kapsl list` read back.
 
 pub(crate) mod auth;
 pub mod engine;
@@ -16,6 +19,7 @@ pub mod extension_service;
 pub(crate) mod extensions;
 pub mod infer_adapter;
 pub(crate) mod metrics;
+pub mod model_views;
 pub(crate) mod models;
 pub(crate) mod openai;
 pub(crate) mod rag;
