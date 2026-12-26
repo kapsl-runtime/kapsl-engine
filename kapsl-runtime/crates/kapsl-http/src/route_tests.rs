@@ -24,13 +24,17 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 mod auth;
+mod blocking;
 mod caller;
+mod extensions;
 mod finish;
 mod idle_reload;
 mod infer;
 mod openai;
 mod over_long;
 mod start;
+mod stop;
+mod swap;
 mod system;
 
 fn test_device_info() -> Arc<DeviceInfo> {

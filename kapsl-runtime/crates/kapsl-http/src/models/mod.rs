@@ -21,7 +21,7 @@ pub(crate) use infer_stream::build_model_infer_stream_route;
 pub(crate) use lifecycle::{build_model_lifecycle_routes, ModelLifecycleRoutesConfig};
 use reader::{build_model_reader_routes, ModelReaderRoutesConfig};
 use scaling::{build_model_scaling_routes, ModelScalingRoutesConfig};
-use swap::{build_model_swap_routes, ModelSwapRoutesConfig};
+pub(crate) use swap::{build_model_swap_routes, ModelSwapRoutesConfig};
 
 pub(crate) struct ModelRoutes {
     pub(crate) reader: warp::filters::BoxedFilter<(warp::reply::Response,)>,

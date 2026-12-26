@@ -46,7 +46,7 @@ fn cpu_host() -> Arc<DeviceInfo> {
 
 /// A CPU runtime whose defaults name no serving backend, and a raw GGUF
 /// model file, which names none either.
-fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
+pub(super) fn runtime_and_model(name: &str) -> (Arc<ModelRuntime>, PathBuf) {
     let device_info = cpu_host();
     let planner = Arc::new(ModelLoadPlanner::new(
         device_info.clone(),
@@ -238,7 +238,7 @@ async fn starting_a_failed_model_again_keeps_its_options() {
 }
 
 /// The status and the body, as written, of a start request.
-async fn start_bytes(
+pub(super) async fn start_bytes(
     runtime: &Arc<ModelRuntime>,
     path: &str,
     body: serde_json::Value,

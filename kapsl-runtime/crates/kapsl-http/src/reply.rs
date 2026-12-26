@@ -1,5 +1,6 @@
-//! Replies shared by the HTTP routes: boxing a reply, and the status code
-//! and body for an engine error or a failed idle reload.
+//! Replies shared by the HTTP routes: boxing a reply, a reply whose work
+//! blocks, and the status code and body for an engine error or a failed idle
+//! reload.
 
 use kapsl_engine_api::EngineError;
 use kapsl_engine_core::runtime::model::IdleReloadError;
@@ -8,6 +9,27 @@ use warp::Reply;
 
 pub(crate) fn reply_into_response<R: Reply>(reply: R) -> warp::reply::Response {
     reply.into_response()
+}
+
+/// The reply `work` makes. The work blocks its thread - on a download, an
+/// archive, another process - so it runs off the async workers, which keep
+/// serving other requests meanwhile. It runs to its end even when the client
+/// goes away. Work that panics is answered with 500.
+pub(crate) async fn reply_from_blocking<R: Reply>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> warp::reply::Response {
+    match tokio::task::spawn_blocking(move || work().into_response()).await {
+        Ok(response) => response,
+        Err(error) => {
+            let error = format!("Request task failed: {error}");
+            log::error!("{error}");
+            warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({ "error": error })),
+                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .into_response()
+        }
+    }
 }
 
 pub(crate) fn status_code_for_engine_error(error: &EngineError) -> warp::http::StatusCode {
