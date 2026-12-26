@@ -13,7 +13,7 @@ use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveR
 use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
     inspect_serving_manifest, package_placement, resolve_package_loader, BackendRequest, PackRoute,
-    PackRouteRefusal, PackRouting, SettingOverride,
+    PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
 };
 use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
@@ -727,9 +727,20 @@ fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
     ))
 }
 
-/// The sessions the ONNX pack keeps for a model with `settings`, and so the
-/// most runs it has at once.
-pub(crate) fn onnx_sessions(settings: &PackSettings) -> u64 {
+/// The most runs `pack` has at once for a model with `settings`.
+///
+/// A pack does not report this. It is known for the ONNX pack only, from its
+/// sessions; any other may run every request it is given.
+pub(super) fn most_runs(pack: &PackManifest, settings: &PackSettings) -> usize {
+    if pack.backend == "onnx" {
+        usize::try_from(onnx_sessions(settings)).unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    }
+}
+
+/// The sessions the ONNX pack keeps for a model with `settings`.
+fn onnx_sessions(settings: &PackSettings) -> u64 {
     settings
         .get(ONNX_TUNING_SETTING)
         .and_then(|tuning| tuning.get("peak_concurrency_hint"))

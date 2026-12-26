@@ -12,7 +12,7 @@ use crate::runtime::memory::{ElasticKvPolicy, LiveResize, MemoryDomain};
 use crate::runtime::model::backend::{
     load_runtime_backend, monitor_runtime_backend, PoolUse, PreparedBackend,
 };
-use crate::runtime::model::load_plan::{onnx_sessions, ModelLoadPlan};
+use crate::runtime::model::load_plan::{most_runs, ModelLoadPlan};
 use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, ReplicaLoadRole};
 use crate::runtime::model::{select_replica_device_ids, PackRoute, PackSettings};
 use crate::runtime::resources::{PackHost, PackReplicaRequest, Placement, RuntimeResources};
@@ -248,12 +248,7 @@ pub fn elastic_device_memory(
         && !pack.capabilities.kv_participation
         && effective_task(manifest) != "generate";
     fits.then(|| ElasticDeviceMemory {
-        max_runs: if pack.backend == "onnx" {
-            usize::try_from(onnx_sessions(settings)).unwrap_or(usize::MAX)
-        } else {
-            // Nothing says how many run at once: hold room for all of them.
-            usize::MAX
-        },
+        max_runs: most_runs(pack, settings),
         policy: ElasticKvPolicy {
             shrink_idle: live_resize.shrink_idle,
         },

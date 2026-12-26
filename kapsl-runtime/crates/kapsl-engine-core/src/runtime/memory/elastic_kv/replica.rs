@@ -24,7 +24,7 @@ mod tests;
 
 /// What a backend calls the working memory of a run in the report of a
 /// request: measured on earlier runs of the same input size, or an estimate.
-/// The names are the ones the ONNX pack sends.
+/// Any pack that takes its device memory from the engine may send them.
 const MEASURED_WORKSPACE: &str = "request:device-workspace:measured";
 const ESTIMATED_WORKSPACE: &str = "request:device-workspace:estimated";
 
