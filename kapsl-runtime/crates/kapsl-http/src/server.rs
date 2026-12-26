@@ -2,7 +2,7 @@
 
 use crate::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::engine::{build_engine_routes, PackageOperations};
-use crate::extension_service::EXTENSION_MARKETPLACE_URL;
+use crate::extension_service::{ExtensionService, EXTENSION_MARKETPLACE_URL};
 use crate::extensions::build_extension_routes;
 use crate::metrics::build_metrics_route;
 use crate::models::{build_model_routes, ModelRoutesConfig};
@@ -21,18 +21,15 @@ use kapsl_engine_core::runtime::model::ModelRuntime;
 use kapsl_engine_core::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_engine_core::DynError;
-use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, ExtensionRegistry};
 use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::{ConnectorClient, FsDocStore};
+use kapsl_rag::FsDocStore;
 use parking_lot::RwLock;
 use prometheus::Registry;
-use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
 use warp::Filter;
 
 /// Immutable HTTP listener and persistent-state settings.
@@ -109,18 +106,6 @@ pub fn start_http_server<P: PackageOperations>(
 
     let models = model_runtime.models().clone();
     let device_info = Arc::new(model_runtime.device_info().clone());
-    let extensions_root = state_layout.extensions_root;
-    let extensions_config_root = state_layout.extensions_config_root;
-    fs::create_dir_all(&extensions_root)?;
-    fs::create_dir_all(&extensions_config_root)?;
-    let extension_manager = Arc::new(ExtensionManager::new(
-        ExtensionRegistry::new(extensions_root),
-        extensions_config_root,
-    ));
-    let running_connectors: Arc<
-        AsyncMutex<HashMap<String, ConnectorClient<ConnectorRuntimeHandle>>>,
-    > = Arc::new(AsyncMutex::new(HashMap::new()));
-
     let rag_docs_root = state_layout.rag_root.join("docs");
     let rag_vector_path = state_layout.rag_root.join("vectors.sqlite3");
     fs::create_dir_all(&rag_docs_root)?;
@@ -128,6 +113,11 @@ pub fn start_http_server<P: PackageOperations>(
         Arc::new(SqliteVectorStore::open(&rag_vector_path)?),
         Arc::new(FsDocStore::new(&rag_docs_root)),
     );
+    let extensions = ExtensionService::open(
+        &state_layout.extensions_root,
+        &state_layout.extensions_config_root,
+        rag.clone(),
+    )?;
 
     let metrics_route = build_metrics_route(registry.clone(), auth.clone(), resources.clone());
     let model_routes = build_model_routes(ModelRoutesConfig {
@@ -153,8 +143,7 @@ pub fn start_http_server<P: PackageOperations>(
     );
     let default_remote_url = packages.default_remote_url().to_string();
     let engine_routes = build_engine_routes(packages);
-    let extension_routes =
-        build_extension_routes(extension_manager, running_connectors, rag.clone());
+    let extension_routes = build_extension_routes(extensions);
     let rag_routes = build_rag_routes(rag);
     let auth_routes = build_auth_routes(auth.clone());
     let static_routes = build_static_routes();

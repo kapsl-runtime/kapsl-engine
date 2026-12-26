@@ -55,8 +55,3 @@ impl ExtensionInstallResponse {
         &self.extension.manifest.version
     }
 }
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct ExtensionErrorResponse {
-    pub(crate) error: String,
-}
