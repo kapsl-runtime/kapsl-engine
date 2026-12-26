@@ -69,7 +69,10 @@ How packs run:
   container pack holds only an entrypoint that starts it, its manifest and the
   notices. Installing the pack pulls the image. It needs Docker on Linux, and
   a load gets it when the load or its package asks for a container
-  ([Where a backend runs](configuration.md#where-a-backend-runs)).
+  ([Where a backend runs](configuration.md#where-a-backend-runs)). If Kapsl is
+  killed, its containers can go on running. The next start removes those whose
+  engine is proven gone. It leaves any other alone and names it in a warning,
+  for example when Kapsl itself runs in a container.
 - ONNX Runtime and llama.cpp packs run inside the Kapsl process. Kapsl loads
   the pack's versioned C entrypoint from the pack directory and never changes
   `LD_LIBRARY_PATH` or `PATH`; on Windows the pack directory is searched for

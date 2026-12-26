@@ -32,7 +32,7 @@ use kapsl_engine_core::runtime::model::{
     ModelManager, ModelRuntime,
 };
 use kapsl_engine_core::runtime::resources::{
-    cuda_versions, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
+    cuda_versions, Placement, RuntimeMonitor, RuntimeMonitorConfig, RuntimeResources,
 };
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
@@ -111,6 +111,11 @@ impl RuntimeBootstrap {
         let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
         let startup_plans =
             plan_startup_models(&self.config.model_paths, &models, load_planner.as_ref())?;
+        // Before the memory authority reads how much GPU memory is free.
+        let runs_containers = startup_plans
+            .iter()
+            .any(|(_, plan)| plan.runs_in() == Placement::Container);
+        remove_leftover_containers(self.config.state_dir.clone(), runs_containers).await;
 
         #[cfg(feature = "gpu-device-pool")]
         let resources = {
@@ -400,6 +405,17 @@ fn plan_startup_models(
         plans.push((model_path.clone(), plan));
     }
     Ok(plans)
+}
+
+/// Remove the backend containers that an engine before this one left behind.
+/// Whatever goes wrong with that, this engine starts.
+async fn remove_leftover_containers(state_dir: Option<PathBuf>, runs_containers: bool) {
+    let removal = tokio::task::spawn_blocking(move || {
+        ManagedPackHost::remove_leftover_containers(state_dir.as_deref(), runs_containers)
+    });
+    if let Err(error) = removal.await {
+        log::warn!("the search for leftover backend containers did not finish: {error}");
+    }
 }
 
 /// Install the hosts of backend packs: one for the packs that load into this
