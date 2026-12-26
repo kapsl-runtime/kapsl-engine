@@ -6,6 +6,7 @@ use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::resources::{
     update_throughput, LifecycleStage, ModelTelemetry, ReplicaStatus, RunningBackend,
 };
+use kapsl_monitor::metrics::KapslMetrics;
 use kapsl_scheduler::ReplicaScheduler;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -88,9 +89,102 @@ fn package_path_of(models: &ModelManager, model: &ModelInfo) -> Option<String> {
         .map(|path| display_path(&path))
 }
 
+/// A model's requests, from the runtime's metrics: those running now, and
+/// those that ended well or with an error.
+struct InferenceCounts {
+    active: i64,
+    successful: u64,
+    failed: u64,
+}
+
+impl InferenceCounts {
+    fn of(metrics: &KapslMetrics, model_id: &str) -> Self {
+        let ended = |outcome: &str| {
+            metrics
+                .inference_count
+                .with_label_values(&[model_id, outcome])
+                .get()
+        };
+        Self {
+            active: metrics
+                .active_inferences
+                .with_label_values(&[model_id])
+                .get(),
+            successful: ended("ok"),
+            failed: ended("err"),
+        }
+    }
+
+    /// The requests that ended.
+    fn total(&self) -> u64 {
+        self.successful + self.failed
+    }
+}
+
+/// What a model's worker pool reports: its queue, its health and the
+/// backend's own figures. A model without a pool reports an empty queue,
+/// healthy, and zeros.
+#[derive(Default)]
+struct PoolFigures {
+    queue_depth: (usize, usize),
+    healthy: bool,
+    // `memory_usage` and `gpu_utilization` are engine-reported metrics only.
+    // System-level RSS/GPU stats are exposed separately via GET /api/system/stats.
+    memory_usage: usize,
+    gpu_utilization: f64,
+    prompt_tokens_total: u64,
+    generated_tokens_total: u64,
+    decode_steps_total: u64,
+    decode_tokens_evaluated_total: u64,
+    kv_partial_reuse_hits_total: u64,
+    kv_partial_reuse_tokens_saved_total: u64,
+    onnx_session_pool_total: usize,
+    onnx_session_pool_idle: usize,
+    onnx_session_pool_waits_total: u64,
+    onnx_session_pool_wait_seconds_total: f64,
+}
+
+impl PoolFigures {
+    fn of(models: &ModelManager, model_id: u32) -> Self {
+        let Some(pool) = models.pool(model_id) else {
+            return Self {
+                healthy: true,
+                ..Self::default()
+            };
+        };
+        let metrics = pool.get_metrics();
+        let session_pool = metrics.session_pool();
+        Self {
+            queue_depth: pool.get_queue_depth(),
+            healthy: pool.is_healthy(),
+            memory_usage: metrics.memory_usage,
+            gpu_utilization: metrics.gpu_utilization,
+            prompt_tokens_total: metrics.prompt_tokens_total,
+            generated_tokens_total: metrics.generated_tokens_total,
+            decode_steps_total: metrics.decode_steps_total,
+            decode_tokens_evaluated_total: metrics.decode_tokens_evaluated_total,
+            kv_partial_reuse_hits_total: metrics.kv_partial_reuse_hits_total,
+            kv_partial_reuse_tokens_saved_total: metrics.kv_partial_reuse_tokens_saved_total,
+            onnx_session_pool_total: session_pool.total,
+            onnx_session_pool_idle: session_pool.idle,
+            onnx_session_pool_waits_total: session_pool.waits_total,
+            onnx_session_pool_wait_seconds_total: session_pool.wait_seconds_total,
+        }
+    }
+
+    /// Tokens evaluated per decode step, on average; 0 before the first step.
+    fn avg_tokens_evaluated_per_decode_step(&self) -> f64 {
+        if self.decode_steps_total > 0 {
+            self.decode_tokens_evaluated_total as f64 / self.decode_steps_total as f64
+        } else {
+            0.0
+        }
+    }
+}
+
 pub(crate) struct ModelReaderRoutesConfig {
     pub(crate) models: Arc<ModelManager>,
-    pub(crate) shared_metrics: kapsl_monitor::metrics::KapslMetrics,
+    pub(crate) shared_metrics: KapslMetrics,
     pub(crate) telemetry: Arc<ModelTelemetry>,
     pub(crate) replica_state: ReplicaStateLookup,
 }
@@ -154,81 +248,24 @@ pub(crate) fn build_model_reader_routes(
         for model in model_infos {
             seen_ids.insert(model.id);
             let model_id_str = model.id.to_string();
-            let active = metrics_for_list
-                .active_inferences
-                .with_label_values(&[&model_id_str])
-                .get();
+            let counts = InferenceCounts::of(&metrics_for_list, &model_id_str);
+            let total = counts.total();
+            let pool = PoolFigures::of(&models_for_list, model.id);
 
-            let ok_label = "ok".to_string();
-            let err_label = "err".to_string();
-            let total = metrics_for_list
-                .inference_count
-                .with_label_values(&[&model_id_str, &ok_label])
-                .get()
-                + metrics_for_list
-                    .inference_count
-                    .with_label_values(&[&model_id_str, &err_label])
-                    .get();
-
-            let (
-                queue_depth,
-                healthy,
-                engine_memory,
-                engine_gpu_util,
-                prompt_tokens_total,
-                generated_tokens_total,
-                decode_steps_total,
-                decode_tokens_evaluated_total,
-                kv_partial_reuse_hits_total,
-                kv_partial_reuse_tokens_saved_total,
-                onnx_session_pool_total,
-                onnx_session_pool_idle,
-                onnx_session_pool_waits_total,
-                onnx_session_pool_wait_seconds_total,
-            ) = if let Some(pool) = models_for_list.pool(model.id) {
-                let metrics = pool.get_metrics();
-                (
-                    pool.get_queue_depth(),
-                    pool.is_healthy(),
-                    metrics.memory_usage,
-                    metrics.gpu_utilization,
-                    metrics.prompt_tokens_total,
-                    metrics.generated_tokens_total,
-                    metrics.decode_steps_total,
-                    metrics.decode_tokens_evaluated_total,
-                    metrics.kv_partial_reuse_hits_total,
-                    metrics.kv_partial_reuse_tokens_saved_total,
-                    metrics.session_pool().total,
-                    metrics.session_pool().idle,
-                    metrics.session_pool().waits_total,
-                    metrics.session_pool().wait_seconds_total,
-                )
-            } else {
-                ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
-            };
-
-            // `memory_usage` and `gpu_utilization` are engine-reported metrics only.
-            // System-level RSS/GPU stats are exposed separately via GET /api/system/stats.
-            let memory_usage = engine_memory;
-            let gpu_utilization = engine_gpu_util;
             let throughput = update_throughput(&mut throughput_samples, model.id, total, now);
             let generated_tokens_per_sec = update_throughput(
                 &mut generated_token_samples,
                 model.id,
-                generated_tokens_total,
+                pool.generated_tokens_total,
                 now,
             );
             let total_tokens_per_sec = update_throughput(
                 &mut total_token_samples,
                 model.id,
-                prompt_tokens_total.saturating_add(generated_tokens_total),
+                pool.prompt_tokens_total
+                    .saturating_add(pool.generated_tokens_total),
                 now,
             );
-            let avg_tokens_evaluated_per_decode_step = if decode_steps_total > 0 {
-                decode_tokens_evaluated_total as f64 / decode_steps_total as f64
-            } else {
-                0.0
-            };
 
             let (avg_latency_ms, p99_latency_ms) = latency_samples
                 .get(&model.id)
@@ -244,29 +281,29 @@ pub(crate) fn build_model_reader_routes(
             let serving = ModelServingView::of(&models_for_list, &replica_state_for_list, &model);
             statuses.push(ModelStatus {
                 info: model,
-                active_inferences: active,
+                active_inferences: counts.active,
                 total_inferences: total,
-                queue_depth,
-                memory_usage,
-                gpu_utilization,
+                queue_depth: pool.queue_depth,
+                memory_usage: pool.memory_usage,
+                gpu_utilization: pool.gpu_utilization,
                 throughput,
-                prompt_tokens_total,
-                generated_tokens_total,
+                prompt_tokens_total: pool.prompt_tokens_total,
+                generated_tokens_total: pool.generated_tokens_total,
                 generated_tokens_per_sec,
                 total_tokens_per_sec,
-                decode_steps_total,
-                decode_tokens_evaluated_total,
-                avg_tokens_evaluated_per_decode_step,
-                kv_partial_reuse_hits_total,
-                kv_partial_reuse_tokens_saved_total,
-                onnx_session_pool_total,
-                onnx_session_pool_idle,
-                onnx_session_pool_waits_total,
-                onnx_session_pool_wait_seconds_total,
+                decode_steps_total: pool.decode_steps_total,
+                decode_tokens_evaluated_total: pool.decode_tokens_evaluated_total,
+                avg_tokens_evaluated_per_decode_step: pool.avg_tokens_evaluated_per_decode_step(),
+                kv_partial_reuse_hits_total: pool.kv_partial_reuse_hits_total,
+                kv_partial_reuse_tokens_saved_total: pool.kv_partial_reuse_tokens_saved_total,
+                onnx_session_pool_total: pool.onnx_session_pool_total,
+                onnx_session_pool_idle: pool.onnx_session_pool_idle,
+                onnx_session_pool_waits_total: pool.onnx_session_pool_waits_total,
+                onnx_session_pool_wait_seconds_total: pool.onnx_session_pool_wait_seconds_total,
                 avg_latency_ms,
                 p99_latency_ms,
                 time_to_first_token_ms,
-                healthy,
+                healthy: pool.healthy,
                 serving,
             });
         }
@@ -323,64 +360,9 @@ pub(crate) fn build_model_reader_routes(
                 match models_for_get.registry().get(model_id) {
                     Some(model) => {
                         let model_id_str = model.id.to_string();
-                        let active = metrics_for_get
-                            .active_inferences
-                            .with_label_values(&[&model_id_str])
-                            .get();
+                        let counts = InferenceCounts::of(&metrics_for_get, &model_id_str);
+                        let pool = PoolFigures::of(&models_for_get, model.id);
 
-                        let ok_label = "ok".to_string();
-                        let err_label = "err".to_string();
-                        let successful = metrics_for_get
-                            .inference_count
-                            .with_label_values(&[&model_id_str, &ok_label])
-                            .get();
-
-                        let failed = metrics_for_get
-                            .inference_count
-                            .with_label_values(&[&model_id_str, &err_label])
-                            .get();
-
-                        let (
-                            queue_depth,
-                            healthy,
-                            engine_memory,
-                            engine_gpu_util,
-                            prompt_tokens_total,
-                            generated_tokens_total,
-                            decode_steps_total,
-                            decode_tokens_evaluated_total,
-                            kv_partial_reuse_hits_total,
-                            kv_partial_reuse_tokens_saved_total,
-                            onnx_session_pool_total,
-                            onnx_session_pool_idle,
-                            onnx_session_pool_waits_total,
-                            onnx_session_pool_wait_seconds_total,
-                        ) = if let Some(pool) = models_for_get.pool(model.id) {
-                            let metrics = pool.get_metrics();
-                            (
-                                pool.get_queue_depth(),
-                                pool.is_healthy(),
-                                metrics.memory_usage,
-                                metrics.gpu_utilization,
-                                metrics.prompt_tokens_total,
-                                metrics.generated_tokens_total,
-                                metrics.decode_steps_total,
-                                metrics.decode_tokens_evaluated_total,
-                                metrics.kv_partial_reuse_hits_total,
-                                metrics.kv_partial_reuse_tokens_saved_total,
-                                metrics.session_pool().total,
-                                metrics.session_pool().idle,
-                                metrics.session_pool().waits_total,
-                                metrics.session_pool().wait_seconds_total,
-                            )
-                        } else {
-                            ((0, 0), true, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
-                        };
-
-                        // `memory_usage` and `gpu_utilization` are engine-reported metrics only.
-                        // System-level RSS/GPU stats are exposed separately via GET /api/system/stats.
-                        let memory_usage = engine_memory;
-                        let gpu_utilization = engine_gpu_util;
                         let throughput = {
                             let now = Instant::now();
                             let mut throughput_samples =
@@ -388,7 +370,7 @@ pub(crate) fn build_model_reader_routes(
                             update_throughput(
                                 &mut throughput_samples,
                                 model.id,
-                                successful + failed,
+                                counts.total(),
                                 now,
                             )
                         };
@@ -402,49 +384,48 @@ pub(crate) fn build_model_reader_routes(
                                 update_throughput(
                                     &mut generated_token_samples,
                                     model.id,
-                                    generated_tokens_total,
+                                    pool.generated_tokens_total,
                                     now,
                                 ),
                                 update_throughput(
                                     &mut total_token_samples,
                                     model.id,
-                                    prompt_tokens_total.saturating_add(generated_tokens_total),
+                                    pool.prompt_tokens_total
+                                        .saturating_add(pool.generated_tokens_total),
                                     now,
                                 ),
                             )
-                        };
-                        let avg_tokens_evaluated_per_decode_step = if decode_steps_total > 0 {
-                            decode_tokens_evaluated_total as f64 / decode_steps_total as f64
-                        } else {
-                            0.0
                         };
 
                         let serving =
                             ModelServingView::of(&models_for_get, &replica_state_for_get, &model);
                         let status = ModelDetailStatus {
                             info: model,
-                            active_inferences: active,
-                            total_inferences: successful + failed,
-                            successful_inferences: successful,
-                            failed_inferences: failed,
-                            queue_depth,
-                            memory_usage,
-                            gpu_utilization,
+                            active_inferences: counts.active,
+                            total_inferences: counts.total(),
+                            successful_inferences: counts.successful,
+                            failed_inferences: counts.failed,
+                            queue_depth: pool.queue_depth,
+                            memory_usage: pool.memory_usage,
+                            gpu_utilization: pool.gpu_utilization,
                             throughput,
-                            prompt_tokens_total,
-                            generated_tokens_total,
+                            prompt_tokens_total: pool.prompt_tokens_total,
+                            generated_tokens_total: pool.generated_tokens_total,
                             generated_tokens_per_sec,
                             total_tokens_per_sec,
-                            decode_steps_total,
-                            decode_tokens_evaluated_total,
-                            avg_tokens_evaluated_per_decode_step,
-                            kv_partial_reuse_hits_total,
-                            kv_partial_reuse_tokens_saved_total,
-                            onnx_session_pool_total,
-                            onnx_session_pool_idle,
-                            onnx_session_pool_waits_total,
-                            onnx_session_pool_wait_seconds_total,
-                            healthy,
+                            decode_steps_total: pool.decode_steps_total,
+                            decode_tokens_evaluated_total: pool.decode_tokens_evaluated_total,
+                            avg_tokens_evaluated_per_decode_step: pool
+                                .avg_tokens_evaluated_per_decode_step(),
+                            kv_partial_reuse_hits_total: pool.kv_partial_reuse_hits_total,
+                            kv_partial_reuse_tokens_saved_total: pool
+                                .kv_partial_reuse_tokens_saved_total,
+                            onnx_session_pool_total: pool.onnx_session_pool_total,
+                            onnx_session_pool_idle: pool.onnx_session_pool_idle,
+                            onnx_session_pool_waits_total: pool.onnx_session_pool_waits_total,
+                            onnx_session_pool_wait_seconds_total: pool
+                                .onnx_session_pool_wait_seconds_total,
+                            healthy: pool.healthy,
                             serving,
                         };
 
@@ -463,6 +444,7 @@ pub(crate) fn build_model_reader_routes(
 mod tests {
     use super::{build_model_reader_routes, ModelReaderRoutesConfig, ReplicaStateLookup};
     use crate::model_views::ModelServingView;
+    use crate::route_tests::Keys;
     use kapsl_core::{ModelInfo, ModelRegistry};
     use kapsl_engine_core::runtime::model::ModelManager;
     use kapsl_engine_core::runtime::resources::{
@@ -679,37 +661,6 @@ mod tests {
         for entry in [&list[0], &page] {
             let read: ModelServingView = serde_json::from_value(entry.clone()).unwrap();
             assert_eq!(read, written);
-        }
-    }
-
-    /// The keys of a JSON object, in the order they are written.
-    struct Keys(Vec<String>);
-
-    impl<'de> serde::Deserialize<'de> for Keys {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct InOrder;
-
-            impl<'de> serde::de::Visitor<'de> for InOrder {
-                type Value = Keys;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("a JSON object")
-                }
-
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Keys, A::Error> {
-                    let mut keys = Vec::new();
-                    while let Some(key) = map.next_key::<String>()? {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        keys.push(key);
-                    }
-                    Ok(Keys(keys))
-                }
-            }
-
-            deserializer.deserialize_map(InOrder)
         }
     }
 

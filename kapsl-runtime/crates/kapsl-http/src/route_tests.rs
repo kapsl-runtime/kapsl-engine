@@ -108,6 +108,35 @@ fn local_request() -> warp::test::RequestBuilder {
     warp::test::request().remote_addr(SocketAddr::from(([127, 0, 0, 1], 45_000)))
 }
 
+/// The keys of a JSON object, in the order they are written. A
+/// `serde_json::Value` cannot tell: its objects sort their keys.
+pub(crate) struct Keys(pub(crate) Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InOrder;
+
+        impl<'de> serde::de::Visitor<'de> for InOrder {
+            type Value = Keys;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Keys, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(key);
+                }
+                Ok(Keys(keys))
+            }
+        }
+
+        deserializer.deserialize_map(InOrder)
+    }
+}
+
 /// What a backend receives of a request's generation parameters.
 type SeenGeneration = (Option<u32>, Option<u32>, Option<f32>);
 

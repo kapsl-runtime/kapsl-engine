@@ -11,13 +11,15 @@
 //! routes.
 //!
 //! [`model_views`] holds the types the model routes write, which clients
-//! such as `kapsl list` read back.
+//! such as `kapsl list` read back, and [`memory_views`] those of the memory
+//! authority and of a model's start, which `kapsl add-model` also reads.
 
 pub(crate) mod auth;
 pub mod engine;
 pub mod extension_service;
 pub(crate) mod extensions;
 pub mod infer_adapter;
+pub mod memory_views;
 pub(crate) mod metrics;
 pub mod model_views;
 pub(crate) mod models;

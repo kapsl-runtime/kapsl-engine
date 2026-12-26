@@ -236,3 +236,75 @@ async fn starting_a_failed_model_again_keeps_its_options() {
     assert!(options.contains("sglang"), "{options}");
     assert!(!options.contains("threads"), "{options}");
 }
+
+/// The status and the body, as written, of a start request.
+async fn start_bytes(
+    runtime: &Arc<ModelRuntime>,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, String) {
+    let routes = build_model_lifecycle_routes(ModelLifecycleRoutesConfig {
+        model_runtime: runtime.clone(),
+    });
+    let response = local_request()
+        .method("POST")
+        .path(path)
+        .json(&body)
+        .reply(&routes)
+        .await;
+    let written = String::from_utf8(response.body().to_vec()).expect("UTF-8 reply");
+    (response.status(), written)
+}
+
+/// The start route's replies keep the bytes they had before they were a
+/// `StartModelReply`: a refusal is its error alone and a queued load its
+/// message and ID, as inline structs wrote them, and a failed waited load
+/// has the keys `serde_json::json!` wrote, sorted.
+#[tokio::test]
+async fn start_replies_keep_their_bytes() {
+    let (runtime, model) = runtime_and_model("start-reply-bytes");
+    let model_path = model.to_string_lossy().to_string();
+
+    let (status, refused) = start_bytes(&runtime, "/api/models/start", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused,
+        r#"{"error":"Provide `model_path`, or the `model_id` of a stopped model to start it again"}"#
+    );
+
+    let (status, refused) = start_bytes(
+        &runtime,
+        "/api/models/start",
+        serde_json::json!({"model_path": model_path, "max_queue_wait_seconds": -1.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused,
+        r#"{"error":"`max_queue_wait_seconds` must be a number of seconds, 0 or more"}"#
+    );
+
+    let (status, failed) = start_bytes(
+        &runtime,
+        "/api/models/start?wait=true",
+        serde_json::json!({"model_path": model_path, "model_id": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+    let error = serde_json::from_str::<serde_json::Value>(&failed).unwrap()["error"].clone();
+    assert!(error.is_string(), "{failed}");
+    assert_eq!(
+        failed,
+        serde_json::json!({"error": error, "model_id": 5, "status": "failed"}).to_string()
+    );
+
+    // Last, as its load goes on after the reply.
+    let (status, queued) = start_bytes(
+        &runtime,
+        "/api/models/start",
+        serde_json::json!({"model_path": model_path, "model_id": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued, r#"{"message":"Model load started","model_id":4}"#);
+}
