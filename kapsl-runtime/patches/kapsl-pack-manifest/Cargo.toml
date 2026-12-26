@@ -1,0 +1,13 @@
+# TEMPORARY copy of kapsl-sdk#326, until kapsl-pack-manifest 0.3.0 is published.
+[package]
+name = "kapsl-pack-manifest"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.92"
+license = "Apache-2.0"
+description = "Kapsl backend pack manifest and signed backend index (backend contract v1)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1.20"
