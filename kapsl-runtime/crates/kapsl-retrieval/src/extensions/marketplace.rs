@@ -4,8 +4,7 @@ use sha2::{Digest, Sha256};
 
 /// The hosted marketplace catalog, used when
 /// `KAPSL_EXTENSION_MARKETPLACE_URL` names no other.
-pub(crate) const EXTENSION_MARKETPLACE_URL: &str =
-    "https://api.kapsl.net/api/v1/extensions/marketplace";
+pub const EXTENSION_MARKETPLACE_URL: &str = "https://api.kapsl.net/api/v1/extensions/marketplace";
 const EXTENSION_MARKETPLACE_URL_ENV: &str = "KAPSL_EXTENSION_MARKETPLACE_URL";
 
 /// Set to `1` to install marketplace archives whose catalog entry carries no
@@ -82,7 +81,7 @@ impl ExtensionMarketplaceClient {
     }
 }
 
-pub(crate) fn fetch_extension_marketplace(
+pub fn fetch_extension_marketplace(
     query: Option<&str>,
     marketplace_url: Option<&str>,
 ) -> Result<serde_json::Value, String> {

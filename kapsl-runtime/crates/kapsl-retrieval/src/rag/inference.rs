@@ -4,7 +4,7 @@ use kapsl_llm::rag::{build_rag_prompt, CitationStyle, RagPromptConfig, Whitespac
 
 const DEFAULT_CONTEXT_MAX_TOKENS: usize = 768;
 
-pub(crate) fn parse_infer_rag_options(
+pub fn parse_infer_rag_options(
     payload: &serde_json::Value,
 ) -> Result<Option<InferRagOptions>, RagAugmentError> {
     let Some(raw_rag) = payload.get("rag") else {
@@ -16,7 +16,7 @@ pub(crate) fn parse_infer_rag_options(
     validate_infer_rag_options(Some(options))
 }
 
-pub(crate) fn validate_infer_rag_options(
+pub fn validate_infer_rag_options(
     options: Option<InferRagOptions>,
 ) -> Result<Option<InferRagOptions>, RagAugmentError> {
     let Some(options) = options else {
@@ -76,7 +76,10 @@ fn inject_context_into_prompt(prompt: &str, context: &str) -> String {
 }
 
 impl RagService {
-    pub(crate) async fn augment_inference_request(
+    /// Put what the store holds on the prompt of `request` in front of it.
+    /// Returns how many chunks were used; without any the request stays as
+    /// it is.
+    pub async fn augment_inference_request(
         &self,
         request: &mut InferenceRequest,
         options: &InferRagOptions,

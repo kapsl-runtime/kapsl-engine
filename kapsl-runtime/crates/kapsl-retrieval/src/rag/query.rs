@@ -35,10 +35,8 @@ fn normalize_source_ids(
 }
 
 impl RagService {
-    pub(crate) async fn query_chunks(
-        &self,
-        query: RagQuery,
-    ) -> Result<Vec<RagChunk>, RagAugmentError> {
+    /// The stored chunks closest to a query, best first.
+    pub async fn query_chunks(&self, query: RagQuery) -> Result<Vec<RagChunk>, RagAugmentError> {
         if query.workspace_id.is_empty() {
             return Err(RagAugmentError::bad_request("workspace_id is required"));
         }

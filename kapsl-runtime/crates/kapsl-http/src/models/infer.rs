@@ -1,10 +1,7 @@
 use crate::auth::reader_caller;
 use crate::infer_adapter::{
-    default_request_adapter_registry, parse_inference_request_with_registry,
-};
-use crate::rag_service::{
-    parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
-    RagService,
+    apply_top_level_generation_params, default_request_adapter_registry,
+    parse_inference_request_with_registry,
 };
 use crate::reply::{
     idle_reload_error_response, log_refused_request, reply_into_response,
@@ -17,9 +14,49 @@ use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
 use kapsl_engine_core::runtime::serving::{
     redact_identifier_for_logs, InferenceService, RequestLoad,
 };
+use kapsl_retrieval::rag::{
+    parse_infer_rag_options, validate_infer_rag_options, InferRagOptions, RagAugmentError,
+    RagService,
+};
 use kapsl_scheduler::ReplicaScheduler;
+use serde::Deserialize;
 use std::sync::Arc;
 use warp::Filter;
+
+/// The body of an infer request: the request itself and what the routes take
+/// out of it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct InferPayloadEnvelope<T> {
+    #[serde(default)]
+    rag: Option<InferRagOptions>,
+    /// Top-level generation parameters (`{"input": ..., "max_tokens": 64, "min_tokens": 20}`). They
+    /// are not `InferenceRequest` fields, so the flattened request below would drop them silently.
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    min_tokens: Option<u64>,
+    #[serde(default)]
+    min_new_tokens: Option<u64>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(flatten)]
+    request: T,
+}
+
+impl InferPayloadEnvelope<InferenceRequest> {
+    /// The RAG options and the request, with the top-level generation parameters applied to the
+    /// request's metadata (see `apply_top_level_generation_params`).
+    pub(crate) fn into_parts(self) -> (Option<InferRagOptions>, InferenceRequest) {
+        let mut request = self.request;
+        apply_top_level_generation_params(
+            &mut request,
+            self.max_tokens,
+            self.min_tokens.or(self.min_new_tokens),
+            self.temperature,
+        );
+        (self.rag, request)
+    }
+}
 
 /// What the synchronous and the streaming infer routes need.
 #[derive(Clone)]

@@ -1,10 +1,7 @@
-use super::infer::ModelInferRouteConfig;
+use super::infer::{InferPayloadEnvelope, ModelInferRouteConfig};
 use crate::auth::reader_caller;
 use crate::infer_adapter::{
     default_request_adapter_registry, parse_inference_request_with_registry,
-};
-use crate::rag_service::{
-    parse_infer_rag_options, validate_infer_rag_options, InferPayloadEnvelope, RagAugmentError,
 };
 use crate::reply::{
     idle_reload_error_response, log_refused_request, reply_into_response,
@@ -16,6 +13,7 @@ use kapsl_engine_api::InferenceRequest;
 use kapsl_engine_core::runtime::config::validate_inference_request_against_model_info;
 use kapsl_engine_core::runtime::model::IdleReloadError;
 use kapsl_engine_core::runtime::serving::{redact_identifier_for_logs, RequestLoad};
+use kapsl_retrieval::rag::{parse_infer_rag_options, validate_infer_rag_options, RagAugmentError};
 use kapsl_scheduler::ReplicaScheduler;
 use std::sync::Arc;
 use warp::Filter;

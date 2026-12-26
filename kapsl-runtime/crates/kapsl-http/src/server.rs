@@ -2,13 +2,11 @@
 
 use crate::auth::{api_auth_filter, build_auth_routes, map_api_auth_rejection};
 use crate::engine::{build_engine_routes, PackageOperations};
-use crate::extension_service::{ExtensionService, EXTENSION_MARKETPLACE_URL};
 use crate::extensions::build_extension_routes;
 use crate::metrics::build_metrics_route;
 use crate::models::{build_model_routes, ModelRoutesConfig};
 use crate::openai::{build_openai_routes, OpenAiRoutesConfig};
 use crate::rag::build_rag_routes;
-use crate::rag_service::RagService;
 use crate::reply::reply_into_response;
 use crate::static_files::build_static_routes;
 use crate::system::build_system_routes;
@@ -16,27 +14,24 @@ use kapsl_auth::{
     ApiRole, ApiScope, AuthService, API_ADMIN_TOKEN_ENV, API_READER_TOKEN_ENV, API_WRITER_TOKEN_ENV,
 };
 use kapsl_core::AutoScaler;
-use kapsl_engine_core::runtime::config::RuntimeStateLayout;
 use kapsl_engine_core::runtime::model::ModelRuntime;
 use kapsl_engine_core::runtime::resources::{ModelTelemetry, RuntimeResources, RuntimeSamples};
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_engine_core::DynError;
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::FsDocStore;
+use kapsl_retrieval::extensions::{ExtensionService, EXTENSION_MARKETPLACE_URL};
+use kapsl_retrieval::rag::RagService;
 use parking_lot::RwLock;
 use prometheus::Registry;
-use std::fs;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::Duration;
 use warp::Filter;
 
-/// Immutable HTTP listener and persistent-state settings.
+/// Immutable HTTP listener settings.
 pub struct HttpServerConfig {
     pub bind_addr: IpAddr,
     pub port: u16,
-    pub state_layout: RuntimeStateLayout,
     pub auth: AuthService,
     pub log_sensitive_ids: bool,
 }
@@ -51,6 +46,8 @@ pub struct HttpServerDependencies {
     pub runtime_pressure_state: Arc<AtomicU8>,
     pub auto_scaler: Arc<RwLock<AutoScaler>>,
     pub resources: Arc<RuntimeResources>,
+    pub rag: RagService,
+    pub extensions: ExtensionService,
 }
 
 /// Bound HTTP address and the task serving it.
@@ -89,7 +86,6 @@ pub fn start_http_server<P: PackageOperations>(
     let HttpServerConfig {
         bind_addr,
         port,
-        state_layout,
         auth,
         log_sensitive_ids,
     } = config;
@@ -102,23 +98,12 @@ pub fn start_http_server<P: PackageOperations>(
         runtime_pressure_state,
         auto_scaler,
         resources,
+        rag,
+        extensions,
     } = dependencies;
 
     let models = model_runtime.models().clone();
     let device_info = Arc::new(model_runtime.device_info().clone());
-    let rag_docs_root = state_layout.rag_root.join("docs");
-    let rag_vector_path = state_layout.rag_root.join("vectors.sqlite3");
-    fs::create_dir_all(&rag_docs_root)?;
-    let rag = RagService::new(
-        Arc::new(SqliteVectorStore::open(&rag_vector_path)?),
-        Arc::new(FsDocStore::new(&rag_docs_root)),
-    );
-    let extensions = ExtensionService::open(
-        &state_layout.extensions_root,
-        &state_layout.extensions_config_root,
-        rag.clone(),
-    )?;
-
     let metrics_route = build_metrics_route(registry.clone(), auth.clone(), resources.clone());
     let model_routes = build_model_routes(ModelRoutesConfig {
         model_runtime,

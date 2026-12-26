@@ -40,6 +40,8 @@ use kapsl_http::server::{
     preflight_http_bind, start_http_server, HttpServerConfig, HttpServerDependencies,
 };
 use kapsl_managed_host::ManagedPackHost;
+use kapsl_retrieval::extensions::ExtensionService;
+use kapsl_retrieval::rag::RagService;
 use kapsl_terminal::run_with_loading_async;
 use parking_lot::RwLock;
 use prometheus::Registry;
@@ -266,11 +268,16 @@ impl PreparedServerRuntime {
             ),
             None => None,
         };
+        let rag = RagService::open(&config.state_layout.rag_root)?;
+        let extensions = ExtensionService::open(
+            &config.state_layout.extensions_root,
+            &config.state_layout.extensions_config_root,
+            rag.clone(),
+        )?;
         let http_server = start_http_server(
             HttpServerConfig {
                 bind_addr: config.http_bind_addr,
                 port: config.http_port,
-                state_layout: config.state_layout,
                 auth: config.auth,
                 log_sensitive_ids: config.log_sensitive_ids,
             },
@@ -283,6 +290,8 @@ impl PreparedServerRuntime {
                 runtime_pressure_state,
                 auto_scaler: auto_scaler.clone(),
                 resources: resources.clone(),
+                rag,
+                extensions,
             },
             Arc::new(PackagingOperations),
         )?;

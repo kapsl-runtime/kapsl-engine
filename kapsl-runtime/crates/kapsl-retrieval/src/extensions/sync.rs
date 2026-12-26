@@ -1,6 +1,6 @@
 use super::service::{connector_key, Connector};
 use super::{ExtensionService, SyncExtensionRequest};
-use crate::rag_service::normalize_tenant_id;
+use crate::rag::normalize_tenant_id;
 use kapsl_rag::extension::ExtensionError;
 use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind, ConnectorResult};
 use kapsl_rag_sdk::types::{DeltaOp, DocumentDelta, DocumentPayload, SourceDescriptor};
@@ -8,7 +8,7 @@ use tokio::runtime::Handle;
 
 /// Why a connector's documents were not synced.
 #[derive(Debug)]
-pub(crate) enum SyncError {
+pub enum SyncError {
     MissingWorkspace,
     /// The workspace has no settings for the extension.
     NotConfigured {
@@ -51,21 +51,21 @@ impl std::error::Error for SyncError {}
 
 /// What a sync changed in the RAG store.
 #[derive(Debug, Default)]
-pub(crate) struct SyncReport {
-    pub(crate) workspace_id: String,
-    pub(crate) source_id: String,
-    pub(crate) tenant_id: String,
+pub struct SyncReport {
+    pub workspace_id: String,
+    pub source_id: String,
+    pub tenant_id: String,
     /// Changes the connector reported.
-    pub(crate) deltas: usize,
-    pub(crate) upserted: usize,
-    pub(crate) deleted: usize,
+    pub deltas: usize,
+    pub upserted: usize,
+    pub deleted: usize,
     /// Documents without text.
-    pub(crate) skipped: usize,
-    pub(crate) failed: usize,
+    pub skipped: usize,
+    pub failed: usize,
     /// Chunks the upserted documents were stored as.
-    pub(crate) chunks: usize,
+    pub chunks: usize,
     /// Where the next sync goes on: the newest change reported.
-    pub(crate) next_cursor: Option<String>,
+    pub next_cursor: Option<String>,
 }
 
 impl ExtensionService {
@@ -73,7 +73,7 @@ impl ExtensionService {
     /// cursor and bring the RAG store up to it. A document that cannot be
     /// fetched or stored is counted and does not end the sync. Blocks on the
     /// connector and the store, and panics when an async worker calls it.
-    pub(crate) fn sync(
+    pub fn sync(
         &self,
         extension_id: &str,
         request: SyncExtensionRequest,

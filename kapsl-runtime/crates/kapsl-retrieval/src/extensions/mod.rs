@@ -14,11 +14,10 @@ mod service;
 mod sync;
 mod types;
 
-pub(crate) use marketplace::{fetch_extension_marketplace, EXTENSION_MARKETPLACE_URL};
-pub(crate) use service::{ExtensionService, LaunchError};
-pub(crate) use sync::SyncError;
-pub(crate) use types::SyncExtensionRequest;
-pub use types::{ExtensionInstallRequest, ExtensionInstallResponse};
+pub use marketplace::{fetch_extension_marketplace, EXTENSION_MARKETPLACE_URL};
+pub use service::{ExtensionService, LaunchError};
+pub use sync::{SyncError, SyncReport};
+pub use types::{ExtensionInstallRequest, ExtensionInstallResponse, SyncExtensionRequest};
 
 /// Returns whether an extension ID is non-empty and safe to place in a URL or
 /// filesystem-derived registry path.

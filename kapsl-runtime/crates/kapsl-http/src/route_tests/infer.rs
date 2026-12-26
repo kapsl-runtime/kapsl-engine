@@ -4,7 +4,6 @@
 use crate::models::{
     build_model_infer_route, build_model_infer_stream_route, ModelInferRouteConfig,
 };
-use crate::rag_service::RagService;
 use crate::route_tests::{
     generation_models, generation_rag, local_request, open_auth, test_inference_service,
     unique_temp_path, GEN_INPUT,
@@ -17,11 +16,9 @@ use kapsl_engine_api::{
     InferenceRequest, TensorDtype,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::FsDocStore;
+use kapsl_retrieval::rag::RagService;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
 use parking_lot::Mutex;
-use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,15 +27,7 @@ use warp::http::StatusCode;
 
 #[tokio::test]
 async fn test_infer_stream_route_returns_not_found_for_unknown_model() {
-    let rag_root = unique_temp_path("infer-stream-rag");
-    let docs_root = rag_root.join("docs");
-    fs::create_dir_all(&docs_root).expect("create rag docs dir");
-    let rag = RagService::new(
-        Arc::new(
-            SqliteVectorStore::open(&rag_root.join("vectors.sqlite3")).expect("open vector store"),
-        ),
-        Arc::new(FsDocStore::new(&docs_root)),
-    );
+    let rag = RagService::open(&unique_temp_path("infer-stream-rag")).expect("open RAG store");
 
     let models = ModelManager::new(Arc::new(ModelRegistry::new()));
     let route = build_model_infer_stream_route(ModelInferRouteConfig {
