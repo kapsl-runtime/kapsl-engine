@@ -1,20 +1,23 @@
-//! Extension marketplace, archive, and installation support.
+//! Extensions: the marketplace, installing an extension, and running its
+//! connector.
 //!
-//! The engine performs marketplace I/O, safely extracts the archive, and
-//! installs it in the configured extension registry. `kapsl extension`
+//! [`ExtensionService`] is what the routes call. The engine performs
+//! marketplace I/O, safely extracts the archive, and installs it in the
+//! configured extension registry. `kapsl extension`
 //! (`app/cli/commands/extension_client.rs`) only sends an install request to
 //! a running engine.
 
 mod archive;
 mod installer;
 mod marketplace;
+mod service;
 mod sync;
 mod types;
 
-pub(crate) use installer::download_and_install_marketplace_extension;
 pub(crate) use marketplace::{fetch_extension_marketplace, EXTENSION_MARKETPLACE_URL};
-pub(crate) use sync::{extension_key, read_connector_changes, ConnectorChanges};
-pub(crate) use types::{ExtensionErrorResponse, SyncExtensionRequest};
+pub(crate) use service::{ExtensionService, LaunchError};
+pub(crate) use sync::SyncError;
+pub(crate) use types::SyncExtensionRequest;
 pub use types::{ExtensionInstallRequest, ExtensionInstallResponse};
 
 /// Returns whether an extension ID is non-empty and safe to place in a URL or

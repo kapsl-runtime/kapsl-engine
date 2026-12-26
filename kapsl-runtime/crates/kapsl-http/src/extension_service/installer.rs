@@ -4,7 +4,7 @@ use super::marketplace::download_verified_extension_archive;
 use kapsl_rag::extension::{ExtensionRegistry, InstalledExtension};
 
 /// Downloads and installs an extension inside the running engine process.
-pub(crate) fn download_and_install_marketplace_extension(
+pub(super) fn download_and_install_marketplace_extension(
     registry: &ExtensionRegistry,
     extension_id: &str,
     marketplace_url: Option<&str>,

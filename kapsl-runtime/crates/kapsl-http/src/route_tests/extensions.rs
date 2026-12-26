@@ -1,13 +1,12 @@
 //! The /api/extensions routes over a connector the tests write: a shell
 //! script that speaks the sidecar protocol.
 
+use crate::extension_service::ExtensionService;
 use crate::extensions::build_extension_routes;
 use crate::rag_service::RagService;
 use crate::route_tests::local_request;
-use kapsl_rag::extension::{ExtensionManager, ExtensionRegistry};
 use kapsl_rag::vector::SqliteVectorStore;
 use kapsl_rag::FsDocStore;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
 use warp::http::StatusCode;
@@ -35,14 +34,9 @@ pub(super) fn extension_routes(stores: &Stores) -> Routes {
         Arc::new(SqliteVectorStore::open(&root.join("vectors.sqlite3")).expect("vector store")),
         Arc::new(FsDocStore::new(&docs)),
     );
-    let extensions = ExtensionManager::new(
-        ExtensionRegistry::new(root.join("extensions")),
-        root.join("config"),
-    );
     build_extension_routes(
-        Arc::new(extensions),
-        Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        rag,
+        ExtensionService::open(&root.join("extensions"), &root.join("config"), rag)
+            .expect("extension service"),
     )
 }
 

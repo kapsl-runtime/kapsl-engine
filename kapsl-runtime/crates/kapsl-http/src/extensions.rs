@@ -1,29 +1,70 @@
+//! The routes of the extensions: they decode a request, have
+//! [`ExtensionService`] do it and encode what came of it.
+
 use crate::extension_service::{
-    download_and_install_marketplace_extension, extension_key, fetch_extension_marketplace,
-    read_connector_changes, ConnectorChanges, ExtensionErrorResponse, ExtensionInstallRequest,
-    ExtensionInstallResponse, SyncExtensionRequest,
+    fetch_extension_marketplace, ExtensionInstallRequest, ExtensionInstallResponse,
+    ExtensionService, LaunchError, SyncError, SyncExtensionRequest,
 };
-use crate::rag_service::{normalize_tenant_id, RagService};
 use crate::reply::{reply_from_blocking, reply_into_response};
-use kapsl_rag::extension::{ConnectorRuntimeHandle, ExtensionManager, InstalledExtension};
-use kapsl_rag::ConnectorClient;
-use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
+use warp::http::StatusCode;
+use warp::reply::{Json, WithStatus};
 use warp::Filter;
 
+/// 200 with what a request returns, or `failure` with why it did not.
+fn result_reply<T: Serialize>(
+    result: Result<T, impl std::fmt::Display>,
+    failure: StatusCode,
+) -> WithStatus<Json> {
+    match result {
+        Ok(reply) => warp::reply::with_status(warp::reply::json(&reply), StatusCode::OK),
+        Err(error) => error_reply(error, failure),
+    }
+}
+
+fn error_reply(error: impl std::fmt::Display, status: StatusCode) -> WithStatus<Json> {
+    #[derive(Serialize)]
+    struct ErrorResponse {
+        error: String,
+    }
+
+    warp::reply::with_status(
+        warp::reply::json(&ErrorResponse {
+            error: error.to_string(),
+        }),
+        status,
+    )
+}
+
+/// The reply of an operation that returns nothing.
+fn done() -> serde_json::Value {
+    json!({ "status": "ok" })
+}
+
+fn launch_status(error: &LaunchError) -> StatusCode {
+    match error {
+        LaunchError::AlreadyRunning => StatusCode::CONFLICT,
+        LaunchError::NotInstalled { .. } => StatusCode::NOT_FOUND,
+        LaunchError::Unreadable(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        LaunchError::Failed { .. } => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn sync_status(error: &SyncError) -> StatusCode {
+    match error {
+        SyncError::MissingWorkspace
+        | SyncError::NotConfigured { .. }
+        | SyncError::Unreadable(_)
+        | SyncError::Connector { .. } => StatusCode::BAD_REQUEST,
+        SyncError::NotRunning { .. } => StatusCode::CONFLICT,
+    }
+}
+
 pub(crate) fn build_extension_routes(
-    extension_manager_for_api: Arc<ExtensionManager>,
-    running_connectors_for_api: Arc<
-        AsyncMutex<HashMap<String, ConnectorClient<ConnectorRuntimeHandle>>>,
-    >,
-    rag: RagService,
+    extensions: ExtensionService,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
-    // Extensions API
     #[derive(Deserialize)]
     struct ExtensionConfigRequest {
         workspace_id: String,
@@ -35,487 +76,149 @@ pub(crate) fn build_extension_routes(
         workspace_id: String,
     }
 
-    type ErrorResponse = ExtensionErrorResponse;
-
-    let extension_manager_for_list = extension_manager_for_api.clone();
+    let service = extensions.clone();
     let list_extensions = warp::path!("api" / "extensions")
         .and(warp::get())
         .map(move || {
-            use warp::http::StatusCode;
-
-            let extensions = match extension_manager_for_list.registry.discover() {
-                Ok(list) => list,
-                Err(err) => {
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: err.to_string(),
-                        }),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    );
-                }
-            };
-
-            let payload: Vec<_> = extensions
-                .into_iter()
-                .map(|ext| {
-                    json!({
-                        "manifest": ext.manifest,
-                        "path": ext.path.to_string_lossy()
+            let installed = service.installed().map(|extensions| {
+                extensions
+                    .into_iter()
+                    .map(|extension| {
+                        json!({
+                            "manifest": extension.manifest,
+                            "path": extension.path.to_string_lossy()
+                        })
                     })
-                })
-                .collect();
-
-            warp::reply::with_status(warp::reply::json(&payload), StatusCode::OK)
+                    .collect::<Vec<_>>()
+            });
+            result_reply(installed, StatusCode::INTERNAL_SERVER_ERROR)
         });
 
     let list_marketplace_extensions = warp::path!("api" / "extensions" / "marketplace")
         .and(warp::get())
         .and(warp::query::<HashMap<String, String>>())
-        .then(move |query: HashMap<String, String>| {
+        .then(|query: HashMap<String, String>| {
             reply_from_blocking(move || {
-                use warp::http::StatusCode;
-
-                let q = query.get("q").map(String::as_str);
-                let marketplace_url = query.get("marketplace_url").map(String::as_str);
-
-                match fetch_extension_marketplace(q, marketplace_url) {
-                    Ok(payload) => {
-                        warp::reply::with_status(warp::reply::json(&payload), StatusCode::OK)
-                    }
-                    Err(error) => warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse { error }),
-                        StatusCode::BAD_GATEWAY,
-                    ),
-                }
+                let catalog = fetch_extension_marketplace(
+                    query.get("q").map(String::as_str),
+                    query.get("marketplace_url").map(String::as_str),
+                );
+                result_reply(catalog, StatusCode::BAD_GATEWAY)
             })
         });
 
-    let extension_manager_for_install = extension_manager_for_api.clone();
+    let service = extensions.clone();
     let install_extension = warp::path!("api" / "extensions" / "install")
         .and(warp::post())
         .and(warp::body::json())
-        .then(move |req: ExtensionInstallRequest| {
-            let extension_manager = extension_manager_for_install.clone();
+        .then(move |request: ExtensionInstallRequest| {
+            let service = service.clone();
             reply_from_blocking(move || {
-                use warp::http::StatusCode;
-
-                let path = req.path.as_deref().unwrap_or("").trim().to_string();
-                let extension_id = req.extension_id.as_deref().unwrap_or("").trim().to_string();
-
-                if path.is_empty() && extension_id.is_empty() {
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: "Provide either `path` or `extension_id`".to_string(),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-
-                let install_result: Result<InstalledExtension, String> = if !path.is_empty() {
-                    let path = PathBuf::from(&path);
-                    if !path.exists() {
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: format!("Extension path does not exist: {}", path.display()),
-                            }),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                    extension_manager
-                        .registry
-                        .install_from_dir(&path)
-                        .map_err(|e| e.to_string())
-                } else {
-                    download_and_install_marketplace_extension(
-                        &extension_manager.registry,
-                        &extension_id,
-                        req.marketplace_url.as_deref(),
-                    )
-                };
-
-                match install_result {
-                    Ok(ext) => warp::reply::with_status(
-                        warp::reply::json(&ExtensionInstallResponse::installed(ext)),
-                        StatusCode::OK,
-                    ),
-                    Err(err) => warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: err.to_string(),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    ),
-                }
-            })
-        });
-
-    let extension_manager_for_uninstall = extension_manager_for_api.clone();
-    let uninstall_extension = warp::path!("api" / "extensions" / String / "uninstall")
-        .and(warp::post())
-        .then(move |extension_id: String| {
-            let extension_manager = extension_manager_for_uninstall.clone();
-            reply_from_blocking(move || {
-                use warp::http::StatusCode;
-
-                match extension_manager.registry.uninstall(&extension_id) {
-                    Ok(()) => warp::reply::with_status(
-                        warp::reply::json(&json!({ "status": "ok" })),
-                        StatusCode::OK,
-                    ),
-                    Err(err) => warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: err.to_string(),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    ),
-                }
-            })
-        });
-
-    let extension_manager_for_config = extension_manager_for_api.clone();
-    let set_extension_config = warp::path!("api" / "extensions" / String / "config")
-        .and(warp::post())
-        .and(warp::body::json())
-        .map(move |extension_id: String, req: ExtensionConfigRequest| {
-            use warp::http::StatusCode;
-
-            match extension_manager_for_config.set_workspace_config(
-                &req.workspace_id,
-                &extension_id,
-                &req.config,
-            ) {
-                Ok(()) => warp::reply::with_status(
-                    warp::reply::json(&json!({ "status": "ok" })),
-                    StatusCode::OK,
-                ),
-                Err(err) => warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse {
-                        error: err.to_string(),
-                    }),
+                result_reply(
+                    service
+                        .install(&request)
+                        .map(ExtensionInstallResponse::installed),
                     StatusCode::BAD_REQUEST,
-                ),
-            }
-        });
-
-    let extension_manager_for_get_config = extension_manager_for_api.clone();
-    let get_extension_config = warp::path!("api" / "extensions" / String / "config")
-        .and(warp::get())
-        .and(warp::query::<HashMap<String, String>>())
-        .map(
-            move |extension_id: String, query: HashMap<String, String>| {
-                use warp::http::StatusCode;
-
-                let workspace_id = match query.get("workspace_id") {
-                    Some(id) if !id.trim().is_empty() => id.to_string(),
-                    _ => {
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: "workspace_id query parameter is required".to_string(),
-                            }),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                };
-
-                match extension_manager_for_get_config
-                    .get_workspace_config(&workspace_id, &extension_id)
-                {
-                    Ok(config) => warp::reply::with_status(
-                        warp::reply::json(&json!({ "config": config })),
-                        StatusCode::OK,
-                    ),
-                    Err(err) => warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: err.to_string(),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    ),
-                }
-            },
-        );
-
-    let extension_manager_for_launch = extension_manager_for_api.clone();
-    let running_connectors_for_launch = running_connectors_for_api.clone();
-    let launch_extension = warp::path!("api" / "extensions" / String / "launch")
-        .and(warp::post())
-        .and(warp::body::json())
-        .then(move |extension_id: String, req: LaunchExtensionRequest| {
-            let extension_manager = extension_manager_for_launch.clone();
-            let running_connectors = running_connectors_for_launch.clone();
-            reply_from_blocking(move || {
-                use warp::http::StatusCode;
-
-                let key = extension_key(&req.workspace_id, &extension_id);
-                {
-                    let running = running_connectors.blocking_lock();
-                    if running.contains_key(&key) {
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: "connector already running".to_string(),
-                            }),
-                            StatusCode::CONFLICT,
-                        );
-                    }
-                }
-
-                let extensions = match extension_manager.registry.discover() {
-                    Ok(list) => list,
-                    Err(err) => {
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: err.to_string(),
-                            }),
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                        );
-                    }
-                };
-                let extension = match extensions
-                    .into_iter()
-                    .find(|ext| ext.manifest.id == extension_id)
-                {
-                    Some(ext) => ext,
-                    None => {
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: format!("Extension {} not found", extension_id),
-                            }),
-                            StatusCode::NOT_FOUND,
-                        );
-                    }
-                };
-
-                let mut client =
-                    match extension_manager.launch_connector(&req.workspace_id, &extension) {
-                        Ok(client) => client,
-                        Err(err) => {
-                            return warp::reply::with_status(
-                                warp::reply::json(&ErrorResponse {
-                                    error: err.to_string(),
-                                }),
-                                StatusCode::BAD_REQUEST,
-                            );
-                        }
-                    };
-
-                let config = match extension_manager
-                    .get_workspace_connector_config(&req.workspace_id, &extension_id)
-                {
-                    Ok(config) => config.unwrap_or_else(|| json!({})),
-                    Err(err) => {
-                        let _ = client.shutdown();
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: err.to_string(),
-                            }),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                };
-
-                let response = match client.request(ConnectorRequestKind::ValidateConfig { config })
-                {
-                    Ok(response) => response,
-                    Err(err) => {
-                        let _ = client.shutdown();
-                        return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: err.to_string(),
-                            }),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                };
-
-                if let ConnectorResponseKind::Err(err) = response.kind {
-                    let _ = client.shutdown();
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse { error: err.message }),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-
-                let mut running = running_connectors.blocking_lock();
-                if running.contains_key(&key) {
-                    let _ = client.shutdown();
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: "connector already running".to_string(),
-                        }),
-                        StatusCode::CONFLICT,
-                    );
-                }
-                running.insert(key, client);
-
-                warp::reply::with_status(
-                    warp::reply::json(&json!({ "status": "ok" })),
-                    StatusCode::OK,
                 )
             })
         });
 
-    let extension_manager_for_sync = extension_manager_for_api.clone();
-    let running_connectors_for_sync = running_connectors_for_api.clone();
-    let rag_for_sync = rag.clone();
-    let sync_extension = warp::path!("api" / "extensions" / String / "sync")
-    .and(warp::post())
-    .and(warp::body::json())
-    .then(move |extension_id: String, req: SyncExtensionRequest| {
-        let extension_manager = extension_manager_for_sync.clone();
-        let running_connectors = running_connectors_for_sync.clone();
-        let rag = rag_for_sync.clone();
-        reply_from_blocking(move || {
-            use warp::http::StatusCode;
-
-            let workspace_id = req.workspace_id.trim().to_string();
-            if workspace_id.is_empty() {
-                return warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse {
-                        error: "workspace_id is required".to_string(),
-                    }),
+    let service = extensions.clone();
+    let uninstall_extension = warp::path!("api" / "extensions" / String / "uninstall")
+        .and(warp::post())
+        .then(move |extension_id: String| {
+            let service = service.clone();
+            reply_from_blocking(move || {
+                result_reply(
+                    service.uninstall(&extension_id).map(|()| done()),
                     StatusCode::BAD_REQUEST,
-                );
-            }
+                )
+            })
+        });
 
-            let connector_config = match extension_manager
-                .get_workspace_connector_config(&workspace_id, &extension_id)
+    let service = extensions.clone();
+    let set_extension_config = warp::path!("api" / "extensions" / String / "config")
+        .and(warp::post())
+        .and(warp::body::json())
+        .map(
+            move |extension_id: String, request: ExtensionConfigRequest| {
+                result_reply(
+                    service
+                        .set_config(&request.workspace_id, &extension_id, &request.config)
+                        .map(|()| done()),
+                    StatusCode::BAD_REQUEST,
+                )
+            },
+        );
+
+    let service = extensions.clone();
+    let get_extension_config = warp::path!("api" / "extensions" / String / "config")
+        .and(warp::get())
+        .and(warp::query::<HashMap<String, String>>())
+        .map(
+            move |extension_id: String, query: HashMap<String, String>| match query
+                .get("workspace_id")
             {
-                Ok(Some(config)) => config,
-                Ok(None) => {
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: format!(
-                                "No connector config found for workspace `{}`",
-                                workspace_id
-                            ),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-                Err(err) => {
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: err.to_string(),
-                        }),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-            };
+                Some(workspace_id) if !workspace_id.trim().is_empty() => result_reply(
+                    service
+                        .config(workspace_id, &extension_id)
+                        .map(|config| json!({ "config": config })),
+                    StatusCode::BAD_REQUEST,
+                ),
+                _ => error_reply(
+                    "workspace_id query parameter is required",
+                    StatusCode::BAD_REQUEST,
+                ),
+            },
+        );
 
-            let key = extension_key(&workspace_id, &extension_id);
-            let tenant_id = normalize_tenant_id(req.tenant_id.as_deref());
-            let changes = match running_connectors.blocking_lock().get_mut(&key) {
-                Some(client) => {
-                    read_connector_changes(client, &extension_id, connector_config, req)
-                        .map_err(|error| (StatusCode::BAD_REQUEST, error))
-                }
-                None => Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Connector `{extension_id}` is not running for workspace `{workspace_id}`"
-                    ),
-                )),
-            };
-            let ConnectorChanges {
-                source_id,
-                deltas,
-                upserts: upsert_payloads,
-                deletes: delete_doc_ids,
-                fetch_failures,
-            } = match changes {
-                Ok(changes) => changes,
-                Err((status, error)) => {
-                    return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse { error }),
-                        status,
-                    );
-                }
-            };
-
-            // The store's operations are async; this thread waits for them.
-            let runtime = tokio::runtime::Handle::current();
-            let mut deleted = 0usize;
-            let mut upserted = 0usize;
-            let mut skipped_non_text = 0usize;
-            let mut failed = fetch_failures;
-            let mut chunk_count = 0usize;
-
-            for doc_id in delete_doc_ids {
-                match runtime.block_on(rag.delete_document(
-                    &tenant_id,
-                    &workspace_id,
-                    &source_id,
-                    &doc_id,
-                )) {
-                    Ok(()) => deleted += 1,
-                    Err(error) => {
-                        failed += 1;
-                        log::warn!(
-                            "Failed to delete document from RAG store: workspace_id={} source_id={} doc_id={} error={}",
-                            workspace_id,
-                            source_id,
-                            doc_id,
-                            error
-                        );
-                    }
-                }
-            }
-
-            for payload in upsert_payloads {
-                match runtime.block_on(rag.ingest_document(
-                    &tenant_id,
-                    &workspace_id,
-                    &source_id,
-                    &payload,
-                )) {
-                    Ok(chunks) if chunks > 0 => {
-                        upserted += 1;
-                        chunk_count += chunks;
-                    }
-                    Ok(_) => {
-                        skipped_non_text += 1;
-                    }
-                    Err(error) => {
-                        if error.contains("unsupported non-text content type")
-                            || error.contains("no text content")
-                        {
-                            skipped_non_text += 1;
-                        } else {
-                            failed += 1;
-                            log::warn!(
-                                "Failed to ingest document into RAG store: workspace_id={} source_id={} doc_id={} error={}",
-                                workspace_id,
-                                source_id,
-                                payload.id,
-                                error
-                            );
+    let service = extensions.clone();
+    let launch_extension = warp::path!("api" / "extensions" / String / "launch")
+        .and(warp::post())
+        .and(warp::body::json())
+        .then(
+            move |extension_id: String, request: LaunchExtensionRequest| {
+                let service = service.clone();
+                reply_from_blocking(move || {
+                    match service.launch(&request.workspace_id, &extension_id) {
+                        Ok(()) => {
+                            warp::reply::with_status(warp::reply::json(&done()), StatusCode::OK)
                         }
+                        Err(error) => error_reply(&error, launch_status(&error)),
                     }
-                }
-            }
+                })
+            },
+        );
 
-            let next_cursor = deltas
-                .iter()
-                .filter_map(|delta| delta.modified_at.clone())
-                .max();
-
-            warp::reply::with_status(
-                warp::reply::json(&json!({
-                    "status": "ok",
-                    "workspace_id": workspace_id,
-                    "extension_id": extension_id,
-                    "source_id": source_id,
-                    "tenant_id": tenant_id,
-                    "deltas_total": deltas.len(),
-                    "upserted_docs": upserted,
-                    "deleted_docs": deleted,
-                    "skipped_docs": skipped_non_text,
-                    "failed_docs": failed,
-                    "chunks_upserted": chunk_count,
-                    "next_cursor": next_cursor,
-                })),
-                StatusCode::OK,
-            )
-        })
-    });
+    let sync_extension = warp::path!("api" / "extensions" / String / "sync")
+        .and(warp::post())
+        .and(warp::body::json())
+        .then(move |extension_id: String, request: SyncExtensionRequest| {
+            let service = extensions.clone();
+            reply_from_blocking(move || {
+                let report = match service.sync(&extension_id, request) {
+                    Ok(report) => report,
+                    Err(error) => return error_reply(&error, sync_status(&error)),
+                };
+                warp::reply::with_status(
+                    warp::reply::json(&json!({
+                        "status": "ok",
+                        "workspace_id": report.workspace_id,
+                        "extension_id": extension_id,
+                        "source_id": report.source_id,
+                        "tenant_id": report.tenant_id,
+                        "deltas_total": report.deltas,
+                        "upserted_docs": report.upserted,
+                        "deleted_docs": report.deleted,
+                        "skipped_docs": report.skipped,
+                        "failed_docs": report.failed,
+                        "chunks_upserted": report.chunks,
+                        "next_cursor": report.next_cursor,
+                    })),
+                    StatusCode::OK,
+                )
+            })
+        });
 
     list_extensions
         .or(list_marketplace_extensions)
