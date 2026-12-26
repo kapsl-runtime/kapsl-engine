@@ -1,11 +1,11 @@
 //! The routes of the extensions: they decode a request, have
 //! [`ExtensionService`] do it and encode what came of it.
 
-use crate::extension_service::{
+use crate::reply::{reply_from_blocking, reply_into_response};
+use kapsl_retrieval::extensions::{
     fetch_extension_marketplace, ExtensionInstallRequest, ExtensionInstallResponse,
     ExtensionService, LaunchError, SyncError, SyncExtensionRequest,
 };
-use crate::reply::{reply_from_blocking, reply_into_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;

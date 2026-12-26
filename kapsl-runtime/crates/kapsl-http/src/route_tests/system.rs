@@ -4,7 +4,6 @@
 use crate::engine::{build_engine_routes, PackageOperations};
 use crate::memory_views::MemoryAuthorityView;
 use crate::rag::build_rag_routes;
-use crate::rag_service::RagService;
 use crate::route_tests::{local_request, test_device_info, unique_temp_path, Keys};
 use crate::static_files::build_static_routes;
 use crate::system::build_system_routes;
@@ -16,8 +15,7 @@ use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::resources::{
     RuntimePressureState, RuntimeResources, RuntimeSamples,
 };
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::FsDocStore;
+use kapsl_retrieval::rag::RagService;
 use parking_lot::RwLock;
 use std::fs;
 use std::path::PathBuf;
@@ -392,15 +390,7 @@ async fn health_reports_a_model_whose_startup_load_failed() {
 
 #[tokio::test]
 async fn test_rag_query_route_rejects_missing_workspace_before_store_access() {
-    let rag_root = unique_temp_path("rag");
-    let docs_root = rag_root.join("docs");
-    fs::create_dir_all(&docs_root).expect("create rag docs dir");
-    let rag = RagService::new(
-        Arc::new(
-            SqliteVectorStore::open(&rag_root.join("vectors.sqlite3")).expect("open vector store"),
-        ),
-        Arc::new(FsDocStore::new(&docs_root)),
-    );
+    let rag = RagService::open(&unique_temp_path("rag")).expect("open RAG store");
     let routes = build_rag_routes(rag);
 
     let response = local_request()

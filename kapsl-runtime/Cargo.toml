@@ -9,6 +9,7 @@ members = [
     "crates/kapsl-managed-host",
     "crates/kapsl-mcp",
     "crates/kapsl-packaging",
+    "crates/kapsl-retrieval",
     "crates/kapsl-terminal",
 ]
 exclude = [

@@ -1,13 +1,10 @@
 //! The /api/extensions routes over a connector the tests write: a shell
 //! script that speaks the sidecar protocol.
 
-use crate::extension_service::ExtensionService;
 use crate::extensions::build_extension_routes;
-use crate::rag_service::RagService;
 use crate::route_tests::local_request;
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::FsDocStore;
-use std::sync::Arc;
+use kapsl_retrieval::extensions::ExtensionService;
+use kapsl_retrieval::rag::RagService;
 use tempfile::TempDir;
 use warp::http::StatusCode;
 
@@ -28,12 +25,7 @@ impl Stores {
 
 pub(super) fn extension_routes(stores: &Stores) -> Routes {
     let root = stores.root.path();
-    let docs = root.join("docs");
-    std::fs::create_dir_all(&docs).expect("document directory");
-    let rag = RagService::new(
-        Arc::new(SqliteVectorStore::open(&root.join("vectors.sqlite3")).expect("vector store")),
-        Arc::new(FsDocStore::new(&docs)),
-    );
+    let rag = RagService::open(&root.join("rag")).expect("RAG store");
     build_extension_routes(
         ExtensionService::open(&root.join("extensions"), &root.join("config"), rag)
             .expect("extension service"),

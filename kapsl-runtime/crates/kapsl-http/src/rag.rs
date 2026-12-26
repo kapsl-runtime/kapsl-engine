@@ -1,8 +1,39 @@
-use crate::rag_service::{RagAugmentError, RagQuery, RagQueryRequest, RagService};
 use crate::reply::reply_into_response;
-use serde::Serialize;
+use kapsl_retrieval::rag::{RagAugmentError, RagQuery, RagService};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use warp::Filter;
+
+#[derive(Debug, Deserialize)]
+struct RagQueryRequest {
+    workspace_id: String,
+    query: String,
+    source_id: Option<String>,
+    source_ids: Option<Vec<String>>,
+    top_k: Option<usize>,
+    min_score: Option<f32>,
+    tenant_id: Option<String>,
+    #[serde(default)]
+    allowed_users: Vec<String>,
+    #[serde(default)]
+    allowed_groups: Vec<String>,
+}
+
+impl From<RagQueryRequest> for RagQuery {
+    fn from(request: RagQueryRequest) -> Self {
+        Self {
+            workspace_id: request.workspace_id.trim().to_string(),
+            tenant_id: request.tenant_id,
+            text: request.query,
+            source_id: request.source_id,
+            source_ids: request.source_ids,
+            top_k: request.top_k,
+            min_score: request.min_score,
+            allowed_users: request.allowed_users,
+            allowed_groups: request.allowed_groups,
+        }
+    }
+}
 
 pub(crate) fn build_rag_routes(
     rag: RagService,
@@ -20,8 +51,8 @@ pub(crate) fn build_rag_routes(
                     error: String,
                 }
 
-                let query = RagQuery::from_request(req);
-                let workspace_id = query.workspace_id().to_string();
+                let query = RagQuery::from(req);
+                let workspace_id = query.workspace_id.clone();
                 match rag.query_chunks(query).await {
                     Ok(matches) => {
                         let count = matches.len();

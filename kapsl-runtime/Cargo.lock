@@ -2326,6 +2326,7 @@ dependencies = [
  "kapsl-mcp",
  "kapsl-monitor",
  "kapsl-packaging",
+ "kapsl-retrieval",
  "kapsl-scheduler",
  "kapsl-terminal",
  "log",
@@ -2542,7 +2543,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dirs",
- "flate2",
  "futures",
  "image",
  "kapsl-auth",
@@ -2556,8 +2556,7 @@ dependencies = [
  "kapsl-llm",
  "kapsl-managed-host",
  "kapsl-monitor",
- "kapsl-rag",
- "kapsl-rag-sdk",
+ "kapsl-retrieval",
  "kapsl-scheduler",
  "log",
  "mime_guess",
@@ -2568,12 +2567,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tar",
  "tempfile",
  "tokenizers 0.20.4",
  "tokio",
  "tracing",
- "ureq",
  "warp",
 ]
 
@@ -2748,6 +2745,28 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "kapsl-retrieval"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "flate2",
+ "kapsl-engine-api",
+ "kapsl-engine-core",
+ "kapsl-llm",
+ "kapsl-rag",
+ "kapsl-rag-sdk",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "ureq",
 ]
 
 [[package]]

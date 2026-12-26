@@ -30,6 +30,7 @@ Top-level runtime paths:
 - `kapsl-runtime/crates/kapsl-auth`: API authentication and access management.
 - `kapsl-runtime/crates/kapsl-mcp`: optional MCP adapter.
 - `kapsl-runtime/crates/kapsl-packaging`: building, pushing and pulling `.aimod` packages, and registry login.
+- `kapsl-runtime/crates/kapsl-retrieval`: the RAG store and the extensions whose connectors fill it.
 - `kapsl-runtime/crates/kapsl-terminal`: terminal styling and the loading spinner for the command line.
 - `kapsl-runtime/ui`: web dashboard static files.
 - `kapsl-runtime/docs`: runtime-specific documentation.

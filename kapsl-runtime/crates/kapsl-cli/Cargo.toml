@@ -36,6 +36,7 @@ kapsl-managed-host = { path = "../kapsl-managed-host" }
 kapsl-http = { path = "../kapsl-http" }
 kapsl-auth = { path = "../kapsl-auth" }
 kapsl-packaging = { path = "../kapsl-packaging" }
+kapsl-retrieval = { path = "../kapsl-retrieval" }
 kapsl-terminal = { path = "../kapsl-terminal" }
 kapsl-mcp = { path = "../kapsl-mcp", optional = true }
 prometheus = "0.14"

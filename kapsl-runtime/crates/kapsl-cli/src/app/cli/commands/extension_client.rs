@@ -6,7 +6,7 @@ use crate::app::cli::{ExtensionCommandArgs, ExtensionInstallCommandArgs, Extensi
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
-use kapsl_http::extension_service::{
+use kapsl_retrieval::extensions::{
     is_valid_extension_id, ExtensionInstallRequest, ExtensionInstallResponse,
 };
 use kapsl_terminal::Ansi;

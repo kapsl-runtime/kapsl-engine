@@ -1,0 +1,29 @@
+[package]
+name = "kapsl-retrieval"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Retrieval for kapsl-engine: the RAG store that prompts are augmented from, and the extensions whose connectors fill it"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+kapsl-engine-api = "0.3.3"
+# RAG prompts only: no inference engines.
+kapsl-llm = { version = "0.7.0", default-features = false }
+kapsl-rag = "0.4.0"
+kapsl-rag-sdk = "0.4.0"
+kapsl-engine-core = { path = "../kapsl-engine-core" }
+tokio = { version = "1.0", features = ["full"] }
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+flate2 = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.10"
+ureq = { version = "=3.1.4", default-features = false, features = ["native-tls", "rustls"] }
+
+[dev-dependencies]
+async-trait = "0.1"

@@ -3,11 +3,11 @@ use kapsl_rag_sdk::manifest::ConnectorManifest;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct SyncExtensionRequest {
-    pub(crate) workspace_id: String,
-    pub(crate) source_id: Option<String>,
-    pub(crate) cursor: Option<String>,
-    pub(crate) tenant_id: Option<String>,
+pub struct SyncExtensionRequest {
+    pub workspace_id: String,
+    pub source_id: Option<String>,
+    pub cursor: Option<String>,
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,7 +33,7 @@ pub struct ExtensionInstallResponse {
 }
 
 impl ExtensionInstallResponse {
-    pub(crate) fn installed(extension: InstalledExtension) -> Self {
+    pub fn installed(extension: InstalledExtension) -> Self {
         Self {
             status: "ok".to_string(),
             extension: InstalledExtensionPayload {

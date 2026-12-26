@@ -1,6 +1,6 @@
 use super::installer::download_and_install_marketplace_extension;
 use super::ExtensionInstallRequest;
-use crate::rag_service::RagService;
+use crate::rag::RagService;
 use kapsl_engine_core::DynError;
 use kapsl_rag::extension::{
     ConnectorRuntimeHandle, ExtensionError, ExtensionManager, ExtensionRegistry, InstalledExtension,
@@ -20,7 +20,7 @@ pub(super) type Connector = ConnectorClient<ConnectorRuntimeHandle>;
 /// Most operations block on the disk, a download or a connector, and say so:
 /// call those off the async workers.
 #[derive(Clone)]
-pub(crate) struct ExtensionService {
+pub struct ExtensionService {
     pub(super) manager: Arc<ExtensionManager>,
     /// The running connectors by [`connector_key`].
     pub(super) running: Arc<Mutex<HashMap<String, Connector>>>,
@@ -30,7 +30,7 @@ pub(crate) struct ExtensionService {
 
 /// Why a connector was not launched.
 #[derive(Debug)]
-pub(crate) enum LaunchError {
+pub enum LaunchError {
     AlreadyRunning,
     NotInstalled {
         extension_id: String,
@@ -65,7 +65,7 @@ pub(super) fn connector_key(workspace_id: &str, extension_id: &str) -> String {
 impl ExtensionService {
     /// The service over the extensions installed under `extensions_root` and
     /// their settings under `config_root`. Creates both directories.
-    pub(crate) fn open(
+    pub fn open(
         extensions_root: &Path,
         config_root: &Path,
         rag: RagService,
@@ -82,17 +82,14 @@ impl ExtensionService {
         })
     }
 
-    pub(crate) fn installed(&self) -> Result<Vec<InstalledExtension>, ExtensionError> {
+    pub fn installed(&self) -> Result<Vec<InstalledExtension>, ExtensionError> {
         self.manager.registry.discover()
     }
 
     /// Install the extension in the folder the request names, else the one
     /// the marketplace has under the ID it names. Blocks on the copy or the
     /// download.
-    pub(crate) fn install(
-        &self,
-        request: &ExtensionInstallRequest,
-    ) -> Result<InstalledExtension, String> {
+    pub fn install(&self, request: &ExtensionInstallRequest) -> Result<InstalledExtension, String> {
         let path = request.path.as_deref().unwrap_or("").trim();
         let extension_id = request.extension_id.as_deref().unwrap_or("").trim();
         if path.is_empty() && extension_id.is_empty() {
@@ -116,11 +113,11 @@ impl ExtensionService {
     }
 
     /// Delete an installed extension. Blocks on the disk.
-    pub(crate) fn uninstall(&self, extension_id: &str) -> Result<(), ExtensionError> {
+    pub fn uninstall(&self, extension_id: &str) -> Result<(), ExtensionError> {
         self.manager.registry.uninstall(extension_id)
     }
 
-    pub(crate) fn set_config(
+    pub fn set_config(
         &self,
         workspace_id: &str,
         extension_id: &str,
@@ -130,7 +127,7 @@ impl ExtensionService {
             .set_workspace_config(workspace_id, extension_id, config)
     }
 
-    pub(crate) fn config(
+    pub fn config(
         &self,
         workspace_id: &str,
         extension_id: &str,
@@ -141,8 +138,9 @@ impl ExtensionService {
 
     /// Start the connector of an installed extension for a workspace and
     /// have it check the workspace's settings. A connector that refuses them
-    /// is shut down again. Blocks on the connector.
-    pub(crate) fn launch(&self, workspace_id: &str, extension_id: &str) -> Result<(), LaunchError> {
+    /// is shut down again. Blocks on the connector, and panics when an async
+    /// worker calls it.
+    pub fn launch(&self, workspace_id: &str, extension_id: &str) -> Result<(), LaunchError> {
         let key = connector_key(workspace_id, extension_id);
         if self.running.blocking_lock().contains_key(&key) {
             return Err(LaunchError::AlreadyRunning);

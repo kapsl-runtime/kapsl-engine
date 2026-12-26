@@ -1,5 +1,4 @@
 use crate::openai::{build_openai_routes, OpenAiRoutesConfig};
-use crate::rag_service::RagService;
 use kapsl_auth::{ApiAuthState, ApiAuthStoreFile, ApiRoleTokenConfig, AuthService};
 use kapsl_core::{ModelInfo, ModelRegistry};
 use kapsl_engine_api::{
@@ -12,12 +11,10 @@ use kapsl_engine_core::runtime::resources::{
 };
 use kapsl_engine_core::runtime::serving::InferenceService;
 use kapsl_hal::device::DeviceInfo;
-use kapsl_rag::vector::SqliteVectorStore;
-use kapsl_rag::FsDocStore;
+use kapsl_retrieval::rag::RagService;
 use kapsl_scheduler::{ReplicaPool, Scheduler};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
@@ -200,15 +197,7 @@ fn generation_models(seen: Arc<Mutex<Vec<SeenGeneration>>>) -> Arc<ModelManager>
 }
 
 fn generation_rag(name: &str) -> RagService {
-    let root = unique_temp_path(name);
-    let docs = root.join("docs");
-    fs::create_dir_all(&docs).expect("create rag docs dir");
-    RagService::new(
-        Arc::new(
-            SqliteVectorStore::open(&root.join("vectors.sqlite3")).expect("open vector store"),
-        ),
-        Arc::new(FsDocStore::new(&docs)),
-    )
+    RagService::open(&unique_temp_path(name)).expect("open RAG store")
 }
 
 const GEN_INPUT: &str = r#""input":{"shape":[2],"dtype":"string","data":[104,105]}"#;

@@ -1,10 +1,10 @@
-use crate::rag_service::RagService;
 use crate::reply::reply_into_response;
 use kapsl_auth::AuthService;
 use kapsl_core::AutoScaler;
 use kapsl_engine_core::runtime::model::ModelRuntime;
 use kapsl_engine_core::runtime::resources::ModelTelemetry;
 use kapsl_engine_core::runtime::serving::InferenceService;
+use kapsl_retrieval::rag::RagService;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use warp::Filter;

@@ -18,10 +18,11 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 - `crates/kapsl-managed-host/`: the managed backends: the host of managed backend packs, and vLLM and SGLang run as supervised child servers
 - `crates/kapsl-docker/`: the `docker` command line, for container packs: their containers and, at install, their images (Linux)
 - `crates/kapsl-backend-host/`: the host of signed backend packs: pack management, native pack host, pack routes, offline bundles
-- `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, RAG and extension services, embedded dashboard
+- `crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API, embedded dashboard
 - `crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
 - `crates/kapsl-mcp/`: optional MCP Streamable HTTP adapter
 - `crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
+- `crates/kapsl-retrieval/`: retrieval: the RAG store that prompts are augmented from, and the extensions whose connectors fill it
 - `crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, loading spinner, terminal detection
 - `docs/`: runtime API and operations docs
 - `ui/`: embedded web dashboard assets
