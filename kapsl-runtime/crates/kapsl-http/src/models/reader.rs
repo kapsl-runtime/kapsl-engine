@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
+use warp::http::StatusCode;
 use warp::Filter;
 
 impl ServingPack {
@@ -429,11 +430,14 @@ pub(crate) fn build_model_reader_routes(
                             serving,
                         };
 
-                        warp::reply::json(&status)
+                        warp::reply::with_status(warp::reply::json(&status), StatusCode::OK)
                     }
-                    None => warp::reply::json(&ErrorResponse {
-                        error: format!("Model {} not found", model_id),
-                    }),
+                    None => warp::reply::with_status(
+                        warp::reply::json(&ErrorResponse {
+                            error: format!("Model {} not found", model_id),
+                        }),
+                        StatusCode::NOT_FOUND,
+                    ),
                 }
             });
 
@@ -506,6 +510,20 @@ mod tests {
             assert_eq!(list[0][field], page[field], "{field}");
         }
         (list, page)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_is_not_found() {
+        let response = warp::test::request()
+            .method("GET")
+            .path("/api/models/99")
+            .reply(&routes(echo_model(), Arc::new(|_, _| None)))
+            .await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            response.body().as_ref(),
+            br#"{"error":"Model 99 not found"}"#
+        );
     }
 
     /// The model list of a runtime with one model, ID 3, whose replicas are

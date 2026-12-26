@@ -20,7 +20,7 @@ The OpenAI-compatible routes (`/v1/models`, `/v1/chat/completions`,
 | `GET /api/system/stats` | reader | Process, GPU, and memory-authority snapshot |
 | `GET /metrics` | admin | Prometheus metrics |
 | `GET /api/models` | reader | List models |
-| `GET /api/models/:id` | reader | One model |
+| `GET /api/models/:id` | reader | One model; 404 with `{"error": ...}` for an unknown ID (200 with that body up to 0.3.3) |
 | `POST /api/models/start` | admin | Load a model |
 | `POST /api/models/:id/stop` | admin | Stop a model; it stays registered |
 | `POST /api/models/:id/remove` | admin | Stop and unregister a model |
