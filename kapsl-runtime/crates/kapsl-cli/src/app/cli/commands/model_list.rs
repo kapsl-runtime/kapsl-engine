@@ -149,13 +149,18 @@ pub(super) enum NoModel {
     Invalid(String),
 }
 
-/// The model in an answer of `GET /api/models/{id}`.
-pub(super) fn parse_model_page(body: &str) -> Result<ListedModel, NoModel> {
+/// The model in an answer of `GET /api/models/{id}`, read as a `T`: all of
+/// it as [`ListedModel`], or only the fields a caller needs.
+pub(super) fn parse_model_page<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, NoModel> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|error| {
         NoModel::Invalid(format!("The running engine returned invalid JSON: {error}"))
     })?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(NoModel::Error(error.to_string()));
+    if let Some(error) = value.get("error") {
+        // An error that is no text is shown as the JSON it is.
+        let error = error
+            .as_str()
+            .map_or_else(|| error.to_string(), str::to_string);
+        return Err(NoModel::Error(error));
     }
     serde_json::from_value(value).map_err(|error| {
         NoModel::Invalid(format!(

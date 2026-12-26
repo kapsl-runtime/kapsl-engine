@@ -210,10 +210,18 @@ enum LoadStage {
     },
 }
 
+/// The one field of a model a wait for its load needs, so that an answer
+/// without the others still ends the wait.
+#[derive(serde::Deserialize)]
+struct LoadStatus {
+    #[serde(default)]
+    status: String,
+}
+
 /// Where a load stands, from an answer of `GET /api/models/{id}` with HTTP
-/// status `code`, read as `kapsl show` reads the model.
+/// status `code`.
 fn load_stage(code: u16, body: &str) -> LoadStage {
-    let page = parse_model_page(body);
+    let page = parse_model_page::<LoadStatus>(body);
     if code == 404 || matches!(page, Err(NoModel::Error(_))) {
         return LoadStage::Failed {
             reason: "not loaded; this runtime predates admission results, see its log".to_string(),
@@ -612,9 +620,8 @@ mod tests {
         );
     }
 
-    /// `kapsl add-model` reads the page of a model it waits for as
-    /// `kapsl show` reads it: the registry entry the runtime writes, with its
-    /// status.
+    /// `kapsl add-model` reads the status of a model it waits for from the
+    /// registry entry the runtime writes.
     #[test]
     fn a_waited_load_reads_its_stage_from_the_model_page() {
         let page = |status: kapsl_core::ModelStatus| {
@@ -648,6 +655,17 @@ mod tests {
         };
         assert_eq!(load_stage(200, r#"{"error":"Model 3 not found"}"#), gone);
         assert_eq!(load_stage(404, ""), gone);
+        assert_eq!(load_stage(404, r#"{"error":"Model 3 not found"}"#), gone);
+        // Any error ends the wait, whatever its type, and a status counts
+        // without the model's id and name.
+        assert_eq!(load_stage(200, r#"{"error":{"code":7}}"#), gone);
+        assert_eq!(load_stage(200, r#"{"status":"active"}"#), LoadStage::Active);
+        assert_eq!(
+            load_stage(200, r#"{"status":"inactive"}"#),
+            LoadStage::Failed {
+                reason: "status inactive".to_string()
+            }
+        );
         // An answer cut short, and a model from a runtime that reports no
         // status, are asked for again.
         assert_eq!(load_stage(200, ""), LoadStage::Pending);
