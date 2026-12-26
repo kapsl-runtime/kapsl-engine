@@ -279,14 +279,15 @@ Idle stops are logged at `info` with an `[idle-unload]` prefix, reloads with
 ### Releasing memory when it is short
 
 When a model cannot load because its memory is in use, or an elastic KV pool
-(of a vLLM or SGLang pack, or llama.cpp with `live_resize`) cannot grow, Kapsl
+(of a vLLM, SGLang or llama.cpp pack) or the
+[working memory of an ONNX model](#elastic-onnx-memory) cannot grow, Kapsl
 releases memory held by other models instead of failing at once. This applies
 to `POST /api/models/start`, `kapsl add-model`, reloads on request, and KV
 growth. Levels, cheapest first:
 
 | Level | What is released | Effect on the model |
 |-------|------------------|---------------------|
-| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size. Needs an elastic pool, which vLLM and llama.cpp have by default on one GPU. | Keeps serving; the pool grows again under load. |
+| `kv` | The unused part of an idle elastic KV pool, as much as needed, down to its smallest size, or the unused working memory of an ONNX model. Needs an elastic pool, which vLLM, llama.cpp and ONNX have by default on one GPU. | Keeps serving; the pool grows again under load. |
 | `unload` | The whole replica: extra replicas first, then the model. | Stopped, as by idle unloading. |
 
 #### Which models give up memory
@@ -435,11 +436,11 @@ pooled model targets the device.
 A model is pooled when its route allocates from the runtime pool: GGUF on the
 signed `llama-cpp/cuda12` pack (KV, when its KV pool is
 [not elastic](#elastic-llamacpp-kv)), native
-SafeTensors models, ONNX on a signed
-`onnx/cuda12` or `onnx/tensorrt10` pack, and a model on any native backend
-pack for an accelerator whose manifest declares
-`capabilities.governed_device_allocator`, which takes all its device memory
-from the pool. At startup such a pack's model counts toward the
+SafeTensors models, ONNX on a signed `onnx/tensorrt10` pack, or on
+`onnx/cuda12` when its memory is [not elastic](#elastic-onnx-memory), and a
+model on any other native backend pack for an accelerator whose manifest
+declares `capabilities.governed_device_allocator`, under the same conditions.
+Such a pack takes all its device memory from the pool. At startup such a pack's model counts toward the
 pool with the pack's `memory` estimate: its accelerator bytes, the model's
 weights and their workspace.
 
@@ -540,6 +541,38 @@ elastic pool:
 This applies to text generation on the `llama-cpp/cuda12` pack, on Linux (see
 [Backend Packs](backend-packs.md)). CPU models and pooled tasks (embed, rerank,
 classify) have no KV pool of this kind.
+
+#### Elastic ONNX memory
+
+An ONNX model on the signed `onnx/cuda12` pack keeps its weights and the
+working memory of its runs in two pools of its own (since 0.3.4). Working
+memory is mapped when a run needs it and given back when the model is idle, so
+other models on the GPU can use it. Otherwise the model takes both from the
+device pool, which keeps its size while models use it.
+
+| `metadata.serving.kv.live_resize` | Memory of the model |
+|---|---|
+| not set | Elastic. From the device pool where you set that pool up (`KAPSL_GPU_DEVICE_POOL_MODE`, `KAPSL_GPU_DEVICE_POOL_BYTES`, or a guarantee or maximum for `onnx`), or where the GPU or its driver cannot map memory in pieces. |
+| `true`, or an object with `shrink_idle_seconds` | Elastic. The load fails where that is not possible. |
+| `false` | From the device pool. |
+
+- Unused working memory is returned after `shrink_idle_seconds` (default 60,
+  at most 3600), and at once when another model needs it (the `kv` level of
+  [Releasing memory when it is short](#releasing-memory-when-it-is-short)).
+  The weights stay until the model is unloaded.
+- Before a run starts, Kapsl holds the memory that runs of this input size
+  needed before. If the GPU has no room for that, even after asking other
+  models, the request is refused with HTTP 429.
+- For an input size it has not measured yet, Kapsl makes room for an estimate
+  and runs the request in any case. If the GPU is full during the run, that
+  request ends with HTTP 429; the model and its other requests go on.
+
+Set `live_resize: false` when a model must keep its memory between requests.
+Once another model has taken what an idle model gave back, requests can be
+refused until there is room again.
+
+This applies on Linux, to ONNX models that do not generate text. TensorRT
+models, text generation and other platforms use the device pool.
 
 ### Serving backend policy
 

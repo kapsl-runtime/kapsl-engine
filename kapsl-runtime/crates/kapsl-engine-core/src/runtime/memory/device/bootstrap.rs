@@ -18,6 +18,9 @@ pub(super) struct DeviceBootstrapDemand {
     wants_pool_without_elastic_kv: bool,
     external_allocations: HashMap<String, usize>,
     pooled_allocations: HashMap<String, usize>,
+    /// Allocations of models that take them from the pool only where the
+    /// device cannot give them elastic pools of their own.
+    pooled_unless_elastic: HashMap<String, usize>,
 }
 
 impl DeviceBootstrapDemand {
@@ -35,12 +38,23 @@ impl DeviceBootstrapDemand {
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Whether automatic mode the operator did not request explicitly
-    /// provisions a pool: some model's route allocates from it.
-    /// `elastic_kv_by_default` is asked only when a model's route depends
-    /// on it.
-    pub(super) fn wants_implicit_pool(&self, elastic_kv_by_default: impl FnOnce() -> bool) -> bool {
-        self.wants_pool || (self.wants_pool_without_elastic_kv && !elastic_kv_by_default())
+    /// The demand once it is known whether the device gives models elastic
+    /// pools by default. `elastic_by_default` is asked only when a model
+    /// depends on it. After this, `wants_pool` says whether automatic mode
+    /// that the operator did not request provisions a pool.
+    pub(super) fn resolved(mut self, elastic_by_default: impl FnOnce() -> bool) -> Self {
+        let undecided = std::mem::take(&mut self.pooled_unless_elastic);
+        if !self.wants_pool_without_elastic_kv && undecided.is_empty() {
+            return self;
+        }
+        self.wants_pool_without_elastic_kv = false;
+        if elastic_by_default() {
+            self.external_allocations.extend(undecided);
+        } else {
+            self.wants_pool = true;
+            self.pooled_allocations.extend(undecided);
+        }
+        self
     }
 }
 
@@ -148,22 +162,41 @@ impl DeviceMemoryBootstrapPlan {
             .or_insert(bytes);
     }
 
+    /// Memory that comes from the pool unless the device gives the model
+    /// elastic pools of its own. It lies beside the pool then.
+    pub(crate) fn add_pooled_allocation_unless_elastic(
+        &mut self,
+        device_id: usize,
+        allocation_id: impl Into<String>,
+        bytes: usize,
+    ) {
+        let allocations = &mut self
+            .devices
+            .entry(device_id)
+            .or_default()
+            .pooled_unless_elastic;
+        allocations
+            .entry(allocation_id.into())
+            .and_modify(|current| *current = (*current).max(bytes))
+            .or_insert(bytes);
+    }
+
     pub(super) fn demand(&self, device_id: usize) -> DeviceBootstrapDemand {
         self.devices.get(&device_id).cloned().unwrap_or_default()
     }
 
     /// `(minimum pooled, planned external)` bytes on a device whose demand
     /// makes automatic mode provision a pool; `None` when it would not.
-    /// `elastic_kv` says whether the device can hold elastic KV pools.
+    /// `elastic` says whether the device can hold elastic pools.
     #[cfg(test)]
     pub(crate) fn implicit_pool_demand(
         &self,
         device_id: usize,
-        elastic_kv: bool,
+        elastic: bool,
     ) -> Option<(usize, usize)> {
-        let demand = self.demand(device_id);
+        let demand = self.demand(device_id).resolved(|| elastic);
         demand
-            .wants_implicit_pool(|| elastic_kv)
+            .wants_pool
             .then(|| (demand.minimum_pool_bytes(), demand.planned_external_bytes()))
     }
 }

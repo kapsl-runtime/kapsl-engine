@@ -8,7 +8,7 @@
 //! Nothing here names a backend.
 
 use crate::runtime::config::select_mesh_devices;
-use crate::runtime::memory::{ElasticKvPolicy, LiveResize, MemoryDomain};
+use crate::runtime::memory::{ElasticKvPolicy, KvLiveResize, MemoryDomain};
 use crate::runtime::model::backend::{
     load_runtime_backend, monitor_runtime_backend, PoolUse, PreparedBackend,
 };
@@ -94,21 +94,15 @@ pub(super) async fn load_pack_replica(
         }
         spun_up => spun_up?,
     };
-    let elastic_kv = placement.device_ids.first().is_some_and(|device_id| {
+    let live_resize = placement.device_ids.first().and_then(|device_id| {
         resources
             .memory()
             .engine_kv_resize(route.kv.live_resize, &pack.backend, *device_id)
-            .is_some()
     });
-    let elastic_memory = elastic_device_memory(
-        pack,
-        &plan.loader.manifest,
-        &route.settings,
-        route.kv.live_resize,
-    )
-    .is_some();
+    let elastic_memory =
+        elastic_device_memory(pack, &plan.loader.manifest, &route.settings, live_resize).is_some();
     let in_process = runs_in == Placement::Native;
-    if elastic_memory && !in_process {
+    if elastic_memory && !in_process && route.kv.live_resize.on().is_some() {
         log::warn!(
             "metadata.serving.kv.live_resize is set for model `{model}`, but its backend runs {}, \
              where backend pack {name} takes no device memory from the engine; ignored",
@@ -121,7 +115,7 @@ pub(super) async fn load_pack_replica(
         // of this process, whatever its pack does inside it.
         // Neither does one whose device memory is elastic.
         if in_process && !elastic_memory {
-            pack_pool_use(pack, elastic_kv)
+            pack_pool_use(pack, live_resize.is_some())
         } else {
             PoolUse::Never
         },
@@ -225,10 +219,8 @@ pub struct ElasticDeviceMemory {
     pub policy: ElasticKvPolicy,
 }
 
-/// How the device memory of the model of `manifest` on `pack` is resized, or
-/// `None` when it has a fixed size. The package turns it on
-/// (`metadata.serving.kv.live_resize`), and of its settings only
-/// `shrink_idle_seconds` counts here.
+/// Whether the device memory of the model of `manifest` on `pack` can be
+/// elastic as a whole.
 ///
 /// It takes a pack that gets its device memory from the runtime's device
 /// allocator and whose memory is that of its runs. These stay on the device
@@ -236,18 +228,27 @@ pub struct ElasticDeviceMemory {
 /// - TensorRT, where a refused allocation does not end only its run;
 /// - a model that generates text, or a pack with KV in the engine's care:
 ///   KV outlives a run, and is resized by other means.
+pub(crate) fn device_memory_can_be_elastic(pack: &PackManifest, manifest: &Manifest) -> bool {
+    takes_device_pool(pack)
+        && pack.accelerator_profile == AcceleratorProfile::Cuda
+        && !pack.capabilities.kv_participation
+        && effective_task(manifest) != "generate"
+}
+
+/// How the device memory of the model of `manifest` on `pack` is resized, or
+/// `None` when it has a fixed size. `live_resize` is what
+/// [`MemoryAuthority::engine_kv_resize`] says for the model's device; of its
+/// settings only `shrink_idle` counts here.
+///
+/// [`MemoryAuthority::engine_kv_resize`]: crate::runtime::memory::MemoryAuthority::engine_kv_resize
 pub fn elastic_device_memory(
     pack: &PackManifest,
     manifest: &Manifest,
     settings: &PackSettings,
-    live_resize: LiveResize,
+    live_resize: Option<KvLiveResize>,
 ) -> Option<ElasticDeviceMemory> {
-    let live_resize = live_resize.on()?;
-    let fits = takes_device_pool(pack)
-        && pack.accelerator_profile == AcceleratorProfile::Cuda
-        && !pack.capabilities.kv_participation
-        && effective_task(manifest) != "generate";
-    fits.then(|| ElasticDeviceMemory {
+    let live_resize = live_resize?;
+    device_memory_can_be_elastic(pack, manifest).then(|| ElasticDeviceMemory {
         max_runs: concurrent_runs(pack, settings).map_or(usize::MAX, |runs| {
             usize::try_from(runs).unwrap_or(usize::MAX)
         }),

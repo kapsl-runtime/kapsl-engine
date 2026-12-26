@@ -640,15 +640,15 @@ fn managed_pack_topology(
 /// The device memory of a load on a backend pack, on the device its replica
 /// is placed on: its fixed accelerator bytes, the model's weights and their
 /// workspace, as the pack's manifest estimates them
-/// ([`pack_device_demand_bytes`]). A pack that takes the runtime's device
-/// allocator draws them from the device pool. A pack that
-/// allocates its device memory itself and takes its KV memory from the
-/// engine keeps them beside the pool and its KV in it, unless the model's
-/// KV is elastic and lives in a pool of its own: because its package says
-/// so, or by default where the device can hold such pools
-/// ([`MemoryAuthority::engine_kv_resize`]). A model whose device memory is
-/// elastic as a whole keeps all of it beside the pool too. Any other pack
-/// takes nothing from the pool.
+/// ([`pack_device_demand_bytes`]).
+///
+/// A pack that takes the runtime's device allocator draws them from the
+/// device pool. A pack that allocates its device memory itself and takes its
+/// KV memory from the engine keeps them beside the pool and its KV in it.
+/// What a model takes from the pool may be elastic instead, and lives in
+/// pools of its own then: because its package says so, or by default where
+/// the device can hold such pools ([`MemoryAuthority::engine_kv_resize`]).
+/// Any other pack takes nothing from the pool.
 ///
 /// [`MemoryAuthority::engine_kv_resize`]: crate::runtime::memory::MemoryAuthority::engine_kv_resize
 #[cfg(feature = "gpu-device-pool")]
@@ -678,37 +678,40 @@ fn plan_pack_device_demand(
     let runs = concurrent_runs(pack, &route.settings).unwrap_or(1);
     let bytes = usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes, runs))
         .unwrap_or(usize::MAX);
-    let elastic = super::pack_replica::elastic_device_memory(
-        pack,
-        &plan.loader.manifest,
-        &route.settings,
-        route.kv.live_resize,
-    )
-    .is_some();
+    let fixed =
+        governed && !super::pack_replica::device_memory_can_be_elastic(pack, &plan.loader.manifest);
+    // `None`: the device decides.
+    let elastic = |device_id| match route.kv.live_resize {
+        _ if fixed => Some(false),
+        LiveResize::On(_) => Some(true),
+        LiveResize::Off => Some(false),
+        LiveResize::Unset => {
+            pack_quota_is_set(PoolBackend::named(&pack.backend), device_id).then_some(false)
+        }
+    };
     for device_id in device_ids {
         let allocation = format!(
             "bootstrap-pack:{}:{}:{}:{device_id}",
             pack.backend, plan.base_model_id, plan.replica_id
         );
-        if elastic {
-            bootstrap.add_external_allocation(device_id, allocation, bytes);
-            continue;
-        }
-        if governed {
-            bootstrap.mark_pool_consumer(device_id);
-            bootstrap.add_pooled_allocation(device_id, allocation, bytes);
-            continue;
-        }
-        match route.kv.live_resize {
-            LiveResize::On(_) => {}
-            LiveResize::Unset
-                if !pack_quota_is_set(PoolBackend::named(&pack.backend), device_id) =>
-            {
-                bootstrap.mark_pool_consumer_without_elastic_kv(device_id);
+        match (elastic(device_id), governed) {
+            (Some(true), _) => bootstrap.add_external_allocation(device_id, allocation, bytes),
+            (Some(false), true) => {
+                bootstrap.mark_pool_consumer(device_id);
+                bootstrap.add_pooled_allocation(device_id, allocation, bytes);
             }
-            LiveResize::Unset | LiveResize::Off => bootstrap.mark_pool_consumer(device_id),
+            (Some(false), false) => {
+                bootstrap.mark_pool_consumer(device_id);
+                bootstrap.add_external_allocation(device_id, allocation, bytes);
+            }
+            (None, true) => {
+                bootstrap.add_pooled_allocation_unless_elastic(device_id, allocation, bytes);
+            }
+            (None, false) => {
+                bootstrap.mark_pool_consumer_without_elastic_kv(device_id);
+                bootstrap.add_external_allocation(device_id, allocation, bytes);
+            }
         }
-        bootstrap.add_external_allocation(device_id, allocation, bytes);
     }
     Ok(())
 }

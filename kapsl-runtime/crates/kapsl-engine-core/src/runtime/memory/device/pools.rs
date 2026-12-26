@@ -22,15 +22,14 @@ impl DeviceMemoryManager {
         // later if live free VRAM changes, but a bad configuration cannot leave
         // startup partially allocated across devices.
         for (&device_id, authority) in &self.devices {
-            let demand = bootstrap.demand(device_id);
+            let demand = bootstrap
+                .demand(device_id)
+                .resolved(|| authority.elastic_kv_by_default());
             match authority.pool_mode {
                 DevicePoolMode::Fixed(capacity) => {
                     self.validate_fixed_pool(device_id, capacity, &demand)?;
                 }
-                DevicePoolMode::Auto { explicit }
-                    if explicit
-                        || demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) =>
-                {
+                DevicePoolMode::Auto { explicit } if explicit || demand.wants_pool => {
                     let (_, decision) = self.auto_pool_sizing_decision(device_id, &demand)?;
                     if explicit && decision.capacity_bytes.is_none() {
                         return Err(format!(
@@ -46,16 +45,15 @@ impl DeviceMemoryManager {
         }
 
         for (&device_id, authority) in &self.devices {
-            let demand = bootstrap.demand(device_id);
+            let demand = bootstrap
+                .demand(device_id)
+                .resolved(|| authority.elastic_kv_by_default());
             match authority.pool_mode {
                 DevicePoolMode::Off => {}
                 DevicePoolMode::Fixed(capacity) => {
                     self.materialize_pool(device_id, capacity, false)?;
                 }
-                DevicePoolMode::Auto { explicit }
-                    if explicit
-                        || demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) =>
-                {
+                DevicePoolMode::Auto { explicit } if explicit || demand.wants_pool => {
                     self.materialize_auto_pool(device_id, &demand, explicit)?;
                 }
                 DevicePoolMode::Auto { .. } => {}
@@ -102,7 +100,10 @@ impl DeviceMemoryManager {
             let Some(authority) = self.devices.get(&device_id) else {
                 continue;
             };
-            if !demand.wants_implicit_pool(|| authority.elastic_kv_by_default()) {
+            let demand = &demand
+                .clone()
+                .resolved(|| authority.elastic_kv_by_default());
+            if !demand.wants_pool {
                 continue;
             }
             match authority.pool_mode {

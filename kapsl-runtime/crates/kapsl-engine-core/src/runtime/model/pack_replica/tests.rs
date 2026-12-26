@@ -1443,10 +1443,9 @@ fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
 
 #[test]
 fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() {
-    use crate::runtime::memory::KvLiveResize;
     use std::time::Duration;
 
-    let on = LiveResize::On(KvLiveResize {
+    let on = Some(KvLiveResize {
         // Settings of a KV pool: they mean nothing here.
         maximum_concurrency: Some(9),
         grow_utilization_percent: 50,
@@ -1502,9 +1501,8 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         })
     );
 
-    // Off unless the package turns it on.
-    assert_eq!(elastic(&limited, &embedding, LiveResize::Unset), None);
-    assert_eq!(elastic(&limited, &embedding, LiveResize::Off), None);
+    // The package turned it off, or the device cannot hold elastic pools.
+    assert_eq!(elastic(&limited, &embedding, None), None);
     // A model that generates text, whether its package says so or not.
     assert_eq!(
         elastic(&limited, &model(Some("generate"), "causal-lm"), on),
@@ -1747,6 +1745,7 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
 }
 
 /// A model with elastic device memory needs no device pool: it maps its own.
+/// That is the default where the device can hold elastic pools.
 #[cfg(feature = "gpu-device-pool")]
 #[test]
 fn the_startup_pool_is_not_made_for_a_model_with_elastic_device_memory() {
@@ -1754,14 +1753,14 @@ fn the_startup_pool_is_not_made_for_a_model_with_elastic_device_memory() {
 
     let dir = tempfile::tempdir().unwrap();
     let device_info = host(1);
-    let catalog = ScriptedCatalog::new(vec![pack("onnx", "native", "cuda", |manifest| {
+    let catalog = ScriptedCatalog::new(vec![pack("fake-governed", "native", "cuda", |manifest| {
         manifest["tasks"] = json!(["generate", "embed"]);
     })]);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
-    let wants_pool = |task: &str, live_resize: bool| {
+    let demand = |task: &str, live_resize: Value, device_can: bool| {
         let mut manifest = fake_model(json!({
-            "backend": "onnx",
-            "kv": { "live_resize": live_resize },
+            "backend": "fake-governed",
+            "kv": live_resize,
         }));
         manifest["task"] = json!(task);
         manifest["hardware_requirements"] =
@@ -1772,12 +1771,24 @@ fn the_startup_pool_is_not_made_for_a_model_with_elastic_device_memory() {
             .unwrap();
         device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
             .unwrap()
-            .implicit_pool_demand(0, false)
-            .is_some()
+            .implicit_pool_demand(0, device_can)
     };
-    assert!(!wants_pool("embed", true));
-    assert!(wants_pool("embed", false));
-    assert!(wants_pool("generate", true));
+    let model_bytes = b"{\"kapsl_fake_model\": 1}".len();
+    let pooled = Some((model_bytes, 0));
+    let unset = || json!({});
+    let set = |on: bool| json!({ "live_resize": on });
+
+    assert_eq!(demand("embed", unset(), true), None);
+    assert_eq!(demand("embed", unset(), false), pooled);
+    // The package decides, whatever the device can do. A load that asks for
+    // elastic memory fails where the device cannot give it.
+    for device_can in [true, false] {
+        assert_eq!(demand("embed", set(true), device_can), None);
+        assert_eq!(demand("embed", set(false), device_can), pooled);
+        // Text generation stays on the pool.
+        assert_eq!(demand("generate", unset(), device_can), pooled);
+        assert_eq!(demand("generate", set(true), device_can), pooled);
+    }
 }
 
 #[test]
