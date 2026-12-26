@@ -2,9 +2,10 @@
 //! health, RAG queries and the engine's model browser.
 
 use crate::engine::{build_engine_routes, PackageOperations};
+use crate::memory_views::MemoryAuthorityView;
 use crate::rag::build_rag_routes;
 use crate::rag_service::RagService;
-use crate::route_tests::{local_request, test_device_info, unique_temp_path};
+use crate::route_tests::{local_request, test_device_info, unique_temp_path, Keys};
 use crate::static_files::build_static_routes;
 use crate::system::build_system_routes;
 use kapsl_core::{ModelInfo, ModelRegistry};
@@ -175,6 +176,161 @@ async fn test_system_routes_report_health_and_pressure_state() {
         stats_json["memory_authority"]["models"][1]["percentage"],
         10.0
     );
+}
+
+/// `GET /api/system/stats` writes its fields, those of its memory authority,
+/// and those of each model and domain in it, in the order they had before
+/// the memory authority's types were shared with clients
+/// (`crate::memory_views`); and a client reads back the model it wrote.
+#[tokio::test]
+async fn system_stats_write_their_fields_in_their_order() {
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register(ModelInfo::new(
+        7,
+        "alpha".to_string(),
+        "1".to_string(),
+        "onnx".to_string(),
+        "cpu".to_string(),
+        "all".to_string(),
+        "/tmp/alpha.aimod".to_string(),
+    ));
+    let device_info = test_device_info();
+    let resources = RuntimeResources::new(device_info.as_ref()).expect("runtime resources");
+    let mut memory_plan = MemoryPlan::new();
+    memory_plan.push(MemoryClaim::runtime(
+        MemoryDomain::Host,
+        MemoryOwner::new(7, 0),
+        MemoryAllocationClass::PersistentWeights,
+        300,
+    ));
+    let _memory_lease = resources
+        .memory()
+        .admit(&memory_plan)
+        .expect("memory plan admitted");
+    let routes = build_system_routes(
+        ModelManager::new(registry),
+        device_info,
+        Arc::new(RwLock::new(RuntimeSamples {
+            process_memory_bytes: 123,
+            total_system_memory_bytes: Some(456),
+            gpu_utilization: 0.0,
+            gpu_memory_bytes: None,
+            gpu_memory_total_bytes: None,
+            foreign_gpu_memory_bytes: None,
+            collected_at_ms: 789,
+        })),
+        Arc::new(AtomicU8::new(RuntimePressureState::Normal as u8)),
+        resources,
+    );
+
+    let stats = local_request()
+        .path("/api/system/stats")
+        .reply(&routes)
+        .await;
+    assert_eq!(stats.status(), StatusCode::OK);
+    let body = stats.body();
+
+    // The stats, with their memory authority read as `T`.
+    #[derive(serde::Deserialize)]
+    struct Stats<T> {
+        memory_authority: T,
+    }
+    // The keys of each model and each domain of the memory authority.
+    #[derive(serde::Deserialize)]
+    struct Rows {
+        models: Vec<Keys>,
+        domains: Vec<Keys>,
+    }
+    let top = serde_json::from_slice::<Keys>(body).unwrap().0;
+    let authority = serde_json::from_slice::<Stats<Keys>>(body)
+        .unwrap()
+        .memory_authority
+        .0;
+    let rows = serde_json::from_slice::<Stats<Rows>>(body)
+        .unwrap()
+        .memory_authority;
+
+    assert_eq!(
+        top,
+        [
+            "pid",
+            "process_memory_bytes",
+            "total_system_memory_bytes",
+            "gpu_utilization",
+            "gpu_memory_bytes",
+            "gpu_memory_total_bytes",
+            "foreign_gpu_memory_bytes",
+            "pressure_state",
+            "collected_at_ms",
+            "cuda",
+            "gpu_sampling",
+            "gpu_sampling_age_secs",
+            "memory_authority",
+            "memory_reclaim",
+        ]
+    );
+    assert_eq!(
+        authority,
+        [
+            "model_bytes",
+            "domain_used_bytes",
+            "domain_budget_bytes",
+            "domain_available_bytes",
+            "foreign_pressure_active",
+            "models",
+            "domains",
+        ]
+    );
+    assert!(!rows.models.is_empty() && !rows.domains.is_empty());
+    for model in rows.models {
+        assert_eq!(
+            model.0,
+            [
+                "model_id",
+                "owner_kind",
+                "name",
+                "replica_count",
+                "planned_bytes",
+                "reserved_bytes",
+                "committed_bytes",
+                "observed_bytes",
+                "used_bytes",
+                "percentage",
+            ]
+        );
+    }
+    for domain in rows.domains {
+        assert_eq!(
+            domain.0,
+            [
+                "domain",
+                "budget_bytes",
+                "planned_bytes",
+                "reserved_bytes",
+                "committed_bytes",
+                "observed_bytes",
+                "used_bytes",
+                "available_bytes",
+                "authority_available_bytes",
+            ]
+        );
+    }
+
+    let read = serde_json::from_slice::<Stats<MemoryAuthorityView>>(body)
+        .unwrap()
+        .memory_authority;
+    let model = &read.models[0];
+    assert_eq!(
+        (
+            model.model_id,
+            model.owner_kind.as_str(),
+            model.name.as_str()
+        ),
+        (7, "model", "alpha")
+    );
+    assert_eq!(model.used_bytes, 300);
+    assert_eq!(read.model_bytes, 300);
+    assert!(read.domains.iter().any(|domain| domain.domain == "host"));
 }
 
 #[tokio::test]

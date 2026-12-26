@@ -1,3 +1,4 @@
+use crate::memory_views::{MemoryAuthorityView, MemoryDomainUsage, ModelMemoryUsage};
 use crate::reply::reply_into_response;
 use kapsl_engine_core::runtime::memory::{
     MemoryDomain, MemoryOwner, MemorySnapshot, ReclaimModel, ReleaseLevel,
@@ -16,52 +17,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use warp::Filter;
-
-#[derive(Debug, Serialize)]
-struct ModelMemoryUsageResponse {
-    model_id: u32,
-    owner_kind: &'static str,
-    name: String,
-    replica_count: usize,
-    planned_bytes: usize,
-    reserved_bytes: usize,
-    committed_bytes: usize,
-    observed_bytes: usize,
-    used_bytes: usize,
-    percentage: f64,
-}
-
-#[derive(Debug, Serialize)]
-struct MemoryDomainUsageResponse {
-    domain: String,
-    budget_bytes: usize,
-    planned_bytes: usize,
-    reserved_bytes: usize,
-    committed_bytes: usize,
-    observed_bytes: usize,
-    used_bytes: usize,
-    /// What a new allocation on this domain would actually be granted: the
-    /// stricter of the authority's room and the CUDA device ledger's (which
-    /// also charges idle pool backing).
-    available_bytes: usize,
-    /// The authority's own room, before the ledger gate. Equal to
-    /// `available_bytes` except on CUDA devices with an idle pool backing.
-    authority_available_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct MemoryAuthorityResponse {
-    /// Sum of live, workload-attributed rows. A row contributes the largest of
-    /// reserved, committed, or observed bytes so accounting states are not
-    /// double-counted while a backend transitions between them.
-    model_bytes: usize,
-    domain_used_bytes: usize,
-    domain_budget_bytes: usize,
-    domain_available_bytes: usize,
-    foreign_pressure_active: bool,
-    models: Vec<ModelMemoryUsageResponse>,
-    domains: Vec<MemoryDomainUsageResponse>,
-}
 
 /// What reclaim may release now, and under which settings.
 #[derive(Debug, Serialize)]
@@ -166,7 +121,7 @@ fn summarize_memory_authority(
     models: &ModelManager,
     snapshot: MemorySnapshot,
     grantable: impl Fn(&MemoryDomain, usize) -> usize,
-) -> MemoryAuthorityResponse {
+) -> MemoryAuthorityView {
     let mut by_model = BTreeMap::<(&'static str, u32), ModelMemoryAggregate>::new();
     for row in &snapshot.rows {
         let aggregate = by_model
@@ -210,9 +165,9 @@ fn summarize_memory_authority(
             } else {
                 aggregate.used_bytes as f64 * 100.0 / model_bytes as f64
             };
-            ModelMemoryUsageResponse {
+            ModelMemoryUsage {
                 model_id,
-                owner_kind,
+                owner_kind: owner_kind.to_string(),
                 name,
                 replica_count: aggregate.replicas.len(),
                 planned_bytes: aggregate.planned_bytes,
@@ -287,7 +242,7 @@ fn summarize_memory_authority(
                 domain_available_bytes = domain_available_bytes
                     .saturating_add(grantable(&domain.domain, domain.available_bytes));
             }
-            MemoryDomainUsageResponse {
+            MemoryDomainUsage {
                 domain: domain.domain.to_string(),
                 budget_bytes: domain.budget_bytes,
                 planned_bytes: domain.planned_bytes,
@@ -305,7 +260,7 @@ fn summarize_memory_authority(
         })
         .collect();
 
-    MemoryAuthorityResponse {
+    MemoryAuthorityView {
         model_bytes,
         domain_used_bytes,
         domain_budget_bytes,
@@ -336,7 +291,7 @@ struct SystemStatsResponse {
     gpu_sampling: &'static str,
     /// Seconds since the last GPU sample when `gpu_sampling` is not `fresh`.
     gpu_sampling_age_secs: Option<u64>,
-    memory_authority: MemoryAuthorityResponse,
+    memory_authority: MemoryAuthorityView,
     memory_reclaim: MemoryReclaimResponse,
 }
 
@@ -555,6 +510,53 @@ mod tests {
         assert_eq!(response.domains[0].available_bytes, LEDGER);
         assert_eq!(response.domains[0].authority_available_bytes, AUTHORITY);
         assert_eq!(response.domain_available_bytes, LEDGER);
+    }
+
+    /// The memory authority in the bytes it had before its types were shared
+    /// with clients (`crate::memory_views`): each struct's fields in the
+    /// order it declared them, and the host family counted once in the
+    /// totals.
+    #[test]
+    fn the_memory_authority_keeps_its_bytes() {
+        let snapshot = MemorySnapshot {
+            rows: Vec::new(),
+            domains: vec![
+                MemoryDomainSnapshot {
+                    domain: MemoryDomain::Host,
+                    budget_bytes: 64,
+                    planned_bytes: 1,
+                    reserved_bytes: 2,
+                    committed_bytes: 3,
+                    observed_bytes: 4,
+                    available_bytes: 60,
+                },
+                MemoryDomainSnapshot {
+                    domain: MemoryDomain::Cuda { device_id: 0 },
+                    budget_bytes: 100,
+                    planned_bytes: 10,
+                    reserved_bytes: 20,
+                    committed_bytes: 30,
+                    observed_bytes: 0,
+                    available_bytes: 70,
+                },
+            ],
+            foreign_pressure_active: true,
+        };
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let authority = summarize_memory_authority(&models, snapshot, |_, available| available - 5);
+        assert_eq!(
+            serde_json::to_string(&authority).unwrap(),
+            concat!(
+                r#"{"model_bytes":0,"domain_used_bytes":34,"domain_budget_bytes":164,"#,
+                r#""domain_available_bytes":125,"foreign_pressure_active":true,"models":[],"#,
+                r#""domains":[{"domain":"host","budget_bytes":64,"planned_bytes":1,"#,
+                r#""reserved_bytes":2,"committed_bytes":3,"observed_bytes":4,"used_bytes":4,"#,
+                r#""available_bytes":60,"authority_available_bytes":60},"#,
+                r#"{"domain":"cuda:0","budget_bytes":100,"planned_bytes":10,"#,
+                r#""reserved_bytes":20,"committed_bytes":30,"observed_bytes":0,"used_bytes":30,"#,
+                r#""available_bytes":65,"authority_available_bytes":70}]}"#,
+            )
+        );
     }
 
     #[test]

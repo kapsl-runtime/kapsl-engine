@@ -38,7 +38,7 @@ pub(super) struct ListedModel {
     #[serde(default)]
     pub(super) device: String,
     #[serde(default)]
-    status: String,
+    pub(super) status: String,
     #[serde(default)]
     pub(super) healthy: Option<bool>,
     /// The entry this one is a replica of; equal to `id` for a primary.
@@ -137,6 +137,36 @@ pub(super) fn status_look(status: &str) -> (&'static str, Style) {
 fn parse_listed_models(body: &str) -> Result<Vec<ListedModel>, ApiError> {
     serde_json::from_str(body)
         .map_err(|error| ApiError::InvalidResponse(format!("model list: {error}")))
+}
+
+/// Why an answer of `GET /api/models/{id}` holds no model.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoModel {
+    /// The runtime's error: it answers with one when it no longer has the
+    /// model.
+    Error(String),
+    /// Not JSON, or JSON that is no model; what is wrong with it.
+    Invalid(String),
+}
+
+/// The model in an answer of `GET /api/models/{id}`, read as a `T`: all of
+/// it as [`ListedModel`], or only the fields a caller needs.
+pub(super) fn parse_model_page<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, NoModel> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|error| {
+        NoModel::Invalid(format!("The running engine returned invalid JSON: {error}"))
+    })?;
+    if let Some(error) = value.get("error") {
+        // An error that is no text is shown as the JSON it is.
+        let error = error
+            .as_str()
+            .map_or_else(|| error.to_string(), str::to_string);
+        return Err(NoModel::Error(error));
+    }
+    serde_json::from_value(value).map_err(|error| {
+        NoModel::Invalid(format!(
+            "The running engine returned an unexpected model: {error}"
+        ))
+    })
 }
 
 /// A cell for an optional value: `-`, dimmed, when there is nothing to show.

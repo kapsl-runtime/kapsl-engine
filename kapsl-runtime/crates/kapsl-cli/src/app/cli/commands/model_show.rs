@@ -9,7 +9,9 @@
 use super::guided::may_ask;
 use super::model_choice::choose_listed_model;
 use super::model_client::fetch_memory_view;
-use super::model_list::{fetch_models, print_api_json, status_look, ListedModel};
+use super::model_list::{
+    fetch_models, parse_model_page, print_api_json, status_look, ListedModel, NoModel,
+};
 use super::runtime_client::{api_error, ApiError, RuntimeClient, RuntimeConnectionArgs};
 use crate::app::cli::format::format_memory;
 use crate::app::error::dyn_error_from_message;
@@ -83,13 +85,10 @@ fn fetch_model(client: &RuntimeClient, id: u32) -> Result<String, ApiError> {
 /// The model in a `GET /api/models/{id}` response. A runtime that no longer
 /// has the model answers with an error, which is the message here.
 fn parse_shown_model(body: &str) -> Result<ListedModel, String> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|error| format!("The running engine returned invalid JSON: {error}"))?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(format!("{error}."));
-    }
-    serde_json::from_value(value)
-        .map_err(|error| format!("The running engine returned an unexpected model: {error}"))
+    parse_model_page(body).map_err(|no_model| match no_model {
+        NoModel::Error(error) => format!("{error}."),
+        NoModel::Invalid(why) => why,
+    })
 }
 
 /// One line of a section: what it is and its value.

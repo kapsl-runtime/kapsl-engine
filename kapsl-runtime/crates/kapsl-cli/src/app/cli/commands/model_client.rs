@@ -2,50 +2,25 @@
 //! memory-view helpers they share with `kapsl list`. Each command calls the
 //! HTTP API of a running runtime.
 
+use super::model_list::{parse_model_page, NoModel};
 use super::runtime_client::{retry_after_seconds, Access, ApiError, RuntimeClient};
 use crate::app::cli::format::format_memory;
 use crate::app::cli::{AddModelCommandArgs, RemoveModelCommandArgs};
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
 use kapsl_auth::ApiRole;
+use kapsl_http::memory_views::{MemoryAuthorityView, RequestedMemory, StartModelReply};
 use kapsl_terminal::Ansi;
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Memory-authority view from `GET /api/system/stats`, reduced to what the
-/// model commands print. Every field is optional so older runtimes still parse.
+/// What the model commands read of `GET /api/system/stats`: its memory
+/// authority, in the type the runtime writes it from. A runtime that reports
+/// none gives no memory figures.
 #[derive(Debug, Default, serde::Deserialize)]
 struct StatsBody {
     #[serde(default)]
-    memory_authority: Option<AuthorityBody>,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct AuthorityBody {
-    #[serde(default)]
-    models: Vec<AuthorityModel>,
-    #[serde(default)]
-    domains: Vec<AuthorityDomain>,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct AuthorityModel {
-    model_id: u32,
-    #[serde(default)]
-    reserved_bytes: usize,
-    #[serde(default)]
-    committed_bytes: usize,
-    #[serde(default)]
-    observed_bytes: usize,
-    #[serde(default)]
-    used_bytes: usize,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct AuthorityDomain {
-    domain: String,
-    #[serde(default)]
-    available_bytes: usize,
+    memory_authority: Option<MemoryAuthorityView>,
 }
 
 #[derive(Debug, Default)]
@@ -131,39 +106,6 @@ enum AddModelResult {
     Failed { reason: String },
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct StartModelReply {
-    #[serde(default)]
-    model_id: Option<u32>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    requested: Vec<RequestedMemory>,
-    #[serde(default)]
-    held_by: Vec<MemoryHolder>,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct RequestedMemory {
-    domain: String,
-    #[serde(default)]
-    bytes: usize,
-}
-
-/// A model that holds memory a refused load needed.
-#[derive(Debug, Default, serde::Deserialize)]
-struct MemoryHolder {
-    model_id: u32,
-    #[serde(default)]
-    priority_weight: u32,
-    #[serde(default)]
-    busy: bool,
-    #[serde(default)]
-    domain: String,
-}
-
 /// The models of `reply` that hold memory on `domain` (on any domain when
 /// it is `None`), each once, worded for the result line.
 fn holders_on(reply: &StartModelReply, domain: Option<&str>) -> Vec<String> {
@@ -171,6 +113,7 @@ fn holders_on(reply: &StartModelReply, domain: Option<&str>) -> Vec<String> {
     reply
         .held_by
         .iter()
+        .flatten()
         .filter(|holder| domain.is_none_or(|domain| holder.domain == domain))
         .filter(|holder| {
             let new = !seen.contains(&holder.model_id);
@@ -193,13 +136,13 @@ fn holders_on(reply: &StartModelReply, domain: Option<&str>) -> Vec<String> {
 /// non-host domain, else whatever was requested.
 fn denial_from_reply(reply: &StartModelReply, memory: Option<&MemoryView>) -> AddModelResult {
     let free_for = |domain: &str| memory.and_then(|view| view.available.get(domain).copied());
-    let mut candidates: Vec<&RequestedMemory> = reply
-        .requested
+    let requested = reply.requested.as_deref().unwrap_or_default();
+    let mut candidates: Vec<&RequestedMemory> = requested
         .iter()
         .filter(|r| !is_host_memory_domain(&r.domain))
         .collect();
     if candidates.is_empty() {
-        candidates = reply.requested.iter().collect();
+        candidates = requested.iter().collect();
     }
     let chosen = candidates
         .iter()
@@ -256,6 +199,48 @@ fn add_model_result(
     }
 }
 
+/// Where a load stands, from one answer of `GET /api/models/{id}`.
+#[derive(Debug, PartialEq)]
+enum LoadStage {
+    /// Still loading, or the answer said nothing: ask again.
+    Pending,
+    Active,
+    Failed {
+        reason: String,
+    },
+}
+
+/// The one field of a model a wait for its load needs, so that an answer
+/// without the others still ends the wait.
+#[derive(serde::Deserialize)]
+struct LoadStatus {
+    #[serde(default)]
+    status: String,
+}
+
+/// Where a load stands, from an answer of `GET /api/models/{id}` with HTTP
+/// status `code`.
+fn load_stage(code: u16, body: &str) -> LoadStage {
+    let page = parse_model_page::<LoadStatus>(body);
+    if code == 404 || matches!(page, Err(NoModel::Error(_))) {
+        return LoadStage::Failed {
+            reason: "not loaded; this runtime predates admission results, see its log".to_string(),
+        };
+    }
+    match page {
+        Ok(model) => match model.status.as_str() {
+            // Empty: a runtime that does not report the status.
+            "starting" | "loading" | "" => LoadStage::Pending,
+            "active" => LoadStage::Active,
+            other => LoadStage::Failed {
+                reason: format!("status {}", other),
+            },
+        },
+        // No model and no error, such as an answer cut short.
+        Err(_) => LoadStage::Pending,
+    }
+}
+
 /// Older runtimes ignore `?wait=true` and answer 202. Poll the model until it
 /// settles so the result line still tells the truth (without denial details).
 fn poll_until_settled(
@@ -269,25 +254,14 @@ fn poll_until_settled(
         if let Ok(mut response) = client.get_any_status(&model_path) {
             let code = response.status().as_u16();
             let body = response.body_mut().read_to_string().unwrap_or_default();
-            let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-            if code == 404 || value.get("error").is_some() {
-                return AddModelResult::Failed {
-                    reason: "not loaded; this runtime predates admission results, see its log"
-                        .to_string(),
-                };
-            }
-            match value.get("status").and_then(|s| s.as_str()) {
-                Some("starting") | Some("loading") | None => {}
-                Some("active") => {
+            match load_stage(code, &body) {
+                LoadStage::Pending => {}
+                LoadStage::Active => {
                     let bytes = fetch_memory_view(client)
                         .and_then(|view| view.model_bytes.get(&model_id).copied());
                     return AddModelResult::Granted { model_id, bytes };
                 }
-                Some(other) => {
-                    return AddModelResult::Failed {
-                        reason: format!("status {}", other),
-                    }
-                }
+                LoadStage::Failed { reason } => return AddModelResult::Failed { reason },
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -451,6 +425,7 @@ mod tests {
     use crate::app::cli::commands::test_support::strip_ansi;
     use crate::app::cli::{Cli, KapslCommand};
     use clap::Parser;
+    use kapsl_http::memory_views::{MemoryDomainUsage, MemoryHolderView, ModelMemoryUsage};
 
     /// The result of a start reply without Retry-After, to a call sent
     /// without a token.
@@ -517,6 +492,187 @@ mod tests {
         assert_eq!(view.model_bytes[&2], 966_000_000);
         assert_eq!(view.available["cuda:0"], 1_090_000_000);
         assert!(parse_memory_view(r#"{"pressure_state":"normal"}"#).is_none());
+    }
+
+    /// What the model commands read of the memory authority is what the
+    /// runtime writes: the authority in the type the stats route writes it
+    /// from.
+    #[test]
+    fn the_memory_figures_read_back_as_the_runtime_writes_them() {
+        let usage = |model_id: u32,
+                     reserved_bytes: usize,
+                     committed_bytes: usize,
+                     observed_bytes: usize| ModelMemoryUsage {
+            model_id,
+            owner_kind: "model".to_string(),
+            name: format!("model {model_id}"),
+            replica_count: 1,
+            planned_bytes: 0,
+            reserved_bytes,
+            committed_bytes,
+            observed_bytes,
+            used_bytes: reserved_bytes.max(committed_bytes).max(observed_bytes),
+            percentage: 50.0,
+        };
+        let domain = |domain: &str, available_bytes: usize| MemoryDomainUsage {
+            domain: domain.to_string(),
+            budget_bytes: 24_000_000_000,
+            planned_bytes: 0,
+            reserved_bytes: 0,
+            committed_bytes: 0,
+            observed_bytes: 0,
+            used_bytes: 0,
+            available_bytes,
+            authority_available_bytes: available_bytes,
+        };
+        let authority = MemoryAuthorityView {
+            model_bytes: 1_946_000_000,
+            models: vec![
+                usage(1, 980_000_000, 970_000_000, 0),
+                usage(2, 0, 960_000_000, 966_000_000),
+            ],
+            domains: vec![
+                domain("host", 50_000_000_000),
+                domain("cuda:0", 1_090_000_000),
+            ],
+            ..MemoryAuthorityView::default()
+        };
+        let stats = serde_json::json!({
+            "pid": 4242,
+            "pressure_state": "normal",
+            "memory_authority": authority,
+        });
+
+        let view = parse_memory_view(&stats.to_string()).expect("parse stats");
+        assert_eq!(view.model_bytes[&1], 980_000_000);
+        assert_eq!(view.model_bytes[&2], 966_000_000);
+        assert_eq!(view.available["host"], 50_000_000_000);
+        assert_eq!(view.available["cuda:0"], 1_090_000_000);
+    }
+
+    /// What `kapsl add-model` reads of a start is what the runtime writes:
+    /// the reply in the type the start route writes it from.
+    #[test]
+    fn a_start_reply_reads_back_as_the_runtime_writes_it() {
+        let view = parse_memory_view(STATS).expect("parse stats");
+        let holder =
+            |model_id: u32, priority_weight: u32, busy: bool, domain: &str| MemoryHolderView {
+                busy,
+                bytes: 9_000_000_000,
+                domain: domain.to_string(),
+                model_id,
+                priority_weight,
+            };
+        let refusal = StartModelReply {
+            error: Some("memory admission failed".to_string()),
+            held_by: Some(vec![
+                holder(2, 5, true, "cuda:0"),
+                holder(4, 1, false, "cuda:1"),
+            ]),
+            model_id: Some(3),
+            reason: Some("memory_admission".to_string()),
+            requested: Some(vec![
+                RequestedMemory {
+                    bytes: 120_000_000,
+                    domain: "host".to_string(),
+                },
+                RequestedMemory {
+                    bytes: 5_300_000_000,
+                    domain: "cuda:0".to_string(),
+                },
+            ]),
+            status: Some("denied".to_string()),
+            ..StartModelReply::default()
+        };
+        let written = |reply: &StartModelReply| serde_json::to_string(reply).unwrap();
+        assert_eq!(
+            start_result(409, &written(&refusal), Some(&view)),
+            AddModelResult::Denied {
+                needed: Some(5_300_000_000),
+                free: Some(1_090_000_000),
+                domain: Some("cuda:0".to_string()),
+                held_by: vec!["model 2 (weight 5, busy)".to_string()],
+            }
+        );
+
+        let active = StartModelReply {
+            message: Some("Model loaded".to_string()),
+            model_id: Some(2),
+            status: Some("active".to_string()),
+            ..StartModelReply::default()
+        };
+        assert_eq!(
+            start_result(200, &written(&active), Some(&view)),
+            AddModelResult::Granted {
+                model_id: 2,
+                bytes: Some(966_000_000)
+            }
+        );
+
+        let queued = StartModelReply {
+            message: Some("Model load started".to_string()),
+            model_id: Some(4),
+            ..StartModelReply::default()
+        };
+        assert_eq!(
+            start_result(202, &written(&queued), None),
+            AddModelResult::Queued { model_id: 4 }
+        );
+    }
+
+    /// `kapsl add-model` reads the status of a model it waits for from the
+    /// registry entry the runtime writes.
+    #[test]
+    fn a_waited_load_reads_its_stage_from_the_model_page() {
+        let page = |status: kapsl_core::ModelStatus| {
+            let mut model = kapsl_core::ModelInfo::new(
+                3,
+                "echo".to_string(),
+                "1".to_string(),
+                "onnx".to_string(),
+                "cpu".to_string(),
+                "all".to_string(),
+                "/models/echo/model.onnx".to_string(),
+            );
+            model.status = status;
+            let mut page = serde_json::to_value(&model).unwrap();
+            page["healthy"] = serde_json::json!(true);
+            page.to_string()
+        };
+        use kapsl_core::ModelStatus::{Active, Inactive, Loading, Starting};
+        assert_eq!(load_stage(200, &page(Starting)), LoadStage::Pending);
+        assert_eq!(load_stage(200, &page(Loading)), LoadStage::Pending);
+        assert_eq!(load_stage(200, &page(Active)), LoadStage::Active);
+        assert_eq!(
+            load_stage(200, &page(Inactive)),
+            LoadStage::Failed {
+                reason: "status inactive".to_string()
+            }
+        );
+
+        let gone = LoadStage::Failed {
+            reason: "not loaded; this runtime predates admission results, see its log".to_string(),
+        };
+        assert_eq!(load_stage(200, r#"{"error":"Model 3 not found"}"#), gone);
+        assert_eq!(load_stage(404, ""), gone);
+        assert_eq!(load_stage(404, r#"{"error":"Model 3 not found"}"#), gone);
+        // Any error ends the wait, whatever its type, and a status counts
+        // without the model's id and name.
+        assert_eq!(load_stage(200, r#"{"error":{"code":7}}"#), gone);
+        assert_eq!(load_stage(200, r#"{"status":"active"}"#), LoadStage::Active);
+        assert_eq!(
+            load_stage(200, r#"{"status":"inactive"}"#),
+            LoadStage::Failed {
+                reason: "status inactive".to_string()
+            }
+        );
+        // An answer cut short, and a model from a runtime that reports no
+        // status, are asked for again.
+        assert_eq!(load_stage(200, ""), LoadStage::Pending);
+        assert_eq!(
+            load_stage(200, r#"{"id":3,"name":"echo"}"#),
+            LoadStage::Pending
+        );
     }
 
     #[test]

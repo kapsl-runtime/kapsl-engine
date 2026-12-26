@@ -1,3 +1,4 @@
+use crate::memory_views::{MemoryHolderView, RequestedMemory, StartModelReply};
 use crate::reply::reply_into_response;
 use kapsl_core::{ModelInfo, ModelStatus};
 use kapsl_engine_core::paths::display_path;
@@ -57,17 +58,21 @@ impl ModelLoadOutcome {
         }
     }
 
-    /// HTTP status and JSON body for a waited start request.
-    fn into_reply(self, model_id: u32) -> (warp::http::StatusCode, serde_json::Value) {
+    /// HTTP status and reply for a waited start request.
+    fn into_reply(self, model_id: u32) -> (warp::http::StatusCode, StartModelReply) {
         use warp::http::StatusCode;
+        let reply = StartModelReply {
+            model_id: Some(model_id),
+            ..StartModelReply::default()
+        };
         match self {
             Self::Active => (
                 StatusCode::OK,
-                serde_json::json!({
-                    "message": "Model loaded",
-                    "model_id": model_id,
-                    "status": "active",
-                }),
+                StartModelReply {
+                    message: Some("Model loaded".to_string()),
+                    status: Some("active".to_string()),
+                    ..reply
+                },
             ),
             Self::Denied {
                 message,
@@ -75,45 +80,60 @@ impl ModelLoadOutcome {
                 held_by,
             } => (
                 StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": message,
-                    "model_id": model_id,
-                    "status": "denied",
-                    "reason": "memory_admission",
-                    "requested": requested
-                        .into_iter()
-                        .map(|(domain, bytes)| serde_json::json!({"domain": domain, "bytes": bytes}))
-                        .collect::<Vec<_>>(),
-                    "held_by": held_by
-                        .into_iter()
-                        .map(|holder| serde_json::json!({
-                            "model_id": holder.model_id,
-                            "priority_weight": holder.priority_weight,
-                            "busy": holder.busy,
-                            "domain": holder.domain.to_string(),
-                            "bytes": holder.bytes,
-                        }))
-                        .collect::<Vec<_>>(),
-                }),
+                StartModelReply {
+                    error: Some(message),
+                    held_by: Some(held_by.iter().map(MemoryHolderView::of).collect()),
+                    reason: Some("memory_admission".to_string()),
+                    requested: Some(
+                        requested
+                            .into_iter()
+                            .map(|(domain, bytes)| RequestedMemory { bytes, domain })
+                            .collect(),
+                    ),
+                    status: Some("denied".to_string()),
+                    ..reply
+                },
             ),
             Self::DeviceUnavailable { message, device_id } => (
                 StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": message,
-                    "model_id": model_id,
-                    "status": "denied",
-                    "reason": "device_unavailable",
-                    "device_id": device_id,
-                }),
+                StartModelReply {
+                    device_id: Some(device_id),
+                    error: Some(message),
+                    reason: Some("device_unavailable".to_string()),
+                    status: Some("denied".to_string()),
+                    ..reply
+                },
             ),
             Self::Failed { message } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({
-                    "error": message,
-                    "model_id": model_id,
-                    "status": "failed",
-                }),
+                StartModelReply {
+                    error: Some(message),
+                    status: Some("failed".to_string()),
+                    ..reply
+                },
             ),
+        }
+    }
+}
+
+impl StartModelReply {
+    /// A start request refused before anything is loaded: the error alone.
+    fn refused(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
+
+impl MemoryHolderView {
+    fn of(holder: &MemoryHolder) -> Self {
+        Self {
+            busy: holder.busy,
+            bytes: holder.bytes,
+            domain: holder.domain.to_string(),
+            model_id: holder.model_id,
+            priority_weight: holder.priority_weight,
         }
     }
 }
@@ -184,24 +204,13 @@ pub(crate) fn build_model_lifecycle_routes(
             async move {
                 use warp::http::StatusCode;
 
-                #[derive(Serialize)]
-                struct SuccessResponse {
-                    message: String,
-                    model_id: u32,
-                }
-
-                #[derive(Serialize)]
-                struct ErrorResponse {
-                    error: String,
-                }
-
                 if req.model_path.is_none() && req.model_id.is_none() {
                     return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: "Provide `model_path`, or the `model_id` of a stopped model \
-                                    to start it again"
+                        warp::reply::json(&StartModelReply::refused(
+                            "Provide `model_path`, or the `model_id` of a stopped model \
+                             to start it again"
                                 .to_string(),
-                        }),
+                        )),
                         StatusCode::BAD_REQUEST,
                     );
                 }
@@ -211,11 +220,10 @@ pub(crate) fn build_model_lifecycle_routes(
                     .transpose()
                 else {
                     return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: "`max_queue_wait_seconds` must be a number of seconds, 0 or \
-                                    more"
+                        warp::reply::json(&StartModelReply::refused(
+                            "`max_queue_wait_seconds` must be a number of seconds, 0 or more"
                                 .to_string(),
-                        }),
+                        )),
                         StatusCode::BAD_REQUEST,
                     );
                 };
@@ -233,9 +241,10 @@ pub(crate) fn build_model_lifecycle_routes(
                         models.release_model_id(model_id);
                     }
                     return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: format!("Model ID {} already exists", model_id),
-                        }),
+                        warp::reply::json(&StartModelReply::refused(format!(
+                            "Model ID {} already exists",
+                            model_id
+                        ))),
                         StatusCode::BAD_REQUEST,
                     );
                 }
@@ -247,9 +256,10 @@ pub(crate) fn build_model_lifecycle_routes(
                                 models.release_model_id(model_id);
                             }
                             return warp::reply::with_status(
-                                warp::reply::json(&ErrorResponse {
-                                    error: format!("Model ID {} is already starting", model_id),
-                                }),
+                                warp::reply::json(&StartModelReply::refused(format!(
+                                    "Model ID {} is already starting",
+                                    model_id
+                                ))),
                                 StatusCode::BAD_REQUEST,
                             );
                         }
@@ -258,12 +268,10 @@ pub(crate) fn build_model_lifecycle_routes(
                                 models.release_model_id(model_id);
                             }
                             return warp::reply::with_status(
-                                warp::reply::json(&ErrorResponse {
-                                    error: format!(
-                                        "Model ID {} already exists (status: {:?})",
-                                        model_id, info.status
-                                    ),
-                                }),
+                                warp::reply::json(&StartModelReply::refused(format!(
+                                    "Model ID {} already exists (status: {:?})",
+                                    model_id, info.status
+                                ))),
                                 StatusCode::BAD_REQUEST,
                             );
                         }
@@ -280,12 +288,10 @@ pub(crate) fn build_model_lifecycle_routes(
                 };
                 let Some((model_path, options)) = load else {
                     return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: format!(
-                                "Model ID {} has no package to start again; send `model_path`",
-                                model_id
-                            ),
-                        }),
+                        warp::reply::json(&StartModelReply::refused(format!(
+                            "Model ID {} has no package to start again; send `model_path`",
+                            model_id
+                        ))),
                         StatusCode::BAD_REQUEST,
                     );
                 };
@@ -314,9 +320,10 @@ pub(crate) fn build_model_lifecycle_routes(
                         models.release_model_id(model_id);
                     }
                     return warp::reply::with_status(
-                        warp::reply::json(&ErrorResponse {
-                            error: format!("Model path does not exist: {:?}", model_path),
-                        }),
+                        warp::reply::json(&StartModelReply::refused(format!(
+                            "Model path does not exist: {:?}",
+                            model_path
+                        ))),
                         StatusCode::BAD_REQUEST,
                     );
                 }
@@ -328,9 +335,10 @@ pub(crate) fn build_model_lifecycle_routes(
                             models.release_model_id(model_id);
                         }
                         return warp::reply::with_status(
-                            warp::reply::json(&ErrorResponse {
-                                error: format!("Invalid model path {:?}: {}", model_path, e),
-                            }),
+                            warp::reply::json(&StartModelReply::refused(format!(
+                                "Invalid model path {:?}: {}",
+                                model_path, e
+                            ))),
                             StatusCode::BAD_REQUEST,
                         );
                     }
@@ -445,9 +453,10 @@ pub(crate) fn build_model_lifecycle_routes(
                 }
 
                 warp::reply::with_status(
-                    warp::reply::json(&SuccessResponse {
-                        message: "Model load started".to_string(),
-                        model_id,
+                    warp::reply::json(&StartModelReply {
+                        message: Some("Model load started".to_string()),
+                        model_id: Some(model_id),
+                        ..StartModelReply::default()
                     }),
                     StatusCode::ACCEPTED,
                 )
@@ -615,7 +624,8 @@ mod tests {
             outcome,
             ModelLoadOutcome::DeviceUnavailable { device_id: 1, .. }
         ));
-        let (status, body) = outcome.into_reply(7);
+        let (status, reply) = outcome.into_reply(7);
+        let body = serde_json::to_value(reply).unwrap();
         assert_eq!(status, warp::http::StatusCode::CONFLICT);
         assert_eq!(body["reason"], "device_unavailable");
         assert_eq!(body["status"], "denied");
@@ -624,5 +634,107 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("requests CUDA device 1"));
+    }
+
+    /// Each reply of a waited start keeps the bytes it had when the route
+    /// wrote it with `serde_json::json!`, as below: an object that writes its
+    /// keys sorted.
+    #[test]
+    fn each_waited_start_reply_keeps_the_bytes_it_had() {
+        use kapsl_engine_core::runtime::memory::MemoryDomain;
+        use warp::http::StatusCode;
+
+        let holders = vec![
+            MemoryHolder {
+                model_id: 2,
+                priority_weight: 5,
+                busy: true,
+                domain: MemoryDomain::Cuda { device_id: 0 },
+                bytes: 9_000_000_000,
+            },
+            MemoryHolder {
+                model_id: 6,
+                priority_weight: 1,
+                busy: false,
+                domain: MemoryDomain::Host,
+                bytes: 2_000,
+            },
+        ];
+        let requested = vec![
+            ("host".to_string(), 120_000_000),
+            ("cuda:0".to_string(), 5_300_000_000),
+        ];
+        let old_denial = |requested: &[(String, usize)], held_by: &[MemoryHolder]| {
+            serde_json::json!({
+                "error": "memory admission failed",
+                "model_id": 3,
+                "status": "denied",
+                "reason": "memory_admission",
+                "requested": requested
+                    .iter()
+                    .map(|(domain, bytes)| serde_json::json!({"domain": domain, "bytes": bytes}))
+                    .collect::<Vec<_>>(),
+                "held_by": held_by
+                    .iter()
+                    .map(|holder| serde_json::json!({
+                        "model_id": holder.model_id,
+                        "priority_weight": holder.priority_weight,
+                        "busy": holder.busy,
+                        "domain": holder.domain.to_string(),
+                        "bytes": holder.bytes,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        };
+        let denied = |requested: Vec<(String, usize)>, held_by: Vec<MemoryHolder>| {
+            ModelLoadOutcome::Denied {
+                message: "memory admission failed".to_string(),
+                requested,
+                held_by,
+            }
+        };
+        let cases = [
+            (
+                ModelLoadOutcome::Active,
+                StatusCode::OK,
+                serde_json::json!({"message": "Model loaded", "model_id": 3, "status": "active"}),
+            ),
+            (
+                denied(requested.clone(), holders.clone()),
+                StatusCode::CONFLICT,
+                old_denial(&requested, &holders),
+            ),
+            (
+                denied(Vec::new(), Vec::new()),
+                StatusCode::CONFLICT,
+                old_denial(&[], &[]),
+            ),
+            (
+                ModelLoadOutcome::DeviceUnavailable {
+                    message: "the model requests CUDA device 1".to_string(),
+                    device_id: 1,
+                },
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "the model requests CUDA device 1",
+                    "model_id": 3,
+                    "status": "denied",
+                    "reason": "device_unavailable",
+                    "device_id": 1,
+                }),
+            ),
+            (
+                ModelLoadOutcome::Failed {
+                    message: "loader task failed".to_string(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": "loader task failed", "model_id": 3, "status": "failed"}),
+            ),
+        ];
+        for (outcome, status, old) in cases {
+            let (written_status, reply) = outcome.into_reply(3);
+            assert_eq!(written_status, status, "{old}");
+            assert_eq!(serde_json::to_string(&reply).unwrap(), old.to_string());
+        }
     }
 }
