@@ -3763,13 +3763,14 @@ class KapslApp {
         this.fetchScalingPolicy(modelId),
       ]);
 
-      if (!modelResponse.ok) throw new Error("Failed to fetch model details");
+      // An unknown model is a 404 whose body says so.
       const modelData = await modelResponse.json();
 
       if (modelData.error) {
         alert(modelData.error);
         return;
       }
+      if (!modelResponse.ok) throw new Error("Failed to fetch model details");
 
       this.currentModalId = modelId;
       this.renderModalContent(modelData, scalingPolicy);
