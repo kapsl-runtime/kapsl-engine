@@ -44,12 +44,6 @@ use config::*;
 use pool_owner::*;
 use quota::*;
 
-/// The device-pool label of the ONNX pack. A pool owner is labelled by the
-/// id of the backend pack that serves its model; this one has a name here
-/// because startup plans the pool for the ONNX pack's models with a floor of
-/// its own.
-pub const ONNX_POOL_BACKEND: PoolBackend = PoolBackend::from_static("onnx");
-
 const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const RELEASE_RETRY_ATTEMPTS: usize = 400;
 

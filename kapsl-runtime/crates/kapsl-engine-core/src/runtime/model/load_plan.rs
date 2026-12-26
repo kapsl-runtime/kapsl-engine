@@ -639,9 +639,9 @@ fn managed_pack_topology(
 
 /// The device memory of a load on a backend pack, on the device its replica
 /// is placed on: its fixed accelerator bytes, the model's weights and their
-/// workspace, as the pack's manifest estimates them, and for the ONNX pack at
-/// least what Kapsl 0.3.2 planned ([`planned_device_bytes`]). A pack that takes the
-/// runtime's device allocator draws them from the device pool. A pack that
+/// workspace, as the pack's manifest estimates them
+/// ([`pack_device_demand_bytes`]). A pack that takes the runtime's device
+/// allocator draws them from the device pool. A pack that
 /// allocates its device memory itself and takes its KV memory from the
 /// engine keeps them beside the pool and its KV in it, unless the model's
 /// KV is elastic and lives in a pool of its own: because its package says
@@ -675,7 +675,9 @@ fn plan_pack_device_demand(
     let model_bytes = std::fs::metadata(&plan.model_file_path)
         .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
         .len();
-    let bytes = usize::try_from(planned_device_bytes(route, model_bytes)).unwrap_or(usize::MAX);
+    let runs = concurrent_runs(pack, &route.settings).unwrap_or(1);
+    let bytes = usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes, runs))
+        .unwrap_or(usize::MAX);
     let elastic = super::pack_replica::elastic_device_memory(
         pack,
         &plan.loader.manifest,
@@ -711,91 +713,37 @@ fn plan_pack_device_demand(
     Ok(())
 }
 
-/// The device bytes startup plans for a model of `model_bytes` on `route`:
-/// the pack's estimate ([`pack_device_demand_bytes`]), and for the ONNX
-/// pack at least what Kapsl 0.3.2 planned ([`onnx_pool_demand_bytes`]).
-#[cfg(feature = "gpu-device-pool")]
-fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
-    let pack = route.pack();
-    let estimate = pack_device_demand_bytes(&pack.memory, model_bytes);
-    if PoolBackend::named(&pack.backend) != crate::runtime::memory::ONNX_POOL_BACKEND {
-        return estimate;
-    }
-    estimate.max(onnx_pool_demand_bytes(
-        model_bytes,
-        onnx_sessions(&route.settings),
-    ))
-}
-
-/// The most runs `pack` has at once for a model with `settings`.
-///
-/// A pack does not report this. It is known for the ONNX pack only, from its
-/// sessions; any other may run every request it is given.
-pub(super) fn most_runs(pack: &PackManifest, settings: &PackSettings) -> usize {
-    if pack.backend == "onnx" {
-        usize::try_from(onnx_sessions(settings)).unwrap_or(usize::MAX)
-    } else {
-        usize::MAX
-    }
-}
-
-/// The sessions the ONNX pack keeps for a model with `settings`.
-fn onnx_sessions(settings: &PackSettings) -> u64 {
-    settings
-        .get(ONNX_TUNING_SETTING)
-        .and_then(|tuning| tuning.get("peak_concurrency_hint"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or_else(onnx_default_sessions)
-}
-
-/// The sessions the ONNX pack keeps for a model whose `onnx_tuning` names
-/// no `peak_concurrency_hint`: one per logical core, at most four. That is
-/// the pack's own default (kapsl-runtime/kapsl-integrations#111). Kapsl
-/// 0.3.3 sent that count itself, with the default `--batch-size`, from the
-/// automatic ONNX settings of `kapsl run`.
-pub(crate) fn onnx_default_sessions() -> u64 {
-    const MOST: usize = 4;
-    crate::runtime::config::logical_cpu_cores().min(MOST) as u64
-}
-
-/// The ONNX pack's setting that holds its ONNX Runtime session settings.
-const ONNX_TUNING_SETTING: &str = "onnx_tuning";
-
-/// The least workspace Kapsl 0.3.2 planned for each ONNX session in the
-/// device pool.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-const ONNX_POOL_WORKSPACE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
-
-/// What Kapsl 0.3.2 planned in the device pool for an ONNX model on a GPU:
-/// the weights and a workspace of half the weights, at least 256 MiB, for
-/// each session the model may run at once (`onnx_tuning`'s
-/// `peak_concurrency_hint`, else [`onnx_default_sessions`]).
-///
-/// The ONNX pack estimates one workspace of a quarter of the weights. For
-/// four ONNX models that sized a 3.8 GB pool, in which one model's weights
-/// and another model's cuDNN workspace were refused (0.3.3 beta GPU run,
-/// stage s09). Kapsl 0.3.2 planned a 9.4 GB pool for the same models and
-/// served them.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
-pub(crate) fn onnx_pool_demand_bytes(model_bytes: u64, sessions: u64) -> u64 {
-    model_bytes
-        .saturating_add((model_bytes / 2).max(ONNX_POOL_WORKSPACE_FLOOR_BYTES))
-        .saturating_mul(sessions.max(1))
+/// The most runs `pack` has at once for a model with `settings`, as the
+/// pack's manifest declares them (`concurrent_runs`). `None` when it does not
+/// say: then every request it is given may be a run.
+pub(super) fn concurrent_runs(pack: &PackManifest, settings: &PackSettings) -> Option<u64> {
+    let declared = pack.concurrent_runs.as_ref()?;
+    let set = declared
+        .setting
+        .as_deref()
+        .and_then(|path| settings.at(path))
+        .and_then(serde_json::Value::as_u64);
+    let default = (crate::runtime::config::logical_cpu_cores() as u64)
+        .min(u64::from(declared.default_maximum.get()));
+    Some(set.unwrap_or(default).max(1))
 }
 
 /// The device bytes a pack's manifest estimates for a model of
 /// `model_bytes`: its fixed accelerator bytes, the weights, and the
-/// workspace for them, at least the pack's minimum.
+/// workspace for them, at least the pack's minimum. A pack whose runs each
+/// have their own weights and workspace (`memory.per_run`) has them `runs`
+/// times.
 #[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
 pub(crate) fn pack_device_demand_bytes(
     memory: &kapsl_pack_manifest::MemoryEstimate,
     model_bytes: u64,
+    runs: u64,
 ) -> u64 {
-    memory
-        .accelerator_bytes
-        .unwrap_or(0)
-        .saturating_add(model_bytes)
+    let copies = if memory.per_run { runs } else { 1 };
+    model_bytes
         .saturating_add(pack_workspace_bytes(memory, model_bytes))
+        .saturating_mul(copies)
+        .saturating_add(memory.accelerator_bytes.unwrap_or(0))
 }
 
 /// The workspace a pack's manifest estimates for a model of `model_bytes`:

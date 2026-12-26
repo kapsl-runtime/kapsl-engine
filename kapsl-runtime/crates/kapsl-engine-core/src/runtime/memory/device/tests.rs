@@ -5,7 +5,7 @@ use crate::runtime::memory::device::{
     init_error_means_no_visible_device, parse_nonnegative_cuda_bytes, pool_admission_refusal,
     pool_floor_refusal, pool_owner_metric_label, pool_snapshot_metrics, reservation_outcome,
     resolve_device_pool_mode_values, unprotected_free_bytes, untracked_observed_bytes,
-    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome, ONNX_POOL_BACKEND,
+    DeviceMemoryBootstrapPlan, DevicePoolMode, PoolRefusal, ReservationOutcome,
 };
 use crate::runtime::memory::{classify_external_allocation, MemoryAllocationClass, MemoryOwner};
 use kapsl_hal::cuda_ordinal::CudaMatch;
@@ -38,8 +38,8 @@ fn pool_snapshot(capacity_bytes: usize, owners: Vec<PoolOwnerSnapshot>) -> GpuDe
     }
 }
 
-/// The labels of two more backend packs, for owners that are not the ONNX
-/// pack's.
+/// The labels of three backend packs.
+const ONNX_POOL_BACKEND: PoolBackend = PoolBackend::from_static("onnx");
 const LLAMA_CPP_POOL_BACKEND: PoolBackend = PoolBackend::from_static("llama-cpp");
 const MOCK_POOL_BACKEND: PoolBackend = PoolBackend::from_static("mock-pack");
 
@@ -190,10 +190,10 @@ fn a_refused_pool_admission_says_who_the_free_bytes_are_held_for() {
     );
     assert_eq!(
         message,
-        "device-pool admission for ONNX model 4 replica 0 on CUDA device 0 was refused: \
+        "device-pool admission for onnx model 4 replica 0 on CUDA device 0 was refused: \
              its guarantee of 600 bytes does not fit in the 500 bytes of the pool that are free \
              and not held for another workload (pool capacity 2400, free 1500, held for unused \
-             guarantees 1000: ONNX model 1 replica 0 holds 500, ONNX model 3 replica 0 holds 500). \
+             guarantees 1000: onnx model 1 replica 0 holds 500, onnx model 3 replica 0 holds 500). \
              Lower KAPSL_GPU_PACK_GUARANTEED_BYTES (onnx=<bytes>) or the other workloads' guarantees, or give \
              the pool more memory (KAPSL_GPU_DEVICE_POOL_BYTES)"
     );

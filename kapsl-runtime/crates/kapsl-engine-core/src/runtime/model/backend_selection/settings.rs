@@ -89,6 +89,13 @@ impl PackSettings {
         self.0.get(key)
     }
 
+    /// The setting that `path` leads to: its keys joined by dots.
+    pub(crate) fn at(&self, path: &str) -> Option<&Value> {
+        let mut keys = path.split('.');
+        let first = self.get(keys.next()?)?;
+        keys.try_fold(first, |value, key| value.get(key))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -4,7 +4,7 @@
 use crate::runtime::env::{
     GPU_DEVICE_POOL_BYTES_ENV, GPU_PACK_GUARANTEED_BYTES_ENV, GPU_PACK_MAX_BYTES_ENV,
 };
-use crate::runtime::memory::device::{configured_pack_bytes, ONNX_POOL_BACKEND};
+use crate::runtime::memory::device::configured_pack_bytes;
 use kapsl_hal::gpu_arena::{GpuDevicePoolSnapshot, PoolBackend, PoolOwner};
 use kapsl_hal::gpu_arena_region::GpuArenaRegion;
 
@@ -151,12 +151,7 @@ pub(super) fn unprotected_free_bytes(snapshot: &GpuDevicePoolSnapshot, owner: Po
 }
 
 pub(super) fn pool_workload_label(owner: PoolOwner) -> String {
-    let backend = owner.backend();
-    let backend = if backend == ONNX_POOL_BACKEND {
-        "ONNX"
-    } else {
-        backend.name()
-    };
+    let backend = owner.backend().name();
     match (owner.model_id(), owner.replica_id()) {
         (Some(model_id), Some(replica_id)) => {
             format!("{backend} model {model_id} replica {replica_id}")

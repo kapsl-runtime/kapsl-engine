@@ -1467,30 +1467,32 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         )
         .unwrap()
     };
-    let three_sessions = settings(json!({ "onnx_tuning": { "peak_concurrency_hint": 3 } }));
-    let onnx = pack("onnx", "native", "cuda", |_| {});
+    let three_runs = settings(json!({ "tuning": { "sessions": 3 } }));
+    let limited = pack("fake-limited", "native", "cuda", |manifest| {
+        manifest["concurrent_runs"] = json!({ "setting": "tuning.sessions", "default_maximum": 1 });
+    });
     let elastic = |pack: &PackManifest, model: &Manifest, live_resize| {
-        elastic_device_memory(pack, model, &three_sessions, live_resize)
+        elastic_device_memory(pack, model, &three_runs, live_resize)
     };
     let policy = ElasticKvPolicy {
         shrink_idle: Duration::from_secs(5),
     };
 
     assert_eq!(
-        elastic(&onnx, &embedding, on),
+        elastic(&limited, &embedding, on),
         Some(ElasticDeviceMemory {
             max_runs: 3,
             policy
         })
     );
-    // The pack's own default when the settings name no sessions.
+    // The pack's own default when the settings do not set the number.
     assert_eq!(
-        elastic_device_memory(&onnx, &embedding, &settings(json!({})), on)
+        elastic_device_memory(&limited, &embedding, &settings(json!({})), on)
             .unwrap()
-            .max_runs as u64,
-        crate::runtime::model::load_plan::onnx_default_sessions()
+            .max_runs,
+        1
     );
-    // The setting is the ONNX pack's. Of another nothing is known.
+    // A pack that declares nothing may run every request.
     let other = pack("fake-native", "native", "cuda", |_| {});
     assert_eq!(
         elastic(&other, &embedding, on),
@@ -1501,24 +1503,24 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
     );
 
     // Off unless the package turns it on.
-    assert_eq!(elastic(&onnx, &embedding, LiveResize::Unset), None);
-    assert_eq!(elastic(&onnx, &embedding, LiveResize::Off), None);
+    assert_eq!(elastic(&limited, &embedding, LiveResize::Unset), None);
+    assert_eq!(elastic(&limited, &embedding, LiveResize::Off), None);
     // A model that generates text, whether its package says so or not.
     assert_eq!(
-        elastic(&onnx, &model(Some("generate"), "causal-lm"), on),
+        elastic(&limited, &model(Some("generate"), "causal-lm"), on),
         None
     );
-    assert_eq!(elastic(&onnx, &model(None, "causal-lm"), on), None);
+    assert_eq!(elastic(&limited, &model(None, "causal-lm"), on), None);
     // Packs whose device memory is not all from the runtime's allocator, or
     // is not only that of its runs, and TensorRT.
     for fixed in [
-        pack("onnx", "native", "tensorrt", |_| {}),
-        pack("onnx", "native", "cpu", |_| {}),
+        pack("fake-limited", "native", "tensorrt", |_| {}),
+        pack("fake-limited", "native", "cpu", |_| {}),
         pack("fake-managed", "managed", "cuda", |_| {}),
-        pack("onnx", "native", "cuda", |manifest| {
+        pack("fake-limited", "native", "cuda", |manifest| {
             manifest["capabilities"]["kv_participation"] = json!(true);
         }),
-        pack("onnx", "native", "cuda", |manifest| {
+        pack("fake-limited", "native", "cuda", |manifest| {
             manifest["capabilities"]["governed_device_allocator"] = json!(false);
             manifest["memory_behavior"]["device_allocation"] = json!("backend");
         }),
@@ -1644,7 +1646,7 @@ fn a_packs_device_demand_follows_its_memory_estimate() {
     const MIB: u64 = 1 << 20;
     // Nothing estimated: the weights alone.
     assert_eq!(
-        pack_device_demand_bytes(&MemoryEstimate::default(), 100 * MIB),
+        pack_device_demand_bytes(&MemoryEstimate::default(), 100 * MIB, 4),
         100 * MIB
     );
     let estimate = MemoryEstimate {
@@ -1655,42 +1657,55 @@ fn a_packs_device_demand_follows_its_memory_estimate() {
     };
     // Fixed bytes, weights, and a quarter of the weights as workspace.
     assert_eq!(
-        pack_device_demand_bytes(&estimate, 400 * MIB),
+        pack_device_demand_bytes(&estimate, 400 * MIB, 4),
         64 * MIB + 400 * MIB + 100 * MIB
     );
     // The workspace is never below the pack's minimum.
     assert_eq!(
-        pack_device_demand_bytes(&estimate, 40 * MIB),
+        pack_device_demand_bytes(&estimate, 40 * MIB, 4),
         64 * MIB + 40 * MIB + 32 * MIB
+    );
+    // A pack whose runs share nothing has weights and workspace for each run,
+    // and its fixed bytes once.
+    let per_run = MemoryEstimate {
+        per_run: true,
+        ..estimate
+    };
+    assert_eq!(
+        pack_device_demand_bytes(&per_run, 400 * MIB, 4),
+        64 * MIB + 4 * (400 * MIB + 100 * MIB)
     );
     // A huge estimate saturates instead of wrapping.
     let huge = MemoryEstimate {
         accelerator_bytes: Some(u64::MAX),
         ..MemoryEstimate::default()
     };
-    assert_eq!(pack_device_demand_bytes(&huge, MIB), u64::MAX);
+    assert_eq!(pack_device_demand_bytes(&huge, MIB, 1), u64::MAX);
+    assert_eq!(pack_device_demand_bytes(&per_run, u64::MAX, 4), u64::MAX);
 }
 
-/// Startup plans an ONNX model on a GPU as Kapsl 0.3.2 did: the weights and
-/// a workspace of half the weights, at least 256 MiB, for each session. The
-/// ONNX pack's own, smaller estimate left four models short of memory.
+/// Startup plans the memory of every run of a pack whose runs each have their
+/// own weights and workspace. A pool for one run left four ONNX models short
+/// of memory (0.3.3 beta GPU run, stage s09).
 #[cfg(feature = "gpu-device-pool")]
 #[test]
-fn the_startup_pool_plans_an_onnx_model_as_kapsl_0_3_2_did() {
+fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
 
-    const MIB: usize = 1 << 20;
     let dir = tempfile::tempdir().unwrap();
     let device_info = host(1);
     let estimate = json!({ "accelerator_bytes": 1000, "minimum_workspace_bytes": 500 });
     let schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "properties": { "onnx_tuning": { "type": "object" } }
+        "properties": { "tuning": { "type": "object" } }
     });
     let catalog = ScriptedCatalog::new(vec![
-        pack("onnx", "native", "cuda", |manifest| {
+        pack("fake-per-run", "native", "cuda", |manifest| {
             manifest["memory"] = estimate.clone();
+            manifest["memory"]["per_run"] = json!(true);
+            manifest["concurrent_runs"] =
+                json!({ "setting": "tuning.sessions", "default_maximum": 1 });
             manifest["settings_schema"] = schema.clone();
         }),
         pack("fake-governed", "native", "cuda", |manifest| {
@@ -1712,24 +1727,22 @@ fn the_startup_pool_plans_an_onnx_model_as_kapsl_0_3_2_did() {
             .implicit_pool_demand(0, false)
     };
     let model_bytes = b"{\"kapsl_fake_model\": 1}".len();
-    let per_session = model_bytes + 256 * MIB;
-    let four_sessions = json!({ "onnx_tuning": { "peak_concurrency_hint": 4 } });
+    let per_run = model_bytes + 500;
+    let four_runs = json!({ "tuning": { "sessions": 4 } });
 
-    // The pack's default when the settings name none, four when they say four.
-    let default_sessions = crate::runtime::model::load_plan::onnx_default_sessions() as usize;
-    assert!((1..=4).contains(&default_sessions));
+    // The pack's default when the settings set no number, four when they do.
     assert_eq!(
-        demand(json!({ "backend": "onnx" })),
-        Some((default_sessions * per_session, 0))
+        demand(json!({ "backend": "fake-per-run" })),
+        Some((1000 + per_run, 0))
     );
     assert_eq!(
-        demand(json!({ "backend": "onnx", "onnx": four_sessions.clone() })),
-        Some((4 * per_session, 0))
+        demand(json!({ "backend": "fake-per-run", "fake-per-run": four_runs.clone() })),
+        Some((1000 + 4 * per_run, 0))
     );
-    // Another pack keeps its own estimate, whatever its settings say.
+    // A pack that declares no runs is planned once, whatever its settings say.
     assert_eq!(
-        demand(json!({ "backend": "fake-governed", "fake-governed": four_sessions })),
-        Some((1000 + model_bytes + 500, 0))
+        demand(json!({ "backend": "fake-governed", "fake-governed": four_runs })),
+        Some((1000 + per_run, 0))
     );
 }
 
@@ -1768,16 +1781,36 @@ fn the_startup_pool_is_not_made_for_a_model_with_elastic_device_memory() {
 }
 
 #[test]
-fn an_onnx_model_takes_half_its_weights_per_session_as_in_kapsl_0_3_2() {
-    use crate::runtime::model::load_plan::onnx_pool_demand_bytes;
+fn a_pack_without_the_setting_has_one_run_for_each_core_up_to_its_maximum() {
+    use crate::runtime::config::logical_cpu_cores;
+    use crate::runtime::model::load_plan::concurrent_runs;
 
-    const MIB: u64 = 1 << 20;
-    // Small models: the 256 MiB workspace floor, per session.
-    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 1), 356 * MIB);
-    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 4), 4 * 356 * MIB);
-    // Large models: half the weights as workspace.
-    assert_eq!(onnx_pool_demand_bytes(1024 * MIB, 2), 2 * 1536 * MIB);
-    // No sessions counts as one, and a huge plan saturates.
-    assert_eq!(onnx_pool_demand_bytes(100 * MIB, 0), 356 * MIB);
-    assert_eq!(onnx_pool_demand_bytes(u64::MAX, 4), u64::MAX);
+    let runs = |declared: Value, values: Value| {
+        let pack = pack("fake-native", "native", "cpu", |manifest| {
+            if !declared.is_null() {
+                manifest["concurrent_runs"] = declared;
+            }
+        });
+        let settings = PackSettings::resolved(&pack, values.as_object().unwrap().clone()).unwrap();
+        concurrent_runs(&pack, &settings)
+    };
+    let cores = logical_cpu_cores() as u64;
+    let declared = json!({ "setting": "tuning.sessions", "default_maximum": 4 });
+    assert_eq!(runs(declared.clone(), json!({})), Some(cores.min(4)));
+    // Only the whole path names the setting.
+    for unset in [
+        json!({ "tuning": {} }),
+        json!({ "sessions": 9 }),
+        json!({ "tuning": 9 }),
+    ] {
+        assert_eq!(runs(declared.clone(), unset), Some(cores.min(4)));
+    }
+    // The setting may go past the default's maximum.
+    let nine = json!({ "tuning": { "sessions": 9 } });
+    assert_eq!(runs(declared, nine.clone()), Some(9));
+    assert_eq!(
+        runs(json!({ "default_maximum": 1_000_000 }), nine.clone()),
+        Some(cores)
+    );
+    assert_eq!(runs(Value::Null, nine), None);
 }
