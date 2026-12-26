@@ -1,5 +1,4 @@
 use super::super::MemoryOwner;
-use crate::runtime::memory::device::ONNX_POOL_BACKEND;
 use crate::runtime::memory::gpu_pool::fixture::{
     pool, pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
 };
@@ -16,6 +15,7 @@ use std::sync::Arc;
 
 /// The pool label of the llama.cpp pack, for owners that are not the ONNX
 /// pack's.
+const ONNX_POOL_BACKEND: PoolBackend = PoolBackend::from_static("onnx");
 const LLAMA_CPP_POOL_BACKEND: PoolBackend = PoolBackend::from_static("llama-cpp");
 
 #[derive(Default)]

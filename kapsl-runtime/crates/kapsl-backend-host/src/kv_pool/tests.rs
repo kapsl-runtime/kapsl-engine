@@ -107,13 +107,12 @@ fn a_pool_host_is_built_before_its_load_admission() {
     use kapsl_engine_core::runtime::memory::gpu_pool::fixture::{
         pool_with_admission_arena, GATE_ORT_GUARANTEED_BYTES, GATE_POOL_BYTES,
     };
-    use kapsl_engine_core::runtime::memory::ONNX_POOL_BACKEND;
     use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolOwner};
 
     let (regions, _arena, admissions) = pool_with_admission_arena(0, GATE_POOL_BYTES);
     admissions.admit(
         PoolOwner::new(
-            ONNX_POOL_BACKEND,
+            kapsl_hal::pool_backend::PoolBackend::from_static("onnx"),
             0,
             0,
             PoolAllocationClass::PersistentWeights,

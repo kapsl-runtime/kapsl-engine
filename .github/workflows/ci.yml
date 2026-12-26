@@ -25,6 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # What the core has to know about a backend comes from its pack manifest.
+      - name: Check that the engine core names no backend
+        if: runner.os == 'Linux'
+        run: |
+          python3 .github/scripts/test_check_core_backend_names.py
+          python3 .github/scripts/check_core_backend_names.py
+
       - name: Set up Rust
         if: runner.os != 'Windows'
         uses: ./.github/actions/setup-rust
