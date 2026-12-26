@@ -1441,6 +1441,132 @@ fn only_a_native_pack_on_an_accelerator_takes_the_device_pool() {
     assert_eq!(pack_pool_use(&shared_kv, true), PoolUse::Never);
 }
 
+#[test]
+fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() {
+    use crate::runtime::memory::KvLiveResize;
+    use std::time::Duration;
+
+    let on = LiveResize::On(KvLiveResize {
+        // Settings of a KV pool: they mean nothing here.
+        maximum_concurrency: Some(9),
+        grow_utilization_percent: 50,
+        shrink_idle: Duration::from_secs(5),
+        ..KvLiveResize::default()
+    });
+    let model = |task: Option<&str>, model_type: &str| -> Manifest {
+        let mut manifest = fake_model(json!({}));
+        manifest["task"] = json!(task);
+        manifest["model_type"] = json!(model_type);
+        serde_json::from_value(manifest).unwrap()
+    };
+    let embedding = model(Some("embed"), "embedding");
+    let settings = |values: Value| -> PackSettings {
+        PackSettings::resolved(
+            &pack("fake-native", "native", "cuda", |_| {}),
+            values.as_object().unwrap().clone(),
+        )
+        .unwrap()
+    };
+    let three_sessions = settings(json!({ "onnx_tuning": { "peak_concurrency_hint": 3 } }));
+    let onnx = pack("onnx", "native", "cuda", |_| {});
+    let elastic = |pack: &PackManifest, model: &Manifest, live_resize| {
+        elastic_device_memory(pack, model, &three_sessions, live_resize)
+    };
+    let policy = ElasticKvPolicy {
+        shrink_idle: Duration::from_secs(5),
+    };
+
+    assert_eq!(
+        elastic(&onnx, &embedding, on),
+        Some(ElasticDeviceMemory {
+            max_runs: 3,
+            policy
+        })
+    );
+    // The pack's own default when the settings name no sessions.
+    assert_eq!(
+        elastic_device_memory(&onnx, &embedding, &settings(json!({})), on)
+            .unwrap()
+            .max_runs as u64,
+        crate::runtime::model::load_plan::onnx_default_sessions()
+    );
+    // The setting is the ONNX pack's. Of another nothing is known.
+    let other = pack("fake-native", "native", "cuda", |_| {});
+    assert_eq!(
+        elastic(&other, &embedding, on),
+        Some(ElasticDeviceMemory {
+            max_runs: usize::MAX,
+            policy
+        })
+    );
+
+    // Off unless the package turns it on.
+    assert_eq!(elastic(&onnx, &embedding, LiveResize::Unset), None);
+    assert_eq!(elastic(&onnx, &embedding, LiveResize::Off), None);
+    // A model that generates text, whether its package says so or not.
+    assert_eq!(
+        elastic(&onnx, &model(Some("generate"), "causal-lm"), on),
+        None
+    );
+    assert_eq!(elastic(&onnx, &model(None, "causal-lm"), on), None);
+    // Packs whose device memory is not all from the runtime's allocator, or
+    // is not only that of its runs, and TensorRT.
+    for fixed in [
+        pack("onnx", "native", "tensorrt", |_| {}),
+        pack("onnx", "native", "cpu", |_| {}),
+        pack("fake-managed", "managed", "cuda", |_| {}),
+        pack("onnx", "native", "cuda", |manifest| {
+            manifest["capabilities"]["kv_participation"] = json!(true);
+        }),
+        pack("onnx", "native", "cuda", |manifest| {
+            manifest["capabilities"]["governed_device_allocator"] = json!(false);
+            manifest["memory_behavior"]["device_allocation"] = json!("backend");
+        }),
+    ] {
+        assert_eq!(elastic(&fixed, &embedding, on), None);
+    }
+}
+
+/// A load whose package turns elastic memory on counts on the pools of its
+/// pack host. This host makes none.
+#[cfg(not(feature = "gpu-device-pool"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_with_elastic_memory_needs_the_pools_of_its_pack_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let catalog = ScriptedCatalog::new(vec![pack("onnx", "native", "cuda", |manifest| {
+        manifest["tasks"] = json!(["generate", "embed"]);
+    })]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let resources = RuntimeResources::new(&device_info).unwrap();
+    let native = ScriptedHost::new(ExecutionMode::Native);
+    resources.install_pack_host(native.clone()).unwrap();
+    let mut errors = Vec::new();
+    for task in ["embed", "generate"] {
+        let mut manifest = fake_model(json!({ "backend": "onnx", "kv": { "live_resize": true } }));
+        manifest["task"] = json!(task);
+        manifest["hardware_requirements"] = json!({ "preferred_provider": "cuda" });
+        let model = package(dir.path(), manifest);
+        let plan = planner
+            .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+            .unwrap();
+        let loaded = load_replica(
+            plan,
+            ReplicaLoadRole::Primary,
+            &device_info,
+            resources.clone(),
+            &metrics(),
+        )
+        .await;
+        errors.push(loaded.err().expect("the load is refused").to_string());
+    }
+    let missing = "made no elastic device memory";
+    assert!(errors[0].contains(missing), "{}", errors[0]);
+    // A text model stays on the device pool, which this build does not have.
+    assert!(!errors[1].contains(missing), "{}", errors[1]);
+    assert!(!native.events().contains(&"load"));
+}
+
 /// At startup the device pool is sized for the packs that draw from it. A
 /// pack that allocates its device memory itself keeps its estimate beside
 /// the pool, and the pool is made for its KV unless that KV is elastic.
@@ -1605,6 +1731,40 @@ fn the_startup_pool_plans_an_onnx_model_as_kapsl_0_3_2_did() {
         demand(json!({ "backend": "fake-governed", "fake-governed": four_sessions })),
         Some((1000 + model_bytes + 500, 0))
     );
+}
+
+/// A model with elastic device memory needs no device pool: it maps its own.
+#[cfg(feature = "gpu-device-pool")]
+#[test]
+fn the_startup_pool_is_not_made_for_a_model_with_elastic_device_memory() {
+    use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let catalog = ScriptedCatalog::new(vec![pack("onnx", "native", "cuda", |manifest| {
+        manifest["tasks"] = json!(["generate", "embed"]);
+    })]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let wants_pool = |task: &str, live_resize: bool| {
+        let mut manifest = fake_model(json!({
+            "backend": "onnx",
+            "kv": { "live_resize": live_resize },
+        }));
+        manifest["task"] = json!(task);
+        manifest["hardware_requirements"] =
+            json!({ "preferred_provider": "cuda", "strategy": "pool" });
+        let model = package(dir.path(), manifest);
+        let plan = planner
+            .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+            .unwrap();
+        device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
+            .unwrap()
+            .implicit_pool_demand(0, false)
+            .is_some()
+    };
+    assert!(!wants_pool("embed", true));
+    assert!(wants_pool("embed", false));
+    assert!(wants_pool("generate", true));
 }
 
 #[test]

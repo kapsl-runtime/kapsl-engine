@@ -48,10 +48,13 @@ pub use authority::*;
 pub use device::*;
 pub use device_limits::*;
 pub use domain::*;
-pub(crate) use elastic_kv::ElasticKvRoom;
+pub(crate) use elastic_kv::ElasticRoom;
+#[cfg(any(test, feature = "test-util"))]
+pub use elastic_kv::ElasticTestBacking;
 pub use elastic_kv::{
-    ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool, ElasticKvPools,
-    ElasticKvRequest, DEFAULT_ELASTIC_KV_SHRINK_IDLE,
+    ElasticAllocation, ElasticKvBeforeRelease, ElasticKvGeometry, ElasticKvPolicy, ElasticKvPool,
+    ElasticKvPools, ElasticKvRequest, ElasticReplicaMemory, ElasticReplicaRequest,
+    DEFAULT_ELASTIC_KV_SHRINK_IDLE,
 };
 pub use elastic_memory::ElasticMemoryLease;
 pub use error::*;

@@ -8,15 +8,17 @@
 //! Nothing here names a backend.
 
 use crate::runtime::config::select_mesh_devices;
-use crate::runtime::memory::MemoryDomain;
+use crate::runtime::memory::{ElasticKvPolicy, LiveResize, MemoryDomain};
 use crate::runtime::model::backend::{
     load_runtime_backend, monitor_runtime_backend, PoolUse, PreparedBackend,
 };
-use crate::runtime::model::load_plan::ModelLoadPlan;
+use crate::runtime::model::load_plan::{onnx_sessions, ModelLoadPlan};
 use crate::runtime::model::replica::{model_info_for_plan, LoadedReplica, ReplicaLoadRole};
-use crate::runtime::model::{select_replica_device_ids, PackRoute};
+use crate::runtime::model::{select_replica_device_ids, PackRoute, PackSettings};
 use crate::runtime::resources::{PackHost, PackReplicaRequest, Placement, RuntimeResources};
 use crate::DynError;
+use kapsl_core::loader::Manifest;
+use kapsl_core::model_contract::effective_task;
 use kapsl_hal::device::DeviceInfo;
 use kapsl_hal::pool_backend::PoolBackend;
 use kapsl_pack_manifest::{AcceleratorProfile, ExecutionMode, KvMode, PackManifest};
@@ -98,16 +100,35 @@ pub(super) async fn load_pack_replica(
             .engine_kv_resize(route.kv.live_resize, &pack.backend, *device_id)
             .is_some()
     });
-    let prepared = PreparedBackend::from(backend).with_pack_pool(
+    let elastic_memory = elastic_device_memory(
+        pack,
+        &plan.loader.manifest,
+        &route.settings,
+        route.kv.live_resize,
+    )
+    .is_some();
+    let in_process = runs_in == Placement::Native;
+    if elastic_memory && !in_process {
+        log::warn!(
+            "metadata.serving.kv.live_resize is set for model `{model}`, but its backend runs {}, \
+             where backend pack {name} takes no device memory from the engine; ignored",
+            runs_in.described()
+        );
+    }
+    let mut prepared = PreparedBackend::from(backend).with_pack_pool(
         PoolBackend::named(&route.pack().backend),
         // A backend out of the engine process takes nothing from the pool
         // of this process, whatever its pack does inside it.
-        if runs_in == Placement::Native {
+        // Neither does one whose device memory is elastic.
+        if in_process && !elastic_memory {
             pack_pool_use(pack, elastic_kv)
         } else {
             PoolUse::Never
         },
     );
+    if in_process && elastic_memory {
+        prepared = prepared.with_elastic_memory();
+    }
     let backend = load_runtime_backend(
         prepared,
         &plan.model_file_path,
@@ -193,6 +214,50 @@ pub(super) fn takes_device_pool(pack: &PackManifest) -> bool {
     pack.execution_mode == ExecutionMode::Native
         && pack.accelerator_profile != AcceleratorProfile::Cpu
         && pack.capabilities.governed_device_allocator
+}
+
+/// Device memory of a model's backend that grows and shrinks while the model
+/// runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElasticDeviceMemory {
+    /// The most runs the backend has at once.
+    pub max_runs: usize,
+    pub policy: ElasticKvPolicy,
+}
+
+/// How the device memory of the model of `manifest` on `pack` is resized, or
+/// `None` when it has a fixed size. The package turns it on
+/// (`metadata.serving.kv.live_resize`), and of its settings only
+/// `shrink_idle_seconds` counts here.
+///
+/// It takes a pack that gets its device memory from the runtime's device
+/// allocator and whose memory is that of its runs. These stay on the device
+/// pool:
+/// - TensorRT, where a refused allocation does not end only its run;
+/// - a model that generates text, or a pack with KV in the engine's care:
+///   KV outlives a run, and is resized by other means.
+pub fn elastic_device_memory(
+    pack: &PackManifest,
+    manifest: &Manifest,
+    settings: &PackSettings,
+    live_resize: LiveResize,
+) -> Option<ElasticDeviceMemory> {
+    let live_resize = live_resize.on()?;
+    let fits = takes_device_pool(pack)
+        && pack.accelerator_profile == AcceleratorProfile::Cuda
+        && !pack.capabilities.kv_participation
+        && effective_task(manifest) != "generate";
+    fits.then(|| ElasticDeviceMemory {
+        max_runs: if pack.backend == "onnx" {
+            usize::try_from(onnx_sessions(settings)).unwrap_or(usize::MAX)
+        } else {
+            // Nothing says how many run at once: hold room for all of them.
+            usize::MAX
+        },
+        policy: ElasticKvPolicy {
+            shrink_idle: live_resize.shrink_idle,
+        },
+    })
 }
 
 /// Whether `pack` takes its KV memory from the engine's device memory: a

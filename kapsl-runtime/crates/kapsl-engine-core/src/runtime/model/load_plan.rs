@@ -646,8 +646,9 @@ fn managed_pack_topology(
 /// engine keeps them beside the pool and its KV in it, unless the model's
 /// KV is elastic and lives in a pool of its own: because its package says
 /// so, or by default where the device can hold such pools
-/// ([`MemoryAuthority::engine_kv_resize`]). Any other pack takes nothing from
-/// the pool.
+/// ([`MemoryAuthority::engine_kv_resize`]). A model whose device memory is
+/// elastic as a whole keeps all of it beside the pool too. Any other pack
+/// takes nothing from the pool.
 ///
 /// [`MemoryAuthority::engine_kv_resize`]: crate::runtime::memory::MemoryAuthority::engine_kv_resize
 #[cfg(feature = "gpu-device-pool")]
@@ -675,11 +676,22 @@ fn plan_pack_device_demand(
         .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
         .len();
     let bytes = usize::try_from(planned_device_bytes(route, model_bytes)).unwrap_or(usize::MAX);
+    let elastic = super::pack_replica::elastic_device_memory(
+        pack,
+        &plan.loader.manifest,
+        &route.settings,
+        route.kv.live_resize,
+    )
+    .is_some();
     for device_id in device_ids {
         let allocation = format!(
             "bootstrap-pack:{}:{}:{}:{device_id}",
             pack.backend, plan.base_model_id, plan.replica_id
         );
+        if elastic {
+            bootstrap.add_external_allocation(device_id, allocation, bytes);
+            continue;
+        }
         if governed {
             bootstrap.mark_pool_consumer(device_id);
             bootstrap.add_pooled_allocation(device_id, allocation, bytes);
@@ -709,13 +721,20 @@ fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
     if PoolBackend::named(&pack.backend) != crate::runtime::memory::ONNX_POOL_BACKEND {
         return estimate;
     }
-    let sessions = route
-        .settings
+    estimate.max(onnx_pool_demand_bytes(
+        model_bytes,
+        onnx_sessions(&route.settings),
+    ))
+}
+
+/// The sessions the ONNX pack keeps for a model with `settings`, and so the
+/// most runs it has at once.
+pub(crate) fn onnx_sessions(settings: &PackSettings) -> u64 {
+    settings
         .get(ONNX_TUNING_SETTING)
         .and_then(|tuning| tuning.get("peak_concurrency_hint"))
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or_else(onnx_default_sessions);
-    estimate.max(onnx_pool_demand_bytes(model_bytes, sessions))
+        .unwrap_or_else(onnx_default_sessions)
 }
 
 /// The sessions the ONNX pack keeps for a model whose `onnx_tuning` names
@@ -723,14 +742,12 @@ fn planned_device_bytes(route: &PackRoute, model_bytes: u64) -> u64 {
 /// the pack's own default (kapsl-runtime/kapsl-integrations#111). Kapsl
 /// 0.3.3 sent that count itself, with the default `--batch-size`, from the
 /// automatic ONNX settings of `kapsl run`.
-#[cfg_attr(not(feature = "gpu-device-pool"), allow(dead_code))]
 pub(crate) fn onnx_default_sessions() -> u64 {
     const MOST: usize = 4;
     crate::runtime::config::logical_cpu_cores().min(MOST) as u64
 }
 
 /// The ONNX pack's setting that holds its ONNX Runtime session settings.
-#[cfg(feature = "gpu-device-pool")]
 const ONNX_TUNING_SETTING: &str = "onnx_tuning";
 
 /// The least workspace Kapsl 0.3.2 planned for each ONNX session in the

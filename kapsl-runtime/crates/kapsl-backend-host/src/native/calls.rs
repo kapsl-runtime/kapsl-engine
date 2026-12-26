@@ -149,7 +149,7 @@ impl NativePackInstance {
         let _guard = self.inference_guard();
         self.require_loaded()?;
         timing.mark("call_lock");
-        let _allocation_call = self
+        let allocation_call = self
             .host
             .begin_requests([(request_id, request.cancellation.clone())])?;
         timing.mark("ownership_registration");
@@ -173,10 +173,9 @@ impl NativePackInstance {
         };
         timing.mark("adapter_infer");
         if status != KAPSL_STATUS_OK {
-            return Err(status_engine_error(
-                status,
-                read_ffi_error(&self.pack.api, status, error),
-            ));
+            return Err(
+                allocation_call.error(status, read_ffi_error(&self.pack.api, status, error))
+            );
         }
         if !error.ptr.is_null() {
             let _ = take_owned_buffer(&self.pack.api, error, "unexpected infer error");
@@ -258,7 +257,7 @@ impl NativePackInstance {
             let wire = bridge.wire(request_id);
             let _guard = self.inference_guard();
             self.require_loaded()?;
-            let _allocation_call = self
+            let allocation_call = self
                 .host
                 .begin_requests([(request_id, request.cancellation.clone())])?;
             let _cancellation_watches = self.watch_cancellations(
@@ -303,10 +302,7 @@ impl NativePackInstance {
                 }
                 None
             } else {
-                Some(status_engine_error(
-                    status,
-                    read_ffi_error(&self.pack.api, status, error),
-                ))
+                Some(allocation_call.error(status, read_ffi_error(&self.pack.api, status, error)))
             };
             if context.consumer_closed {
                 return Ok(());
@@ -374,7 +370,7 @@ impl NativePackInstance {
         };
         let _guard = self.inference_guard();
         self.require_loaded()?;
-        let _allocation_call = self.host.begin_requests(
+        let allocation_call = self.host.begin_requests(
             request_ids
                 .iter()
                 .zip(requests)
@@ -404,10 +400,9 @@ impl NativePackInstance {
             )
         };
         if status != KAPSL_STATUS_OK {
-            return Err(status_engine_error(
-                status,
-                read_ffi_error(&self.pack.api, status, error),
-            ));
+            return Err(
+                allocation_call.error(status, read_ffi_error(&self.pack.api, status, error))
+            );
         }
         if !error.ptr.is_null() {
             let _ = take_owned_buffer(&self.pack.api, error, "unexpected batch error");

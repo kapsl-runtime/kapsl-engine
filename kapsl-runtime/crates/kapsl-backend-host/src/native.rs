@@ -7,6 +7,7 @@
 
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
+use kapsl_engine_core::runtime::model::ElasticDeviceMemory;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::path::Path;
 use std::sync::Arc;
@@ -368,6 +369,7 @@ fn native_pack_engine(
     replica_id: u32,
     settings: &serde_json::Map<String, serde_json::Value>,
     kv: Option<kv_native::NativeKvHost>,
+    elastic: Option<ElasticDeviceMemory>,
 ) -> Result<NativePackedEngine, String> {
     // Pass the signed canonical accelerator name into the adapter. Provider
     // aliases are accepted only at the engine policy boundary and cannot
@@ -383,6 +385,7 @@ fn native_pack_engine(
         replica_id,
         settings,
         kv,
+        elastic,
     )?;
     Ok(NativePackedEngine::new(instance))
 }

@@ -2,7 +2,9 @@
 //! reports, request leases and swap.
 
 use crate::runtime::memory::{
-    ElasticKvPool, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryOwner, MemoryPlan,
+    ElasticAllocation, ElasticKvPolicy, ElasticKvPool, ElasticReplicaMemory, ElasticReplicaRequest,
+    ElasticTestBacking, MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain,
+    MemoryOwner, MemoryPlan,
 };
 use crate::runtime::model::backend::tests::{device_info, MIB};
 use crate::runtime::model::backend::{
@@ -797,4 +799,150 @@ async fn a_request_holds_its_kv_room_in_the_models_elastic_pool() {
     assert_eq!(pool.trim_to_blocks(0).unwrap(), 4);
     // SAFETY: the fake backing maps nothing.
     unsafe { pool.release_after_fence() }.unwrap();
+}
+
+/// A backend whose device memory all comes from elastic pools. Its plan has
+/// 100 MiB of weights and 50 MiB of working memory; its load takes `weights`.
+struct ElasticMemoryEngine {
+    memory: Arc<ElasticReplicaMemory>,
+    resources: Arc<RuntimeResources>,
+    weights: usize,
+    live: Vec<ElasticAllocation>,
+    /// The bytes the authority held for the replica as each load started.
+    seen: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+const ELASTIC_OWNER: (u32, u32) = (45, 0);
+
+/// The bytes the authority has reserved for the replica of
+/// [`ElasticMemoryEngine`].
+fn elastic_charge(resources: &RuntimeResources) -> usize {
+    resources
+        .memory()
+        .snapshot()
+        .rows
+        .iter()
+        .filter(|row| row.owner == MemoryOwner::new(ELASTIC_OWNER.0, ELASTIC_OWNER.1))
+        .map(|row| row.reserved_bytes)
+        .sum()
+}
+
+#[async_trait::async_trait]
+impl kapsl_engine_api::Engine for ElasticMemoryEngine {
+    fn planned_memory(&self, _path: &Path) -> Result<MemoryReport, EngineError> {
+        Ok(MemoryReport {
+            allocations: [
+                ("weights", EngineMemoryClass::PersistentWeights, 100 * MIB),
+                ("work", EngineMemoryClass::TransientWorkspace, 50 * MIB),
+            ]
+            .into_iter()
+            .map(|(id, class, bytes)| MemoryAllocation {
+                allocation_id: id.to_string(),
+                domain: EngineMemoryDomain::Host,
+                class,
+                source: MemoryAllocationSource::RuntimeManaged,
+                bytes,
+            })
+            .collect(),
+        })
+    }
+
+    async fn load(&mut self, _path: &Path) -> Result<(), EngineError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(elastic_charge(&self.resources));
+        let weights = self
+            .memory
+            .allocate(MemoryAllocationClass::PersistentWeights, self.weights, 256)
+            .map_err(EngineError::resource_exhausted)?;
+        self.live.push(weights);
+        Ok(())
+    }
+
+    fn infer(&self, request: &InferenceRequest) -> Result<BinaryTensorPacket, EngineError> {
+        Ok(request.input.clone())
+    }
+
+    fn infer_stream(&self, request: &InferenceRequest) -> EngineStream {
+        let result = Ok(request.input.clone());
+        Box::pin(stream::once(async move { result }))
+    }
+
+    fn unload(&mut self) {
+        for allocation in self.live.drain(..) {
+            allocation.free().unwrap();
+        }
+        // SAFETY: the test backing maps nothing.
+        unsafe { self.memory.release_after_fence() }.unwrap();
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        EngineMetrics::default()
+    }
+
+    fn health_check(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// The plan of a load is charged once, in the pools, and what the load did
+/// not map is given back. A load the pools refuse is a memory denial that
+/// names what was missing beyond the plan.
+#[tokio::test]
+async fn a_load_with_elastic_memory_is_charged_once_and_its_refusal_is_a_denial() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let resources = RuntimeResources::new(&device_info()).unwrap();
+    let pool_bytes = 128 * MIB;
+    let memory = resources.elastic_kv().replica_for_test(
+        ElasticReplicaRequest {
+            device_id: 0,
+            model_id: ELASTIC_OWNER.0,
+            replica_id: ELASTIC_OWNER.1,
+            max_runs: 1,
+            policy: ElasticKvPolicy::default(),
+        },
+        pool_bytes,
+        &ElasticTestBacking::default(),
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let domains = [MemoryDomain::Host];
+    let load = |weights: usize| {
+        let backend = PreparedBackend::from(Box::new(ElasticMemoryEngine {
+            memory: Arc::clone(&memory),
+            resources: resources.clone(),
+            weights,
+            live: Vec::new(),
+            seen: Arc::clone(&seen),
+        }))
+        .with_elastic_memory();
+        load_runtime_backend(
+            backend,
+            file.path(),
+            &domains,
+            &resources,
+            ELASTIC_OWNER.0,
+            ELASTIC_OWNER.1,
+            1,
+            "elastic load",
+        )
+    };
+
+    let refused = load(200 * MIB).await.err().expect("the pool is too small");
+    let failure = refused.downcast_ref::<MemoryAdmissionFailure>().unwrap();
+    assert_eq!(
+        failure.requested_bytes(),
+        [(MemoryDomain::Host, (100 + 50 + 200) * MIB)]
+    );
+    assert_eq!(elastic_charge(&resources), 0);
+
+    let mut backend = load(80 * MIB).await.unwrap();
+    assert_eq!(memory.mapped_bytes(), 80 * MIB);
+    assert_eq!(elastic_charge(&resources), 80 * MIB);
+    backend.unload();
+    drop(backend);
+    assert_eq!(elastic_charge(&resources), 0);
+
+    // The plan was held as each load started, and only once.
+    assert_eq!(*seen.lock().unwrap(), [150 * MIB, 150 * MIB]);
 }

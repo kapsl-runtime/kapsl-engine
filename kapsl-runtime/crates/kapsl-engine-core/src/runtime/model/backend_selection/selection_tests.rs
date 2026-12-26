@@ -1323,7 +1323,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
             overrides.iter().map(|text| text.parse().unwrap()).collect();
         let model = package(metadata);
         let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
-        kv_serving_for(&model, &gamma).map(|kv| (kv, settings))
+        kv_serving_for(&model, &gamma, &settings).map(|kv| (kv, settings))
     };
     let kv_of = |metadata: &str, overrides: &[&str]| read(metadata, overrides).unwrap().0;
     let on = |live_resize: KvLiveResize| KvServing {
@@ -1405,8 +1405,33 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
     });
     let model = package("serving:\n  kv:\n    live_resize: true\n");
     let settings = PackSettings::for_pack(&model, &plain, &[]).unwrap();
-    assert_eq!(kv_serving_for(&model, &plain), Ok(KvServing::default()));
+    assert_eq!(
+        kv_serving_for(&model, &plain, &settings),
+        Ok(KvServing::default())
+    );
     assert!(settings.is_empty());
+
+    // One that gets all its device memory from the engine keeps the switch
+    // for a model whose memory is that of its runs.
+    let governed = pack("governed", "cu12", |manifest| {
+        manifest["execution_mode"] = json!("native");
+        manifest["adapter_abi"] = json!("kapsl-backend-v1");
+        manifest["accelerator_requirements"] = json!({
+            "kind": "cuda",
+            "execution_providers": ["cuda"],
+            "implicit_cpu_fallback": false
+        });
+        manifest["capabilities"]["governed_device_allocator"] = json!(true);
+        manifest["capabilities"]["kv_participation"] = json!(false);
+        manifest["memory_behavior"]["device_allocation"] = json!("host");
+    });
+    let kept = |task: &str| {
+        let mut model = package("serving:\n  kv:\n    live_resize: true\n");
+        model.task = Some(task.to_string());
+        kv_serving_for(&model, &governed, &settings).unwrap()
+    };
+    assert_eq!(kept("embed"), on(KvLiveResize::default()));
+    assert_eq!(kept("generate"), KvServing::default());
 }
 
 // --- A backend without a model ---
