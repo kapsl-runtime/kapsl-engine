@@ -1,9 +1,10 @@
-use crate::reply::reply_into_response;
+use crate::reply::{reply_from_blocking, reply_into_response};
 use kapsl_engine_core::paths::display_path;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use warp::http::StatusCode;
 use warp::Filter;
 
 /// The packaging operations behind the `/api/engine` routes.
@@ -12,6 +13,9 @@ use warp::Filter;
 /// operation and encodes the answer; it does not know how a package is built
 /// or how one travels to and from a registry. The request and response types
 /// are the implementation's own, so the JSON bodies are whatever it defines.
+///
+/// The operations block until they are done; the routes call them off the
+/// async workers.
 pub trait PackageOperations: Send + Sync + 'static {
     type PackageRequest: DeserializeOwned + Send + 'static;
     type PackageResponse: Serialize;
@@ -43,97 +47,63 @@ pub(crate) struct EngineRoutes {
     pub(crate) admin: warp::filters::BoxedFilter<(warp::reply::Response,)>,
 }
 
+/// The reply of a packaging operation, which blocks while it builds or
+/// transfers a package. One that fails is answered with `failure`.
+async fn operation_reply<T: Serialize + 'static>(
+    failure: StatusCode,
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> warp::reply::Response {
+    #[derive(Serialize)]
+    struct ErrorResponse {
+        error: String,
+    }
+
+    reply_from_blocking(move || match operation() {
+        Ok(response) => warp::reply::with_status(warp::reply::json(&response), StatusCode::OK),
+        Err(error) => {
+            warp::reply::with_status(warp::reply::json(&ErrorResponse { error }), failure)
+        }
+    })
+    .await
+}
+
 pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> EngineRoutes {
     // Engine packaging + remote registry endpoints.
     let package_operations = packages.clone();
     let package_kapsl = warp::path!("api" / "engine" / "package")
         .and(warp::post())
         .and(warp::body::json())
-        .map(move |request: P::PackageRequest| {
-            use warp::http::StatusCode;
-
-            #[derive(Serialize)]
-            struct ErrorResponse {
-                error: String,
-            }
-
-            match package_operations.package(&request) {
-                Ok(response) => {
-                    warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
-                }
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse { error }),
-                    StatusCode::BAD_REQUEST,
-                ),
-            }
+        .then(move |request: P::PackageRequest| {
+            let packages = package_operations.clone();
+            operation_reply(StatusCode::BAD_REQUEST, move || packages.package(&request))
         });
 
     let push_operations = packages.clone();
     let push_kapsl = warp::path!("api" / "engine" / "push")
         .and(warp::post())
         .and(warp::body::json())
-        .map(move |request: P::PushRequest| {
-            use warp::http::StatusCode;
-
-            #[derive(Serialize)]
-            struct ErrorResponse {
-                error: String,
-            }
-
-            match push_operations.push(&request) {
-                Ok(response) => {
-                    warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
-                }
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse { error }),
-                    StatusCode::BAD_REQUEST,
-                ),
-            }
+        .then(move |request: P::PushRequest| {
+            let packages = push_operations.clone();
+            operation_reply(StatusCode::BAD_REQUEST, move || packages.push(&request))
         });
 
     let pull_operations = packages.clone();
     let pull_kapsl = warp::path!("api" / "engine" / "pull")
         .and(warp::post())
         .and(warp::body::json())
-        .map(move |request: P::PullRequest| {
-            use warp::http::StatusCode;
-
-            #[derive(Serialize)]
-            struct ErrorResponse {
-                error: String,
-            }
-
-            match pull_operations.pull(&request) {
-                Ok(response) => {
-                    warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
-                }
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse { error }),
-                    StatusCode::BAD_REQUEST,
-                ),
-            }
+        .then(move |request: P::PullRequest| {
+            let packages = pull_operations.clone();
+            operation_reply(StatusCode::BAD_REQUEST, move || packages.pull(&request))
         });
 
     let list_remote_artifacts = warp::path!("api" / "engine" / "remote-artifacts")
         .and(warp::get())
         .and(warp::query::<HashMap<String, String>>())
-        .map(move |query: HashMap<String, String>| {
-            use warp::http::StatusCode;
-
-            #[derive(Serialize)]
-            struct ErrorResponse {
-                error: String,
-            }
-
-            match packages.remote_artifacts(query.get("remote_url").map(String::as_str)) {
-                Ok(response) => {
-                    warp::reply::with_status(warp::reply::json(&response), StatusCode::OK)
-                }
-                Err(error) => warp::reply::with_status(
-                    warp::reply::json(&ErrorResponse { error }),
-                    StatusCode::BAD_GATEWAY,
-                ),
-            }
+        .then(move |query: HashMap<String, String>| {
+            let packages = packages.clone();
+            operation_reply(StatusCode::BAD_GATEWAY, move || {
+                packages.remote_artifacts(query.get("remote_url").map(String::as_str))
+            })
         });
 
     // File browser — lets the web UI navigate the server filesystem to pick model paths.
@@ -142,7 +112,6 @@ pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> Eng
         .and(warp::query::<HashMap<String, String>>())
         .map(|query: HashMap<String, String>| {
             use std::path::Path;
-            use warp::http::StatusCode;
 
             #[derive(Serialize)]
             struct BrowseEntry {
@@ -269,7 +238,7 @@ pub(crate) fn build_engine_routes<P: PackageOperations>(packages: Arc<P>) -> Eng
             )
         });
 
-    let reader = list_remote_artifacts.map(reply_into_response).boxed();
+    let reader = list_remote_artifacts.boxed();
     let admin = browse_fs
         .or(package_kapsl)
         .or(push_kapsl)

@@ -1,13 +1,14 @@
+use super::SyncExtensionRequest;
 use kapsl_rag::extension::ConnectorRuntimeHandle;
 use kapsl_rag::ConnectorClient;
 use kapsl_rag_sdk::protocol::{ConnectorRequestKind, ConnectorResponseKind, ConnectorResult};
-use kapsl_rag_sdk::types::SourceDescriptor;
+use kapsl_rag_sdk::types::{DeltaOp, DocumentDelta, DocumentPayload, SourceDescriptor};
 
 pub(crate) fn extension_key(workspace_id: &str, extension_id: &str) -> String {
     format!("{workspace_id}:{extension_id}")
 }
 
-pub(crate) fn select_sync_source_id(
+fn select_sync_source_id(
     explicit_source_id: Option<String>,
     connector_config: serde_json::Value,
     client: &mut ConnectorClient<ConnectorRuntimeHandle>,
@@ -32,6 +33,104 @@ pub(crate) fn select_sync_source_id(
         }
         _ => Err("connector returned unexpected response for ListSources".to_string()),
     }
+}
+
+/// What a connector's sync reported, and the documents to change for it.
+pub(crate) struct ConnectorChanges {
+    pub(crate) source_id: String,
+    pub(crate) deltas: Vec<DocumentDelta>,
+    pub(crate) upserts: Vec<DocumentPayload>,
+    /// IDs of the documents to delete.
+    pub(crate) deletes: Vec<String>,
+    /// Documents the connector reported but did not hand over.
+    pub(crate) fetch_failures: usize,
+}
+
+/// Ask a running connector what changed in a source since `request`'s cursor,
+/// and fetch each new document. Blocks while the connector works.
+pub(crate) fn read_connector_changes(
+    client: &mut ConnectorClient<ConnectorRuntimeHandle>,
+    extension_id: &str,
+    connector_config: serde_json::Value,
+    request: SyncExtensionRequest,
+) -> Result<ConnectorChanges, String> {
+    let workspace_id = request.workspace_id.trim();
+    let source_id = select_sync_source_id(request.source_id, connector_config, client)?;
+
+    let sync_response = client
+        .request(ConnectorRequestKind::Sync {
+            source_id: source_id.clone(),
+            cursor: request.cursor,
+        })
+        .map_err(|error| format!("Sync request failed: {error}"))?;
+    let deltas = match sync_response.kind {
+        ConnectorResponseKind::Err(error) => return Err(error.message),
+        ConnectorResponseKind::Ok(ConnectorResult::Deltas(deltas)) => deltas,
+        _ => return Err("connector returned unexpected Sync response".to_string()),
+    };
+
+    let mut upserts = Vec::new();
+    let mut deletes = Vec::new();
+    let mut fetch_failures = 0usize;
+    for delta in &deltas {
+        match delta.op {
+            DeltaOp::Delete => deletes.push(delta.id.clone()),
+            DeltaOp::Upsert => {
+                let response = match client.request(ConnectorRequestKind::FetchDocument {
+                    document_id: delta.id.clone(),
+                }) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        fetch_failures += 1;
+                        log::warn!(
+                            "FetchDocument request failed: extension_id={} workspace_id={} source_id={} doc_id={} error={}",
+                            extension_id,
+                            workspace_id,
+                            source_id,
+                            delta.id,
+                            error
+                        );
+                        continue;
+                    }
+                };
+
+                match response.kind {
+                    ConnectorResponseKind::Err(error) => {
+                        fetch_failures += 1;
+                        log::warn!(
+                            "FetchDocument rejected by connector: extension_id={} workspace_id={} source_id={} doc_id={} error={}",
+                            extension_id,
+                            workspace_id,
+                            source_id,
+                            delta.id,
+                            error.message
+                        );
+                    }
+                    ConnectorResponseKind::Ok(ConnectorResult::Document(document)) => {
+                        upserts.push(document);
+                    }
+                    _ => {
+                        fetch_failures += 1;
+                        log::warn!(
+                            "FetchDocument returned unexpected response: extension_id={} workspace_id={} source_id={} doc_id={}",
+                            extension_id,
+                            workspace_id,
+                            source_id,
+                            delta.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ConnectorChanges {
+        source_id,
+        deltas,
+        upserts,
+        deletes,
+        fetch_failures,
+    })
 }
 
 fn pick_default_source_id(sources: &[SourceDescriptor]) -> Result<String, String> {
