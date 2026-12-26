@@ -18,6 +18,8 @@ const IMAGE: &str = "registry.example.com/server@sha256:\
 /// Every call appends its arguments to `calls`, one line each. A container is
 /// the directory `containers/<id>`.
 ///
+/// A container added by `FakeDocker::add` has its `state` in a file.
+///
 /// - `no-image`: `create` fails.
 /// - `unreachable`: every question fails, as without a Docker daemon.
 /// - `keeps`: `stop` and `rm` fail, as for a process that cannot be killed.
@@ -33,8 +35,11 @@ case $command in
 create)
   if [ -e "$state/no-image" ]; then echo "No such image" >&2; exit 1; fi
   printf '%s\n' "$@" > "$state/create"
+  : > "$state/labels"
   while [ $# -gt 2 ]; do
     case $1 in
+    --name) name=$2 ;;
+    --label) printf '%s\n' "$2" >> "$state/labels" ;;
     --workdir) workdir=$2 ;;
     --entrypoint) entrypoint=$2 ;;
     esac
@@ -43,6 +48,8 @@ create)
   count=$(ls "$state/containers" | wc -l)
   id=$(printf '%064x' $((count + 1)))
   mkdir "$state/containers/$id"
+  mv "$state/labels" "$state/containers/$id/labels"
+  echo "$name" > "$state/containers/$id/name"
   echo "$workdir" > "$state/containers/$id/workdir"
   echo "$entrypoint" > "$state/containers/$id/entrypoint"
   echo "$last" > "$state/containers/$id/argument"
@@ -73,7 +80,22 @@ stop | rm)
   ;;
 ps)
   [ -e "$state/unreachable" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
-  ls "$state/containers"
+  case "$*" in
+  *--format*)
+    label() { sed -n "s|^$1=||p" "$container/labels"; }
+    for container in "$state"/containers/*; do
+      [ -d "$container" ] || continue
+      [ -n "$(label ai.kapsl.engine-pid)" ] || continue
+      if [ -e "$container/state" ]; then status=$(cat "$container/state")
+      elif [ -e "$container/exit" ]; then status=exited
+      elif [ -e "$container/pid" ]; then status=running
+      else status=created; fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "${container##*/}" "$(cat "$container/name")" \
+        "$status" "$(label ai.kapsl.engine)" "$(label ai.kapsl.container)"
+    done
+    ;;
+  *) ls "$state/containers" ;;
+  esac
   ;;
 inspect)
   [ -e "$state/unreachable" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -119,6 +141,35 @@ impl FakeDocker {
         std::fs::read_dir(containers).unwrap().count()
     }
 
+    /// Add a container that nobody here created, in this state.
+    pub(in super::super) fn add(&self, name: &str, labels: &[(&str, &str)], state: &str) {
+        let id = format!("{:064x}", self.containers() + 1);
+        let container = self.directory.path().join("containers").join(id);
+        std::fs::create_dir(&container).unwrap();
+        let labels: String = labels
+            .iter()
+            .map(|(key, value)| format!("{key}={value}\n"))
+            .collect();
+        for (file, text) in [
+            ("name", name),
+            ("labels", labels.as_str()),
+            ("state", state),
+        ] {
+            std::fs::write(container.join(file), text).unwrap();
+        }
+    }
+
+    /// The names of the containers, sorted.
+    pub(in super::super) fn names(&self) -> Vec<String> {
+        let containers = std::fs::read_dir(self.directory.path().join("containers")).unwrap();
+        let mut names: Vec<String> = containers
+            .map(|container| std::fs::read_to_string(container.unwrap().path().join("name")))
+            .map(|name| name.unwrap().trim().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// The arguments of the last `docker create`.
     pub(in super::super) fn created_with(&self) -> Vec<String> {
         let arguments = std::fs::read_to_string(self.directory.path().join("create")).unwrap();
@@ -126,7 +177,7 @@ impl FakeDocker {
     }
 
     /// The first words of the calls so far.
-    fn commands(&self) -> Vec<String> {
+    pub(in super::super) fn commands(&self) -> Vec<String> {
         let calls = std::fs::read_to_string(self.directory.path().join("calls")).unwrap();
         calls
             .lines()
@@ -186,6 +237,7 @@ impl Pack {
             model: vec![Mount::same_path(&self.path("model"))],
             gpus: None,
             labels: vec![("ai.kapsl.model", "7".to_string())],
+            notes: self.path("notes"),
         }
     }
 
@@ -388,6 +440,7 @@ fn a_client_that_is_gone_does_not_mean_that_the_adapter_is() {
         id,
         name,
         image: launcher.image.clone(),
+        note: None,
         label: spec.label.clone(),
         stop_grace: spec.stop_grace,
         state: Mutex::new(AdapterState {
@@ -423,6 +476,40 @@ fn dropping_the_adapter_removes_its_container() {
     pack.wait_for_log("up");
     drop(launched);
     assert_eq!(pack.docker.containers(), 0);
+}
+
+#[test]
+fn a_container_is_noted_until_it_is_gone() {
+    let pack = Pack::new("echo up >&2\nsleep 600");
+    let notes = || -> Vec<String> {
+        std::fs::read_dir(pack.path("notes"))
+            .unwrap()
+            .map(|note| note.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let launched = pack.launch();
+    pack.wait_for_log("up");
+    assert_eq!(notes(), pack.docker.names());
+
+    // An engine that starts now sees that this one runs.
+    let found = remove_leftovers(&pack.docker.docker(), &[pack.path("notes")], true);
+    assert!(found.removed.is_empty() && found.unclear.is_empty());
+    assert_eq!(pack.docker.containers(), 1);
+
+    pack.docker.set("keeps", true);
+    assert!(!launched.adapter.stop());
+    assert_eq!(notes().len(), 1);
+    pack.docker.set("keeps", false);
+    assert!(launched.adapter.stop());
+    assert!(notes().is_empty());
+
+    // Nor does a container that was never created leave a note.
+    pack.docker.set("no-image", true);
+    launch_error(&pack, &pack.launcher());
+    let mut launcher = pack.launcher();
+    launcher.docker = Docker::at(pack.path("no-docker"));
+    launch_error(&pack, &launcher);
+    assert!(notes().is_empty());
 }
 
 /// Do `work` on the only worker of the runtime while Docker does not answer

@@ -11,10 +11,12 @@
 //! still on its way then finds nothing to start.
 
 mod gpus;
+mod leftovers;
 mod model_files;
 
 pub(crate) use gpus::ContainerGpus;
 pub(crate) use kapsl_docker::Docker;
+pub(crate) use leftovers::{engine_directories, remove_leftovers};
 pub(crate) use model_files::{model_mounts, Mount};
 
 use super::device_numbers::DeviceNumbers;
@@ -25,6 +27,7 @@ use super::process::{
 use super::session::blocking;
 use kapsl_docker::ContainerState;
 use kapsl_engine_core::runtime::resources::{Placement, RunningBackend};
+use leftovers::{owner_labels, ContainerNote, NAME_PREFIX};
 use parking_lot::Mutex;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -49,8 +52,11 @@ pub(crate) struct ContainerLauncher {
     pub(crate) model: Vec<Mount>,
     /// The replica's GPUs. `None` runs without one.
     pub(crate) gpus: Option<ContainerGpus>,
-    /// What the container is found by when its engine is gone.
+    /// What a person finds the container by, next to the labels that say
+    /// which engine created it.
     pub(crate) labels: Vec<(&'static str, String)>,
+    /// Where the engine notes its containers, for an engine after it.
+    pub(crate) notes: PathBuf,
 }
 
 impl AdapterLauncher for ContainerLauncher {
@@ -67,12 +73,20 @@ impl ContainerLauncher {
     fn create_and_start(&self, spec: &AdapterProcessSpec) -> io::Result<LaunchedAdapter> {
         let log = open_log(&spec.log_path)?;
         let name = container_name();
+        let note = ContainerNote::write(&self.notes, &name);
+        let discard = |container: &str| {
+            if self.docker.discard(container) {
+                if let Some(note) = &note {
+                    note.delete();
+                }
+            }
+        };
         let id = self
             .create_command(spec, &name)
             .and_then(|create| self.docker.create(create, CREATE_DEADLINE))
             .map_err(|error| {
                 // Docker may have created it and not said so in time.
-                self.docker.discard(&name);
+                discard(&name);
                 io::Error::other(error)
             })?;
 
@@ -81,7 +95,7 @@ impl ContainerLauncher {
         let connected = match spawn_connected(&mut start) {
             Ok(connected) => connected,
             Err(error) => {
-                self.docker.discard(&id);
+                discard(&id);
                 return Err(error);
             }
         };
@@ -95,6 +109,7 @@ impl ContainerLauncher {
             id,
             name,
             image: self.image.clone(),
+            note,
             label: spec.label.clone(),
             stop_grace: spec.stop_grace,
             state: Mutex::new(AdapterState {
@@ -140,7 +155,7 @@ impl ContainerLauncher {
             .arg(&spec.working_dir)
             .arg("--entrypoint")
             .arg(&spec.entrypoint);
-        for (key, value) in &self.labels {
+        for (key, value) in owner_labels(name).iter().chain(&self.labels) {
             create.args(["--label", &format!("{key}={value}")]);
         }
         let pack = Mount::same_path(&self.pack_root);
@@ -189,7 +204,7 @@ fn container_name() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     format!(
-        "kapsl-{}-{:x}-{}",
+        "{NAME_PREFIX}{}-{:x}-{}",
         std::process::id(),
         since_epoch.as_nanos(),
         STARTS.fetch_add(1, Ordering::Relaxed)
@@ -203,6 +218,8 @@ struct ContainerAdapter {
     name: String,
     /// The image, as the pack's manifest names it.
     image: String,
+    /// What an engine after this one reads if this one is killed.
+    note: Option<ContainerNote>,
     label: String,
     stop_grace: Duration,
     state: Mutex<AdapterState>,
@@ -257,6 +274,9 @@ impl ContainerAdapter {
         let mut state = self.state.lock();
         if !state.gone {
             state.gone = self.docker.remove(&self.id, self.stop_grace, &self.label);
+            if let (true, Some(note)) = (state.gone, &self.note) {
+                note.delete();
+            }
         }
         // A client whose container is gone ends by itself, and one that
         // lost it may not.
