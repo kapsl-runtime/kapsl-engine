@@ -2,7 +2,7 @@
 
 `kapsl-engine` is the runtime repository in the Kapsl split-repo layout.
 
-This repo owns the `kapsl` runtime CLI and local inference server.
+This repo owns the `kapsl` runtime CLI and the server above.
 
 The runtime serves an OpenAI-compatible API at `/v1` alongside its native
 `/api` routes, so existing OpenAI clients work by changing only their base URL.
@@ -21,10 +21,8 @@ Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
 the managed vLLM, SGLang and Transformers packs. On Linux the runtime and its
 llama.cpp and ONNX Runtime packs need glibc 2.34 and the libstdc++ of GCC 11 or
 newer: Ubuntu 22.04, Debian 12, RHEL, Rocky Linux and AlmaLinux 9, and later
-releases. Kapsl compiles in neither ONNX Runtime nor
-llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
-commit and is distinguished from the legacy accelerator bundles by its signed
-standard-ABI marker. The managed vLLM, SGLang and Transformers packs carry the
+releases. The ORT CPU pack is built from an exact out-of-tree integrations
+commit. The managed vLLM, SGLang and Transformers packs carry the
 adapters of the exact `kapsl-integrations` commits in
 `.github/vllm-integration.lock`, `.github/sglang-integration.lock` and
 `.github/transformers-integration.lock`. Provider
@@ -160,8 +158,5 @@ git push origin v0.1.1
 ## Related Repositories
 
 - [kapsl-sdk](https://github.com/kapsl-runtime/kapsl-sdk) — shared Rust crates and Python package
-- [kapsl-extensions](https://github.com/kapsl-runtime/kapsl-extensions) — runtime extensions (RAG connectors, prompt transformer)
+- [kapsl-integrations](https://github.com/kapsl-runtime/kapsl-integrations) — managed backend packs and their adapters
 - [kapsl-benchmarks](https://github.com/kapsl-runtime/kapsl-benchmarks) — benchmarks and inference test harnesses
-- [kapsl-lite](https://github.com/kapsl-runtime/kapsl-lite) — lightweight runtime distribution
-- [kapsl-desktop](https://github.com/kapsl-runtime/kapsl-desktop) — desktop application and bundled installer flow
-- [penasys](https://github.com/kapsl-runtime/penasys) — Go backend and Kubernetes deployment assets
