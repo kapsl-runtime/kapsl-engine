@@ -1,14 +1,17 @@
 //! Engine-owned allocation governance. Only the physical pool is replaceable
 //! in host-only tests; ABI validation, attribution and lifecycle are shared.
 
-use crate::native::host_log;
 use crate::native::kv_native::{NativeKvCall, NativeKvHost};
+use crate::native::{host_log, status_engine_error};
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, EngineError, MemoryReport};
+#[cfg(any(feature = "gpu-device-pool", test))]
+use kapsl_engine_core::runtime::memory::{ElasticAllocation, ElasticReplicaMemory};
 use kapsl_engine_core::runtime::memory::{
     GovernedHostLease, MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
+use kapsl_engine_core::runtime::model::ElasticDeviceMemory;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_kv_abi::native::{KAPSL_NATIVE_KV_EXTENSION_NAME, KAPSL_NATIVE_KV_VERSION};
 use std::alloc::Layout;
@@ -39,6 +42,17 @@ pub(super) trait DeviceAllocator: Send + Sync {
         alignment: usize,
     ) -> Result<Box<dyn DeviceAllocation>, String>;
     fn synchronize(&self) -> Result<(), String>;
+    /// Bytes mapped by an allocator that grows and shrinks and charges what
+    /// it maps itself. `None` for one that hands out memory of a fixed pool,
+    /// whose allocations the model's lease is charged for.
+    fn elastic_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// Give back what stays mapped without a live allocation. Called when
+    /// none is left. A failed call keeps the charge and can be retried.
+    fn release(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +90,8 @@ struct AllocationLedger {
     // keeping per-request metadata forever or permitting ID reuse on reload.
     used_scope_ids: BTreeMap<u64, u64>,
     allocations: HashMap<u64, LiveAllocation>,
+    /// Running operations that an elastic allocator had no memory for.
+    refused: HashSet<u64>,
 }
 
 impl AllocationLedger {
@@ -131,6 +147,30 @@ pub(super) struct NativeAllocationCall<'a> {
     _kv: Option<NativeKvCall>,
 }
 
+impl NativeAllocationCall<'_> {
+    /// The error of this call, which the pack ended with `status`.
+    ///
+    /// The ABI has no status for a lack of memory. When elastic memory
+    /// refused an allocation of this call, that is why its run failed, and
+    /// the caller may try again later.
+    pub(super) fn error(&self, status: i32, message: String) -> EngineError {
+        let refused = status == KAPSL_STATUS_BACKEND_ERROR
+            && self.host.is_some_and(|host| {
+                host.ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .refused
+                    .contains(&self.operation)
+            });
+        match status_engine_error(status, message) {
+            EngineError::Backend { message, .. } if refused => EngineError::resource_exhausted(
+                format!("the device has no memory left for this call: {message}"),
+            ),
+            error => error,
+        }
+    }
+}
+
 impl Drop for NativeAllocationCall<'_> {
     fn drop(&mut self) {
         if let Some(host) = self.host {
@@ -141,6 +181,7 @@ impl Drop for NativeAllocationCall<'_> {
             ledger
                 .scopes
                 .retain(|_, scope| scope.operation != self.operation);
+            ledger.refused.remove(&self.operation);
             if ledger.model_operation == Some(self.operation) {
                 ledger.model_operation = None;
             }
@@ -169,6 +210,7 @@ impl NativeBackendHost {
         replica_id: u32,
         require_governed: bool,
         require_scoped: bool,
+        elastic: Option<ElasticDeviceMemory>,
     ) -> Result<Self, String> {
         let device_id = u32::try_from(device_id).map_err(|_| "device ID exceeds native ABI")?;
         if !require_governed {
@@ -192,20 +234,42 @@ impl NativeBackendHost {
         }
         #[cfg(feature = "gpu-device-pool")]
         {
-            if resources.device_pool(device_id as usize).is_none() {
-                return Err(format!(
-                    "native {backend} pack requires governed device memory, but device {device_id} has no runtime-owned pool"
-                ));
-            }
-            let pool = resources.memory().gpu_device_pool(device_id as usize)?;
-            let allocator = Arc::new(GpuAllocator {
-                pool,
-                // The pack's allocations carry its pack id, under which the
-                // engine admits its model.
-                backend: PoolBackend::named(backend),
-                model_id,
-                replica_id,
-            });
+            let allocator: Arc<dyn DeviceAllocator> = if let Some(elastic) = elastic {
+                // It maps its own memory, so it needs no pool on the device.
+                let pool = resources.memory().gpu_device_pool(device_id as usize)?;
+                let memory = resources
+                    .elastic_kv()
+                    .replica_cuda(ElasticReplicaRequest {
+                        device_id: device_id as usize,
+                        model_id,
+                        replica_id,
+                        max_runs: elastic.max_runs,
+                        policy: elastic.policy,
+                    })
+                    .map_err(|error| {
+                        format!(
+                            "the package turns elastic memory on (metadata.serving.kv.live_resize), but device {device_id} cannot hold it for the native {backend} pack: {error}"
+                        )
+                    })?;
+                Arc::new(ElasticAllocator {
+                    memory,
+                    fence: Box::new(move || synchronize_context(&pool)),
+                })
+            } else {
+                if resources.device_pool(device_id as usize).is_none() {
+                    return Err(format!(
+                        "native {backend} pack requires governed device memory, but device {device_id} has no runtime-owned pool"
+                    ));
+                }
+                Arc::new(GpuAllocator {
+                    pool: resources.memory().gpu_device_pool(device_id as usize)?,
+                    // The pack's allocations carry its pack id, under which
+                    // the engine admits its model.
+                    backend: PoolBackend::named(backend),
+                    model_id,
+                    replica_id,
+                })
+            };
             Ok(Self::with_allocator(
                 Some(allocator),
                 Some(host_memory),
@@ -217,7 +281,7 @@ impl NativeBackendHost {
         }
         #[cfg(not(feature = "gpu-device-pool"))]
         {
-            let _ = (backend, host_memory);
+            let _ = (backend, host_memory, elastic);
             Err("native pack requires governed device memory, but this runtime was built without GPU pool authority".into())
         }
     }
@@ -404,6 +468,15 @@ impl NativeBackendHost {
         })
     }
 
+    /// Bytes the instance's elastic device memory has mapped. Zero for one
+    /// without.
+    pub(super) fn elastic_bytes(&self) -> usize {
+        self.allocator
+            .as_ref()
+            .and_then(|host| host.device.as_ref()?.elastic_bytes())
+            .unwrap_or(0)
+    }
+
     pub(super) fn actual_memory(&self, mut report: MemoryReport) -> MemoryReport {
         use kapsl_engine_api::{MemoryAllocationClass as Class, MemoryDomain};
         // Host-only instances own no device rows, so the adapter's stay.
@@ -420,6 +493,15 @@ impl NativeBackendHost {
         report
             .allocations
             .retain(|allocation| allocation.domain != domain);
+        // Elastic memory holds the charge for all it has mapped, so the
+        // model's lease must not be charged for the allocations in it.
+        if host
+            .device
+            .as_ref()
+            .is_some_and(|device| device.elastic_bytes().is_some())
+        {
+            return report;
+        }
         let ledger = host.ledger.lock().unwrap_or_else(|p| p.into_inner());
         let mut allocations: Vec<_> = ledger
             .allocations
@@ -673,9 +755,18 @@ impl GovernedDeviceHost {
         let id = NEXT_ALLOCATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "native allocation IDs exhausted")?;
-        let storage = allocator
-            .allocate(class, bytes, alignment)
-            .map_err(|error| format!("device {} scope {scope:?}: {error}", self.device_id))?;
+        let storage = match allocator.allocate(class, bytes, alignment) {
+            Ok(storage) => storage,
+            Err(error) => {
+                if allocator.elastic_bytes().is_some() {
+                    ledger.refused.insert(scope.operation);
+                }
+                return Err(format!(
+                    "device {} scope {scope:?}: {error}",
+                    self.device_id
+                ));
+            }
+        };
         let allocation = KapslDeviceAllocationV1 {
             struct_size: std::mem::size_of::<KapslDeviceAllocationV1>() as u32,
             reserved: 0,
@@ -747,11 +838,10 @@ impl GovernedDeviceHost {
         if !ledger.requests.is_empty() || ledger.model_operation.is_some() {
             return Err("cannot reclaim memory while native calls are active".into());
         }
-        if ledger.allocations.is_empty() {
-            ledger.cleanup_pending = false;
-            return Ok(());
+        // Nothing to wait for without a live allocation.
+        if !ledger.allocations.is_empty() {
+            self.fence()?;
         }
-        self.fence()?;
         let ids: Vec<_> = ledger.allocations.keys().copied().collect();
         let mut failure = None;
         for id in ids {
@@ -771,6 +861,12 @@ impl GovernedDeviceHost {
                     failure = Some(error);
                 }
             }
+        }
+        if failure.is_none() {
+            failure = self
+                .device
+                .as_ref()
+                .and_then(|device| device.release().err());
         }
         ledger.cleanup_pending = failure.is_some();
         failure.map_or(Ok(()), Err)
@@ -929,6 +1025,18 @@ unsafe extern "C" fn synchronize_device(user_data: *mut c_void, device_id: u32) 
     .unwrap_or(KAPSL_STATUS_PANIC)
 }
 
+/// The runtime's name for an allocation class of the ABI.
+fn runtime_class(class: u32) -> Option<RuntimeMemoryClass> {
+    match class {
+        KAPSL_ALLOCATION_CLASS_WEIGHTS => Some(RuntimeMemoryClass::PersistentWeights),
+        KAPSL_ALLOCATION_CLASS_WORKSPACE => Some(RuntimeMemoryClass::TransientWorkspace),
+        KAPSL_ALLOCATION_CLASS_KV => Some(RuntimeMemoryClass::KvCache),
+        KAPSL_ALLOCATION_CLASS_REQUEST => Some(RuntimeMemoryClass::RequestTransient),
+        KAPSL_ALLOCATION_CLASS_OTHER => Some(RuntimeMemoryClass::ExternallyOwned),
+        _ => None,
+    }
+}
+
 /// Serves `KAPSL_MEMORY_HOST` from the process heap. Each allocation is
 /// admitted against the runtime's host budget before it is made, and its
 /// reservation is released only after the memory is.
@@ -960,14 +1068,7 @@ impl DeviceAllocator for HostAllocator {
         bytes: usize,
         alignment: usize,
     ) -> Result<Box<dyn DeviceAllocation>, String> {
-        let class = match class {
-            KAPSL_ALLOCATION_CLASS_WEIGHTS => RuntimeMemoryClass::PersistentWeights,
-            KAPSL_ALLOCATION_CLASS_WORKSPACE => RuntimeMemoryClass::TransientWorkspace,
-            KAPSL_ALLOCATION_CLASS_KV => RuntimeMemoryClass::KvCache,
-            KAPSL_ALLOCATION_CLASS_REQUEST => RuntimeMemoryClass::RequestTransient,
-            KAPSL_ALLOCATION_CLASS_OTHER => RuntimeMemoryClass::ExternallyOwned,
-            _ => return Err("unknown host allocation class".into()),
-        };
+        let class = runtime_class(class).ok_or("unknown host allocation class")?;
         let layout = Layout::from_size_align(bytes, alignment).map_err(|e| e.to_string())?;
         let lease = self.memory.admit_governed_host(self.owner, class, bytes)?;
         // SAFETY: allocate_locked rejects zero-byte requests, so the layout is non-empty.
@@ -1009,10 +1110,66 @@ impl DeviceAllocation for HostStorage {
     }
 }
 
+/// Serves `KAPSL_MEMORY_CUDA` from the replica's own elastic pools.
+#[cfg(any(feature = "gpu-device-pool", test))]
+struct ElasticAllocator {
+    memory: Arc<ElasticReplicaMemory>,
+    /// Waits for all device work that may touch the memory.
+    fence: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+#[cfg(any(feature = "gpu-device-pool", test))]
+impl DeviceAllocator for ElasticAllocator {
+    fn allocate(
+        &self,
+        class: u32,
+        bytes: usize,
+        alignment: usize,
+    ) -> Result<Box<dyn DeviceAllocation>, String> {
+        let class = runtime_class(class).ok_or("unknown device allocation class")?;
+        let allocation = self.memory.allocate(class, bytes, alignment)?;
+        Ok(Box::new(allocation))
+    }
+
+    fn synchronize(&self) -> Result<(), String> {
+        (self.fence)()
+    }
+
+    fn elastic_bytes(&self) -> Option<usize> {
+        Some(self.memory.mapped_bytes())
+    }
+
+    fn release(&self) -> Result<(), String> {
+        if !self.memory.is_open() {
+            return Ok(());
+        }
+        self.synchronize()?;
+        // SAFETY: the host calls this when no allocation is left, and the
+        // device has just finished its work.
+        unsafe { self.memory.release_after_fence() }
+    }
+}
+
+#[cfg(any(feature = "gpu-device-pool", test))]
+impl DeviceAllocation for ElasticAllocation {
+    fn pointer(&self) -> usize {
+        self.address()
+    }
+    fn bytes(&self) -> usize {
+        ElasticAllocation::bytes(self)
+    }
+    fn free(&self) -> Result<(), String> {
+        // GovernedDeviceHost has fenced the device before it frees.
+        ElasticAllocation::free(self)
+    }
+}
+
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::gpu_pool::{
     GpuAllocationLease, GpuDevicePool, GpuRegionRequest,
 };
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_engine_core::runtime::memory::ElasticReplicaRequest;
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_hal::gpu_arena::{PoolAllocationClass, PoolBackend, PoolOwner};
 
@@ -1056,19 +1213,24 @@ impl DeviceAllocator for GpuAllocator {
     }
 
     fn synchronize(&self) -> Result<(), String> {
-        self.pool
-            .device()
-            .context()
-            .bind_to_thread()
-            .map_err(|e| e.to_string())?;
-        // The stream's own synchronize waits only for the pool's stream. Native
-        // backends may use independent nonblocking streams in this context;
-        // every preceding use must finish before governed memory is reusable.
-        // SAFETY: bind_to_thread above made the retained pool context current.
-        unsafe { cudarc::driver::sys::cuCtxSynchronize() }
-            .result()
-            .map_err(|e| e.to_string())
+        synchronize_context(&self.pool)
     }
+}
+
+/// Wait for all work in the CUDA context of the device of `pool`.
+#[cfg(feature = "gpu-device-pool")]
+fn synchronize_context(pool: &GpuDevicePool) -> Result<(), String> {
+    pool.device()
+        .context()
+        .bind_to_thread()
+        .map_err(|e| e.to_string())?;
+    // The stream's own synchronize waits only for the pool's stream. Native
+    // backends may use independent nonblocking streams in this context;
+    // every preceding use must finish before governed memory is reusable.
+    // SAFETY: bind_to_thread above made the retained pool context current.
+    unsafe { cudarc::driver::sys::cuCtxSynchronize() }
+        .result()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "gpu-device-pool")]

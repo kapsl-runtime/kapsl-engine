@@ -399,7 +399,9 @@ fn reclaim_trims_to_a_segment_end() {
     assert_eq!(fixture.charged(), 68 * MIB);
     assert!(pool.trim_candidate(Instant::now()).is_none());
 
-    let found = fixture.pools.find(pool.id()).unwrap();
+    let Some(TrimmedPool::Blocks(found)) = fixture.pools.find(pool.id()) else {
+        panic!("the pool is found by its id");
+    };
     assert!(Arc::ptr_eq(&found, &pool));
     release(&pool);
 }

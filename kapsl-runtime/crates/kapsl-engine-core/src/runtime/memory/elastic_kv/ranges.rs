@@ -5,10 +5,6 @@
 //! gets them here: each at the lowest address with room for it, so that live
 //! memory stays packed at the bottom and the top of the region falls free.
 
-// The native host starts to use this with elastic memory for ONNX models.
-// Until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::region::{align_up, ElasticRegion, RegionSpec, RegionState};
 use super::{ElasticKvBacking, ElasticKvPolicy, ElasticKvPools};
 use crate::runtime::memory::{KvTrimCandidate, MemoryAllocationClass, MemoryDomain, MemoryOwner};
@@ -32,6 +28,8 @@ pub(crate) struct ElasticRangeRequest {
     pub(crate) max_bytes: usize,
     /// Bytes that stay mapped for the life of the pool. May be zero.
     pub(crate) floor_bytes: usize,
+    /// Whether a growth maps at least a quarter of what is mapped already.
+    pub(crate) grows_by_quarter: bool,
     /// The most requests the backend runs at once.
     pub(crate) max_runs: usize,
     pub(crate) policy: ElasticKvPolicy,
@@ -226,6 +224,17 @@ impl ElasticRangePool {
         })
     }
 
+    /// Charge `bytes` that the pool will map soon, before they are needed.
+    /// The pool maps from them until [`Self::end_reserve`].
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<(), String> {
+        self.region.reserve(&mut self.state.lock().region, bytes)
+    }
+
+    /// Return the charge of reserved bytes the pool did not map.
+    pub(crate) fn end_reserve(&self) {
+        self.region.end_reserve(&mut self.state.lock().region);
+    }
+
     fn map_to(&self, state: &mut RangeState, bytes: usize) -> Result<(), String> {
         if self.region.map_to(&mut state.region, bytes)? {
             log::info!(
@@ -290,7 +299,8 @@ impl Drop for ElasticRangePool {
 impl ElasticKvPools {
     /// Create a pool of byte ranges. It reports refused growth and freed room
     /// like the KV pools, but it is not one of them: reclaim, the idle
-    /// shrink and the admission of requests do not find it here.
+    /// shrink and the admission of requests find it through the replica it
+    /// belongs to ([`super::ElasticReplicaMemory`]).
     pub(crate) fn create_ranges(
         &self,
         request: ElasticRangeRequest,
@@ -324,6 +334,7 @@ impl ElasticKvPools {
             virtual_bytes,
             floor_bytes,
             granularity,
+            grows_by_quarter: request.grows_by_quarter,
             rooms_in_use: request.max_runs.max(1),
             policy: request.policy,
             before_release: None,

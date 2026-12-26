@@ -19,6 +19,9 @@ pub(super) struct PreparedBackend {
     /// The label of the backend pack in the device pool, and when its loads
     /// are admitted there. `None`: the backend takes nothing from the pool.
     pool: Option<(PoolBackend, PoolUse)>,
+    /// All device memory of the backend comes from elastic pools of its own,
+    /// which its pack host made.
+    elastic_memory: bool,
 }
 
 /// Whether a load admits its model to the device pool, with a guarantee there
@@ -45,6 +48,13 @@ impl PreparedBackend {
         self
     }
 
+    /// Mark a backend whose device memory its pack host holds in elastic
+    /// pools.
+    pub(super) fn with_elastic_memory(mut self) -> Self {
+        self.elastic_memory = true;
+        self
+    }
+
     /// The label under which a load with the memory plan `planned` admits
     /// the model to the device pool. `None` when it does not admit it.
     fn pool_admission(&self, planned: &kapsl_engine_api::MemoryReport) -> Option<PoolBackend> {
@@ -60,7 +70,11 @@ impl PreparedBackend {
 
 impl From<Box<dyn kapsl_engine_api::Engine>> for PreparedBackend {
     fn from(inner: Box<dyn kapsl_engine_api::Engine>) -> Self {
-        Self { inner, pool: None }
+        Self {
+            inner,
+            pool: None,
+            elastic_memory: false,
+        }
     }
 }
 
@@ -184,34 +198,67 @@ pub(super) async fn load_runtime_backend(
         .map_err(|error| {
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, error).unreclaimable()
         })?;
+    // Elastic pools charge what they map themselves. So what the plan has
+    // for them is reserved in the pools and not in the model's lease.
+    let elastic = if backend.elastic_memory {
+        let memory = resources
+            .elastic_kv()
+            .replica(owner)
+            .ok_or_else(|| format!("the pack host made no elastic device memory for {owner}"))?;
+        Some(memory)
+    } else {
+        None
+    };
+    let (leased, reserve) = match &elastic {
+        Some(memory) => {
+            let (rest, reserve) = memory.split_load_plan(&plan);
+            (Some(rest), reserve)
+        }
+        None => (None, Default::default()),
+    };
     let priority_lease = resources.priority().register(owner, priority_weight);
     let mut admission = resources
         .memory()
-        .begin_load(&plan, pool_backend)
+        .begin_load(leased.as_ref().unwrap_or(&plan), pool_backend)
         .await
         .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
+    // Only now: the admission has noted what the device's ledger held before
+    // the load, and counts what the pools charge from here on as known.
+    if let Some(memory) = &elastic {
+        memory
+            .reserve(reserve)
+            .map_err(|error| MemoryAdmissionFailure::new(owner, priority_weight, &plan, error))?;
+    }
 
     if let Err(error) = backend.load(model_file_path).await {
-        // A backend that takes its KV memory from the engine asks for it
-        // while it loads. What it was refused is read before the unload
-        // ends what its host knows of the replica.
-        let refused_kv = matches!(error, EngineError::ResourceExhausted { .. })
-            .then(|| resources.take_refused_kv_grant(model_id, replica_id))
+        // A backend that takes its KV or all its device memory from the
+        // engine asks for it while it loads. What it was refused is read
+        // before the unload ends what its host knows of the replica.
+        let refused = matches!(error, EngineError::ResourceExhausted { .. })
+            .then(|| match &elastic {
+                Some(memory) => memory.take_refused(),
+                None => resources.take_refused_kv_grant(model_id, replica_id),
+            })
             .flatten();
         backend.unload();
         let failure = BackendLoadFailure::new(load_context, error);
-        let Some(refused_kv) = refused_kv else {
+        let Some(refused) = refused else {
             return Err(Box::new(failure));
         };
         // The engine itself refused the memory, so this is a denial like
         // one of the load's own plan: the lifecycle can make room for the
-        // plan and the KV pool together, and load again (#485).
+        // plan and what was refused together, and load again (#485).
         return Err(Box::new(
             MemoryAdmissionFailure::new(owner, priority_weight, &plan, failure.to_string())
-                .needing(&refused_kv),
+                .needing(&refused),
         ));
     }
 
+    if let Some(memory) = &elastic {
+        // Before the reconciliation, which takes the growth of the ledger
+        // for memory that is really there.
+        memory.end_reserve();
+    }
     let actual_report = backend.actual_memory();
     if let Err(error) = admission.reconcile(&actual_report) {
         backend.unload();

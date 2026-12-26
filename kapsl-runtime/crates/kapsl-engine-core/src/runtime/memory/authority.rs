@@ -355,6 +355,17 @@ impl MemoryAuthority {
         self.budget_for_domain(domain)
     }
 
+    /// The budget configured for `domain`. Unlike [`Self::domain_budget_bytes`]
+    /// it does not follow what other processes hold at the moment, so it can
+    /// size an address range that lasts.
+    #[cfg_attr(
+        not(all(feature = "gpu-device-pool", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn configured_budget_bytes(&self, domain: &MemoryDomain) -> usize {
+        self.domain_budgets.get(domain).copied().unwrap_or(0)
+    }
+
     /// Bytes a new allocation on `domain` can actually be granted. Admission
     /// passes two gates and the stricter one wins: the authority's own
     /// `available_bytes` (`authority_available`, which counts only the pool

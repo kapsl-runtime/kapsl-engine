@@ -13,7 +13,9 @@ use crate::{BackendPackCapabilities, BackendPackManifest};
 use kapsl_engine_api::Engine;
 #[cfg(unix)]
 use kapsl_engine_core::runtime::kv::EngineKvConnection;
-use kapsl_engine_core::runtime::model::InstalledPack;
+use kapsl_engine_core::runtime::model::{
+    elastic_device_memory, ElasticDeviceMemory, InstalledPack,
+};
 use kapsl_engine_core::runtime::resources::{
     PackHost, PackReplicaRequest, ReplicaLifecycle, RuntimeResources,
 };
@@ -192,6 +194,7 @@ impl NativePackHost {
             replica.replica_id,
             &settings,
             kv,
+            elastic_memory(replica),
         )?;
         self.register(replica.model_id, replica.replica_id, &engine.instance);
         Ok(engine)
@@ -271,6 +274,16 @@ fn single_device(replica: &PackReplicaRequest<'_>) -> Result<usize, String> {
     }
 }
 
+/// How the device memory of the replica's backend is resized, if it is.
+fn elastic_memory(replica: &PackReplicaRequest<'_>) -> Option<ElasticDeviceMemory> {
+    elastic_device_memory(
+        &replica.pack.manifest,
+        replica.manifest,
+        replica.settings,
+        replica.kv.live_resize,
+    )
+}
+
 /// The engine-owned KV pools of a replica whose pack takes its KV memory
 /// from the engine (`kv_mode: shared_pool`): from the device's arena,
 /// leased under the pack's id, or, with elastic KV, from the model's own
@@ -282,7 +295,7 @@ fn engine_kv(
 ) -> Result<Option<NativeKvHost>, String> {
     let manifest = &replica.pack.manifest;
     if manifest.kv_mode != Some(KvMode::SharedPool) {
-        if replica.kv.live_resize.on().is_some() {
+        if replica.kv.live_resize.on().is_some() && elastic_memory(replica).is_none() {
             log::warn!(
                 "elastic KV (live_resize) is set for model {}, but backend pack {}/{} keeps its own KV memory; ignored",
                 replica.model_id,

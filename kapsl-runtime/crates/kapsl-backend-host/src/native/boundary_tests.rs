@@ -6,7 +6,7 @@ use crate::native::{
     validate_native_backend_api, validate_native_backend_descriptor, ActiveNativePack,
     NativePackInstance, NativePackedEngine,
 };
-use allocator::tests::FakePool;
+use allocator::tests::{ElasticFixture, FakePool, ELASTIC_POOL_BYTES};
 use futures::StreamExt;
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
@@ -14,6 +14,7 @@ use kapsl_engine_api::{
     BatchingMode, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineMetrics,
     InferenceRequest, MemoryAllocationSource, MemoryDomain, TensorDtype,
 };
+use kapsl_engine_core::runtime::memory::MemoryAllocationClass as RuntimeMemoryClass;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -367,6 +368,112 @@ async fn synchronization_failure_blocks_reload_and_preserves_memory_reporting() 
     engine.load(Path::new("fake.onnx")).await.unwrap();
     drop(engine);
     assert_eq!(pool.bytes((7, 2)), 0);
+}
+
+fn elastic_engine(fixture: &ElasticFixture, mode: &str) -> NativePackedEngine {
+    let options = serde_json::Map::new();
+    NativePackInstance::initialize_with_host(
+        pack(),
+        &model(mode),
+        fixture.host(),
+        0,
+        7,
+        2,
+        &options,
+    )
+    .map(NativePackedEngine::new)
+    .unwrap()
+}
+
+/// Take a whole pool of the replica, so that its backend gets nothing more.
+fn exhaust(
+    fixture: &ElasticFixture,
+    class: RuntimeMemoryClass,
+) -> kapsl_engine_core::runtime::memory::ElasticAllocation {
+    fixture
+        .memory
+        .allocate(class, ELASTIC_POOL_BYTES, 64)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_run_without_elastic_memory_is_refused_and_the_next_one_works() {
+    let fixture = ElasticFixture::new();
+    let mut engine = elastic_engine(&fixture, "normal");
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert!(engine.actual_memory().allocations.is_empty());
+    assert_eq!(engine.metrics().memory_usage, ELASTIC_POOL_BYTES);
+
+    let taken = exhaust(&fixture, RuntimeMemoryClass::TransientWorkspace);
+    let refused = |error: EngineError| {
+        assert!(
+            matches!(error, EngineError::ResourceExhausted { .. }),
+            "{error}"
+        );
+    };
+    refused(engine.infer(&request()).unwrap_err());
+    refused(engine.infer_batch(&[request(), request()]).unwrap_err());
+    let mut chunks: Vec<_> = engine.infer_stream(&request()).collect().await;
+    refused(chunks.pop().unwrap().unwrap_err());
+    // The backend did not lose its model over it.
+    engine.health_check().unwrap();
+
+    taken.free().unwrap();
+    assert_eq!(engine.infer(&request()).unwrap().data, [42]);
+    assert_eq!(engine.metrics().memory_usage, 2 * ELASTIC_POOL_BYTES);
+
+    engine.instance.unload().unwrap();
+    assert!(!fixture.memory.is_open());
+    assert_eq!(engine.metrics().memory_usage, 0);
+    // A reload opens new pools.
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert_eq!(engine.infer(&request()).unwrap().data, [42]);
+    drop(engine);
+    assert!(!fixture.memory.is_open());
+}
+
+#[tokio::test]
+async fn a_failure_with_elastic_memory_left_is_not_called_a_lack_of_memory() {
+    let fixture = ElasticFixture::new();
+    let mut engine = elastic_engine(&fixture, "fail-infer");
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    let error = engine.infer(&request()).unwrap_err();
+    assert!(matches!(error, EngineError::Backend { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_load_without_elastic_memory_is_refused_and_can_be_tried_again() {
+    let fixture = ElasticFixture::new();
+    let mut engine = elastic_engine(&fixture, "normal");
+    let taken = exhaust(&fixture, RuntimeMemoryClass::PersistentWeights);
+    let error = engine.load(Path::new("fake.onnx")).await.unwrap_err();
+    assert!(
+        matches!(error, EngineError::ResourceExhausted { .. }),
+        "{error}"
+    );
+    // The failed load has unmapped the pools, and `taken` with them.
+    drop(taken);
+    assert!(!fixture.memory.is_open());
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert_eq!(engine.infer(&request()).unwrap().data, [42]);
+}
+
+#[tokio::test]
+async fn an_unload_that_cannot_unmap_elastic_memory_blocks_a_reload_until_it_can() {
+    let fixture = ElasticFixture::new();
+    let mut engine = elastic_engine(&fixture, "normal");
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    fixture.backing.fail_release(true);
+    assert!(engine.instance.unload().is_err());
+    assert_eq!(engine.metrics().memory_usage, ELASTIC_POOL_BYTES);
+    assert!(engine.infer(&request()).is_err());
+    assert!(engine.load(Path::new("fake.onnx")).await.is_err());
+
+    fixture.backing.fail_release(false);
+    engine.instance.unload().unwrap();
+    assert_eq!(engine.metrics().memory_usage, 0);
+    engine.load(Path::new("fake.onnx")).await.unwrap();
+    assert_eq!(engine.infer(&request()).unwrap().data, [42]);
 }
 
 #[tokio::test]

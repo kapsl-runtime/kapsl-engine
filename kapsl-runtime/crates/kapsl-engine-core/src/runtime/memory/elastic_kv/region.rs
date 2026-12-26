@@ -50,6 +50,9 @@ pub(super) struct RegionSpec {
     /// `granularity`. Zero lets an idle region give everything back.
     pub(super) floor_bytes: usize,
     pub(super) granularity: usize,
+    /// Whether a growth maps at least a quarter of what is mapped already.
+    /// Otherwise it maps the least step, for memory that is filled once.
+    pub(super) grows_by_quarter: bool,
     /// How many of the rooms held for requests are in use at once.
     pub(super) rooms_in_use: usize,
     pub(super) policy: ElasticKvPolicy,
@@ -68,6 +71,9 @@ pub(super) struct ElasticRegion {
 pub(super) struct RegionState {
     /// The region's own charge; `None` once the region is released.
     lease: Option<MemoryLease>,
+    /// Bytes of the charge that are not mapped yet: what the load of a model
+    /// reserved, until the load maps it or ends.
+    reserved: usize,
     /// End offsets of the mapped segments, ascending. The first is the floor.
     segment_ends: Vec<usize>,
     last_grew: Option<Instant>,
@@ -156,6 +162,7 @@ impl ElasticRegion {
         lease.commit_capacity();
         let state = RegionState {
             lease: Some(lease),
+            reserved: 0,
             segment_ends: vec![floor_bytes],
             last_grew: None,
             window_started: Instant::now(),
@@ -245,6 +252,31 @@ impl ElasticRegion {
         self.spec.room_freed.notify_waiters();
     }
 
+    /// Charge `bytes` that the region will map soon. Growth takes from them
+    /// before it charges more, until [`Self::end_reserve`].
+    pub(super) fn reserve(&self, state: &mut RegionState, bytes: usize) -> Result<(), String> {
+        self.check_open(state)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        state
+            .lease
+            .as_mut()
+            .ok_or_else(|| format!("{} is released", self.name()))?
+            .grow(&self.spec.plan(bytes))
+            .map_err(|error| format!("{} could not reserve {bytes} bytes: {error}", self.name()))?;
+        state.reserved += bytes;
+        Ok(())
+    }
+
+    /// Return the charge of reserved bytes that were not mapped.
+    pub(super) fn end_reserve(&self, state: &mut RegionState) {
+        let unused = std::mem::take(&mut state.reserved);
+        if unused != 0 {
+            self.return_charge(state, unused);
+        }
+    }
+
     /// Have at least the first `bytes` mapped. `bytes` lies within the
     /// address space. Returns whether the region grew.
     pub(super) fn map_to(&self, state: &mut RegionState, bytes: usize) -> Result<bool, String> {
@@ -263,7 +295,12 @@ impl ElasticRegion {
     fn grow(&self, state: &mut RegionState, least_bytes: usize) -> Result<(), String> {
         self.settle_pending(state)?;
         let mapped = state.mapped_bytes();
-        let step = (mapped / 4).max(MIN_GROWTH_STEP_BYTES);
+        let quarter = if self.spec.grows_by_quarter {
+            mapped / 4
+        } else {
+            0
+        };
+        let step = quarter.max(MIN_GROWTH_STEP_BYTES);
         let preferred = align_up(
             least_bytes.max(mapped.saturating_add(step)),
             self.spec.granularity,
@@ -278,18 +315,24 @@ impl ElasticRegion {
         let mut refused_by_authority = false;
         for target in targets {
             let delta = target - mapped;
+            // What a load reserved is charged already.
+            let from_reserve = delta.min(state.reserved);
+            let to_charge = delta - from_reserve;
             let lease = state
                 .lease
                 .as_mut()
                 .ok_or_else(|| format!("{} is released", self.name()))?;
-            if let Err(error) = lease.grow(&self.spec.plan(delta)) {
-                failure = error;
-                refused_by_authority = true;
-                continue;
+            if to_charge != 0 {
+                if let Err(error) = lease.grow(&self.spec.plan(to_charge)) {
+                    failure = error;
+                    refused_by_authority = true;
+                    continue;
+                }
             }
             match self.backing.grow_to(target) {
                 Ok(()) => {
                     lease.commit_capacity();
+                    state.reserved -= from_reserve;
                     state.segment_ends.push(target);
                     state.last_grew = Some(Instant::now());
                     return Ok(());
@@ -297,6 +340,7 @@ impl ElasticRegion {
                 Err(error) if error.backing_retained => {
                     // The backing may hold the bytes; the charge stays until
                     // the cleanup succeeds.
+                    state.reserved -= from_reserve;
                     state.pending = Some(PendingCleanup {
                         boundary: mapped,
                         charged_bytes: delta,
@@ -308,7 +352,9 @@ impl ElasticRegion {
                     ));
                 }
                 Err(error) => {
-                    self.return_charge(state, delta);
+                    if to_charge != 0 {
+                        self.return_charge(state, to_charge);
+                    }
                     failure = error.message;
                     refused_by_authority = false;
                 }
@@ -466,6 +512,7 @@ impl ElasticRegion {
     /// Nothing may use the region any more.
     pub(super) unsafe fn release(&self, state: &mut RegionState) -> Result<(), String> {
         state.closed = true;
+        self.end_reserve(state);
         if state.lease.is_none() {
             return Ok(());
         }

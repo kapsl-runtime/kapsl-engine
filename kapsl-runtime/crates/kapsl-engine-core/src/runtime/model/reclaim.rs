@@ -475,12 +475,10 @@ async fn run_step(
             // An in-process backend's elastic pool unmaps the tail itself.
             if let Some(pool) = resources.elastic_kv().find(participant_id) {
                 let target_block_count = *target_block_count;
-                return tokio::task::spawn_blocking(move || {
-                    pool.trim_to_blocks(target_block_count)
-                })
-                .await
-                .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
-                .map(Some);
+                return tokio::task::spawn_blocking(move || pool.trim_to(target_block_count))
+                    .await
+                    .map_err(|error| format!("the elastic KV trim did not finish: {error}"))?
+                    .map(Some);
             }
             // Otherwise the trim goes to the pack host whose replica
             // registered the participant.

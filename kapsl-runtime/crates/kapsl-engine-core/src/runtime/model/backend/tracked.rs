@@ -5,7 +5,7 @@ use crate::runtime::kv::request_kv_plan;
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::MemorySwapLease;
 use crate::runtime::memory::{
-    ElasticKvRoom, MemoryAllocationClass, MemoryLease, MemoryOwner, MemoryPlan, ModelPriorityLease,
+    ElasticRoom, MemoryAllocationClass, MemoryLease, MemoryOwner, MemoryPlan, ModelPriorityLease,
 };
 use crate::runtime::model::backend::PreparedBackend;
 use crate::runtime::resources::RuntimeResources;
@@ -17,11 +17,11 @@ use kapsl_engine_api::{
 use std::path::Path;
 use std::sync::Arc;
 
-/// What a request holds while it runs: its memory lease and, for KV that
+/// What a request holds while it runs: its memory lease and, for memory that
 /// lives in an elastic pool, the room that pool keeps for it.
 struct RequestMemory {
     _lease: MemoryLease,
-    _kv_room: Vec<ElasticKvRoom>,
+    _elastic_room: Vec<ElasticRoom>,
 }
 
 pub(super) struct MemoryTrackedEngine {
@@ -103,14 +103,14 @@ impl MemoryTrackedEngine {
         resources: &RuntimeResources,
         plan: &MemoryPlan,
     ) -> Result<RequestMemory, EngineError> {
-        // KV in an elastic pool is admitted by that pool, which maps the
+        // Memory in an elastic pool is admitted by that pool, which maps the
         // request's room now; the authority admits the rest of the plan.
-        let (rest, kv_room) = match resources
+        let (rest, elastic_room) = match resources
             .elastic_kv()
             .hold_request_room(plan)
             .map_err(EngineError::resource_exhausted)?
         {
-            Some((rest, kv_room)) => (Some(rest), kv_room),
+            Some((rest, room)) => (Some(rest), room),
             None => (None, Vec::new()),
         };
         let mut lease = resources
@@ -122,7 +122,7 @@ impl MemoryTrackedEngine {
             .map_err(EngineError::resource_exhausted)?;
         Ok(RequestMemory {
             _lease: lease,
-            _kv_room: kv_room,
+            _elastic_room: elastic_room,
         })
     }
 

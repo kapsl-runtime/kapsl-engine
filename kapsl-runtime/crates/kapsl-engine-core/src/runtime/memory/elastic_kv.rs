@@ -23,7 +23,8 @@
 //!
 //! Two parts make a pool. `region` maps, charges and unmaps the memory and
 //! holds room for requests. A list on top decides what is handed out in it:
-//! the blocks here, or byte ranges of any size in `ranges`.
+//! the blocks here, or byte ranges of any size in `ranges`. `replica` holds
+//! all device memory of a model in two pools of byte ranges.
 
 #![cfg_attr(
     not(all(feature = "gpu-device-pool", target_os = "linux")),
@@ -44,10 +45,13 @@ use tokio::sync::{mpsc, Notify};
 
 mod ranges;
 mod region;
+mod replica;
 #[cfg(test)]
 mod tests;
 #[cfg(all(feature = "gpu-device-pool", target_os = "linux"))]
 mod vmm;
+
+pub use replica::*;
 
 /// Whether the device of `pool` can hold elastic pools, or why not.
 #[cfg(feature = "gpu-device-pool")]
@@ -163,6 +167,10 @@ impl PoolState {
         (self.frontier as usize).saturating_sub(self.free.len())
     }
 }
+
+/// Room an admitted request holds in an elastic pool of either kind. It ends
+/// when this drops.
+pub(crate) type ElasticRoom = Box<dyn Send + Sync>;
 
 /// Room an admitted request holds in a pool until it ends: blocks that stay
 /// mapped for it, whatever shrinks the pool meanwhile.
@@ -428,10 +436,31 @@ impl Drop for ElasticKvPool {
     }
 }
 
-/// The elastic KV pools of this process.
+/// A pool reclaim can trim, by the ID it gave the planner.
+pub(crate) enum TrimmedPool {
+    Blocks(Arc<ElasticKvPool>),
+    Ranges(Arc<ranges::ElasticRangePool>),
+}
+
+impl TrimmedPool {
+    /// Trim to `target`, in the unit of the pool's trim offers. Returns what
+    /// is left mapped, in the same unit.
+    pub(crate) fn trim_to(&self, target: u64) -> Result<u64, String> {
+        match self {
+            Self::Blocks(pool) => pool.trim_to_blocks(target),
+            Self::Ranges(pool) => pool
+                .trim_to_bytes(usize::try_from(target).unwrap_or(usize::MAX))
+                .map(|bytes| bytes as u64),
+        }
+    }
+}
+
+/// The elastic pools of this process: the KV pools, and the device memory of
+/// the replicas that hold all of it in elastic pools.
 pub struct ElasticKvPools {
     memory: Arc<MemoryAuthority>,
     pools: Mutex<Vec<Weak<ElasticKvPool>>>,
+    replicas: Mutex<Vec<Weak<ElasticReplicaMemory>>>,
     growth_demand: Arc<Mutex<Option<mpsc::Sender<KvGrowthDemand>>>>,
     /// Told whenever a request here ends or a pool gives memory back.
     room_freed: Arc<Notify>,
@@ -443,6 +472,7 @@ impl ElasticKvPools {
         Self {
             memory,
             pools: Mutex::new(Vec::new()),
+            replicas: Mutex::new(Vec::new()),
             growth_demand: Arc::new(Mutex::new(None)),
             room_freed: Arc::new(Notify::new()),
             next_pool: AtomicU64::new(1),
@@ -462,14 +492,23 @@ impl ElasticKvPools {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.live().is_empty()
+        self.live().is_empty() && self.live_replicas().is_empty()
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<Arc<ElasticKvPool>> {
-        self.live().into_iter().find(|pool| pool.id() == id)
+    pub(crate) fn find(&self, id: &str) -> Option<TrimmedPool> {
+        let blocks = self.live().into_iter().find(|pool| pool.id() == id);
+        blocks.map(TrimmedPool::Blocks).or_else(|| {
+            self.live_replicas()
+                .into_iter()
+                .filter_map(|replica| replica.workspace())
+                .find(|pool| pool.id() == id)
+                .map(TrimmedPool::Ranges)
+        })
     }
 
-    /// Whether a pool here holds KV of the model.
+    /// Whether a pool here holds KV of the model. A refused request of such a
+    /// model waits for room. One whose working memory is elastic does not:
+    /// a run may also be refused memory part-way, and must not run again.
     pub(crate) fn serves(&self, model_id: u32) -> bool {
         self.live()
             .iter()
@@ -484,22 +523,25 @@ impl ElasticKvPools {
         }
     }
 
-    /// Admit the KV a request plans to use where an elastic pool holds it.
+    /// Admit the memory a request plans to use where an elastic pool holds
+    /// it: KV, and the working memory of its run
+    /// ([`ElasticReplicaMemory::hold_run_room`]).
     ///
     /// A backend reports that KV as a runtime-managed claim, which the
     /// memory authority would measure against the device's fixed pool and
     /// reserve beside the bytes the elastic pool maps for the same blocks.
     /// Such a claim leaves the plan here and becomes room held in the pool of
     /// its owner and domain. Returns the rest of the plan and the room, or
-    /// `None` when no claim of the plan belongs to a pool.
+    /// `None` when the plan has nothing for a pool.
+    ///
+    /// Rows of a run's working memory leave the plan also when the replica
+    /// has no elastic pools. Its device memory then comes from a pool of a
+    /// fixed size, or from a process of its own, which admits it.
     pub(crate) fn hold_request_room(
         &self,
         plan: &MemoryPlan,
-    ) -> Result<Option<(MemoryPlan, Vec<ElasticKvRoom>)>, String> {
+    ) -> Result<Option<(MemoryPlan, Vec<ElasticRoom>)>, String> {
         let pools = self.live();
-        if pools.is_empty() {
-            return Ok(None);
-        }
         let pool_of = |claim: &MemoryClaim| {
             let pooled = claim.class == MemoryAllocationClass::KvCache
                 && matches!(claim.source, MemoryClaimSource::Runtime { .. });
@@ -508,14 +550,30 @@ impl ElasticKvPools {
                 pooled && spec.owner == claim.owner && spec.domain == claim.domain
             })
         };
-        if !plan.claims().iter().any(|claim| pool_of(claim).is_some()) {
+        let run = RunWorkspace::of(plan);
+        if run.is_none() && !plan.claims().iter().any(|claim| pool_of(claim).is_some()) {
             return Ok(None);
         }
         let mut rest = MemoryPlan::new();
-        let mut room = Vec::new();
+        let mut room = Vec::<ElasticRoom>::new();
+        if let Some(run) = run {
+            if let Some(held) = self
+                .replica(run.owner)
+                .map(|replica| replica.hold_run_room(&run))
+                .transpose()?
+                .flatten()
+            {
+                room.push(Box::new(held));
+            }
+        }
         for claim in plan.claims() {
+            if RunWorkspace::is_row(claim) {
+                continue;
+            }
             match pool_of(claim) {
-                Some(pool) if claim.bytes != 0 => room.push(pool.hold_room(claim.bytes)?),
+                Some(pool) if claim.bytes != 0 => {
+                    room.push(Box::new(pool.hold_room(claim.bytes)?));
+                }
                 Some(_) => {}
                 None => {
                     rest.push(claim.clone());
@@ -532,14 +590,27 @@ impl ElasticKvPools {
         model_id: u32,
         now: Instant,
     ) -> Vec<(u32, KvTrimCandidate)> {
-        self.live()
+        let blocks = self
+            .live()
             .into_iter()
             .filter(|pool| pool.region.spec.owner.model_id == model_id)
             .filter_map(|pool| {
                 pool.trim_candidate(now)
                     .map(|candidate| (pool.region.spec.owner.replica_id, candidate))
-            })
-            .collect()
+            });
+        // Only the working memory of a replica is offered. Its weights are
+        // in use for as long as it is loaded.
+        let ranges = self
+            .live_replicas()
+            .into_iter()
+            .filter(|replica| replica.owner().model_id == model_id)
+            .filter_map(|replica| {
+                replica
+                    .workspace()?
+                    .trim_candidate(now)
+                    .map(|candidate| (replica.owner().replica_id, candidate))
+            });
+        blocks.chain(ranges).collect()
     }
 
     /// Return the tails that stayed unused for their pool's idle time.
@@ -548,6 +619,9 @@ impl ElasticKvPools {
             if let Err(error) = pool.release_idle_tail(now) {
                 log::warn!("[elastic-kv] idle shrink failed: {error}");
             }
+        }
+        for replica in self.live_replicas() {
+            replica.release_idle_tails(now);
         }
     }
 
@@ -579,6 +653,7 @@ impl ElasticKvPools {
             virtual_bytes,
             floor_bytes,
             granularity,
+            grows_by_quarter: true,
             rooms_in_use: request.geometry.max_sequences.max(1),
             policy: request.policy,
             before_release: request.before_release,

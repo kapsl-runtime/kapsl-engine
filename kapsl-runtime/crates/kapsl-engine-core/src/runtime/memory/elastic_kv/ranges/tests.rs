@@ -122,6 +122,7 @@ impl Fixture {
                     class: MemoryAllocationClass::TransientWorkspace,
                     max_bytes,
                     floor_bytes,
+                    grows_by_quarter: true,
                     max_runs: RUNS,
                     policy: ElasticKvPolicy { shrink_idle: IDLE },
                 },

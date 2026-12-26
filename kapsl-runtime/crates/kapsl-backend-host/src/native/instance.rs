@@ -12,6 +12,7 @@ use kapsl_core::Manifest;
 use kapsl_engine_api::{CancellationToken, EngineError};
 use kapsl_engine_core::blocking::blocking;
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
+use kapsl_engine_core::runtime::model::ElasticDeviceMemory;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +86,7 @@ impl NativePackInstance {
         replica_id: u32,
         settings: &serde_json::Map<String, serde_json::Value>,
         kv: Option<NativeKvHost>,
+        elastic: Option<ElasticDeviceMemory>,
     ) -> Result<Arc<Self>, String> {
         let requires_governed_memory =
             pack.api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR != 0;
@@ -97,6 +99,7 @@ impl NativePackInstance {
             replica_id,
             requires_governed_memory,
             pack.api.capabilities & KAPSL_BACKEND_CAP_SCOPED_DEVICE_ALLOCATOR != 0,
+            elastic,
         )?
         .with_native_kv(kv);
         Self::initialize_with_host(

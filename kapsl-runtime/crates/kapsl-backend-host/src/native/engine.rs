@@ -192,6 +192,8 @@ impl Engine for NativePackedEngine {
             .fold(0usize, |bytes, allocation| {
                 bytes.saturating_add(allocation.bytes)
             });
+        // Elastic device memory is not in that report: it has its own charge.
+        let live_bytes = live_bytes.saturating_add(self.instance.host.elastic_bytes());
         metrics.memory_usage = metrics.memory_usage.max(live_bytes);
         metrics
     }
@@ -276,18 +278,20 @@ impl NativePackedEngine {
                 &mut error,
             )
         };
-        drop(allocation_call);
         if status == KAPSL_STATUS_OK {
+            drop(allocation_call);
             self.instance.loaded.store(true, Ordering::Release);
             if !error.ptr.is_null() {
                 let _ = take_owned_buffer(&self.instance.pack.api, error, "unexpected load error");
             }
             Ok(())
         } else {
-            let load_error = status_engine_error(
+            let load_error = allocation_call.error(
                 status,
                 read_ffi_error(&self.instance.pack.api, status, error),
             );
+            // The cleanup below refuses while the call is registered.
+            drop(allocation_call);
             self.instance
                 .cleanup_required
                 .store(true, Ordering::Release);

@@ -1,13 +1,15 @@
 #[cfg(feature = "gpu-device-pool")]
 use crate::native::allocator::GpuAllocator;
 use crate::native::allocator::{
-    AllocationLedger, DeviceAllocation, DeviceAllocator, HostAllocator, NativeBackendHost,
+    AllocationLedger, DeviceAllocation, DeviceAllocator, ElasticAllocator, HostAllocator,
+    NativeBackendHost,
 };
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};
 #[cfg(feature = "gpu-device-pool")]
 use kapsl_engine_core::runtime::memory::gpu_pool::GpuDevicePool;
 use kapsl_engine_core::runtime::memory::{
+    ElasticKvPolicy, ElasticReplicaMemory, ElasticReplicaRequest, ElasticTestBacking,
     MemoryAllocationClass as RuntimeMemoryClass, MemoryAuthority, MemoryOwner,
 };
 use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
@@ -17,8 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(feature = "gpu-device-pool")]
 use std::panic::AssertUnwindSafe;
-#[cfg(feature = "gpu-device-pool")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Owner = (u32, u32);
@@ -167,6 +168,78 @@ impl DeviceAllocation for FakeStorage {
             .ok_or("invalid fake free")?;
         state.frees += 1;
         Ok(())
+    }
+}
+
+/// The elastic device memory of replica (7, 2), whose two pools hold at most
+/// [`ELASTIC_POOL_BYTES`] each and map nothing.
+pub(crate) struct ElasticFixture {
+    pub(crate) memory: Arc<ElasticReplicaMemory>,
+    pub(crate) backing: ElasticTestBacking,
+    fences: Arc<AtomicUsize>,
+    _resources: Arc<RuntimeResources>,
+}
+
+/// The least a test pool holds: one unit of its mapping.
+pub(crate) const ELASTIC_POOL_BYTES: usize = 2 << 20;
+
+impl ElasticFixture {
+    pub(crate) fn new() -> Self {
+        let resources = RuntimeResources::new(&cpu_host()).unwrap();
+        let backing = ElasticTestBacking::default();
+        let memory = resources.elastic_kv().replica_for_test(
+            ElasticReplicaRequest {
+                device_id: 0,
+                model_id: 7,
+                replica_id: 2,
+                max_runs: 2,
+                policy: ElasticKvPolicy::default(),
+            },
+            ELASTIC_POOL_BYTES,
+            &backing,
+        );
+        Self {
+            memory,
+            backing,
+            fences: Arc::default(),
+            _resources: resources,
+        }
+    }
+
+    pub(crate) fn host(&self) -> NativeBackendHost {
+        let fences = Arc::clone(&self.fences);
+        NativeBackendHost::with_allocator(
+            Some(Arc::new(ElasticAllocator {
+                memory: Arc::clone(&self.memory),
+                fence: Box::new(move || {
+                    fences.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }),
+            })),
+            None,
+            0,
+            7,
+            2,
+            true,
+        )
+    }
+
+    fn fences(&self) -> usize {
+        self.fences.load(Ordering::Acquire)
+    }
+}
+
+fn cpu_host() -> kapsl_hal::device::DeviceInfo {
+    kapsl_hal::device::DeviceInfo {
+        cpu_cores: 1,
+        total_memory: 10 * 1024 * 1024,
+        os_type: "test".to_string(),
+        os_release: "test".to_string(),
+        has_cuda: false,
+        has_metal: false,
+        has_rocm: false,
+        has_directml: false,
+        devices: Vec::new(),
     }
 }
 
@@ -361,22 +434,68 @@ fn host_only_instances_serve_host_memory_without_a_device() {
 
 #[test]
 fn governed_cpu_packs_get_a_host_only_allocator() {
-    let resources = RuntimeResources::new(&kapsl_hal::device::DeviceInfo {
-        cpu_cores: 1,
-        total_memory: 10 * 1024 * 1024,
-        os_type: "test".to_string(),
-        os_release: "test".to_string(),
-        has_cuda: false,
-        has_metal: false,
-        has_rocm: false,
-        has_directml: false,
-        devices: Vec::new(),
-    })
-    .unwrap();
-    let host = NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true).unwrap();
+    let resources = RuntimeResources::new(&cpu_host()).unwrap();
+    let host =
+        NativeBackendHost::new(&resources, "onnx", "cpu", 0, 7, 2, true, true, None).unwrap();
     let governed = host.allocator.as_ref().expect("governed host");
     assert!(governed.device.is_none());
     assert!(governed.host_memory.is_some());
+}
+
+#[test]
+fn elastic_device_memory_is_fenced_before_reuse_and_keeps_its_own_charge() {
+    let fixture = ElasticFixture::new();
+    let host = fixture.host();
+    let call = host.begin_model_call().unwrap();
+    let first = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 1, &[])).unwrap();
+    assert_eq!(fixture.fences(), 0);
+    assert_eq!(free(&host, &first), KAPSL_STATUS_OK);
+    assert_eq!(fixture.fences(), 1);
+    // The next allocation gets the same address at once.
+    let second = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 2, &[])).unwrap();
+    assert_eq!(second.device_ptr, first.device_ptr);
+    drop(call);
+
+    // Neither the adapter's rows for the device nor the live allocations are
+    // charged to the model's lease.
+    let adapter = MemoryReport {
+        allocations: vec![kapsl_engine_api::MemoryAllocation {
+            allocation_id: "adapter".to_string(),
+            domain: kapsl_engine_api::MemoryDomain::Cuda { device_id: 0 },
+            class: kapsl_engine_api::MemoryAllocationClass::PersistentWeights,
+            source: kapsl_engine_api::MemoryAllocationSource::RuntimeManaged,
+            bytes: 1,
+        }],
+    };
+    assert_eq!(host.actual_memory(adapter), MemoryReport::default());
+    assert_eq!(host.elastic_bytes(), ELASTIC_POOL_BYTES);
+
+    // What the backend left behind is freed, and the pools are unmapped.
+    host.reclaim().unwrap();
+    assert_eq!(host.live_allocations(), 0);
+    assert!(!fixture.memory.is_open());
+    assert_eq!(host.elastic_bytes(), 0);
+}
+
+#[test]
+fn elastic_memory_that_fails_to_unmap_stays_charged_and_blocks_a_reload() {
+    let fixture = ElasticFixture::new();
+    let host = fixture.host();
+    let call = host.begin_model_call().unwrap();
+    let allocation = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 1, &[])).unwrap();
+    assert_eq!(free(&host, &allocation), KAPSL_STATUS_OK);
+    drop(call);
+
+    fixture.backing.fail_release(true);
+    assert!(host.reclaim().is_err());
+    assert_eq!(host.elastic_bytes(), ELASTIC_POOL_BYTES);
+    assert!(host.begin_model_call().is_err());
+
+    fixture.backing.fail_release(false);
+    host.reclaim().unwrap();
+    assert_eq!(host.elastic_bytes(), 0);
+    let _call = host.begin_model_call().unwrap();
+    allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 2, &[])).unwrap();
 }
 
 #[test]
