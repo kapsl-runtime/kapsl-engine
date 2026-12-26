@@ -529,6 +529,51 @@ async fn reports_of_an_exclusive_pack_answer_while_a_request_runs() {
     assert_eq!(pool.bytes((7, 3)), 0);
 }
 
+/// A health check answers while a request runs, whether or not the pack runs
+/// requests side by side. A supervisor gives it two seconds and replaces the
+/// backend when that keeps failing, so one that waited for the request would
+/// end a long request that is fine.
+#[tokio::test]
+async fn a_health_check_answers_while_a_request_runs() {
+    for (replica, pack) in [(6, pack()), (7, exclusive_pack())] {
+        let pool = Arc::new(FakePool::default());
+        let mut engine = engine_of(
+            pack,
+            &pool,
+            (7, replica),
+            "wait-cancel",
+            &serde_json::Map::new(),
+        )
+        .unwrap();
+        engine.load(Path::new("fake.onnx")).await.unwrap();
+        let mut running = request();
+        let token = CancellationToken::new();
+        running.cancellation = Some(token.clone());
+        let instance = Arc::clone(&engine.instance);
+        let inference = tokio::task::spawn_blocking(move || instance.infer(&running));
+        wait_started(&engine.instance, 1).await;
+
+        let engine = Arc::new(engine);
+        let asked = Arc::clone(&engine);
+        let mut health = tokio::task::spawn_blocking(move || asked.health_check());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(2), &mut health).await;
+        let still_running = !inference.is_finished();
+        token.cancel();
+        assert!(matches!(
+            inference.await.unwrap().unwrap_err(),
+            EngineError::Cancelled { .. }
+        ));
+        assert!(still_running, "the request ended before the health check");
+        answered
+            .expect("the health check waited for the running request to end")
+            .unwrap()
+            .unwrap();
+        engine.instance.unload().unwrap();
+        assert!(engine.health_check().is_err());
+        assert_eq!(pool.bytes((7, replica)), 0);
+    }
+}
+
 /// The memory one request plans to use has to be asked of the pack, which
 /// answers only once the running request ends. The wait happens off the
 /// runtime's worker: with one worker, a task beside it keeps running.
