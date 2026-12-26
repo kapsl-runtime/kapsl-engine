@@ -359,7 +359,7 @@ impl ModelManager {
     }
 
     /// Set this model's own idle timeout; `None` keeps it loaded.
-    pub fn set_idle_timeout_override(&self, model_id: u32, timeout: Option<Duration>) {
+    pub(crate) fn set_idle_timeout_override(&self, model_id: u32, timeout: Option<Duration>) {
         self.entries
             .write()
             .entry(model_id)
@@ -430,7 +430,7 @@ impl ModelManager {
 
     /// Forget that the model is stopped to make room, so it stays down until
     /// it is started explicitly. Returns whether it was marked.
-    pub fn clear_preempted(&self, model_id: u32) -> bool {
+    pub(crate) fn clear_preempted(&self, model_id: u32) -> bool {
         self.entries
             .write()
             .get_mut(&model_id)
@@ -460,7 +460,7 @@ impl ModelManager {
 
     /// Forget that the model was stopped for being idle, so it stays down
     /// until it is started explicitly. Returns whether it was marked.
-    pub fn clear_idle_unloaded(&self, model_id: u32) -> bool {
+    pub(crate) fn clear_idle_unloaded(&self, model_id: u32) -> bool {
         self.entries
             .write()
             .get_mut(&model_id)
@@ -497,7 +497,7 @@ impl ModelManager {
     }
 
     /// Remember the options a start request asked for.
-    pub fn remember_load_options(&self, model_id: u32, options: ModelLoadOptions) {
+    pub(crate) fn remember_load_options(&self, model_id: u32, options: ModelLoadOptions) {
         self.entries
             .write()
             .entry(model_id)
@@ -674,7 +674,7 @@ impl ModelManager {
         }
     }
 
-    pub fn swap_handles(&self, model_id: u32) -> Option<Vec<EngineHandle>> {
+    pub(crate) fn swap_handles(&self, model_id: u32) -> Option<Vec<EngineHandle>> {
         self.entries
             .read()
             .get(&model_id)

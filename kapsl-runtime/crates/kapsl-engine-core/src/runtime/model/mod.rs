@@ -18,6 +18,7 @@ mod activity;
 mod autoscaler;
 mod backend;
 mod backend_selection;
+mod hot_swap;
 mod idle_reload;
 mod idle_unload;
 mod lifecycle;
@@ -31,15 +32,17 @@ mod reclaim;
 mod replica;
 pub mod request_profile;
 mod scaling;
+mod start;
 
 pub(crate) use activity::*;
 pub use autoscaler::*;
 #[cfg(any(test, feature = "test-util"))]
 pub use backend::BackendLoadFailure;
 pub use backend_selection::*;
+pub use hot_swap::*;
 pub use idle_reload::*;
 pub use idle_unload::*;
-pub(crate) use lifecycle::*;
+pub use lifecycle::*;
 pub use manager::*;
 pub use model_path::*;
 pub(crate) use pack_replica::device_memory_can_be_elastic;
@@ -47,6 +50,7 @@ pub use pack_replica::{elastic_device_memory, ElasticDeviceMemory};
 pub use package_manifest::*;
 pub use reclaim::*;
 use replica::*;
+pub use start::*;
 
 /// Process-scoped facade for model lifecycle execution.
 ///

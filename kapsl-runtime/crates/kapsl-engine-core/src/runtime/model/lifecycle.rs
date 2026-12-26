@@ -1,5 +1,6 @@
 use crate::runtime::memory::{MemorySnapshot, MemorySnapshotRow};
 use crate::runtime::model::manager::ModelManager;
+use crate::runtime::model::ModelRuntime;
 use crate::runtime::resources::{RuntimeResources, TearDown};
 use kapsl_core::{ModelInfo, ModelStatus};
 
@@ -10,6 +11,84 @@ pub(super) fn model_authority_bytes(snapshot: &MemorySnapshot, model_id: u32) ->
         .filter(|row| row.owner.model_id == model_id)
         .map(MemorySnapshotRow::used_bytes)
         .fold(0usize, usize::saturating_add)
+}
+
+/// What an explicit stop did to a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelStop {
+    Stopped,
+    /// It was down already for being idle. The next request no longer loads
+    /// it again.
+    WasIdle,
+    /// It was down already for a model of a higher priority weight or for
+    /// memory pressure. It is no longer loaded again once there is room.
+    WasPreempted,
+}
+
+/// Why a model was not stopped or removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopModelError {
+    NotFound {
+        model_id: u32,
+    },
+    /// A replica could not be proven gone, so the model stays as it was.
+    StillRunning {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for StopModelError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { model_id } => write!(formatter, "Model ID {model_id} not found"),
+            Self::StillRunning { reason } => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for StopModelError {}
+
+impl ModelRuntime {
+    /// Stop a model and keep it down until it is started again.
+    pub async fn stop_model(&self, model_id: u32) -> Result<ModelStop, StopModelError> {
+        let _lifecycle = self.models.lock_lifecycle(model_id).await;
+        // A model the idle unloader stopped is already down. Stopping it
+        // explicitly means "keep it down": cancel the reload that the next
+        // request would otherwise trigger.
+        if self.models.clear_idle_unloaded(model_id) {
+            return Ok(ModelStop::WasIdle);
+        }
+        // The same for a model that is stopped for one of a higher priority
+        // weight: without this it is loaded again as soon as there is room.
+        if self.models.clear_preempted(model_id) {
+            return Ok(ModelStop::WasPreempted);
+        }
+        if !self.models.contains_pool(model_id) {
+            return Err(StopModelError::NotFound { model_id });
+        }
+        self.stop_model_and_replicas(model_id)
+            .map_err(|reason| StopModelError::StillRunning { reason })?;
+        Ok(ModelStop::Stopped)
+    }
+
+    /// Stop the model that `model_id` names, or is a replica of, and forget
+    /// it. Returns the ID of the model that was removed.
+    pub async fn remove_model(&self, model_id: u32) -> Result<u32, StopModelError> {
+        let registry = self.models.registry();
+        let base_model_id = registry
+            .get(model_id)
+            .ok_or(StopModelError::NotFound { model_id })?
+            .base_model_id;
+        let _lifecycle = self.models.lock_lifecycle(base_model_id).await;
+        let replicas = self
+            .stop_model_and_replicas(base_model_id)
+            .map_err(|reason| StopModelError::StillRunning { reason })?;
+        self.models.remove(base_model_id);
+        for replica in replicas {
+            registry.unregister(replica.id);
+        }
+        Ok(base_model_id)
+    }
 }
 
 /// How the replicas of a model that is stopped end.
@@ -24,8 +103,8 @@ enum Release {
 /// Stop every runtime replica for one logical model and retain its registry
 /// entries and package path so it can be started again.
 ///
-/// Callers must hold the model's lifecycle lock. Both the stop and remove HTTP
-/// paths delegate here so pool teardown, KV detachment, and registry status
+/// Callers must hold the model's lifecycle lock. Both a stop and a removal
+/// delegate here so pool teardown, KV detachment, and registry status
 /// transitions cannot drift apart.
 pub(crate) fn stop_model_and_replicas(
     base_model_id: u32,
@@ -130,6 +209,7 @@ mod tests {
         MemoryAdmissionFailure, MemoryAllocationClass, MemoryClaim, MemoryDomain, MemoryLease,
         MemoryOwner, MemoryPlan, ModelPriorityLease,
     };
+    use crate::runtime::model::load_plan::{ModelLoadDefaults, ModelLoadOptions, ModelLoadPlanner};
     use crate::runtime::model::manager::MemoryReclaimConfig;
     use crate::runtime::model::reclaim::{
         has_room_for, reclaim_for_load, AdmissionReclaim, LoadReclaim,
@@ -350,6 +430,91 @@ mod tests {
             PathBuf::from(format!("/tmp/model-{model_id}.aimod")),
             Arc::new(pool),
             Vec::new(),
+        );
+    }
+
+    fn runtime_for(models: &Arc<ModelManager>, resources: &Arc<RuntimeResources>) -> ModelRuntime {
+        let planner = ModelLoadPlanner::new(
+            Arc::new(test_device_info()),
+            ModelLoadDefaults {
+                batch_size: 1,
+                scheduler_queue_size: 1,
+                scheduler_max_micro_batch: 1,
+                scheduler_queue_delay_ms: 0,
+                options: ModelLoadOptions::new("data-parallel", 1),
+            },
+        );
+        let metrics =
+            kapsl_monitor::metrics::KapslMetrics::new(&Arc::new(prometheus::Registry::new()));
+        ModelRuntime::new(
+            Arc::new(planner),
+            Arc::clone(resources),
+            Arc::clone(models),
+            metrics,
+        )
+    }
+
+    /// Stopping a model that gave up its memory keeps it down: the runtime
+    /// no longer loads it again once there is room.
+    #[tokio::test]
+    async fn stopping_a_preempted_model_keeps_it_down() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let runtime = runtime_for(&models, &resources);
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+        assert_eq!(models.preempted_by(1), Some(9));
+
+        assert_eq!(runtime.stop_model(1).await, Ok(ModelStop::WasPreempted));
+
+        assert_eq!(models.preempted_by(1), None);
+        assert!(models.preempted_models().is_empty());
+        assert_eq!(
+            runtime.stop_model(1).await,
+            Err(StopModelError::NotFound { model_id: 1 })
+        );
+        assert_eq!(
+            models.registry().get(1).unwrap().status,
+            ModelStatus::Inactive
+        );
+    }
+
+    /// A replica that cannot be proven gone keeps its model loaded and
+    /// listed, whether the model is stopped or removed.
+    #[tokio::test]
+    async fn a_model_with_a_replica_that_still_runs_is_not_stopped_or_removed() {
+        use crate::runtime::resources::ScriptedPackHost;
+
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 7, 1, room / 8);
+        let host = Arc::new(ScriptedPackHost::default());
+        resources.install_pack_host(host.clone()).unwrap();
+        let runtime = runtime_for(&models, &resources);
+        *host.tear_down_error.lock().unwrap() = Some("the adapter is still running".to_string());
+
+        let still_running = StopModelError::StillRunning {
+            reason: "replica 0 of model 7 (process) could not be torn down: \
+                     the adapter is still running"
+                .to_string(),
+        };
+        assert_eq!(runtime.stop_model(7).await, Err(still_running.clone()));
+        assert_eq!(runtime.remove_model(7).await, Err(still_running));
+        assert!(models.contains_pool(7));
+        assert_eq!(
+            models.registry().get(7).unwrap().status,
+            ModelStatus::Active
+        );
+
+        *host.tear_down_error.lock().unwrap() = None;
+        assert_eq!(runtime.remove_model(7).await, Ok(7));
+        assert!(!models.contains_pool(7));
+        assert!(models.registry().get(7).is_none());
+        assert_eq!(
+            runtime.remove_model(7).await,
+            Err(StopModelError::NotFound { model_id: 7 })
         );
     }
 
