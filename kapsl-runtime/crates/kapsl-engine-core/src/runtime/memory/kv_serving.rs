@@ -23,7 +23,8 @@ const MAX_SHRINK_IDLE_SECONDS: u64 = 3600;
 /// holds what its sequences use, and grows and shrinks while the model runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LiveResize {
-    /// Nothing. A pool the engine keeps itself has a fixed size. A backend
+    /// Nothing. Memory the engine keeps itself is elastic where the device
+    /// can hold elastic pools (`MemoryAuthority::engine_kv_resize`). A backend
     /// that registers its own pool chooses, and the engine resizes one that
     /// can be resized.
     #[default]

@@ -1323,7 +1323,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
             overrides.iter().map(|text| text.parse().unwrap()).collect();
         let model = package(metadata);
         let settings = PackSettings::for_pack(&model, &gamma, &overrides).unwrap();
-        kv_serving_for(&model, &gamma, &settings).map(|kv| (kv, settings))
+        kv_serving_for(&model, &gamma).map(|kv| (kv, settings))
     };
     let kv_of = |metadata: &str, overrides: &[&str]| read(metadata, overrides).unwrap().0;
     let on = |live_resize: KvLiveResize| KvServing {
@@ -1405,10 +1405,7 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
     });
     let model = package("serving:\n  kv:\n    live_resize: true\n");
     let settings = PackSettings::for_pack(&model, &plain, &[]).unwrap();
-    assert_eq!(
-        kv_serving_for(&model, &plain, &settings),
-        Ok(KvServing::default())
-    );
+    assert_eq!(kv_serving_for(&model, &plain), Ok(KvServing::default()));
     assert!(settings.is_empty());
 
     // One that gets all its device memory from the engine keeps the switch
@@ -1425,13 +1422,17 @@ fn the_engine_s_kv_settings_come_from_their_own_section() {
         manifest["capabilities"]["kv_participation"] = json!(false);
         manifest["memory_behavior"]["device_allocation"] = json!("host");
     });
-    let kept = |task: &str| {
-        let mut model = package("serving:\n  kv:\n    live_resize: true\n");
+    let kept = |task: &str, live_resize: bool| {
+        let mut model = package(&format!(
+            "serving:\n  kv:\n    live_resize: {live_resize}\n"
+        ));
         model.task = Some(task.to_string());
-        kv_serving_for(&model, &governed, &settings).unwrap()
+        kv_serving_for(&model, &governed).unwrap()
     };
-    assert_eq!(kept("embed"), on(KvLiveResize::default()));
-    assert_eq!(kept("generate"), KvServing::default());
+    assert_eq!(kept("embed", true), on(KvLiveResize::default()));
+    // Elastic is the default, so a package that turns it off has to be heard.
+    assert_eq!(kept("embed", false), off);
+    assert_eq!(kept("generate", true), KvServing::default());
 }
 
 // --- A backend without a model ---

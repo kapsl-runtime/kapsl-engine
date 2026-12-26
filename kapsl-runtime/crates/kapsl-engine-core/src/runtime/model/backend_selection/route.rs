@@ -121,7 +121,7 @@ impl PackRouting {
             .placing(placement)
             .select(&candidates, &contract, &request, source)?;
         let settings = PackSettings::for_pack(manifest, &decision.selected.manifest, overrides)?;
-        let kv = kv_serving_for(manifest, &decision.selected.manifest, &settings)?;
+        let kv = kv_serving_for(manifest, &decision.selected.manifest)?;
         Ok(PackRoute {
             decision,
             settings,

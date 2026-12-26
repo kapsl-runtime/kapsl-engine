@@ -259,20 +259,42 @@ fn a_device_is_tried_for_elastic_kv_only_when_a_model_depends_on_it() {
         bootstrap.demand(0)
     };
     let untried = || -> bool { panic!("tried") };
-    assert!(!demand(&|_| {}).wants_implicit_pool(untried));
-    assert!(demand(&|plan| plan.mark_pool_consumer(0)).wants_implicit_pool(untried));
+    assert!(!demand(&|_| {}).resolved(untried).wants_pool);
+    let pooled = demand(&|plan| {
+        plan.mark_pool_consumer(0);
+        plan.add_pooled_allocation(0, "model", 100);
+    });
+    assert!(pooled.resolved(untried).wants_pool);
 
     let depends = |plan: &mut DeviceMemoryBootstrapPlan| {
         plan.mark_pool_consumer_without_elastic_kv(0);
     };
-    assert!(demand(&depends).wants_implicit_pool(|| false));
-    assert!(!demand(&depends).wants_implicit_pool(|| true));
+    assert!(demand(&depends).resolved(|| false).wants_pool);
+    assert!(!demand(&depends).resolved(|| true).wants_pool);
     // Another model on the device still wants the pool.
     let both = |plan: &mut DeviceMemoryBootstrapPlan| {
         depends(plan);
         plan.mark_pool_consumer(0);
     };
-    assert!(demand(&both).wants_implicit_pool(untried));
+    assert!(demand(&both).resolved(|| true).wants_pool);
+}
+
+#[test]
+fn memory_that_may_be_elastic_is_planned_in_the_pool_or_beside_it() {
+    let mut bootstrap = DeviceMemoryBootstrapPlan::default();
+    bootstrap.add_external_allocation(0, "weights", 10);
+    bootstrap.add_pooled_allocation_unless_elastic(0, "model", 300);
+    bootstrap.add_pooled_allocation_unless_elastic(0, "model", 200);
+    bootstrap.add_pooled_allocation_unless_elastic(0, "other", 50);
+    assert_eq!(bootstrap.implicit_pool_demand(0, false), Some((350, 10)));
+    // No model needs the pool.
+    assert_eq!(bootstrap.implicit_pool_demand(0, true), None);
+
+    // One that does finds the elastic memory counted beside its own.
+    bootstrap.mark_pool_consumer(0);
+    bootstrap.add_pooled_allocation(0, "pooled", 1000);
+    assert_eq!(bootstrap.implicit_pool_demand(0, true), Some((1000, 360)));
+    assert_eq!(bootstrap.implicit_pool_demand(0, false), Some((1350, 10)));
 }
 
 #[test]

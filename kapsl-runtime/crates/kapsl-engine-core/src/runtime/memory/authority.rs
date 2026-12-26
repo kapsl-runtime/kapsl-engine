@@ -312,9 +312,10 @@ impl MemoryAuthority {
             .ok_or_else(|| format!("CUDA device {device_id} has no runtime memory authority"))
     }
 
-    /// How the KV pool the engine keeps for a model of the backend `pack` on
-    /// `device_id` is resized. `None` when the model takes its KV from the
-    /// device's pool, which has a fixed size.
+    /// How the memory the engine keeps for a model of the backend `pack` on
+    /// `device_id` is resized: its KV pool, or its device memory as a whole.
+    /// `None` when the model takes it from the device's pool, which has a
+    /// fixed size.
     ///
     /// The package decides. Where it does not say, the model gets an elastic
     /// pool of its own if the device can hold one, unless the operator set

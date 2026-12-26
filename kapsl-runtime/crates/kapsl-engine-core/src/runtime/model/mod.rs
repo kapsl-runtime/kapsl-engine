@@ -42,6 +42,7 @@ pub use idle_unload::*;
 pub(crate) use lifecycle::*;
 pub use manager::*;
 pub use model_path::*;
+pub(crate) use pack_replica::device_memory_can_be_elastic;
 pub use pack_replica::{elastic_device_memory, ElasticDeviceMemory};
 pub use package_manifest::*;
 pub use reclaim::*;
