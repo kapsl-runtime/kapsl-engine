@@ -210,8 +210,17 @@ impl Engine for NativePackedEngine {
         info
     }
 
+    /// Whether the pack is healthy, without waiting for running requests: a
+    /// supervisor replaces a backend whose health checks come back late, and
+    /// a wait for the exclusive guard holds back the requests behind it.
+    ///
+    /// A pack that runs requests side by side answers beside them. Any other
+    /// pack cannot be asked while a call holds it, and a loaded one counts
+    /// as healthy then. The request's deadline ends a call that is stuck.
     fn health_check(&self) -> Result<(), EngineError> {
-        let _guard = self.instance.exclusive_guard();
+        let Some(_guard) = self.instance.try_report_guard() else {
+            return self.instance.require_loaded();
+        };
         self.instance.require_loaded()?;
         let mut error = KapslOwnedBuffer::empty();
         // SAFETY: the validated health function borrows the live handle only.

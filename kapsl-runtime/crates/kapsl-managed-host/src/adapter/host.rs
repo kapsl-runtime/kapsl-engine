@@ -2,7 +2,9 @@
 //! and gives the runtime an engine that talks to it.
 
 #[cfg(target_os = "linux")]
-use super::container::{model_mounts, ContainerGpus, ContainerLauncher, Docker};
+use super::container::{
+    engine_directories, model_mounts, remove_leftovers, ContainerGpus, ContainerLauncher, Docker,
+};
 use super::elastic_memory::ElasticPolicy;
 use super::engine::ManagedPackEngine;
 use super::gauges::ReplicaGauges;
@@ -34,6 +36,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// The directory in the engine's state directory where each engine has one
+/// named after its process ID.
+const STATE_SUBDIRECTORY: &str = "managed-packs";
+
+/// The same directory of an engine without a state directory starts like this
+/// in the system's temporary directory.
+const TEMPORARY_PREFIX: &str = "kapsl-managed-packs-";
+
+/// The directory in an engine's own directory where it notes the containers
+/// it creates.
+#[cfg(target_os = "linux")]
+const CONTAINER_NOTES: &str = "containers";
 
 /// Runs every managed pack of this engine: one adapter per replica, as a
 /// process of this system or in a container.
@@ -97,6 +112,38 @@ pub struct PreparedManagedPackHost {
 }
 
 impl ManagedPackHost {
+    /// Remove the backend containers that engines before this one left behind
+    /// when they were killed, and say so in the log. A container goes on
+    /// without its engine and keeps its GPU memory, so this belongs before
+    /// the engine reads how much of that memory is free.
+    ///
+    /// Only a container whose engine is proven gone is removed. Docker is
+    /// asked when such an engine noted a container in `state_dir` or in the
+    /// system's temporary directory, and when `runs_containers` says that
+    /// this engine is about to need Docker itself. This blocks until the
+    /// containers are gone or Docker's deadlines have passed.
+    pub fn remove_leftover_containers(state_dir: Option<&Path>, runs_containers: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut engines = engine_directories(&std::env::temp_dir(), TEMPORARY_PREFIX, true);
+            if let Some(state_dir) = state_dir {
+                engines.extend(engine_directories(
+                    &state_dir.join(STATE_SUBDIRECTORY),
+                    "",
+                    false,
+                ));
+            }
+            let notes: Vec<PathBuf> = engines
+                .iter()
+                .map(|engine| engine.join(CONTAINER_NOTES))
+                .collect();
+            remove_leftovers(&Docker::default(), &notes, runs_containers);
+        }
+        // Containers run on Linux only.
+        #[cfg(not(target_os = "linux"))]
+        let _ = (state_dir, runs_containers);
+    }
+
     /// A host whose adapters run below `state_dir`, the engine's state
     /// directory, or below the system's temporary directory without one.
     /// The host creates its directory when it starts its first adapter.
@@ -158,8 +205,8 @@ impl ManagedPackHost {
             .transpose()
             .map_err(|error| format!("resolve the engine's state directory: {error}"))?;
         let runtime_root = match &state_dir {
-            Some(state_dir) => state_dir.join("managed-packs").join(process.to_string()),
-            None => std::env::temp_dir().join(format!("kapsl-managed-packs-{process}")),
+            Some(state_dir) => state_dir.join(STATE_SUBDIRECTORY).join(process.to_string()),
+            None => std::env::temp_dir().join(format!("{TEMPORARY_PREFIX}{process}")),
         };
         let control_socket = match kv {
             Some((Some(requested), _)) => requested.to_path_buf(),
@@ -270,7 +317,6 @@ impl ManagedPackHost {
             )?),
         };
         let mut labels = vec![
-            ("ai.kapsl.engine-pid", std::process::id().to_string()),
             ("ai.kapsl.model", replica.model_id.to_string()),
             ("ai.kapsl.replica", replica.replica_id.to_string()),
         ];
@@ -285,6 +331,7 @@ impl ManagedPackHost {
             model: model_mounts(replica.model_path, &replica.manifest.model_file),
             gpus,
             labels,
+            notes: self.runtime_root.join(CONTAINER_NOTES),
         }))
     }
 

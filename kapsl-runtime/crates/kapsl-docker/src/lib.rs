@@ -37,6 +37,21 @@ pub enum ContainerState {
     Exited(i32),
 }
 
+/// A container as Docker lists it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedContainer {
+    pub id: String,
+    pub name: String,
+    /// Docker's word for its state, such as `running` or `exited`.
+    pub state: String,
+    /// The values of the labels that were asked for, in that order. A label
+    /// the container does not have is empty.
+    pub labels: Vec<String>,
+}
+
+/// What a call says when there is no `docker` to run.
+const NOT_FOUND: &str = "the pack runs in a container, and `docker` was not found on the PATH";
+
 /// Runs `docker` commands.
 #[derive(Clone, Debug)]
 pub struct Docker {
@@ -128,10 +143,49 @@ impl Docker {
     }
 
     /// Remove a container that was never started, as far as possible.
-    pub fn discard(&self, container: &str) {
-        if let Err(error) = self.query(&["rm", "--force", "--volumes", container]) {
-            log::debug!("removing the unused container {container}: {error}");
+    /// Returns whether Docker has no such container now.
+    pub fn discard(&self, container: &str) -> bool {
+        match self.query(&["rm", "--force", "--volumes", container]) {
+            Ok(_) => true,
+            Err(error) => {
+                log::debug!("removing the unused container {container}: {error}");
+                error == NOT_FOUND || error.to_ascii_lowercase().contains("no such container")
+            }
         }
+    }
+
+    /// The containers, in whatever state, that have the label `label`, with
+    /// the values of `labels`.
+    pub fn labelled(&self, label: &str, labels: &[&str]) -> Result<Vec<ListedContainer>, String> {
+        let filter = format!("label={label}");
+        let mut format = "{{.ID}}\t{{.Names}}\t{{.State}}".to_string();
+        for label in labels {
+            format.push_str(&format!("\t{{{{.Label \"{label}\"}}}}"));
+        }
+        let output = self.query(&[
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--format",
+            &format,
+        ])?;
+        output
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\t').map(str::to_string);
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(id), Some(name), Some(state)) if !id.is_empty() => Ok(ListedContainer {
+                        id,
+                        name,
+                        state,
+                        labels: fields.collect(),
+                    }),
+                    _ => Err(format!("`docker ps` answered {line:?}")),
+                }
+            })
+            .collect()
     }
 
     /// Whether Docker has the image. `docker image inspect` fails alike for
@@ -196,9 +250,7 @@ fn run(mut command: Command, deadline: Duration) -> Result<String, String> {
         .process_group(0)
         .spawn()
         .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => {
-                "the pack runs in a container, and `docker` was not found on the PATH".to_string()
-            }
+            io::ErrorKind::NotFound => NOT_FOUND.to_string(),
             _ => format!("cannot run {action}: {error}"),
         })?;
     let output = read_in_background(child.stdout.take().expect("stdout was piped"));
