@@ -467,6 +467,7 @@ impl ElasticKvPools {
             let backing = TestRange {
                 base: backing.next_base(),
                 shared: backing.clone(),
+                mapped: AtomicUsize::new(0),
             };
             pools.create_ranges(request, MemoryDomain::Host, GRANULARITY, |_, _| {
                 Ok(Box::new(backing) as Box<dyn super::ElasticKvBacking>)
@@ -511,15 +512,22 @@ impl ElasticTestBacking {
 struct TestRange {
     shared: ElasticTestBacking,
     base: usize,
+    /// Bytes mapped now, which the CUDA backing needs to know its address.
+    mapped: AtomicUsize,
 }
 
 #[cfg(any(test, feature = "test-util"))]
 impl super::ElasticKvBacking for TestRange {
     fn base_address(&self) -> Result<usize, String> {
+        // Like the CUDA backing, which has no address while nothing is mapped.
+        if self.mapped.load(Ordering::Acquire) == 0 {
+            return Err("GPU backing is not ready; initialization or cleanup is incomplete".into());
+        }
         Ok(self.base)
     }
 
-    fn grow_to(&self, _target_bytes: usize) -> Result<(), super::ElasticGrowError> {
+    fn grow_to(&self, target_bytes: usize) -> Result<(), super::ElasticGrowError> {
+        self.mapped.store(target_bytes, Ordering::Release);
         Ok(())
     }
 
@@ -527,7 +535,8 @@ impl super::ElasticKvBacking for TestRange {
         Ok(())
     }
 
-    unsafe fn release_tail(&self, _target_bytes: usize) -> Result<(), String> {
+    unsafe fn release_tail(&self, target_bytes: usize) -> Result<(), String> {
+        self.mapped.store(target_bytes, Ordering::Release);
         Ok(())
     }
 

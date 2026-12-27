@@ -286,7 +286,12 @@ fn elastic_memory(
         resources
             .memory()
             .engine_kv_resize(replica.kv.live_resize, &manifest.backend, device_id);
-    elastic_device_memory(manifest, replica.manifest, replica.settings, live_resize)
+    elastic_device_memory(manifest, replica.manifest, replica.settings, live_resize).map(|memory| {
+        ElasticDeviceMemory {
+            declared_by_package: replica.kv.live_resize.on().is_some(),
+            ..memory
+        }
+    })
 }
 
 /// The engine-owned KV pools of a replica whose pack takes its KV memory

@@ -231,7 +231,11 @@ impl ElasticKvPool {
     /// Device address of block 0. Block `n` starts `n * bytes_per_block`
     /// above it, mapped or not.
     pub fn base_address(&self) -> usize {
-        self.region.base_address()
+        // The floor of a KV pool is at least one block ([`pool_extent`]), so
+        // the region read the address when it mapped it.
+        self.region
+            .base_address()
+            .expect("an elastic KV pool maps a floor when it opens")
     }
 
     pub fn max_blocks(&self) -> usize {
