@@ -328,9 +328,13 @@ pub(super) fn build_model_load_plan(
         )
     })?;
     // The files an earlier load of the model unpacked, the manifest
-    // included, while the archive is unchanged.
-    let unpacked = unpacked.filter(|package| package.still_serves(&absolute_path));
-    let manifest_source = unpacked.map_or(absolute_path.as_path(), |package| package.root());
+    // included, while the archive is unchanged. Checked once: the manifest
+    // and the load below follow the same answer.
+    let kept = crate::runtime::model::UnpackedPackage::check(unpacked, &absolute_path);
+    let manifest_source = match &kept {
+        crate::runtime::model::KeptPackage::Serves(package) => package.root(),
+        _ => absolute_path.as_path(),
+    };
     let policy_manifest = inspect_serving_manifest(manifest_source).map_err(|error| {
         format!(
             "Failed to inspect serving backend policy for model {} replica {}: {}",
@@ -344,7 +348,7 @@ pub(super) fn build_model_load_plan(
         model_file: model_file_path,
         read: package_read,
         unpacked,
-    } = resolve_package_loader(&absolute_path, base_model_id, unpacked)?;
+    } = resolve_package_loader(&absolute_path, base_model_id, kept)?;
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
     // backend, pack download or memory lease. The typed error is not a memory
