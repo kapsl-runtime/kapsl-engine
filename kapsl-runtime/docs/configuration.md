@@ -435,8 +435,7 @@ pooled model targets the device.
 
 A model is pooled when its route allocates from the runtime pool: GGUF on the
 signed `llama-cpp/cuda12` pack (KV, when its KV pool is
-[not elastic](#elastic-llamacpp-kv)), native
-SafeTensors models, ONNX on a signed `onnx/tensorrt10` pack, or on
+[not elastic](#elastic-llamacpp-kv)), ONNX on a signed `onnx/tensorrt10` pack, or on
 `onnx/cuda12` when its memory is [not elastic](#elastic-onnx-memory), and a
 model on any other native backend pack for an accelerator whose manifest
 declares `capabilities.governed_device_allocator`, under the same conditions.

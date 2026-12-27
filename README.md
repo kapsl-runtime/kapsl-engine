@@ -2,18 +2,34 @@
 
 `kapsl-engine` is the runtime repository in the Kapsl split-repo layout.
 
-This repo owns the `kapsl` runtime CLI and the server above.
+This repo owns the `kapsl` command line and the inference server.
+Shared Rust libraries are maintained in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk).
+The runtime binary depends on those crates through normal Cargo dependencies.
 
 The runtime serves an OpenAI-compatible API at `/v1` alongside its native
 `/api` routes, so existing OpenAI clients work by changing only their base URL.
 See [`docs/openai-compatible-api.md`](docs/openai-compatible-api.md).
 
-Online runs resolve, verify, and cache a required lazy backend automatically:
+## Quickstart
 
 ```bash
-curl -fsSL https://downloads.kapsl.net/install-beta.sh | sh
-kapsl run model.aimod
+curl -fsSL https://downloads.kapsl.net/install.sh | sh   # Linux and macOS
+kapsl pull qwen3-4b                                      # saves ./qwen3-4b.aimod
+kapsl run ./qwen3-4b.aimod
 ```
+
+`kapsl pull` may open a browser login. The first run downloads and verifies the
+backend the model needs, then serves on `http://127.0.0.1:9095`. In another
+shell:
+
+```bash
+kapsl chat
+```
+
+The [CLI quickstart](docs/kapsl-cli-quickstart.md) covers Windows, CUDA, your
+own GGUF models and the OpenAI-compatible API.
+
+## Backend packs
 
 Every model runs on a signed backend pack from the verified lazy cache: ONNX
 Runtime and llama.cpp packs (CPU on Linux x86_64 and arm64, macOS arm64 and
@@ -44,9 +60,6 @@ the option does not enable `file://` artifacts in ordinary runtime startup.
 
 See [Lazy Backend Packs](kapsl-runtime/docs/backend-packs.md) for the trust,
 cache, administration, and cross-target bundle model.
-
-Shared Rust libraries are maintained in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk).
-The runtime binary depends on those crates through normal Cargo dependencies.
 
 ## Repository Layout
 
