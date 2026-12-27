@@ -31,6 +31,8 @@ struct Recorded {
     /// The `(offset, bytes)` the test holds. None may lose its memory.
     live: Vec<(usize, usize)>,
     faults: Faults,
+    /// Bytes mapped each time the address was read.
+    address_reads: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -44,6 +46,15 @@ impl FakeBacking {
 
 impl ElasticKvBacking for FakeBacking {
     fn base_address(&self) -> Result<usize, String> {
+        // Like the CUDA backing, which has no address while nothing is mapped.
+        let mut recorded = self.0.lock();
+        let mapped = recorded.segments.last().copied().unwrap_or(0);
+        recorded.address_reads.push(mapped);
+        if mapped == 0 {
+            return Err(
+                "GPU backing is not ready; initialization or cleanup is incomplete".to_string(),
+            );
+        }
         Ok(BASE)
     }
 
@@ -175,6 +186,56 @@ fn a_floor_stays_mapped() {
     pool.free(address).unwrap();
     assert_eq!(pool.trim_to_bytes(0).unwrap(), 4 * MIB);
     release(&pool);
+}
+
+#[test]
+fn a_floor_is_mapped_before_the_address_is_read() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024 * MIB, 3 * MIB);
+    assert_eq!(fixture.backing.0.lock().address_reads, vec![4 * MIB]);
+    assert_eq!(pool.allocate(100, 64).unwrap(), BASE);
+    release(&pool);
+}
+
+#[test]
+fn a_pool_without_a_floor_reads_its_address_once_something_is_mapped() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024 * MIB, 0);
+    // Opening asks for no address: there is nothing mapped to have one.
+    assert!(fixture.backing.0.lock().address_reads.is_empty());
+    assert_eq!(pool.allocate(100, 64).unwrap(), BASE);
+    assert_eq!(
+        fixture.backing.0.lock().address_reads.last(),
+        Some(&MIN_GROWTH_STEP_BYTES)
+    );
+    // Nothing was handed out at an address the pool does not know.
+    assert!(pool
+        .free(BASE + MIB)
+        .unwrap_err()
+        .contains("had not handed out"));
+    release(&pool);
+}
+
+#[test]
+fn a_pool_without_a_floor_keeps_its_address_when_it_gives_everything_back() {
+    let fixture = Fixture::new(512 * MIB);
+    let pool = fixture.pool(1024 * MIB, 0);
+    // Before anything is mapped, no address was handed out.
+    assert!(pool.free(BASE).unwrap_err().contains("had not handed out"));
+    // Room for a request maps before the first allocation.
+    let room = pool.hold_room(8 * MIB).unwrap();
+    assert!(pool.mapped_bytes() >= 8 * MIB);
+    drop(room);
+    assert_eq!(pool.trim_to_bytes(0).unwrap(), 0);
+    assert_eq!((fixture.backing.mapped(), fixture.charged()), (0, 0));
+    // The pool grows again from nothing and shrinks again.
+    let address = pool.allocate(MIB, 256).unwrap();
+    assert_eq!(address, BASE);
+    assert_eq!(pool.free(address).unwrap(), MIB);
+    assert_eq!(pool.trim_to_bytes(0).unwrap(), 0);
+    assert_eq!((fixture.backing.mapped(), fixture.charged()), (0, 0));
+    release(&pool);
+    assert_eq!(fixture.charged(), 0);
 }
 
 #[test]

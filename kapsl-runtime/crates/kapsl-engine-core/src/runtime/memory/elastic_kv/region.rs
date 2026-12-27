@@ -18,7 +18,7 @@ use crate::runtime::memory::{
     MemoryDomain, MemoryLease, MemoryOwner, MemoryPlan,
 };
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::sync::{mpsc, Notify};
 
@@ -63,7 +63,10 @@ pub(super) struct RegionSpec {
 
 pub(super) struct ElasticRegion {
     pub(super) spec: RegionSpec,
-    base_address: usize,
+    /// Address of byte 0. Known at open when the region maps a floor. A
+    /// region without one has no address to ask for until its first
+    /// segment is mapped, so it is read then ([`Self::base_address`]).
+    base_address: OnceLock<usize>,
     backing: Box<dyn ElasticKvBacking>,
 }
 
@@ -142,7 +145,13 @@ impl ElasticRegion {
         } else {
             backing.grow_to(floor_bytes).map_err(|error| error.message)
         };
-        let base_address = match floor.and_then(|()| backing.base_address()) {
+        // With no floor nothing is mapped yet, and the backing has no address
+        // to give before it is.
+        let base = floor.and_then(|()| match floor_bytes {
+            0 => Ok(None),
+            _ => backing.base_address().map(Some),
+        });
+        let base_address = match base {
             Ok(base_address) => base_address,
             Err(error) => {
                 // SAFETY: nothing in this region has been handed out.
@@ -174,7 +183,7 @@ impl ElasticRegion {
         };
         let region = Self {
             spec,
-            base_address,
+            base_address: base_address.map_or_else(OnceLock::new, OnceLock::from),
             backing,
         };
         Ok((region, state))
@@ -185,9 +194,32 @@ impl ElasticRegion {
         format!("{} {}", self.spec.noun, self.spec.id)
     }
 
-    /// Address of byte 0, fixed for the life of the region.
-    pub(super) fn base_address(&self) -> usize {
-        self.base_address
+    /// Address of byte 0, fixed for the life of the region. An error while
+    /// nothing of a region without a floor has been mapped; it is kept once
+    /// read, so that it stays known when the region gives everything back.
+    pub(super) fn base_address(&self) -> Result<usize, String> {
+        if let Some(address) = self.base_address.get() {
+            return Ok(*address);
+        }
+        let address = self
+            .backing
+            .base_address()
+            .map_err(|error| format!("{} has no address yet: {error}", self.name()))?;
+        Ok(*self.base_address.get_or_init(|| address))
+    }
+
+    /// Address of byte 0, mapping the first `bytes` of a region that has
+    /// nothing mapped yet to have one.
+    pub(super) fn base_address_mapped(
+        &self,
+        state: &mut RegionState,
+        bytes: usize,
+    ) -> Result<usize, String> {
+        if let Ok(address) = self.base_address() {
+            return Ok(address);
+        }
+        self.map_to(state, bytes)?;
+        self.base_address()
     }
 
     pub(super) fn check_open(&self, state: &RegionState) -> Result<(), String> {

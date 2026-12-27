@@ -1481,7 +1481,8 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         elastic(&limited, &embedding, on),
         Some(ElasticDeviceMemory {
             max_runs: 3,
-            policy
+            policy,
+            declared_by_package: false
         })
     );
     // The pack's own default when the settings do not set the number.
@@ -1497,7 +1498,8 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         elastic(&other, &embedding, on),
         Some(ElasticDeviceMemory {
             max_runs: usize::MAX,
-            policy
+            policy,
+            declared_by_package: false
         })
     );
 

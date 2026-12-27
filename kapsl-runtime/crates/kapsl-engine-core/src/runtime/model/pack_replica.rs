@@ -217,6 +217,10 @@ pub struct ElasticDeviceMemory {
     /// The most runs the backend has at once.
     pub max_runs: usize,
     pub policy: ElasticKvPolicy,
+    /// Whether the package turned it on (`metadata.serving.kv.live_resize`),
+    /// and not the engine's default for the device. For messages only.
+    /// [`elastic_device_memory`] leaves it `false`: it does not know.
+    pub declared_by_package: bool,
 }
 
 /// Whether the device memory of the model of `manifest` on `pack` can be
@@ -255,6 +259,7 @@ pub fn elastic_device_memory(
         policy: ElasticKvPolicy {
             shrink_idle: live_resize.shrink_idle,
         },
+        declared_by_package: false,
     })
 }
 

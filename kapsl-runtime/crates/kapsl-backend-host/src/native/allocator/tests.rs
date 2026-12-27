@@ -956,3 +956,23 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
         }
     }
 }
+
+#[test]
+fn a_refused_elastic_start_names_who_turned_elastic_memory_on() {
+    use crate::native::allocator::elastic_refusal;
+    let set = elastic_refusal(true, 0, "onnx", "no room");
+    assert!(
+        set.starts_with("the package turns elastic memory on"),
+        "{set}"
+    );
+    assert!(set.ends_with("but device 0 cannot hold it for the native onnx pack: no room"));
+
+    let default = elastic_refusal(false, 1, "onnx", "no room");
+    assert!(!default.contains("the package turns"), "{default}");
+    assert!(
+        default.contains("on for this model by default"),
+        "{default}"
+    );
+    assert!(default.contains("live_resize: false"), "{default}");
+    assert!(default.ends_with("but device 1 cannot hold it for the native onnx pack: no room"));
+}

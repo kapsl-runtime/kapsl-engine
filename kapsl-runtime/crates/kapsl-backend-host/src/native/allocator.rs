@@ -199,6 +199,22 @@ pub(super) struct NativeBackendHost {
     kv: Option<NativeKvHost>,
 }
 
+/// Why a model whose device memory is elastic did not start: the package
+/// asked for it, or the engine turns it on where the package says nothing.
+fn elastic_refusal(
+    declared_by_package: bool,
+    device_id: u32,
+    backend: &str,
+    error: &str,
+) -> String {
+    let cause = if declared_by_package {
+        "the package turns elastic memory on (metadata.serving.kv.live_resize)".to_string()
+    } else {
+        "elastic memory is on for this model by default (the package can turn it off with metadata.serving.kv.live_resize: false)".to_string()
+    };
+    format!("{cause}, but device {device_id} cannot hold it for the native {backend} pack: {error}")
+}
+
 impl NativeBackendHost {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -247,9 +263,7 @@ impl NativeBackendHost {
                         policy: elastic.policy,
                     })
                     .map_err(|error| {
-                        format!(
-                            "the package turns elastic memory on (metadata.serving.kv.live_resize), but device {device_id} cannot hold it for the native {backend} pack: {error}"
-                        )
+                        elastic_refusal(elastic.declared_by_package, device_id, backend, &error)
                     })?;
                 Arc::new(ElasticAllocator {
                     memory,
