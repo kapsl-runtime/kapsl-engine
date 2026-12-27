@@ -445,8 +445,6 @@ impl ModelRuntime {
         )?;
         let package = started.elapsed();
         let package_read = plan.package_read();
-        self.models
-            .keep_unpacked_package(model_id, plan.unpacked_package().cloned());
         let loaded = self.load_prepared_model(plan).await?;
         // Package preparation is part of what a reload costs.
         let took = started.elapsed();
@@ -466,6 +464,11 @@ impl ModelRuntime {
         plan: ModelLoadPlan,
     ) -> Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError> {
         let model_id = plan.base_model_id();
+        // A plan made outside `load_model`, for a model that starts with the
+        // engine, unpacked the archive too. Its first wake reads that
+        // unpack instead of making another.
+        self.models
+            .keep_unpacked_package(model_id, plan.unpacked_package().cloned());
         // Memory pressure stops no model while this runs.
         let load = self.models.begin_load(model_id);
         #[cfg(feature = "gpu-device-pool")]

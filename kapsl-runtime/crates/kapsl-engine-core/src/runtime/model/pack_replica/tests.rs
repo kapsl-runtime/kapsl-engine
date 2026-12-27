@@ -9,6 +9,7 @@ use crate::runtime::model::load_plan::{
 };
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
+use crate::runtime::model::PackageRead;
 use crate::runtime::model::{
     BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, PackCatalog,
     PackRouting, PackSelection,
@@ -1275,6 +1276,30 @@ fn runtime_on(
     let models = ModelManager::new(Arc::new(kapsl_core::ModelRegistry::new()));
     let runtime = ModelRuntime::new(planner.clone(), resources, models.clone(), metrics());
     (runtime, planner, models)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_model_records_its_unpacked_package_for_its_first_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let catalog = ScriptedCatalog::new(vec![pack("fake-managed", "managed", "cpu", |_| {})]);
+    let (runtime, planner, models) = runtime_on(&device_info, catalog);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    assert_eq!(plan.package_read(), PackageRead::Unpacked);
+    assert!(models.unpacked_package(MODEL_ID).is_none());
+    let (pool, handles) = runtime.load_prepared_model(plan).await.unwrap();
+    models.install_loaded(MODEL_ID, model.clone(), pool, handles);
+
+    let kept = models.unpacked_package(MODEL_ID);
+    assert!(kept.is_some(), "the load recorded where it unpacked");
+    let wake = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &model, None, kept.as_ref())
+        .unwrap();
+    assert_eq!(wake.package_read(), PackageRead::Reused);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
