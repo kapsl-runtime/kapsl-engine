@@ -296,17 +296,25 @@ impl Engine for RecordingEngine {
 /// model file under the name the manifest gives.
 fn package(dir: &Path, manifest: Value) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let model_file = manifest["model_file"].as_str().unwrap().to_string();
     let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("model-{number}.aimod"));
-    let encoder = flate2::write::GzEncoder::new(
-        std::fs::File::create(&path).unwrap(),
+    write_package(
+        &path,
+        manifest,
+        b"{\"kapsl_fake_model\": 1}",
         flate2::Compression::fast(),
     );
+    path
+}
+
+/// [`package`] at `path`, with `data` as the model file.
+fn write_package(path: &Path, manifest: Value, data: &[u8], compression: flate2::Compression) {
+    let model_file = manifest["model_file"].as_str().unwrap().to_string();
+    let encoder = flate2::write::GzEncoder::new(std::fs::File::create(path).unwrap(), compression);
     let mut builder = tar::Builder::new(encoder);
     for (name, data) in [
         ("metadata.json", serde_json::to_vec(&manifest).unwrap()),
-        (model_file.as_str(), b"{\"kapsl_fake_model\": 1}".to_vec()),
+        (model_file.as_str(), data.to_vec()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_path(name).unwrap();
@@ -322,7 +330,6 @@ fn package(dir: &Path, manifest: Value) -> PathBuf {
         .unwrap()
         .flush()
         .unwrap();
-    path
 }
 
 /// The manifest of a model in the made-up format, with `serving` as its
@@ -1826,4 +1833,57 @@ fn a_pack_without_the_setting_has_one_run_for_each_core_up_to_its_maximum() {
         Some(cores)
     );
     assert_eq!(runs(Value::Null, nine), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewritten_archive_is_planned_from_a_fresh_unpack() {
+    use crate::runtime::model::PackageRead;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("model.aimod");
+    let manifest = fake_model(json!({ "backend": "fake-managed" }));
+    let none = flate2::Compression::none();
+    write_package(
+        &archive,
+        manifest.clone(),
+        b"{\"kapsl_fake_model\": 1}",
+        none,
+    );
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+
+    let first = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &archive, None)
+        .unwrap();
+    assert_eq!(first.package_read(), PackageRead::Unpacked);
+    let kept = first
+        .unpacked_package()
+        .cloned()
+        .expect("the package is kept");
+    drop(first);
+    let again = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &archive, None, Some(&kept))
+        .unwrap();
+    assert_eq!(again.package_read(), PackageRead::Reused);
+    drop(again);
+
+    let modified = std::fs::metadata(&archive).unwrap().modified().unwrap();
+    let length = std::fs::metadata(&archive).unwrap().len();
+    write_package(&archive, manifest, b"{\"kapsl_fake_model\": 2}", none);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let metadata = std::fs::metadata(&archive).unwrap();
+    assert_eq!(
+        (metadata.len(), metadata.modified().unwrap()),
+        (length, modified)
+    );
+
+    let rewritten = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &archive, None, Some(&kept))
+        .unwrap();
+    assert_eq!(rewritten.package_read(), PackageRead::Unpacked);
 }
