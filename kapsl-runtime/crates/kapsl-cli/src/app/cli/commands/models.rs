@@ -42,8 +42,8 @@ pub(crate) struct AddModelCommandArgs {
 
     /// Backend to serve the new model(s) with, in place of the package's
     /// metadata.serving.backend: auto, llama_cpp, vllm, sglang, or another
-    /// backend by pack id. vllm and sglang also need the runtime to have
-    /// started with such a model.
+    /// backend by pack id. vllm and sglang also need a runtime that started
+    /// with a model on either of them, or with --kv-control-socket.
     #[arg(long, value_name = "BACKEND", value_parser = ServingBackendArg::parse)]
     pub(crate) serving_backend: Option<ServingBackendArg>,
 
