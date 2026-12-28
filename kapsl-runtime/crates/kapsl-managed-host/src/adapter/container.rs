@@ -14,6 +14,8 @@ mod gpus;
 mod leftovers;
 mod model_files;
 
+#[cfg(test)]
+pub(super) use gpus::cuda_device;
 pub(crate) use gpus::ContainerGpus;
 pub(crate) use kapsl_docker::Docker;
 pub(crate) use leftovers::{engine_directories, remove_leftovers};
@@ -52,6 +54,9 @@ pub(crate) struct ContainerLauncher {
     pub(crate) model: Vec<Mount>,
     /// The replica's GPUs. `None` runs without one.
     pub(crate) gpus: Option<ContainerGpus>,
+    /// The socket of the engine's KV control plane, for a pack whose
+    /// backend takes its KV memory from the engine.
+    pub(crate) kv_control_socket: Option<PathBuf>,
     /// What a person finds the container by, next to the labels that say
     /// which engine created it.
     pub(crate) labels: Vec<(&'static str, String)>,
@@ -164,6 +169,13 @@ impl ContainerLauncher {
             create.args(["--mount", &mount.argument(true)?]);
         }
         create.args(["--mount", &working_dir.argument(false)?]);
+        // The backend asks for its KV memory here, and gets it as file
+        // descriptors that come over this socket. Connecting needs no write
+        // to the file system, and a container that could write might change
+        // who else may connect.
+        if let Some(socket) = &self.kv_control_socket {
+            create.args(["--mount", &Mount::same_path(socket).argument(true)?]);
+        }
         if let Some(bytes) = self.shm_bytes {
             create.args(["--shm-size", &bytes.to_string()]);
         }

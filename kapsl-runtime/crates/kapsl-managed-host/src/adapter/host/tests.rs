@@ -1348,6 +1348,7 @@ async fn a_backend_can_take_its_kv_memory_from_the_engine() {
         json!({
             "kapsl_control_endpoint": format!("unix://{}", socket.display()),
             "kapsl_participant_id": BASE,
+            "kapsl_memory_domains": [{ "kind": "host" }],
             "lease_ttl_ms": 30_000,
             "target_concurrency": 1
         })
