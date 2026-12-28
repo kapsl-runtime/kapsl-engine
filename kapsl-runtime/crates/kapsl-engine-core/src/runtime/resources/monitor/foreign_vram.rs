@@ -18,9 +18,11 @@ use sysinfo::{Pid, System};
 ///
 /// Shells out to `nvidia-smi` once, to enumerate running compute apps. That
 /// query reports a GPU's UUID, not its index, so `uuid_to_index` (see
-/// [`gpu_uuid_index`]) bridges the two. Our own PID is excluded. Returns an
-/// empty map on any failure so callers treat "no signal" as "no co-tenant" and
-/// default, single-tenant behavior is unchanged.
+/// [`gpu_uuid_index`]) bridges the two. Kapsl's own processes are excluded (see
+/// [`is_kapsl_process`]); `own_containers` are the full IDs of the containers
+/// it runs backends in. Returns an empty map on any failure so callers treat
+/// "no signal" as "no co-tenant" and default, single-tenant behavior is
+/// unchanged.
 ///
 /// Caveat: under CUDA MPS every client's memory is attributed to the MPS server
 /// PID, so per-process filtering collapses. In that mode callers should fall
@@ -30,6 +32,7 @@ use sysinfo::{Pid, System};
 /// run it via [`sample_foreign_vram_async`].
 pub(super) fn sample_foreign_vram(
     uuid_to_index: &HashMap<String, usize>,
+    own_containers: &[String],
     smi_timeout: Duration,
 ) -> HashMap<usize, usize> {
     if uuid_to_index.is_empty() {
@@ -64,7 +67,13 @@ pub(super) fn sample_foreign_vram(
     let own_pid = std::process::id();
     let mut parent_of = sysinfo_parent_lookup();
     aggregate_foreign_vram(&stdout, uuid_to_index, |pid| {
-        is_own_process(pid, own_pid, &mut parent_of)
+        is_kapsl_process(
+            pid,
+            own_pid,
+            own_containers,
+            &mut parent_of,
+            process_cgroups,
+        )
     })
 }
 
@@ -73,6 +82,35 @@ pub(super) fn sample_foreign_vram(
 pub(crate) fn cotenancy_guard_enabled() -> bool {
     optional_env_var(COTENANCY_GUARD_ENV)
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+/// Whether `pid` is one of Kapsl's processes: the engine, a process below it,
+/// or one in a container that Kapsl runs a backend in.
+pub(super) fn is_kapsl_process(
+    pid: u32,
+    own_pid: u32,
+    own_containers: &[String],
+    parent_of: &mut impl FnMut(u32) -> Option<u32>,
+    cgroups_of: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    is_own_process(pid, own_pid, parent_of)
+        || (!own_containers.is_empty()
+            && cgroups_of(pid).is_some_and(|cgroups| in_a_container(&cgroups, own_containers)))
+}
+
+/// Whether a process with these cgroups runs in one of `containers`.
+///
+/// Docker starts a container's processes, so no parent of theirs is the
+/// engine. But it puts them in a cgroup named after the container's full ID:
+/// `/docker/<id>`, or `docker-<id>.scope` where systemd manages the cgroups.
+fn in_a_container(cgroups: &str, containers: &[String]) -> bool {
+    containers.iter().any(|id| cgroups.contains(id.as_str()))
+}
+
+/// The cgroups of a process, as Linux lists them. `None` for a process that
+/// is gone, and on other systems, where no backend runs in a container.
+fn process_cgroups(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
 }
 
 /// Deepest process tree [`is_own_process`] walks: a managed backend is a
@@ -152,12 +190,13 @@ pub(crate) fn gpu_uuid_index(devices: &[Device]) -> HashMap<String, usize> {
 /// the same "no co-tenant signal" a failed probe already produced.
 pub(crate) async fn sample_foreign_vram_async(
     uuid_to_index: Arc<HashMap<String, usize>>,
+    own_containers: Vec<String>,
     smi_timeout: Duration,
 ) -> HashMap<usize, usize> {
     // The call is bounded by `smi_timeout`; the margin lets it report its own
     // timeout first.
     run_blocking_with_timeout(smi_timeout * 2, move || {
-        sample_foreign_vram(&uuid_to_index, smi_timeout)
+        sample_foreign_vram(&uuid_to_index, &own_containers, smi_timeout)
     })
     .await
     .unwrap_or_default()

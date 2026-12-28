@@ -472,9 +472,10 @@ and leaves that memory to them:
 With `CUDA_DEVICE_MEMORY_LIMIT` or `KAPSL_GPU_MEMORY_LIMIT_MB` set, the memory
 is taken off that limit, not off the whole card.
 
-Kapsl's own child processes (pack adapters and the servers they start, such as
-vLLM and its workers) do not count. A process that Kapsl cannot trace back to
-itself does, for example one in another container.
+Kapsl's own processes do not count: pack adapters and the servers they start,
+such as vLLM and its workers, whether they run as child processes or in
+containers that Kapsl created. A process that Kapsl cannot trace back to itself
+does, for example one in somebody else's container.
 
 `GET /metrics` then has these gauges per `device`:
 

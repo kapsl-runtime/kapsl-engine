@@ -1,6 +1,6 @@
 use super::{
-    aggregate_foreign_vram, compute_apps_show_mps, gpu_uuid_index, is_own_process,
-    MAX_PROCESS_TREE_DEPTH,
+    aggregate_foreign_vram, compute_apps_show_mps, gpu_uuid_index, is_kapsl_process,
+    is_own_process, MAX_PROCESS_TREE_DEPTH,
 };
 use kapsl_hal::device::{Device, DeviceBackend};
 use std::collections::HashMap;
@@ -141,4 +141,79 @@ fn process_tree_walk_stops_at_unknown_parents_and_loops() {
     let top = MAX_PROCESS_TREE_DEPTH as u32 + 2;
     assert!(!is_own_process(1, top, &mut parents(&deep)));
     assert!(is_own_process(3, top, &mut parents(&deep)));
+}
+
+#[test]
+fn a_kapsl_container_backend_is_not_foreign() {
+    // What Docker makes of two container packs. The engine's children are only
+    // the attached `docker start` clients (500, 600). A container's processes
+    // hang under containerd's shim (700, 800), which init (1) adopted: the
+    // container's PID 1, the adapter and the server it started.
+    let table = [
+        (4242, 1),
+        (500, 4242),
+        (700, 1),
+        (701, 700),
+        (702, 701),
+        (703, 702),
+        (600, 4242),
+        (800, 1),
+        (801, 800),
+        (802, 801),
+        (900, 1),
+        (901, 900),
+        (99, 1),
+    ];
+    let own = ["1a".repeat(32), "2b".repeat(32)];
+    let cgroups = |pid: u32| match pid {
+        // The systemd cgroup driver on cgroup v2, and the cgroupfs driver on
+        // cgroup v1.
+        701..=703 => Some(format!("0::/system.slice/docker-{}.scope\n", own[0])),
+        801..=802 => Some(format!(
+            "12:memory:/docker/{0}\n1:cpu:/docker/{0}\n",
+            own[1]
+        )),
+        // Somebody else's container.
+        901 => Some(format!(
+            "0::/system.slice/docker-{}.scope\n",
+            "3c".repeat(32)
+        )),
+        99 => Some("0::/user.slice/user-1000.slice/session-2.scope\n".to_string()),
+        _ => None,
+    };
+    let csv = "702, python, 512, GPU-aaa\n703, python, 11776, GPU-aaa\n\
+                   802, python, 4096, GPU-bbb\n901, python, 1024, GPU-bbb\n\
+                   99, python, 2048, GPU-aaa";
+    let gpus = uuid_index(&[("GPU-aaa", 0), ("GPU-bbb", 1)]);
+    let foreign = |own_containers: &[String]| {
+        let mut parent_of = parents(&table);
+        aggregate_foreign_vram(csv, &gpus, |pid| {
+            is_kapsl_process(pid, 4242, own_containers, &mut parent_of, cgroups)
+        })
+    };
+    // Only the trainer and the other container are co-tenants.
+    assert_eq!(
+        foreign(&own),
+        HashMap::from([(0, 2048 * MIB), (1, 1024 * MIB)])
+    );
+    // A container that is not Kapsl's counts, whoever runs in it.
+    assert_eq!(
+        foreign(&own[..1]),
+        HashMap::from([(0, 2048 * MIB), (1, (4096 + 1024) * MIB)])
+    );
+}
+
+#[test]
+fn cgroups_are_read_only_when_kapsl_runs_containers() {
+    let own = ["1a".repeat(32)];
+    let mut parent_of = parents(&[(4242, 1), (500, 4242), (99, 1)]);
+    let mut asked = Vec::new();
+    for (pid, containers) in [(500, &own[..]), (99, &[]), (99, &own[..])] {
+        is_kapsl_process(pid, 4242, containers, &mut parent_of, |pid| {
+            asked.push((pid, containers.len()));
+            None
+        });
+    }
+    // Not for a child of the engine, nor without containers.
+    assert_eq!(asked, [(99, 1)]);
 }

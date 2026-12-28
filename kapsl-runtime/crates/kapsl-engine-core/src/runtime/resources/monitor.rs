@@ -448,8 +448,12 @@ impl RuntimeMonitor {
                 let mut foreign_by_device: HashMap<usize, usize> = HashMap::new();
                 let foreign_gpu_memory_bytes =
                     if cotenancy_guard && has_cuda && !gpu_sampler.backing_off(now) {
-                        let foreign =
-                            sample_foreign_vram_async(gpu_index_by_uuid.clone(), smi_timeout).await;
+                        let foreign = sample_foreign_vram_async(
+                            gpu_index_by_uuid.clone(),
+                            resources.container_ids(),
+                            smi_timeout,
+                        )
+                        .await;
                         foreign_by_device = foreign.clone();
                         let ceilings = memory.reconcile_external_device_memory(&foreign);
                         if let Some(exporter) = cotenancy_exporter.as_mut() {

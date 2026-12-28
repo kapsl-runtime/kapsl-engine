@@ -72,14 +72,16 @@ The other examples on these pages show the same keys as YAML; in
 | `hardware_requirements` | Meaning |
 |-------------------------|---------|
 | `preferred_provider`, `fallback_providers` | The providers the model may run on, in order, such as `cuda`, `tensorrt` or `cpu`. See [Lazy Backend Packs](backend-packs.md#online-use). |
+| `min_memory_mb` | Total memory the host must have, in MiB |
 | `min_vram_mb` | Total memory a GPU must have, in MiB |
 | `min_cuda_version` | Lowest CUDA version the NVIDIA driver must support, such as `12.4` |
 | `device_id` | The GPU to use. Without it Kapsl picks the one with the most room. |
 | `strategy` | `pool`, `round-robin`, `data-parallel`, `pipeline-parallel`, `tensor-parallel` or `auto` lets the model use several GPUs. Without it the model runs on one. |
 
-A load is refused when the host meets the requirements of none of the
-providers. `graph_optimization_level`, `required_precision` and
-`optimized_for`, which older packages may have, change nothing.
+A load is refused when the host has less memory than `min_memory_mb`, or meets
+the requirements of none of the providers. `graph_optimization_level`,
+`required_precision` and `optimized_for`, which older packages may have, change
+nothing.
 
 ## Registry
 
