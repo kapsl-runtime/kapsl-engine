@@ -3,7 +3,8 @@
 
 #[cfg(target_os = "linux")]
 use super::container::{
-    engine_directories, model_mounts, remove_leftovers, ContainerGpus, ContainerLauncher, Docker,
+    engine_directories, model_mounts, remove_leftovers, ContainerGpus, ContainerIds,
+    ContainerLauncher, Docker,
 };
 use super::elastic_memory::ElasticPolicy;
 use super::engine::ManagedPackEngine;
@@ -93,6 +94,8 @@ struct ContainerHost {
     devices: Vec<Device>,
     /// The engine's state directory, if it has one.
     state_dir: Option<PathBuf>,
+    /// The containers of every replica.
+    ids: ContainerIds,
 }
 
 impl Drop for ManagedPackHost {
@@ -227,6 +230,7 @@ impl ManagedPackHost {
                 docker: Docker::default(),
                 devices: devices.to_vec(),
                 state_dir,
+                ids: ContainerIds::default(),
             },
             replicas: Arc::default(),
             starts: Arc::default(),
@@ -335,6 +339,7 @@ impl ManagedPackHost {
             kv_control_socket: kv_control_socket.map(Path::to_path_buf),
             labels,
             notes: self.runtime_root.join(CONTAINER_NOTES),
+            ids: Arc::clone(&self.containers.ids),
         }))
     }
 
@@ -677,6 +682,11 @@ impl PackHost for ManagedPackHost {
                 Some((replica.model_id(), replica.replica_id(), owner))
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn container_ids(&self) -> Vec<String> {
+        self.containers.ids.lock().iter().cloned().collect()
     }
 
     /// The KV pools of the model's replicas that can give memory back right

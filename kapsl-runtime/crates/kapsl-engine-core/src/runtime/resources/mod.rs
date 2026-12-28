@@ -224,6 +224,15 @@ impl RuntimeResources {
         owners
     }
 
+    /// The ID of each container a backend of Kapsl may still run in, across
+    /// every pack host.
+    pub(crate) fn container_ids(&self) -> Vec<String> {
+        self.pack_hosts()
+            .into_iter()
+            .flat_map(|host| host.container_ids())
+            .collect()
+    }
+
     /// The KV memory the backend of a replica was last refused, from the
     /// host of its pack. See [`PackHost::take_refused_kv_grant`].
     pub(crate) fn take_refused_kv_grant(
