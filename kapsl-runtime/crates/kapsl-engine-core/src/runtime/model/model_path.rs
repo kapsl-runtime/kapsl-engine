@@ -10,7 +10,7 @@
 use kapsl_core::PackageLoader;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 pub fn looks_like_model_file_path(path: &Path) -> bool {
     let ext = path
@@ -46,32 +46,20 @@ impl PackageRead {
     }
 }
 
-/// What an archive was when it was unpacked. Any signal that differs makes
-/// it a different package.
-///
-/// Size and modification time alone miss a rewrite that keeps both (a
-/// restore tool that sets the mtime back, a same-length edit; issue #601).
-/// The rest is cheap: the inode and change time come from the same `stat`,
-/// and the gzip trailer (the CRC32 and length of the uncompressed stream,
-/// 8 bytes) is one small read. Nothing reads the body of the archive.
+/// What an archive was when it was unpacked: kapsl-core's fingerprint of it,
+/// the key under which its loader files the unpacked package. The engine and
+/// the loader share one definition of "the same package" this way (issue
+/// #601). It covers the path, size, modification time and, on unix, the inode
+/// and change time, plus the gzip trailer, and it reads 10 bytes of the
+/// archive.
 ///
 /// The change time moves on `chmod`, `chown`, `touch`, a rename or a hard
 /// link change as well as on a rewrite, so those cost one unneeded unpack.
-/// That is accepted: the wrong answer is the stale one. Inode and change
-/// time exist on unix only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// That is accepted: the wrong answer is the stale one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ArchiveStamp {
-    bytes: u64,
-    modified: Option<SystemTime>,
-    inode: Option<u64>,
-    ctime: Option<(i64, i64)>,
-    /// The last 8 bytes of a gzip file. `None` for a file without the gzip
-    /// magic, which kapsl-core cannot unpack and so reports on its own.
-    gzip_trailer: Option<[u8; 8]>,
+    fingerprint: String,
 }
-
-/// The shortest valid gzip file: a 10 byte header and an 8 byte trailer.
-const MIN_GZIP_BYTES: u64 = 18;
 
 #[cfg(test)]
 thread_local! {
@@ -80,80 +68,26 @@ thread_local! {
 }
 
 impl ArchiveStamp {
-    /// One open, one `fstat`, a 2 byte read and, for gzip, an 8 byte read at
-    /// the end. Fails closed: a gzip file too short to have a trailer, or a
-    /// trailer that cannot be read, is an error, never a stamp without one.
+    /// Fails closed: an archive kapsl-core cannot fingerprint is an error,
+    /// never a stamp that matches everything.
     fn of(archive: &Path) -> std::io::Result<Self> {
-        use std::io::{Read, Seek, SeekFrom};
-
         #[cfg(test)]
         STAMPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
-        let mut file = fs::File::open(archive)?;
-        let metadata = file.metadata()?;
-        let bytes = metadata.len();
-        let mut magic = [0u8; 2];
-        let gzip = bytes >= 2 && {
-            file.read_exact(&mut magic)?;
-            magic == [0x1f, 0x8b]
-        };
-        let gzip_trailer = if gzip {
-            if bytes < MIN_GZIP_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("gzip file of {bytes} bytes is too short to have a trailer"),
-                ));
-            }
-            let mut trailer = [0u8; 8];
-            file.seek(SeekFrom::End(-8))?;
-            file.read_exact(&mut trailer)?;
-            Some(trailer)
-        } else {
-            None
-        };
-        #[cfg(unix)]
-        let (inode, ctime) = {
-            use std::os::unix::fs::MetadataExt;
-            (
-                Some(metadata.ino()),
-                Some((metadata.ctime(), metadata.ctime_nsec())),
-            )
-        };
-        #[cfg(not(unix))]
-        let (inode, ctime) = (None, None);
-        Ok(Self {
-            bytes,
-            modified: metadata.modified().ok(),
-            inode,
-            ctime,
-            gzip_trailer,
-        })
+        kapsl_core::package_fingerprint(archive)
+            .map(|fingerprint| Self { fingerprint })
+            .ok_or_else(|| std::io::Error::other("the archive cannot be fingerprinted"))
     }
 
-    /// The first signal that differs from `other`, named for the log.
+    /// What differs from `other`, named for the log. The fingerprint is one
+    /// opaque key, so it cannot say which signal moved.
     fn difference(&self, other: &Self) -> Option<&'static str> {
-        if self.bytes != other.bytes {
-            Some("size")
-        } else if self.modified != other.modified {
-            Some("modification time")
-        } else if self.inode != other.inode {
-            Some("inode")
-        } else if self.ctime != other.ctime {
-            Some("change time")
-        } else if self.gzip_trailer != other.gzip_trailer {
-            Some("gzip trailer")
-        } else {
-            None
-        }
+        (self.fingerprint != other.fingerprint).then_some("package fingerprint")
     }
 
     #[cfg(test)]
-    fn from_parts(bytes: u64, gzip_trailer: Option<[u8; 8]>) -> Self {
+    fn from_parts(fingerprint: &str) -> Self {
         Self {
-            bytes,
-            modified: None,
-            inode: Some(1),
-            ctime: Some((1, 0)),
-            gzip_trailer,
+            fingerprint: fingerprint.to_string(),
         }
     }
 }
@@ -257,7 +191,7 @@ impl UnpackedPackage {
     pub(crate) fn at(root: &Path) -> Self {
         Self {
             archive: root.join("model.aimod"),
-            stamp: ArchiveStamp::from_parts(0, None),
+            stamp: ArchiveStamp::from_parts("test"),
             root: root.to_path_buf(),
             model_file: root.join("model.gguf"),
             files: Vec::new(),
@@ -411,6 +345,7 @@ pub(crate) fn resolve_package_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     /// Write an `.aimod` with a manifest, a model file of `model` and a
     /// tokenizer beside it.
@@ -557,7 +492,7 @@ mod tests {
         rewrite_in_place(&archive, modified);
 
         assert!(!kept.still_serves(&archive));
-        assert_eq!(refusal(&kept, &archive), "its change time changed");
+        assert_eq!(refusal(&kept, &archive), "its package fingerprint changed");
         let again =
             resolve_package_loader(&archive, 7, UnpackedPackage::check(Some(&kept), &archive))
                 .unwrap();
@@ -565,12 +500,10 @@ mod tests {
     }
 
     /// The other half of #601: the unpack that follows reads the new
-    /// weights only if kapsl-core's cache does not hand back the old file.
-    /// kapsl-core 0.5.0 keys its entry on path, size and mtime, so this
-    /// fails until the pin moves to a kapsl-core with kapsl-sdk #325.
+    /// weights because kapsl-core keys its cache entry on the same
+    /// fingerprint (kapsl-sdk #325).
     #[cfg(unix)]
     #[test]
-    #[ignore = "needs kapsl-core with #325"]
     fn a_rewrite_with_the_same_size_and_mtime_unpacks_the_new_weights() {
         let dir = tempfile::tempdir().unwrap();
         let (archive, kept, modified) = kept_archive(dir.path());
@@ -583,38 +516,13 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_gzip_trailer_alone_is_a_change() {
-        let a = ArchiveStamp::from_parts(100, Some([1; 8]));
+    fn a_different_fingerprint_is_a_change() {
+        let a = ArchiveStamp::from_parts("one");
         assert_eq!(a.difference(&a), None);
         assert_eq!(
-            a.difference(&ArchiveStamp::from_parts(100, Some([2; 8]))),
-            Some("gzip trailer")
+            a.difference(&ArchiveStamp::from_parts("two")),
+            Some("package fingerprint")
         );
-        // A trailer that appeared or went away is a change as well.
-        assert_eq!(
-            a.difference(&ArchiveStamp::from_parts(100, None)),
-            Some("gzip trailer")
-        );
-        assert_eq!(
-            a.difference(&ArchiveStamp::from_parts(101, Some([1; 8]))),
-            Some("size")
-        );
-    }
-
-    #[test]
-    fn two_archives_that_differ_only_in_their_bytes_have_different_trailers() {
-        let dir = tempfile::tempdir().unwrap();
-        let one = dir.path().join("one.aimod");
-        let two = dir.path().join("two.aimod");
-        write_package_with(&one, b"first weights", flate2::Compression::none());
-        write_package_with(&two, b"third weights", flate2::Compression::none());
-        let (one, two) = (
-            ArchiveStamp::of(&one).unwrap(),
-            ArchiveStamp::of(&two).unwrap(),
-        );
-        assert_eq!(one.bytes, two.bytes);
-        assert_ne!(one.gzip_trailer, two.gzip_trailer);
-        assert!(one.gzip_trailer.is_some());
     }
 
     #[cfg(unix)]
@@ -632,7 +540,7 @@ mod tests {
             .unwrap();
         fs::rename(&replacement, &archive).unwrap();
 
-        assert_eq!(refusal(&kept, &archive), "its inode changed");
+        assert_eq!(refusal(&kept, &archive), "its package fingerprint changed");
     }
 
     #[cfg(unix)]
@@ -643,7 +551,7 @@ mod tests {
         let (archive, kept, _) = kept_archive(dir.path());
         fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).unwrap();
 
-        assert_eq!(refusal(&kept, &archive), "its change time changed");
+        assert_eq!(refusal(&kept, &archive), "its package fingerprint changed");
         let again =
             resolve_package_loader(&archive, 7, UnpackedPackage::check(Some(&kept), &archive))
                 .unwrap();
@@ -673,9 +581,12 @@ mod tests {
         let (archive, kept, _) = kept_archive(dir.path());
         fs::write(&archive, [0x1f, 0x8b, 8, 0, 0]).unwrap();
 
-        assert!(ArchiveStamp::of(&archive).is_err());
         assert!(!kept.still_serves(&archive));
+        assert_eq!(refusal(&kept, &archive), "its package fingerprint changed");
+        fs::remove_file(&archive).unwrap();
+        assert!(ArchiveStamp::of(&archive).is_err());
         assert!(refusal(&kept, &archive).starts_with("the archive cannot be checked"));
+        fs::write(&archive, [0x1f, 0x8b, 8, 0, 0]).unwrap();
         // The load goes on to kapsl-core, which reports the bad archive.
         let error =
             resolve_package_loader(&archive, 7, UnpackedPackage::check(Some(&kept), &archive))
@@ -689,7 +600,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("plain.aimod");
         fs::write(&archive, b"not a gzip file at all, but long enough").unwrap();
-        assert_eq!(ArchiveStamp::of(&archive).unwrap().gzip_trailer, None);
+        assert!(ArchiveStamp::of(&archive).is_ok());
         let error = resolve_package_loader(&archive, 7, KeptPackage::Absent)
             .err()
             .expect("kapsl-core refuses the archive");
@@ -705,17 +616,14 @@ mod tests {
         let path = std::env::var_os("KAPSL_STAMP_BENCH_FILE").expect("KAPSL_STAMP_BENCH_FILE");
         let path = Path::new(&path);
         let started = Instant::now();
-        let stamp = ArchiveStamp::of(path).unwrap();
+        ArchiveStamp::of(path).unwrap();
         let first = started.elapsed();
         let started = Instant::now();
         for _ in 0..100 {
             ArchiveStamp::of(path).unwrap();
         }
         let mean = started.elapsed() / 100;
-        println!(
-            "stamp of {} bytes: first {:?}, mean of 100 {:?}",
-            stamp.bytes, first, mean
-        );
+        println!("stamp: first {first:?}, mean of 100 {mean:?}");
     }
 
     #[test]
