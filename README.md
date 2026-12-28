@@ -58,7 +58,7 @@ signed release directory with `--backend-artifacts-dir`. Kapsl still verifies
 the signed index entry, archive size, SHA-256 digest, and Ed25519 signature;
 the option does not enable `file://` artifacts in ordinary runtime startup.
 
-See [Lazy Backend Packs](kapsl-runtime/docs/backend-packs.md) for the trust,
+See [Lazy Backend Packs](docs/backend-packs.md) for the trust,
 cache, administration, and cross-target bundle model.
 
 ## Repository Layout
@@ -76,11 +76,10 @@ cache, administration, and cross-target bundle model.
 - `kapsl-runtime/crates/kapsl-retrieval/`: retrieval: the RAG store that prompts are augmented from, and the extensions whose connectors fill it
 - `kapsl-runtime/crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, the loading spinner, terminal detection
 - `kapsl-runtime/ui/`: embedded web dashboard assets
-- `kapsl-runtime/docs/`: runtime-specific user and API docs
 - `kapsl-runtime/patches/`: active third-party crate patches used only by this workspace
 - `installers/`: source scripts published at the stable and beta installer URLs
 - `docker/`: Dockerfiles for CPU and CUDA images
-- `docs/`: runtime-specific documentation
+- `docs/`: the documentation ([index](docs/index.md)): user pages, the design documents in `docs/design/`, and pages for people who work on Kapsl in `docs/development/`
 
 ## Architecture Boundary
 
@@ -93,13 +92,13 @@ cache, administration, and cross-target bundle model.
 Reusable Rust libraries, client bindings, transports, schedulers, backend abstractions,
 RAG primitives, and Python packaging belong in `kapsl-sdk`.
 
-The [GPU memory pool design](docs/gpu-memory-pool-design.md) describes the
+The [GPU memory pool design](docs/design/gpu-memory-pool.md) describes the
 per-device pool over local, IPC, and VMM backing regions.
 
 The optional MCP adapter is a northbound runtime protocol and remains in this
 repository. It calls the same governed inference service as HTTP and native
 transports and has no dependency on a concrete inference backend. See
-[MCP Server](kapsl-runtime/docs/mcp.md).
+[MCP Server](docs/mcp.md).
 
 ## Requirements
 

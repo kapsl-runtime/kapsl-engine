@@ -10,7 +10,7 @@ KAPSL_REQUEST_PROFILING=1 RUST_LOG=info kapsl run model.aimod 2>>profile.log
 ```
 
 Both variables are needed: the records are written at info level, and Kapsl
-logs only warnings by default ([Logging](../kapsl-runtime/docs/logging.md)).
+logs only warnings by default ([Logging](../logging.md)).
 Unload the model with `kapsl remove-model` before you stop Kapsl, because the
 records are written when the model unloads.
 
@@ -68,7 +68,7 @@ the model is unloaded, which writes them as `KAPSL_REQUEST_PROFILE` JSON lines;
 stopping the process abruptly loses them.
 
 Where the lines go depends on
-[where the backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs):
+[where the backend runs](../configuration.md#where-a-backend-runs):
 
 - `native`: all of them go to the engine's log.
 - `process`: `engine.dispatch` goes to the engine's log, and the native,

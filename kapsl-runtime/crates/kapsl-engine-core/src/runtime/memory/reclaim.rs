@@ -4,7 +4,7 @@
 //! how much of each is released. It is pure policy over values the caller
 //! gathers (ledger bytes, activity, priority weights, KV pool shapes); model
 //! lifecycle code carries the plan out. See
-//! `docs/MEMORY_RELEASE_LEVELS_DESIGN.md`.
+//! `docs/design/memory-release-levels.md`.
 
 use crate::runtime::memory::MemoryDomain;
 use std::cmp::{Ordering as CmpOrdering, Reverse};

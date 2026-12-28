@@ -23,7 +23,6 @@ on:
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "kapsl-runtime/**"
-      - "!kapsl-runtime/docs/**"
       - "!kapsl-runtime/**/*.md"
   workflow_dispatch:
 

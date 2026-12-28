@@ -2,14 +2,14 @@
 
 Status: built. Managed vLLM sizes its KV cache exactly from a pre-start
 memory grant, publishes a replica to routing only once its KV binding is
-active, and relays OpenAI requests to vLLM as bytes. Live resize is built as
-an opt-in profile. The code is in
+active, and relays OpenAI requests to vLLM as bytes. Live resize is the
+default on one GPU. The code is in
 the crate `kapsl-managed-host` (the vLLM lifecycle, planner and bridge)
 and `kapsl-engine-core/src/runtime/kv/control/` (grants, registration,
 resize). Package
 settings, variables, defaults and the pinned versions are in
-[Serving backend policy](configuration.md#serving-backend-policy) and
-[External KV participants](configuration.md#external-kv-participants).
+[Serving backend policy](../configuration.md#serving-backend-policy) and
+[External KV participants](../configuration.md#external-kv-participants).
 
 ## Why
 
@@ -125,12 +125,15 @@ supervisor, which probes every 2 seconds, confirms and restarts it.
 ## Live resize
 
 The elastic profile (`vllm-v1-packed-cuda-vmm/flash-attn-blnhc`, KV ABI 1.5)
-is used only with elastic KV (`metadata.serving.kv.live_resize`) in `auto` mode.
-vLLM's packed KV tensor sits at one stable virtual address range sized for
-`maximum_concurrency`; Kapsl maps and unmaps its own physical CUDA VMM
-segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
-`GpuVmmRegion`). The generic grow and shrink rules are in the
-[GPU memory pool design](../../docs/gpu-memory-pool-design.md#grow-and-shrink).
+is used when the KV pool is elastic. That needs `auto` mode and is the default
+on one GPU, unless the package sets `min_bytes` or `strict: true`;
+`metadata.serving.kv.live_resize` turns it on or off (see
+[Live resizing](../configuration.md#live-resizing)). vLLM's packed KV tensor
+sits at one stable virtual address range sized for `maximum_concurrency`;
+Kapsl maps and unmaps its own physical CUDA VMM segments behind it
+(`runtime/memory/gpu_shared_pool.rs` over the HAL's `GpuVmmRegion`). The
+generic grow and shrink rules are in the
+[GPU memory pool design](gpu-memory-pool.md#grow-and-shrink).
 
 - **Order.** Growth charges the authority, maps and zeroes the segments on
   every worker, then publishes the new blocks to vLLM's scheduler. Shrink
@@ -156,7 +159,7 @@ segments behind it (`runtime/memory/gpu_shared_pool.rs` over the HAL's
 - **Sizing.** `kv_sizing.rs` decides growth and shrink targets; managed SGLang
   uses the same rules. Growth also starts as soon as a reservation does not
   fit, without waiting for the next tick. A growth refused for memory is
-  reported to reclaim (see [Memory release levels](MEMORY_RELEASE_LEVELS_DESIGN.md)).
+  reported to reclaim (see [Memory release levels](memory-release-levels.md)).
 - **Autoscaling.** The autoscaler does not add a process while the replica
   still has batching or in-place KV headroom, unless the minimum replica count
   requires it (`should_defer_process_replication` in
@@ -176,7 +179,7 @@ allowlist value is produced only when every check passes.
 Per-replica metrics separate requested, granted, minimum, physical, active,
 idle and quarantined KV capacity, reservation state, planning reductions, and
 the bridge stages (`telemetry.rs`, `bridge.rs`); see
-[External KV participants](configuration.md#external-kv-participants). NVML
+[External KV participants](../configuration.md#external-kv-participants). NVML
 device use stays a separate measurement: an idle mapped block is reusable by
 its participant but is not free on the device.
 
@@ -197,10 +200,10 @@ its participant but is not free on the device.
 - The connector refuses vLLM sleep mode for shared-pool launches, because the
   Kapsl-owned allocation must stay exported. Sleep would give an idle model a
   fast way back without a reload (see
-  [Memory release levels](MEMORY_RELEASE_LEVELS_DESIGN.md#open-items)).
+  [Memory release levels](memory-release-levels.md#open-items)).
 - A shrink can only retire a tail. Mapping by page, so any free block can go
   back, is described in the
-  [SGLang shared pool design](SGLANG_SHARED_POOL_DESIGN.md#open-items).
+  [SGLang shared pool design](sglang-shared-pool.md#open-items).
 - The connector runs a full `torch.cuda.synchronize` before every map and
   unmap (`kapsl_vllm_connector/shared_pool.py` in kapsl-integrations), so each
   resize costs more than it has to.

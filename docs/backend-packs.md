@@ -225,21 +225,5 @@ and suggests `kapsl bundle` or `kapsl backend ensure` on a connected machine.
 | `KAPSL_BACKEND_INDEX_URL` | Signed index URL, for a private mirror |
 | `KAPSL_BACKEND_INDEX_PATH` | Local signed index with its adjacent `.sig` file |
 | `KAPSL_BACKEND_PUBLIC_KEYS` | Extra trusted raw Ed25519 public keys, for development or key rotation |
+| `KAPSL_PACK_VERIFICATION_PROFILING=1` | For diagnosis: log how long the check of each installed file took ([Timing the check](development/backend-pack-checksums.md#timing-the-check)) |
 | `KAPSL_VLLM_PYTHON`, `KAPSL_SGLANG_PYTHON` | Read by the vLLM and SGLang packs' adapters: a Python environment to use instead of the pack's. It must still match the versions the pack pins |
-
-## Installed-file verification diagnostics
-
-For a manual diagnostic run, set `KAPSL_PACK_VERIFICATION_PROFILING=1` with
-info logging. Each installed-file verification then logs one
-`KAPSL_PACK_VERIFICATION_PROFILE` JSON record after its workers finish. Leave
-it unset for performance measurements, since the extra clocks add work.
-
-The record names the process, validation call, cache root, hash algorithm,
-expected file count, and outcome. Each attempted file has its manifest-relative
-path, worker, start and finish offsets, bytes read, and open, read, and hash
-times in nanoseconds. Group records by `(process_id, validation_id)` to spot
-repeated validation. Worker intervals overlap, so do not add them up as
-startup time, and read times include page-cache effects. The verification
-itself, its checksums, and its fail-closed behavior are the same with or
-without profiling. Records contain cache paths and filenames, never file
-contents.

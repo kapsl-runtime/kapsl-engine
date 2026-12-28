@@ -1,7 +1,7 @@
 # Kapsl CLI Quickstart
 
 `kapsl` packages AI models as `.aimod` files and serves them. This page gets a
-model running; the [CLI user guide](./kapsl-cli-user-guide.md) covers every
+model running; the [CLI user guide](kapsl-cli-user-guide.md) covers every
 command and option.
 
 ## Install
@@ -13,7 +13,7 @@ curl -fsSL https://downloads.kapsl.net/install-cuda.sh | sh   # Linux x86_64 wit
 
 On Windows, run `irm https://downloads.kapsl.net/install.ps1 | iex` in
 PowerShell. Installer options and building from source are in the
-[user guide](./kapsl-cli-user-guide.md#install).
+[user guide](kapsl-cli-user-guide.md#install).
 
 ## Serve a model
 
@@ -44,8 +44,8 @@ runs, HTTP port); `--yes` asks nothing.
 On first use, `kapsl run` downloads, verifies and caches the backend the model
 needs. The runtime then listens on `http://127.0.0.1:9095`:
 
-- `/v1`: the [OpenAI-compatible API](./openai-compatible-api.md)
-- `/api`: the native [HTTP API](../kapsl-runtime/docs/http-api.md)
+- `/v1`: the [OpenAI-compatible API](openai-compatible-api.md)
+- `/api`: the native [HTTP API](http-api.md)
 - `/metrics`: Prometheus metrics
 
 Any OpenAI client works:
@@ -57,7 +57,7 @@ curl http://127.0.0.1:9095/v1/chat/completions \
 ```
 
 `GET /v1/models` lists the names you can put in `model`. For a host without
-network access, see [offline bundles](./kapsl-cli-user-guide.md#backends-and-offline-bundles).
+network access, see [offline bundles](kapsl-cli-user-guide.md#backends-and-offline-bundles).
 
 ## Use it from the terminal
 
@@ -91,4 +91,4 @@ Setting `KAPSL_API_TOKEN_READER`, `KAPSL_API_TOKEN_WRITER` or
 `KAPSL_API_TOKEN_ADMIN` before `kapsl run` turns API authentication on.
 Clients then send `Authorization: Bearer <token>`, and the commands above pick
 the right token from the same variables. See
-[Authentication](./kapsl-cli-user-guide.md#authentication-api).
+[Authentication](kapsl-cli-user-guide.md#authentication-api).

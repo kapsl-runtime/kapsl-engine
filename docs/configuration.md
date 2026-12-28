@@ -6,7 +6,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 `kapsl run --help` lists every flag. At a terminal, `kapsl run` with no model
 asks which to start, then the serving backend, placement and HTTP port that
 its flags and the package leave open; see the
-[CLI user guide](../../docs/kapsl-cli-user-guide.md#run-models-kapsl-run).
+[CLI user guide](kapsl-cli-user-guide.md#run-models-kapsl-run).
 
 ## CLI flags
 
@@ -36,6 +36,19 @@ its flags and the package leave open; see the
 | `--kv-control-socket`, `--kv-control-lease-ttl-ms`, `--kv-shared-pool-profile` | off, `30000` | See [External KV participants](#external-kv-participants). |
 | `--kv-compression-bits <BITS>` | off | KV-cache compression for LLMs: `2`, `3`, or `4` (`KAPSL_LLM_KV_COMPRESSION_BITS`). |
 | `-y, --yes` | off | Ask nothing at a terminal; also taken before any command, as in `kapsl --yes run`. Without a terminal nothing is asked anyway. |
+
+The performance profiles set these values:
+
+| Profile | `--batch-size` | `--scheduler-queue-size` | `--scheduler-max-micro-batch` | `--scheduler-queue-delay-ms` |
+|---------|----------------|--------------------------|-------------------------------|------------------------------|
+| `latency` | 1 | 128 | 1 | 0 |
+| `standard` | 4 | 256 | 4 | 2 |
+| `balanced` | 8 | 512 | the batch size | 3 |
+| `throughput` | 16 | 2048 | the batch size | 6 |
+
+`auto` goes by the largest model given at startup: from a batch size of 16
+below 500 MB down to 2 from 8 GB on, and less on a host with little free
+memory.
 
 ONNX models run on the `onnx` backend pack. It takes its ONNX Runtime
 settings as one pack setting, `onnx_tuning`: an object with `memory_pattern`,
@@ -91,6 +104,8 @@ variables is set; a removed flag is refused as an unknown argument.
 | `KAPSL_LLM_ISOLATE_PROCESS` | `1` runs the backend of each model whose pack brings a library in a process of its own, as `placement: process` does; `0` turns that off even when the package asks for it. See [Where a backend runs](#where-a-backend-runs). |
 | `KAPSL_DISABLE_INLINE_MEDIA_PREPROCESS` | Reject `media` payloads; clients must send tensors. |
 | `KAPSL_FAIL_FAST` | Same as `--fail-fast`. |
+| `KAPSL_SCHEDULER_QUEUE_OVERFLOW_POLICY` | What happens when a request finds its queue full (`--scheduler-queue-size`): `block` (default) makes it wait, `drop_newest` refuses it, and `drop_oldest` refuses the request that has waited longest, or a streamed request itself. A refused request gets HTTP `429`. A package can set `metadata.scheduler.queue_overflow_policy`; the variable wins. |
+| `KAPSL_LLM_ALLOW_SCHEDULER_MICROBATCH` | `1` applies `--scheduler-max-micro-batch` and `--scheduler-queue-delay-ms` to ONNX models that generate text. Without it these models always get `1` and `0`. |
 
 Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 `KAPSL_LAZY_BACKENDS`, and index and key overrides) are listed in
@@ -149,6 +164,14 @@ model starts on the CPU Kapsl does not set it, so set it yourself before
 loading a GGUF model on the CPU later. `RAYON_NUM_THREADS` sizes the separate
 pool that runs `force_cpu` requests.
 
+### CPU memory
+
+Kapsl charges the CPU memory of models and requests to one budget: 80% of the
+smallest of the machine's RAM, the container's memory limit, and
+`KAPSL_CPU_MEMORY_LIMIT_MB` (in MiB) when you set it. KV caches may take at
+most half of that budget, and weights, sessions and running requests together
+at most the other half. A model that does not fit is refused, as on a GPU.
+
 ### Load shedding
 
 By default a request waits until it is served, however long that takes: in
@@ -185,6 +208,28 @@ scheduler:
 The load's setting wins over the package's. A wrong value in the package
 fails the load. When the gate is on, the log has one
 `✓ Start gate for model N` line with the turns per replica.
+
+### Limits under pressure
+
+Every two seconds Kapsl compares memory and GPU use with the thresholds below.
+`GET /api/system/stats` reports the result as `pressure_state`, which is
+`normal` below all of them:
+
+| State | Starts at | What changes |
+|-------|-----------|--------------|
+| `conserve` | 80% of the [CPU memory](#cpu-memory) budget, 85% of a GPU's budget, or 85% GPU utilization | Nothing, unless you set a token limit for this state |
+| `emergency` | 90% of the CPU memory budget, or 95% of a GPU's budget | [Throughput requests](openai-compatible-api.md#request-priority) are refused with HTTP `429`; the others generate at most 128 tokens |
+
+| Variable | Default |
+|----------|---------|
+| `KAPSL_SERVER_PRESSURE_MEMORY_CONSERVE_PCT`, `KAPSL_SERVER_PRESSURE_MEMORY_EMERGENCY_PCT` | `80`, `90` |
+| `KAPSL_SERVER_PRESSURE_GPU_MEM_CONSERVE_PCT`, `KAPSL_SERVER_PRESSURE_GPU_MEM_EMERGENCY_PCT` | `85`, `95` |
+| `KAPSL_SERVER_PRESSURE_GPU_UTIL_CONSERVE_PCT`, `KAPSL_SERVER_PRESSURE_GPU_UTIL_EMERGENCY_PCT` | `85`, not set |
+| `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`, `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS` | not set, `128` |
+
+A busy GPU is normal for a server, so utilization alone leads to `emergency`
+only when you set a threshold for it. These limits free no memory; for that,
+see [Under memory pressure](#under-memory-pressure).
 
 ### Idle model unloading
 
@@ -304,7 +349,8 @@ memory:
   in turns.
 - Idle models of a lower weight may be unloaded.
 - Idle models of weight W may be unloaded once idle for
-  `--reclaim-idle-floor-seconds` (default 300; `0` allows only lower weights).
+  `--reclaim-idle-floor-seconds` (default 300; `0` allows only lower weights;
+  also `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`).
 - For a model load, models of a lower weight that are serving may be stopped
   after all of the above: see
   [Stopping a model that is serving](#stopping-a-model-that-is-serving).
@@ -376,12 +422,11 @@ when that is not enough.
   and `GET /api/models` reports `stopped_for_pressure: true`.
 
 Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
-[FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own
-use above 92% starts a release, and Kapsl says so at startup. With the guard, a
-foreign process lowers the budget by the GPU memory it holds. Kapsl's own
-backend processes (pack adapters and the servers they start, such as vLLM
-and its workers) do not count as foreign. Memory freed on a pooled GPU helps
-other processes only once every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
+[Sharing a GPU with other processes](#sharing-a-gpu-with-other-processes));
+without it only Kapsl's own use above 92% starts a release, and Kapsl says so
+at startup. Memory freed on a pooled GPU helps other processes only once every
+model on that GPU has stopped (see
+[Memory that is freed](#memory-that-is-freed)).
 
 #### Seeing what can be released
 
@@ -408,6 +453,42 @@ other processes only once every model on that GPU has stopped (see [Memory that 
 `idle_seconds` is `null` while a request runs. `reload_seconds` is the last
 measured load time, or a typical one on this host. `releasable_bytes` is what
 each level would free now.
+
+### Sharing a GPU with other processes
+
+With `KAPSL_COTENANCY_GUARD=1`, Kapsl asks `nvidia-smi` every two seconds how
+much GPU memory is held by processes outside Kapsl, such as a training job,
+and leaves that memory to them:
+
+- The GPU's budget drops by that memory at once. When the other process frees
+  memory, the budget comes back by a quarter of the difference every two
+  seconds.
+- Model loads, KV growth, the [release of memory](#under-memory-pressure) and
+  the [limits under pressure](#limits-under-pressure) all go by the lowered
+  budget.
+- While other processes take more than a tenth of a GPU's budget, the
+  autoscaler adds no replicas for queued requests.
+
+With `CUDA_DEVICE_MEMORY_LIMIT` or `KAPSL_GPU_MEMORY_LIMIT_MB` set, the memory
+is taken off that limit, not off the whole card.
+
+Kapsl's own child processes (pack adapters and the servers they start, such as
+vLLM and its workers) do not count. A process that Kapsl cannot trace back to
+itself does, for example one in another container.
+
+`GET /metrics` then has these gauges per `device`:
+
+| Metric | Meaning |
+|--------|---------|
+| `kapsl_cotenancy_foreign_vram_bytes` | Memory held by the other processes |
+| `kapsl_cotenancy_kv_ceiling_bytes` | The GPU's budget now |
+| `kapsl_cotenancy_kv_ceiling_target_bytes` | The budget it is returning to |
+| `kapsl_cotenancy_squeeze_active` | `1` while the autoscaler is held back |
+
+The guard covers memory only, not how much of the GPU's compute the others
+use. Under CUDA MPS, `nvidia-smi` reports all memory as held by the MPS server,
+so the numbers are unreliable and Kapsl logs a warning. Use MPS limits or MIG
+there.
 
 ### GPU memory and shared KV
 
@@ -467,7 +548,7 @@ they do not shrink what pooled models can use.
 | `CUDA_DEVICE_MEMORY_LIMIT[_N]` | Strict process/device VRAM cap used by automatic sizing (also set by HAMi). A malformed value fails startup. |
 | `KAPSL_GPU_MEMORY_LIMIT_MB` | Process VRAM cap in MiB when no CUDA-specific cap is set. |
 | `KAPSL_PROVIDER_MEMORY_LIMITS` | Limits for non-CPU, non-CUDA provider domains as `provider[:device]=size`, for example `metal=8g,directml:0=6g`. Device entries win over provider-wide ones. |
-| `KAPSL_COTENANCY_GUARD` | `1` probes for other processes on the GPU and leaves room for their memory. |
+| `KAPSL_COTENANCY_GUARD` | `1` leaves room for the memory of other processes on the GPU. See [Sharing a GPU with other processes](#sharing-a-gpu-with-other-processes). |
 | `KAPSL_GGUF_DISABLE_SHARED_KV` | `1` forces llama.cpp native KV for GGUF, for diagnosis or rollback. |
 | `KAPSL_GPU_DEVICE_POOL_DISABLED` | Internal override with the highest precedence: admission accounting stays on without a physical pool. |
 

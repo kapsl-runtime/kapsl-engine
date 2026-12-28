@@ -96,6 +96,13 @@ Retrieved chunks are inserted as a `[Retrieved Context]` block before the
 prompt, or inside the last user turn of a Gemma-style chat prompt. To search
 without inference, use [`POST /api/rag/query`](http-api.md#rag-query).
 
+Kapsl compares the words of the query with the words of each chunk (as a hashed
+vector), not their meaning, and uses no embedding model. A query finds chunks
+that use the same words, but not synonyms or another language.
+
+The store is under the RAG root (`rag-data/` by default): the documents in
+`docs/`, and their vectors in `vectors.sqlite3`.
+
 ## Extension manifest
 
 An extension directory holds `rag-extension.toml` (or `rag-extension.json`)
