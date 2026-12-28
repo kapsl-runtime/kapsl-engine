@@ -25,7 +25,7 @@ side of the pipe (`curl ... | KAPSL_CHANNEL=beta sh`):
 | `--version VERSION` (`KAPSL_VERSION`) | Exact version (default: the latest) |
 | `--install-dir DIR` (`KAPSL_INSTALL_DIR`) | Install directory |
 | `--base-url URL` (`KAPSL_BASE_URL`) | Download server, for example a local staging copy |
-| `--prefetch-backends LIST` (`KAPSL_PREFETCH_BACKENDS`) | Download and verify backend packs now instead of on first use. A comma-separated list of `vllm` and `sglang` (CUDA or TensorRT installs), `llama-cpp` and `onnx` (Linux x86_64), or `all` |
+| `--prefetch-backends LIST` (`KAPSL_PREFETCH_BACKENDS`) | Download and verify backend packs now instead of on first use. A comma-separated list of `llama-cpp` and `onnx` (every platform), `vllm` and `sglang` (CUDA or TensorRT installs), or `all` |
 
 ```bash
 curl -fsSL https://downloads.kapsl.net/install.sh | sh -s -- --version 0.3.3
@@ -116,6 +116,7 @@ The options used most often:
 | `--state-dir <DIR>` | | Root for RAG data, extensions and the auth store |
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput` or `latency`; tunes batching, transport and scheduler together, and explicit flags win |
 | `--fail-fast` | off | Stop when any startup model fails to load |
+| `--max-queue-wait-seconds <S>` | off | Load shedding: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)) |
 | `--idle-unload-seconds <S>`, `--idle-reload` | off | Stop idle models to free memory, and reload them on the next request |
 | `-y`, `--yes` | off | Ask nothing at a terminal; also taken before the command, as in `kapsl --yes run` |
 
@@ -149,15 +150,19 @@ loopback clients need an API token or key too. See
 Kapsl chooses the backend from the package and the host. When that backend
 is a signed pack, Kapsl downloads, verifies and caches it on first use:
 
-- ONNX models on Linux x86_64 use one `onnx/cpu`, `onnx/cuda12` or
-  `onnx/tensorrt10` pack. Fallbacks declared in the package are followed
-  exactly, and TensorRT is used only when the package names it.
-- GGUF models use the `llama-cpp` pack, loaded into the Kapsl process
-  through backend contract v1: its `cpu` build, or on Linux x86_64 with a
-  CUDA build of Kapsl and a usable CUDA device, its `cuda12` build, whose KV
-  memory comes from Kapsl's shared pool.
-- SafeTensors LLM packages can be served by managed vLLM or SGLang, which run
-  as supervised child processes (see
+- ONNX models use an `onnx` pack: `onnx/cpu` on every platform, or
+  `onnx/cuda12` or `onnx/tensorrt10` on Linux x86_64. Fallbacks declared in
+  the package are followed exactly, and TensorRT is used only when the package
+  names it.
+- GGUF models use the `llama-cpp` pack, which runs inside the Kapsl process
+  unless `--placement` asks for another place. Models that generate text use
+  its `cuda12` build on Linux x86_64 with a CUDA build of Kapsl and a usable
+  CUDA device, and its `cpu` build otherwise. Embedding, rerank and
+  classification models always use the `cpu` build.
+- SafeTensors LLM packages can be served by managed vLLM or SGLang, on Linux
+  x86_64 with CUDA. Embedding, rerank and classification packages are served
+  by the Transformers pack (since 0.3.4), on Linux x86_64 with or without a
+  GPU. These backends run as supervised child processes (see
   [Serving backend policy](../kapsl-runtime/docs/configuration.md#serving-backend-policy)).
 
 The package's `metadata.serving.backend` names the engine when it has one.
@@ -171,9 +176,9 @@ kapsl run model.aimod --serving-backend vllm
 
 The choice must suit the model: `llama-cpp` needs a GGUF package, `onnx` an
 ONNX package, `vllm` and `sglang` a SafeTensors causal-lm package and a CUDA
-build. `add-model` can
-ask for vLLM or SGLang only when the runtime started with a model served by
-it.
+build, and `transformers` a SafeTensors embedding, rerank or classification
+package. `add-model` can load a vLLM or SGLang model only when the runtime
+started with a model on either of them, or with `--kv-control-socket <PATH>`.
 
 Any other value names a backend by the ID, or an alias, that its signed pack
 declares in the backend index. The engine checks the pack's manifest against
@@ -196,7 +201,7 @@ that is not served by such a pack is refused when it is given pack settings.
 ```bash
 kapsl backend-plan model.aimod                       # backend, download and memory decision
 kapsl backend ensure model.aimod                     # download and verify ahead of time
-kapsl backend install llama-cpp                      # one backend's pack (or onnx, vllm, sglang), no model needed
+kapsl backend install llama-cpp                      # one backend's pack (or onnx, vllm, sglang, transformers), no model needed
 kapsl backend list                                   # installed packs (--json for scripts)
 kapsl backend prune --old-versions                   # remove staging data and other versions' caches
 kapsl bundle model.aimod --output model.kapsl-bundle # one file for a host without network
@@ -210,9 +215,17 @@ and the override variables.
 
 ### GPU memory
 
-The CUDA build sizes one GPU memory pool per device from the startup models
-and admits a model only when its memory fits; `kapsl add-model` and
-`kapsl list` show the result per model. Pool sizing and limits
+The CUDA build admits a model only when its memory fits; `kapsl add-model` and
+`kapsl list` show the result per model. By default, these models get memory of
+their own that grows and shrinks with use:
+
+- vLLM (on one GPU) and llama.cpp models, for their KV memory; SGLang models
+  too, under [some conditions](../kapsl-runtime/docs/configuration.md#elastic-sglang-kv-pool);
+- ONNX models that do not generate text, on the `onnx/cuda12` pack.
+
+ONNX models on TensorRT or that generate text, and llama.cpp and ONNX models
+with `live_resize: false`, share one pool per device instead, which keeps its
+size while models use it. Pool sizing and limits
 (`KAPSL_GPU_DEVICE_POOL_*`, `CUDA_DEVICE_MEMORY_LIMIT`,
 `KAPSL_GPU_MEMORY_LIMIT_MB`, `KAPSL_PROVIDER_MEMORY_LIMITS`) and the pool
 metrics are described in
@@ -254,7 +267,9 @@ polls the model until it settles.
 | `--tp-degree <N>` | `1` | Tensor-parallel devices |
 | `--idle-unload-seconds <S>` | runtime's | Idle timeout for these models only; `0` keeps them loaded |
 | `--serving-backend <B>` | package's | Backend for these models: `auto`, or a backend by the ID or an alias of its pack |
+| `--placement <P>` | pack's | Where the backends of these models run: `native`, `process` or `container` (see [Where a backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs)) |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models; repeat for more |
+| `--max-queue-wait-seconds <S>` | package's | Load shedding for these models: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)); `0` turns it off |
 | `--timeout-ms <MS>` | `600000` | Request timeout; without `--no-wait` it covers admission and the full load |
 | `--no-wait` | off | Return once the load is queued |
 
@@ -364,8 +379,8 @@ does not take the rest of a file a shell loop is reading.
 The reply goes to standard output and everything else to standard error.
 
 The command uses `GET /v1/models` and a streamed `POST /v1/chat/completions`,
-so it works with LLM packages (GGUF, vLLM and SGLang); other models have no
-chat endpoint.
+so it works with models that generate text (GGUF, ONNX, vLLM and SGLang);
+other models have no chat endpoint.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -537,8 +552,8 @@ loopback clients.
 
 Setting any of these before `kapsl run` turns authentication on. The client
 commands read the same variables when `--auth-token` is not given and send the
-least-privileged token that is enough: `list`, `chat` and `try` the reader
-token (else writer, else admin), `extension install` the writer token (else
+least-privileged token that is enough: `list`, `show`, `chat` and `try` the
+reader token (else writer, else admin), `extension install` the writer token (else
 admin), `add-model` and `remove-model` the admin token. In the shell that
 started the runtime they need no flag:
 
