@@ -7,6 +7,11 @@ set -euo pipefail
 # Kapsl vLLM connector. The adapter, its pack manifest and the connector come
 # from the exact kapsl-integrations commit in .github/vllm-integration.lock.
 # Kapsl installs the pack with bootstrap.sh.
+#
+# Next to it goes the pack that runs it in its container image, profile
+# cu130-flash-attn-container: an entrypoint that starts the image's install of
+# this pack, its payload manifest and the notices. The release names the image
+# (docker/backend/Dockerfile, built from this pack) in its manifest.
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
 : "${KAPSL_VLLM_INTEGRATIONS_REF:?KAPSL_VLLM_INTEGRATIONS_REF is required and must be an exact 40-hex commit}"
@@ -204,6 +209,12 @@ EOF
 
 archive_name="kapsl-backend-vllm-${KAPSL_VERSION}-linux-x86_64.tar.gz"
 archive_path="dist/$archive_name"
+container_archive_name="kapsl-backend-vllm-container-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+container_root="$build_root/container"
+# vLLM's processes share memory through /dev/shm when a model runs on several
+# GPUs, and a container gets 64 MiB of it unless its pack asks for more. 2 GiB
+# is what vLLM's own Kubernetes example mounts.
+container_shm_bytes=2147483648
 # The adapter's own pack/package.py states the pack's contract. The helper puts
 # its backend-pack.json at the payload root and its files under adapter/, which
 # bootstrap.sh installs, and writes the manifest template the index signs.
@@ -213,7 +224,10 @@ archive_path="dist/$archive_name"
   --kapsl-version "$KAPSL_VERSION" \
   --payload "$payload" \
   --installed-manifest kapsl-vllm-backend.json \
-  --template "dist/${archive_name}.manifest.json"
+  --template "dist/${archive_name}.manifest.json" \
+  --container-root "$container_root" \
+  --container-template "dist/${container_archive_name}.manifest.json" \
+  --container-shm-bytes "$container_shm_bytes"
 rm -rf "$adapter_target"
 .github/scripts/verify-vllm-integration-checkout.sh "$integrations_dir" "$integrations_ref"
 
@@ -228,6 +242,8 @@ rm -rf "$adapter_target"
 # retaining both a full wheelhouse and full tarball.
 tar --remove-files -C "$build_root/payload" -I 'gzip -1' -cf "$archive_path" .
 (cd dist && sha256sum "$archive_name" > "$archive_name.sha256")
+tar -C "$container_root" -czf "dist/$container_archive_name" .
+(cd dist && sha256sum "$container_archive_name" > "$container_archive_name.sha256")
 
-echo "Packaged $archive_path"
-du -h "$archive_path"
+echo "Packaged $archive_path and dist/$container_archive_name"
+du -h "$archive_path" "dist/$container_archive_name"

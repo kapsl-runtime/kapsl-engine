@@ -667,7 +667,7 @@ class AssemblyTests(TestCase):
         with self.assertRaisesRegex(ValueError, "non-regular"):
             self.assemble()
 
-    def add_container_pack(self, profile="cpu"):
+    def add_container_pack(self, profile="cpu", **container):
         """The pack that runs transformers/<profile> in its image, as
         package-managed-adapter-pack.py writes it."""
         directory = self.root / f"build-cuda-transformers-{profile}-{self.commit}"
@@ -676,7 +676,7 @@ class AssemblyTests(TestCase):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n")
         template = {"backend": "transformers", "profile": f"{profile}-container",
-                    "container": {"image_record": f"transformers/{profile}"}}
+                    "container": {"image_record": f"transformers/{profile}", **container}}
         archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(template))
         return archive.name
 
@@ -701,6 +701,14 @@ class AssemblyTests(TestCase):
             "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64, "image_bytes": 1234})
         self.assertTrue((self.output / archive).is_file())
         self.assertEqual(len(list(self.output.iterdir())), 41)
+
+    def test_a_container_pack_keeps_the_size_of_its_shared_memory(self):
+        archive = self.add_container_pack(shm_bytes=2 << 30)
+        build.assemble(self.root, self.output, self.version, self.commit, True, self.add_record())
+        template = json.loads((self.output / (archive + ".manifest.json")).read_text())
+        self.assertEqual(template["container"], {
+            "image": "ghcr.io/kapsl-runtime/kapsl-backend@sha256:" + "4" * 64, "image_bytes": 1234,
+            "shm_bytes": 2 << 30})
 
     def test_a_container_pack_without_an_image_stays_out_of_the_release(self):
         # backend-images failed for transformers-cu130 only: its container
@@ -738,6 +746,9 @@ class AssemblyTests(TestCase):
         manifest = next(self.root.glob(f"*/{archive}.manifest.json"))
         manifest.write_text(json.dumps({"container": {
             "image": "ghcr.io/example/other@sha256:" + "5" * 64, "image_bytes": 1}}))
+        with self.assertRaisesRegex(ValueError, "names its container image before the release does"):
+            build.assemble(self.root, self.output, self.version, self.commit, True, self.add_record())
+        manifest.write_text(json.dumps({"container": {"image_record": "transformers/cpu", "network": "host"}}))
         with self.assertRaisesRegex(ValueError, "names its container image before the release does"):
             build.assemble(self.root, self.output, self.version, self.commit, True, self.add_record())
 

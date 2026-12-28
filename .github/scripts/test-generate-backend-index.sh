@@ -363,8 +363,11 @@ expect_template_failure({**contained, "platform": "macos-aarch64"}, "on Linux on
 expect_template_failure(
     {**contained, "installer": {"kind": "bootstrap", "path": "bootstrap.sh"}}, "installs by extracting"
 )
-expect_template_failure({**contained, "capabilities": {"kv_participation": True}}, "KV memory")
-expect_template_failure({**contained, "kv_mode": "shared_pool"}, "KV memory")
+# A container pack may take part in the engine's KV memory: the engine mounts
+# its KV control socket into the container.
+module.validate_template(
+    {**contained, "kv_mode": "shared_pool", "capabilities": {"kv_participation": True}}, source
+)
 PY
 
 echo "backend index generation tests passed"
