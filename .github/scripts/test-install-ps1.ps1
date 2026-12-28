@@ -98,7 +98,7 @@ foreach ($provider in @("cuda12", "tensorrt10")) {
 
 # --- harness ----------------------------------------------------------------
 function Invoke-Install {
-    param([string]$Name, [string[]]$Arguments = @(), [hashtable]$Environment = @{})
+    param([string]$Name, [string[]]$Arguments = @(), [hashtable]$Environment = @{}, [switch]$WindowsPowerShellWindow)
     $script:InstallDir = Join-Path $TestRoot "install-$Name"
     $script:LogFile = Join-Path $TestRoot "log-$Name.txt"
     Remove-Item $script:InstallDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -113,7 +113,13 @@ function Invoke-Install {
         [Environment]::SetEnvironmentVariable($key, $variables[$key])
     }
     try {
-        & $Shell -NoProfile -NonInteractive -File $Installer @Arguments *> $script:LogFile
+        if ($WindowsPowerShellWindow) {
+            # The published command, in Windows PowerShell with the PSReadLine
+            # that an interactive window loads.
+            & powershell.exe -NoProfile -NonInteractive -Command "Import-Module PSReadLine; Get-Content -Raw '$Installer' | Invoke-Expression" *> $script:LogFile
+        } else {
+            & $Shell -NoProfile -NonInteractive -File $Installer @Arguments *> $script:LogFile
+        }
         $script:Status = $LASTEXITCODE
     } finally {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
@@ -202,6 +208,12 @@ try {
     Assert-OnlyKapsl
     Assert-NoBackendInstall
     Assert-Log "signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use"
+
+    Write-Host "case: the published command works in a Windows PowerShell window"
+    Invoke-Install "windows-powershell" -WindowsPowerShellWindow
+    Assert-Status 0
+    Assert-Binary "current"
+    Assert-OnlyKapsl
 
     Write-Host "case: llama-cpp and onnx prefetch goes through kapsl backend install"
     Invoke-Install "prefetch-packs" -Arguments @("-PrefetchBackends", "llama-cpp,onnx")
