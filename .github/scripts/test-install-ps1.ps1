@@ -168,6 +168,11 @@ function Assert-Log {
     if (-not $output.Contains($Text)) { Fail "expected output containing '$Text'" }
 }
 
+function Assert-NotLog {
+    param([string]$Text)
+    if ((Get-Content -Raw $script:LogFile).Contains($Text)) { Fail "unexpected output containing '$Text'" }
+}
+
 function Assert-BackendInstall {
     param([string]$Line)
     $log = Join-Path $script:InstallDir "backend-install.log"
@@ -201,11 +206,13 @@ try {
     Assert-Binary "current"
     Assert-OnlyKapsl
     Assert-NoBackendInstall
-    Assert-Log "signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use"
+    Assert-Log "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
 
     Write-Host "case: llama-cpp and onnx prefetch goes through kapsl backend install"
     Invoke-Install "prefetch-packs" -Arguments @("-PrefetchBackends", "llama-cpp,onnx")
     Assert-Status 0
+    Assert-Log "Kapsl downloads any other backend pack the first time a model needs it."
+    Assert-NotLog "No backends were installed"
     Assert-BackendInstall "backend install llama-cpp --target $Platform-cpu"
     Assert-BackendInstall "backend install onnx --target $Platform-cpu"
 
