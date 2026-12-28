@@ -103,14 +103,19 @@ async fn the_memory_of_a_container_stays_charged_while_docker_lists_it() {
     let fixture = in_a_container(&docker, Supervision::default(), |_| {});
     let engine = fixture.serving(json!({})).await;
 
+    // For as long, the runtime knows the container as one of its own.
+    let container = [format!("{:064x}", 1)];
+    assert_eq!(fixture.host.container_ids(), container);
     docker.set("keeps", true);
     assert!(tear_down_model(&fixture.host, MODEL).is_err());
     assert_eq!(host_bytes(&*engine), 4096);
+    assert_eq!(fixture.host.container_ids(), container);
 
     docker.set("keeps", false);
     assert_eq!(tear_down_model(&fixture.host, MODEL), Ok(1));
     assert_eq!(docker.containers(), 0);
     assert!(engine.actual_memory().allocations.is_empty());
+    assert!(fixture.host.container_ids().is_empty());
 }
 
 #[test]

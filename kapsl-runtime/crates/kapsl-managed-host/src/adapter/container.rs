@@ -31,15 +31,21 @@ use kapsl_docker::ContainerState;
 use kapsl_engine_core::runtime::resources::{Placement, RunningBackend};
 use leftovers::{owner_labels, ContainerNote, NAME_PREFIX};
 use parking_lot::Mutex;
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long Docker gets to create a container from an image it has.
 const CREATE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The full IDs of the containers this engine created, each from its creation
+/// until Docker no longer lists it.
+pub(crate) type ContainerIds = Arc<Mutex<BTreeSet<String>>>;
 
 /// Starts the adapters of one replica in containers.
 pub(crate) struct ContainerLauncher {
@@ -62,6 +68,8 @@ pub(crate) struct ContainerLauncher {
     pub(crate) labels: Vec<(&'static str, String)>,
     /// Where the engine notes its containers, for an engine after it.
     pub(crate) notes: PathBuf,
+    /// Where the launcher lists its containers while they may exist.
+    pub(crate) ids: ContainerIds,
 }
 
 impl AdapterLauncher for ContainerLauncher {
@@ -84,6 +92,7 @@ impl ContainerLauncher {
                 if let Some(note) = &note {
                     note.delete();
                 }
+                self.ids.lock().remove(container);
             }
         };
         let id = self
@@ -94,6 +103,7 @@ impl ContainerLauncher {
                 discard(&name);
                 io::Error::other(error)
             })?;
+        self.ids.lock().insert(id.clone());
 
         let mut start = self.docker.command();
         start.args(["start", "--attach", "--interactive", &id]);
@@ -115,6 +125,7 @@ impl ContainerLauncher {
             name,
             image: self.image.clone(),
             note,
+            ids: Arc::clone(&self.ids),
             label: spec.label.clone(),
             stop_grace: spec.stop_grace,
             state: Mutex::new(AdapterState {
@@ -232,6 +243,8 @@ struct ContainerAdapter {
     image: String,
     /// What an engine after this one reads if this one is killed.
     note: Option<ContainerNote>,
+    /// Lists `id` until Docker no longer does.
+    ids: ContainerIds,
     label: String,
     stop_grace: Duration,
     state: Mutex<AdapterState>,
@@ -286,8 +299,11 @@ impl ContainerAdapter {
         let mut state = self.state.lock();
         if !state.gone {
             state.gone = self.docker.remove(&self.id, self.stop_grace, &self.label);
-            if let (true, Some(note)) = (state.gone, &self.note) {
-                note.delete();
+            if state.gone {
+                self.ids.lock().remove(&self.id);
+                if let Some(note) = &self.note {
+                    note.delete();
+                }
             }
         }
         // A client whose container is gone ends by itself, and one that

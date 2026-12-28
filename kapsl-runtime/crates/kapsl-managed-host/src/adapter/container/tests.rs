@@ -206,6 +206,7 @@ fn write_script(path: &Path, script: &str) {
 struct Pack {
     directory: tempfile::TempDir,
     docker: FakeDocker,
+    ids: ContainerIds,
 }
 
 impl Pack {
@@ -221,6 +222,7 @@ impl Pack {
         Self {
             directory,
             docker: FakeDocker::new(),
+            ids: ContainerIds::default(),
         }
     }
 
@@ -239,6 +241,7 @@ impl Pack {
             kv_control_socket: None,
             labels: vec![("ai.kapsl.model", "7".to_string())],
             notes: self.path("notes"),
+            ids: Arc::clone(&self.ids),
         }
     }
 
@@ -256,6 +259,12 @@ impl Pack {
 
     fn launch(&self) -> LaunchedAdapter {
         self.launcher().launch(&self.spec()).unwrap()
+    }
+
+    /// The containers the engine counts as its own, by number.
+    fn listed(&self) -> Vec<u64> {
+        let number = |id: &String| u64::from_str_radix(id, 16).unwrap();
+        self.ids.lock().iter().map(number).collect()
     }
 
     /// Wait until the adapter's script has written `text` to its log.
@@ -458,6 +467,7 @@ fn a_client_that_is_gone_does_not_mean_that_the_adapter_is() {
         name,
         image: launcher.image.clone(),
         note: None,
+        ids: Arc::clone(&launcher.ids),
         label: spec.label.clone(),
         stop_grace: spec.stop_grace,
         state: Mutex::new(AdapterState {
@@ -484,6 +494,37 @@ fn nothing_is_proven_while_the_container_is_listed_or_docker_is_silent() {
         assert!(launched.adapter.stop(), "{trouble}");
         assert_eq!(pack.docker.containers(), 0, "{trouble}");
     }
+}
+
+/// The processes of a container may hold GPU memory for as long as Docker
+/// lists it, so for that long the engine has to know them as its own.
+#[test]
+fn a_container_is_the_engines_own_until_docker_no_longer_lists_it() {
+    let pack = Pack::new("echo up >&2\nread line\nexit 3");
+    let mut launched = pack.launch();
+    pack.wait_for_log("up");
+    assert_eq!(pack.listed(), [1]);
+
+    // Also when its adapter has exited, and when it could not be removed.
+    launched.commands.write_all(b"exit\n").unwrap();
+    wait_for_exit(&*launched.adapter);
+    assert_eq!(pack.listed(), [1]);
+    pack.docker.set("keeps", true);
+    assert!(!launched.adapter.stop());
+    assert_eq!(pack.listed(), [1]);
+    let other = pack.launch();
+    assert_eq!(pack.listed(), [1, 2]);
+
+    pack.docker.set("keeps", false);
+    assert!(launched.adapter.stop());
+    assert_eq!(pack.listed(), [2]);
+    drop(other);
+    assert!(pack.listed().is_empty());
+
+    // Nothing is listed for a container that was never created.
+    pack.docker.set("no-image", true);
+    launch_error(&pack, &pack.launcher());
+    assert!(pack.listed().is_empty());
 }
 
 #[test]
