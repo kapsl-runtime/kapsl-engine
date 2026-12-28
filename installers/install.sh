@@ -396,14 +396,20 @@ esac
 echo ""
 if [ "$ACCELERATOR" != "cpu" ]; then
     echo "Installed accelerator profile: ${ACCELERATOR}"
+    # A vLLM environment beside the binary comes from an earlier installer.
+    vllm_installed="$PREFETCHED_VLLM"
+    if [ -x "${INSTALL_DIR}/backends/vllm/bin/python" ]; then
+        vllm_installed=1
+    fi
     if [ -n "$BUILT_IN_ENGINES" ]; then
         echo "GGUF models: CUDA compiled into this runtime build."
         echo "ONNX models: CUDA execution provider installed."
+    elif [ -z "${PREFETCH_LLAMA_CPP}${PREFETCH_ONNX}${PREFETCH_SGLANG}${vllm_installed}" ]; then
+        echo "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
     else
-        echo "GGUF and ONNX models: signed llama.cpp and ONNX Runtime CUDA packs, verified and installed on first use."
+        echo "Kapsl downloads any other backend pack the first time a model needs it."
     fi
-    # A vLLM environment beside the binary comes from an earlier installer.
-    if [ -n "$PREFETCHED_VLLM" ] || [ -x "${INSTALL_DIR}/backends/vllm/bin/python" ]; then
+    if [ -n "$vllm_installed" ]; then
         echo "SafeTensors generation models: managed vLLM backend installed."
     else
         echo "SafeTensors generation models: managed vLLM will be verified and installed on first eligible run."

@@ -254,7 +254,7 @@ run_install "cuda" cuda
 expect_status 0
 expect_binary "cuda12"
 expect_only_kapsl
-expect_log "signed llama.cpp and ONNX Runtime CUDA packs, verified and installed on first use"
+expect_log "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
 reject_log "CUDA compiled"
 expect_log "installed on first eligible run"
 reject_backend_install
@@ -314,6 +314,8 @@ expect_log "managed vLLM backend installed"
 expect_backend_install "backend install llama-cpp --target linux-x86_64-cuda"
 expect_backend_install "backend install onnx --target linux-x86_64-cuda"
 expect_backend_install "backend install sglang --target linux-x86_64-cuda"
+expect_log "Kapsl downloads any other backend pack the first time a model needs it."
+reject_log "No backends were installed"
 
 echo "case: all on a CPU install skips the CUDA-only servers"
 run_install "cpu-prefetch-all" cpu all
@@ -334,6 +336,7 @@ expect_binary "cuda12"
 expect_only_kapsl
 expect_backend_install "backend install onnx --target linux-x86_64-tensorrt"
 reject_log "provider pack"
+reject_log "No backends were installed"
 
 echo "case: a TensorRT install asks for the TensorRT ONNX pack and SGLang"
 run_install "tensorrt-prefetch-onnx" tensorrt "onnx,sglang"

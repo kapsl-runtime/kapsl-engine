@@ -241,6 +241,10 @@ if ($Accelerator -ne "cpu") {
     Write-Host "Installed accelerator profile: $Accelerator"
 }
 if (-not $BuiltInEngines) {
-    Write-Host "GGUF and ONNX models: signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use."
+    if ($Prefetch.Count -eq 0) {
+        Write-Host "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
+    } else {
+        Write-Host "Kapsl downloads any other backend pack the first time a model needs it."
+    }
 }
 Write-Host "Run 'kapsl --help' to get started."
