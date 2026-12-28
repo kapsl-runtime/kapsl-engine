@@ -308,9 +308,10 @@ Optional filters: `source_id`, `source_ids`, `tenant_id`, `allowed_users`,
 - `gpu_memory_bytes` and `gpu_memory_total_bytes` are `null` without a GPU
   probe. `foreign_gpu_memory_bytes` is VRAM held by other processes on the GPU,
   `null` unless `KAPSL_COTENANCY_GUARD=1`.
-- `pressure_state` is `normal`, `conserve`, or `emergency`. `gpu_sampling` is
-  `fresh`, `stale` (a safety margin is applied), or `failed` (no new CUDA
-  growth is admitted); `gpu_sampling_age_secs` is set when it is not `fresh`.
+- `pressure_state` is `normal`, `conserve`, or `emergency`; see [Limits under
+  pressure](configuration.md#limits-under-pressure). `gpu_sampling` is `fresh`,
+  `stale` (a safety margin is applied), or `failed` (no new CUDA growth is
+  admitted); `gpu_sampling_age_secs` is set when it is not `fresh`.
 - In `memory_authority`, a workload's `used_bytes` sums the largest of
   reserved, committed, or observed bytes of each row it owns. `owner_kind` is
   `model`, or `external_kv_participant` for a backend admitted through the KV

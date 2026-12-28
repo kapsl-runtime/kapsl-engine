@@ -31,5 +31,19 @@ files, read errors, worker failures and content mismatches fail validation,
 and the tree and symlink checks still run. Verification does not protect
 against a process with write access changing files after they were checked.
 
-[Lazy backend packs](../backend-packs.md#installed-file-verification-diagnostics)
-describes per-file timing of this check (`KAPSL_PACK_VERIFICATION_PROFILING=1`).
+## Timing the check
+
+For a manual diagnostic run, set `KAPSL_PACK_VERIFICATION_PROFILING=1` with
+info logging. Each installed-file verification then logs one
+`KAPSL_PACK_VERIFICATION_PROFILE` JSON record after its workers finish. Leave
+it unset for performance measurements, since the extra clocks add work.
+
+The record names the process, validation call, cache root, hash algorithm,
+expected file count, and outcome. Each attempted file has its manifest-relative
+path, worker, start and finish offsets, bytes read, and open, read, and hash
+times in nanoseconds. Group records by `(process_id, validation_id)` to spot
+repeated validation. Worker intervals overlap, so do not add them up as
+startup time, and read times include page-cache effects. The verification
+itself, its checksums, and its fail-closed behavior are the same with or
+without profiling. Records contain cache paths and filenames, never file
+contents.

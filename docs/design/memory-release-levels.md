@@ -1,6 +1,6 @@
 # Memory release levels and reclaim: design
 
-Status: the levels, the planner and three triggers are built, over the two
+Status: the levels, the planner and its triggers are built, over the two
 levels that backends support today (`kv` and `unload`). The planner is a pure
 function in `kapsl-engine-core/src/runtime/memory/reclaim.rs`;
 `runtime/model/reclaim.rs` gathers its inputs from the live runtime, runs the
@@ -16,18 +16,24 @@ before it frees (`ReleaseLevel`).
 
 | Level | Frees | Keeps | The next request pays | Built |
 |---|---|---|---|---|
-| L1 `kv` | KV blocks no sequence holds, as many as the need calls for, down to the pool's floor | weights, process, CUDA context and graphs | nothing up front; the pool grows again on demand | managed vLLM with live resize, elastic managed SGLang |
+| L1 `kv` | KV blocks no sequence holds, or unused ONNX working memory: as much as the need calls for, down to the pool's floor | weights, process, CUDA context and graphs | nothing up front; the pool grows again on demand | every elastic pool: vLLM, SGLang and llama.cpp KV, ONNX working memory |
 | L2 `offload` | all GPU memory of the replica except its CUDA context | process, context, weights in pinned host RAM | copying the weights back | no |
 | L3 `discard` | as L2, with no host copy | process, context | reading the weights again; no process start or compile | no |
 | L4 `unload` | the whole replica | registration, package path, settings | a full load | every backend |
 | L5 `device` | the runtime pool and context on one GPU | nothing on that GPU | pool creation, then a full load | follows L4 |
 
-- **L1 runs only on an idle pool.** A pool is a trim candidate only while its
-  participant holds no sequence (`kv_trim_candidate` in
-  `kapsl-managed-host/src/deployment.rs`), and a reclaim trim never asks a connector
-  to drain a busy tail, even one that can. The trim target is rounded to the
-  pool's alignment; the pool gives up whole mapped segments, so it can end
-  below the target.
+- **L1 takes only memory that nothing uses.** What that means depends on who
+  runs the pool:
+  - A vLLM or SGLang pool is a trim candidate only while its participant holds
+    no sequence (`kv_trim_candidate` in `kapsl-managed-host/src/kv_pool.rs`),
+    and a reclaim trim never asks a connector to drain a busy tail, even one
+    that can. The trim target is rounded to the pool's alignment.
+  - A pool inside the engine (llama.cpp KV, ONNX working memory) can be trimmed
+    while its model serves. It keeps what is in use and the room held for
+    running requests, and offers the mapped segments above that
+    (`trim_candidate` in `runtime/memory/elastic_kv/region.rs`).
+
+  Pools give up whole mapped segments, so one can end off the target.
 - **L4 needs a quiet model**: no request in flight and none queued. The
   executor claims the model's activity in the same step that proves it idle,
   as the idle unloader does, and marks a stopped model idle-unloaded so
@@ -80,7 +86,7 @@ before it frees (`ReleaseLevel`).
    otherwise trimmed each other in the instants between requests, and the
    same 1.9 GB changed hands every few seconds.
 8. **Pressure is opt-in as a whole** (`--reclaim-on-pressure`), KV trims
-   included, because live resize already trims idle KV on its own schedule.
+   included, because elastic pools already shrink on their own when idle.
    It checks every 5 s, starts at 92% of a device's budget, releases down to
    85%, and waits 30 s between releases. Use beyond a budget that a co-tenant
    has squeezed counts as need. Under pressure a model is eligible once idle
@@ -94,8 +100,8 @@ before it frees (`ReleaseLevel`).
    (`StoppedFor::Pressure` / `StoppedFor::Model`): 503 + `Retry-After`, and
    the reclaim task loads it again; for pressure only once the device stays
    at or below 85% with it.
-9. **Participant KV counts toward its model.** Managed vLLM and SGLang KV is
-   charged to an external participant owner, not to the model. The planner
+9. **Participant KV counts toward its model.** The KV of a vLLM or SGLang pack
+   is charged to an external participant owner, not to the model. The planner
    adds each participant's ledger rows to its model and replica; without that,
    stopping such a model looked as if it freed little.
 10. **A load may drain a busy model of a lower weight** (issue #546,
@@ -121,16 +127,24 @@ before it frees (`ReleaseLevel`).
 | Trigger | Source | Notes |
 |---|---|---|
 | `Demand` | a model load refused for memory: the start API and idle reload (`load_model_with_reclaim`) | the load is retried after the plan runs; the only trigger that drains a busy model |
-| `KvGrowth` | a managed vLLM or elastic SGLang pool refused growth for memory; supervisors send `KvGrowthDemand` on a channel | 10 s cooldown per model; asks only for the blocks the waiting reservation needs |
+| `StartupLoad` | a model that starts with the runtime, or a preempted model loaded again, was refused for memory | takes idle KV memory only and stops no model |
+| `KvGrowth` | an elastic pool had no room to grow; the managed host and the engine's own pools send `KvGrowthDemand` on a channel | 10 s cooldown per model; asks only for what the waiting work needs |
 | `Pressure` | the reclaim task, with `--reclaim-on-pressure` | sees processes outside Kapsl only with `KAPSL_COTENANCY_GUARD=1` |
 
 `GET /api/system/stats` reports, under `memory_reclaim`, the settings and,
 per model, its weight, idle time, reload estimate, and the bytes `kv` and
 `unload` would free now.
 
-Checked on a GPU (RTX 3090, two managed vLLM models, 2026-12-04) for refused
-loads, refused KV growth and pressure. The partial KV trim, the growth guard
-and SGLang pools came later and have unit tests only.
+Checked on a GPU (RTX 3090):
+
+- 2026-12-04, two vLLM models: refused loads, refused KV growth, and pressure.
+- 2026-12-15, refused KV growth: idle KV memory moved both ways between
+  llama.cpp and vLLM and between llama.cpp and SGLang, in partial trims. With
+  weights set, a growing vLLM model had an idle SGLang model of a lower weight
+  unloaded, and a busy one left alone.
+
+Not checked on a GPU yet: trimming ONNX working memory, the growth guard,
+draining a busy model, and pressure right after a load.
 
 ## Open items
 
@@ -150,16 +164,15 @@ and SGLang pools came later and have unit tests only.
    - managed vLLM: sleep levels 1 and 2, but the connector refuses sleep mode
      for shared-pool launches, which is every managed launch. A fixed CUDA IPC
      pool cannot be released while vLLM lives, because CUDA graphs hold its
-     address; a live-resize pool could shrink to its floor, and later unmap
-     fully through a new ABI operation. On an RTX 3090 (Kapsl 0.3.1,
+     address; a live-resize pool can shrink to its floor, but unmapping it
+     fully needs a new ABI operation. On an RTX 3090 (Kapsl 0.3.1,
      2026-12-04), an idle reload of a 1.5B model took about 56 s to first
      token, while vLLM's level-1 wake took 0.3 s; the sleeping process still
      held about 1.3 GiB of GPU memory plus its KV pool.
    - managed SGLang: `release_memory_occupation` and
      `resume_memory_occupation`, which need SGLang's memory saver.
-   - native engine: the existing `stage()`/`swap()` path already moves
-     weights through host RAM.
-   - llama.cpp and ONNX Runtime: no partial release.
+   - llama.cpp and ONNX Runtime: L1 returns their KV or working memory, but
+     nothing releases the weights short of an unload.
 3. **Idle ladders**, once L2 exists: per-model steps such as
    `60s → kv, 10m → offload, 1h → unload`. `--idle-unload-seconds N` would
    become the one-step ladder `N → unload`.
@@ -170,10 +183,12 @@ and SGLang pools came later and have unit tests only.
    weights. The donor's shrink finishes before the recipient's growth starts,
    so no new invariant is needed. Shares are weighted max-min when the GPU is
    contended. Guardrails: sustained demand and slack, one transfer per GPU in
-   flight, a cooldown per pair. Until L1 can take from a busy pool, only idle
-   donors can give, which idle unload plus live resize already roughly do.
-5. **L1 from a busy pool.** A draining vLLM connector could also drain for
-   reclaim, but reclaim does not ask it to. SGLang needs mapping by page first.
+   flight, a cooldown per pair. Until L1 can take from a busy vLLM or SGLang
+   pool, those can give only when idle, which idle unload plus live resize
+   already roughly do.
+5. **L1 from a busy vLLM or SGLang pool.** A draining vLLM connector could also
+   drain for reclaim, but reclaim does not ask it to. SGLang's connector only
+   waits for its tail to fall free.
 6. **Not built from the original design:** a per-model `reclaim = never`
    opt-out (use a higher weight instead), recency per replica (activity is
    tracked per model load), and a strict pressure mode that drains a busy

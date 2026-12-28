@@ -30,12 +30,12 @@ format first ([Model Packaging](model-packaging.md)).
 
 | Page | Description |
 |------|-------------|
-| [Deployment](deployment.md) | Install, build, and run the runtime |
+| [Deployment](deployment.md) | Installers, Docker images, building from source, running as a service |
 | [Configuration](configuration.md) | CLI flags, environment variables, memory and backend settings |
 | [Lazy Backend Packs](backend-packs.md) | Signed backend packs, cache, and offline bundles |
 | [Authentication](authentication.md) | Roles, API keys, native-transport and priority rules |
 | [Web Dashboard](web-dashboard.md) | The browser interface |
-| [Logging](logging.md) | Log format, access and authorization records |
+| [Logging](logging.md) | Log format, access and authorization records, backend log files |
 
 ## APIs
 
@@ -68,6 +68,5 @@ For people who work on Kapsl or its backend packs.
 | [Native host tests](development/native-host-tests.md) | Black-box tests of the native-pack host |
 | [Backend pack checksums](development/backend-pack-checksums.md) | How the files of an installed pack are verified |
 
-For architecture and internals, see
-[FULL_DOCUMENTATION.md](../kapsl-runtime/FULL_DOCUMENTATION.md) and
-[DEVELOPER_GUIDE.md](../kapsl-runtime/DEVELOPER_GUIDE.md).
+The [repository README](../README.md#repository-layout) lists the crates and
+what each one does.

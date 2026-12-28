@@ -40,6 +40,47 @@ PyTorch (`.pt`, `.pth`), TensorFlow (`.pb`), and unknown model extensions are
 rejected at build and load; Kapsl never treats them as ONNX. Export to a
 supported format first.
 
+## Package contents
+
+An `.aimod` file is a `tar.gz` archive that holds the model file, the other
+files of the build directory, and the manifest, `metadata.json`. `kapsl build`
+writes the manifest. To set more than its options do, put a `metadata.json` in
+the build directory first; every field is optional there:
+
+```json
+{
+  "project_name": "my-llm",
+  "version": "1.0.0",
+  "model_file": "model.gguf",
+  "format": "gguf",
+  "model_type": "causal-lm",
+  "task": "generate",
+  "hardware_requirements": {
+    "preferred_provider": "cuda",
+    "fallback_providers": ["cpu"],
+    "min_vram_mb": 8192
+  },
+  "metadata": {
+    "serving": {"backend": "llama-cpp"}
+  }
+}
+```
+
+The other examples on these pages show the same keys as YAML; in
+`metadata.json` they have to be JSON.
+
+| `hardware_requirements` | Meaning |
+|-------------------------|---------|
+| `preferred_provider`, `fallback_providers` | The providers the model may run on, in order, such as `cuda`, `tensorrt` or `cpu`. See [Lazy Backend Packs](backend-packs.md#online-use). |
+| `min_vram_mb` | Total memory a GPU must have, in MiB |
+| `min_cuda_version` | Lowest CUDA version the NVIDIA driver must support, such as `12.4` |
+| `device_id` | The GPU to use. Without it Kapsl picks the one with the most room. |
+| `strategy` | `pool`, `round-robin`, `data-parallel`, `pipeline-parallel`, `tensor-parallel` or `auto` lets the model use several GPUs. Without it the model runs on one. |
+
+A load is refused when the host meets the requirements of none of the
+providers. `graph_optimization_level`, `required_precision` and
+`optimized_for`, which older packages may have, change nothing.
+
 ## Registry
 
 ```bash
@@ -194,3 +235,8 @@ The first load of a model unpacks its `.aimod`. Later loads of the same model
 read the files from the cache instead: an idle reload, a reload after memory
 reclaim, and a new replica. They unpack the archive again only when its size
 or modification time changed, or when files of it are gone from the cache.
+
+A load fails with `insufficient disk space for model cache` when removing old
+entries does not make enough room under these limits. Point
+`KAPSL_MODEL_CACHE_DIR` at a larger disk, raise the size limit, or lower the
+free-space reserve.
