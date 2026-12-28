@@ -8,6 +8,11 @@ set -euo pipefail
 # its pack manifest and the plugin come from the exact kapsl-integrations
 # commit in .github/sglang-integration.lock. Kapsl installs the pack with
 # bootstrap.sh.
+#
+# Next to it goes the pack that runs it in its container image, profile
+# cu130-container: an entrypoint that starts the image's install of this pack,
+# its payload manifest and the notices. The release names the image
+# (docker/backend/Dockerfile, built from this pack) in its manifest.
 
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
 : "${KAPSL_SGLANG_INTEGRATIONS_REF:?KAPSL_SGLANG_INTEGRATIONS_REF is required and must be an exact 40-hex commit}"
@@ -193,6 +198,13 @@ EOF
 
 archive_name="kapsl-backend-sglang-${KAPSL_VERSION}-linux-x86_64.tar.gz"
 archive_path="dist/$archive_name"
+container_archive_name="kapsl-backend-sglang-container-${KAPSL_VERSION}-linux-x86_64.tar.gz"
+container_root="$build_root/container"
+# SGLang runs as several processes on PyTorch, which shares memory between
+# processes through /dev/shm, and a container gets 64 MiB of it unless its
+# pack asks for more. SGLang's own Docker example runs with the host's
+# /dev/shm and names no size; this is the size the vLLM pack gets.
+container_shm_bytes=2147483648
 # The adapter's own pack/package.py states the pack's contract. The helper puts
 # its backend-pack.json at the payload root and its files under adapter/, which
 # bootstrap.sh installs, and writes the manifest template the index signs.
@@ -202,7 +214,10 @@ archive_path="dist/$archive_name"
   --kapsl-version "$KAPSL_VERSION" \
   --payload "$payload" \
   --installed-manifest kapsl-sglang-backend.json \
-  --template "dist/${archive_name}.manifest.json"
+  --template "dist/${archive_name}.manifest.json" \
+  --container-root "$container_root" \
+  --container-template "dist/${container_archive_name}.manifest.json" \
+  --container-shm-bytes "$container_shm_bytes"
 rm -rf "$adapter_target"
 .github/scripts/verify-sglang-integration-checkout.sh "$integrations_dir" "$integrations_ref"
 
@@ -215,6 +230,8 @@ rm -rf "$adapter_target"
 # size cost, and --remove-files keeps peak disk close to one bundle.
 tar --remove-files -C "$build_root/payload" -I 'gzip -1' -cf "$archive_path" .
 (cd dist && sha256sum "$archive_name" > "$archive_name.sha256")
+tar -C "$container_root" -czf "dist/$container_archive_name" .
+(cd dist && sha256sum "$container_archive_name" > "$container_archive_name.sha256")
 
-echo "Packaged $archive_path"
-du -h "$archive_path"
+echo "Packaged $archive_path and dist/$container_archive_name"
+du -h "$archive_path" "dist/$container_archive_name"

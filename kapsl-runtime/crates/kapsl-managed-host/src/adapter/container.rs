@@ -14,6 +14,8 @@ mod gpus;
 mod leftovers;
 mod model_files;
 
+#[cfg(test)]
+pub(super) use gpus::cuda_device;
 pub(crate) use gpus::ContainerGpus;
 pub(crate) use kapsl_docker::Docker;
 pub(crate) use leftovers::{engine_directories, remove_leftovers};
@@ -29,15 +31,21 @@ use kapsl_docker::ContainerState;
 use kapsl_engine_core::runtime::resources::{Placement, RunningBackend};
 use leftovers::{owner_labels, ContainerNote, NAME_PREFIX};
 use parking_lot::Mutex;
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long Docker gets to create a container from an image it has.
 const CREATE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The full IDs of the containers this engine created, each from its creation
+/// until Docker no longer lists it.
+pub(crate) type ContainerIds = Arc<Mutex<BTreeSet<String>>>;
 
 /// Starts the adapters of one replica in containers.
 pub(crate) struct ContainerLauncher {
@@ -52,11 +60,16 @@ pub(crate) struct ContainerLauncher {
     pub(crate) model: Vec<Mount>,
     /// The replica's GPUs. `None` runs without one.
     pub(crate) gpus: Option<ContainerGpus>,
+    /// The socket of the engine's KV control plane, for a pack whose
+    /// backend takes its KV memory from the engine.
+    pub(crate) kv_control_socket: Option<PathBuf>,
     /// What a person finds the container by, next to the labels that say
     /// which engine created it.
     pub(crate) labels: Vec<(&'static str, String)>,
     /// Where the engine notes its containers, for an engine after it.
     pub(crate) notes: PathBuf,
+    /// Where the launcher lists its containers while they may exist.
+    pub(crate) ids: ContainerIds,
 }
 
 impl AdapterLauncher for ContainerLauncher {
@@ -79,6 +92,7 @@ impl ContainerLauncher {
                 if let Some(note) = &note {
                     note.delete();
                 }
+                self.ids.lock().remove(container);
             }
         };
         let id = self
@@ -89,6 +103,7 @@ impl ContainerLauncher {
                 discard(&name);
                 io::Error::other(error)
             })?;
+        self.ids.lock().insert(id.clone());
 
         let mut start = self.docker.command();
         start.args(["start", "--attach", "--interactive", &id]);
@@ -110,6 +125,7 @@ impl ContainerLauncher {
             name,
             image: self.image.clone(),
             note,
+            ids: Arc::clone(&self.ids),
             label: spec.label.clone(),
             stop_grace: spec.stop_grace,
             state: Mutex::new(AdapterState {
@@ -164,6 +180,13 @@ impl ContainerLauncher {
             create.args(["--mount", &mount.argument(true)?]);
         }
         create.args(["--mount", &working_dir.argument(false)?]);
+        // The backend asks for its KV memory here, and gets it as file
+        // descriptors that come over this socket. Connecting needs no write
+        // to the file system, and a container that could write might change
+        // who else may connect.
+        if let Some(socket) = &self.kv_control_socket {
+            create.args(["--mount", &Mount::same_path(socket).argument(true)?]);
+        }
         if let Some(bytes) = self.shm_bytes {
             create.args(["--shm-size", &bytes.to_string()]);
         }
@@ -220,6 +243,8 @@ struct ContainerAdapter {
     image: String,
     /// What an engine after this one reads if this one is killed.
     note: Option<ContainerNote>,
+    /// Lists `id` until Docker no longer does.
+    ids: ContainerIds,
     label: String,
     stop_grace: Duration,
     state: Mutex<AdapterState>,
@@ -274,8 +299,11 @@ impl ContainerAdapter {
         let mut state = self.state.lock();
         if !state.gone {
             state.gone = self.docker.remove(&self.id, self.stop_grace, &self.label);
-            if let (true, Some(note)) = (state.gone, &self.note) {
-                note.delete();
+            if state.gone {
+                self.ids.lock().remove(&self.id);
+                if let Some(note) = &self.note {
+                    note.delete();
+                }
             }
         }
         // A client whose container is gone ends by itself, and one that

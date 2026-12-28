@@ -1,10 +1,13 @@
 # SGLang shared KV pool: design
 
-Status: built and opt-in. With
-`metadata.serving.kv.live_resize`, Kapsl owns managed SGLang's KV memory
-as a striped CUDA VMM pool and resizes it while the server runs, as it does
-for managed vLLM. The default is still the opaque tier, where SGLang allocates
-its own pool and takes a capacity lease per request. The pieces:
+Status: built, and the default where it saves memory. In the elastic tier,
+Kapsl owns managed SGLang's KV memory as a striped CUDA VMM pool and resizes
+it while the server runs, as it does for managed vLLM. A model gets this tier
+by default when one full context fits in half of the pool SGLang would
+allocate itself, and its architecture and settings allow it. Other models use
+the opaque tier, where SGLang allocates its own pool and takes a capacity
+lease per request. `metadata.serving.kv.live_resize` chooses the tier
+explicitly. The pieces:
 
 - engine, crate `kapsl-managed-host`: `src/sglang.rs` (the SGLang
   driver), `src/server.rs` (shared launch, readiness and supervision),
@@ -13,10 +16,10 @@ its own pool and takes a capacity lease per request. The pieces:
 - the adapter's shared-pool tier: `kapsl-sglang-adapter` 0.3.0 in
   kapsl-integrations, for SGLang 0.5.23.
 
-Settings and limits are in [SGLang](configuration.md#sglang)
-and [Elastic SGLang KV pool](configuration.md#elastic-sglang-kv-pool). The
+Settings and limits are in [SGLang](../configuration.md#sglang)
+and [Elastic SGLang KV pool](../configuration.md#elastic-sglang-kv-pool). The
 per-device topology both backends share is in the
-[GPU memory pool design](../../docs/gpu-memory-pool-design.md).
+[GPU memory pool design](gpu-memory-pool.md).
 
 ## Decisions
 
@@ -64,7 +67,7 @@ per-device topology both backends share is in the
    away. It uses the vLLM sizing rules in `kv_sizing.rs`, counting one token
    as one block. A growth refused for memory goes to reclaim
    (`PoolReading::reclaim_growth`), and an idle pool is an L1 trim candidate
-   (see [Memory release levels](MEMORY_RELEASE_LEVELS_DESIGN.md)).
+   (see [Memory release levels](memory-release-levels.md)).
 7. **Growth needs no fence; shrink waits for an idle server.** SGLang places
    tokens anywhere in the pool and its radix cache keeps finished requests'
    tokens, so a tail is known to be free only on an idle server. The adapter

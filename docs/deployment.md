@@ -1,5 +1,8 @@
 # Deployment
 
+To run a first model, start with the [CLI Quickstart](kapsl-cli-quickstart.md).
+Flags, default addresses and ports are in [Configuration](configuration.md).
+
 ## Prerequisites
 
 - On Linux, glibc 2.34 and the libstdc++ of GCC 11 or newer: Ubuntu 22.04,
@@ -111,32 +114,6 @@ are listed with comments in `crates/kapsl-cli/Cargo.toml`. No build compiles
 in llama.cpp or ONNX Runtime: GGUF and ONNX models run on signed
 [backend packs](backend-packs.md), published for linux-x86_64,
 linux-aarch64, macos-aarch64 and windows-x86_64.
-
-## Quick start
-
-```bash
-kapsl build ./model.onnx --output ./model.aimod
-kapsl run ./model.aimod
-curl http://127.0.0.1:9095/api/health
-```
-
-| Setting | Default |
-|---------|---------|
-| Native transport | Unix socket `/tmp/kapsl.sock` (Windows named pipe `\\.\pipe\kapsl`) |
-| Native TCP (`--transport tcp`) | `127.0.0.1:9096` |
-| HTTP API, dashboard, metrics | `127.0.0.1:9095` |
-
-Common options:
-
-```bash
-kapsl run models/a.aimod models/b.aimod                     # several models
-kapsl run model.aimod --http-bind 0.0.0.0 --metrics-port 8080
-kapsl run model.aimod --transport tcp --port 9096
-```
-
-Kapsl refuses a non-loopback HTTP bind unless `KAPSL_ALLOW_INSECURE_HTTP=1`
-is set; use it only behind a TLS-terminating reverse proxy. All flags are in
-[Configuration](configuration.md).
 
 ## Production checklist
 

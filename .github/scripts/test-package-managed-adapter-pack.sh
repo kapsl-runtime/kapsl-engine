@@ -216,7 +216,10 @@ assert sorted(str(path.relative_to(root)).replace(os.sep, "/") for path in root.
     == sorted(files)
 entrypoint = root / "bin/kapsl-test-adapter"
 assert os.access(entrypoint, os.X_OK)
-assert 'exec /opt/kapsl/backend/bin/kapsl-test-adapter "$@"\n' in entrypoint.read_text(), entrypoint.read_text()
+# The launcher names the pack it belongs to: the adapter in the image would
+# name itself by the pack it was installed from.
+assert 'exec /opt/kapsl/backend/bin/kapsl-test-adapter --kapsl-pack-profile=cpu-container "$@"\n' \
+    in entrypoint.read_text(), entrypoint.read_text()
 payload = json.loads((root / "backend-pack.json").read_text(encoding="utf-8"))
 assert payload["profile"] == template["profile"] == "cpu-container", (payload, template["profile"])
 assert template["installer"] == {"kind": "extract"}
@@ -253,6 +256,31 @@ reset_payload
 rm -rf "$container_root" "$container_template"
 expect_refusal "package-managed-adapter-pack.py took --container-root alone." --container-root "$container_root"
 grep -qF 'go together' "$test_root/refusal.log"
+test ! -e "$container_root"
+
+# --container-shm-bytes sizes the /dev/shm of the container pack, and of no
+# other pack.
+reset_payload
+run_helper --profile cpu --container-root "$container_root" --container-template "$container_template" \
+  --container-shm-bytes 2147483648
+python3 - "$container_template" "$template" <<'PY'
+import json
+import sys
+
+container, process = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:3])
+assert container["container"] == {"image_record": "test/cpu", "shm_bytes": 2147483648}, container["container"]
+assert "container" not in process
+PY
+reset_payload
+rm -rf "$container_root" "$container_template"
+expect_refusal "package-managed-adapter-pack.py sized the /dev/shm of a pack that runs in no container." \
+  --container-shm-bytes 2147483648
+grep -qF -- '--container-shm-bytes' "$test_root/refusal.log"
+reset_payload
+expect_refusal "package-managed-adapter-pack.py took a /dev/shm of no size." \
+  --profile cpu --container-root "$container_root" --container-template "$container_template" \
+  --container-shm-bytes 0
+grep -qF -- '--container-shm-bytes' "$test_root/refusal.log"
 test ! -e "$container_root"
 
 echo "Managed adapter pack packaging tests passed."

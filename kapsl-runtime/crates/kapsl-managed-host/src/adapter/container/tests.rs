@@ -206,6 +206,7 @@ fn write_script(path: &Path, script: &str) {
 struct Pack {
     directory: tempfile::TempDir,
     docker: FakeDocker,
+    ids: ContainerIds,
 }
 
 impl Pack {
@@ -221,6 +222,7 @@ impl Pack {
         Self {
             directory,
             docker: FakeDocker::new(),
+            ids: ContainerIds::default(),
         }
     }
 
@@ -236,8 +238,10 @@ impl Pack {
             pack_root: self.path("pack"),
             model: vec![Mount::same_path(&self.path("model"))],
             gpus: None,
+            kv_control_socket: None,
             labels: vec![("ai.kapsl.model", "7".to_string())],
             notes: self.path("notes"),
+            ids: Arc::clone(&self.ids),
         }
     }
 
@@ -255,6 +259,12 @@ impl Pack {
 
     fn launch(&self) -> LaunchedAdapter {
         self.launcher().launch(&self.spec()).unwrap()
+    }
+
+    /// The containers the engine counts as its own, by number.
+    fn listed(&self) -> Vec<u64> {
+        let number = |id: &String| u64::from_str_radix(id, 16).unwrap();
+        self.ids.lock().iter().map(number).collect()
     }
 
     /// Wait until the adapter's script has written `text` to its log.
@@ -382,9 +392,25 @@ fn the_container_is_locked_down_and_sees_only_its_own_files() {
 }
 
 #[test]
+fn a_backend_that_takes_its_kv_memory_from_the_engine_reaches_the_control_socket() {
+    let pack = Pack::new("exit 0");
+    let socket = pack.path("kv-control.sock");
+    let mut launcher = pack.launcher();
+    launcher.kv_control_socket = Some(socket.clone());
+    assert!(launcher.launch(&pack.spec()).unwrap().adapter.stop());
+
+    // At the path the engine names in `kv_connection`, and not to write to.
+    let arguments = pack.docker.created_with();
+    let mount = Mount::same_path(&socket).argument(true).unwrap();
+    assert!(has(&arguments, "--mount", &mount), "{arguments:?}");
+    let mounts = arguments.iter().filter(|flag| *flag == "--mount").count();
+    assert_eq!(mounts, 4);
+}
+
+#[test]
 fn the_adapter_numbers_the_replicas_gpus_from_zero() {
     let pack = Pack::new("exit 0");
-    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| super::gpus::cuda_device(id, bus));
+    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| cuda_device(id, bus));
     let mut launcher = pack.launcher();
     launcher.gpus = Some(ContainerGpus::find(&[1, 3], &machine).unwrap());
     let launched = launcher.launch(&pack.spec()).unwrap();
@@ -441,6 +467,7 @@ fn a_client_that_is_gone_does_not_mean_that_the_adapter_is() {
         name,
         image: launcher.image.clone(),
         note: None,
+        ids: Arc::clone(&launcher.ids),
         label: spec.label.clone(),
         stop_grace: spec.stop_grace,
         state: Mutex::new(AdapterState {
@@ -467,6 +494,37 @@ fn nothing_is_proven_while_the_container_is_listed_or_docker_is_silent() {
         assert!(launched.adapter.stop(), "{trouble}");
         assert_eq!(pack.docker.containers(), 0, "{trouble}");
     }
+}
+
+/// The processes of a container may hold GPU memory for as long as Docker
+/// lists it, so for that long the engine has to know them as its own.
+#[test]
+fn a_container_is_the_engines_own_until_docker_no_longer_lists_it() {
+    let pack = Pack::new("echo up >&2\nread line\nexit 3");
+    let mut launched = pack.launch();
+    pack.wait_for_log("up");
+    assert_eq!(pack.listed(), [1]);
+
+    // Also when its adapter has exited, and when it could not be removed.
+    launched.commands.write_all(b"exit\n").unwrap();
+    wait_for_exit(&*launched.adapter);
+    assert_eq!(pack.listed(), [1]);
+    pack.docker.set("keeps", true);
+    assert!(!launched.adapter.stop());
+    assert_eq!(pack.listed(), [1]);
+    let other = pack.launch();
+    assert_eq!(pack.listed(), [1, 2]);
+
+    pack.docker.set("keeps", false);
+    assert!(launched.adapter.stop());
+    assert_eq!(pack.listed(), [2]);
+    drop(other);
+    assert!(pack.listed().is_empty());
+
+    // Nothing is listed for a container that was never created.
+    pack.docker.set("no-image", true);
+    launch_error(&pack, &pack.launcher());
+    assert!(pack.listed().is_empty());
 }
 
 #[test]

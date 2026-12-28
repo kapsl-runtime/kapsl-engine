@@ -1,14 +1,39 @@
-# kapsl-engine
+# Kapsl
 
-`kapsl-engine` is the runtime repository in the Kapsl split-repo layout.
+**Run many AI models on one GPU, with on-demand memory**
 
-This repo owns the `kapsl` command line and the inference server.
-Shared Rust libraries are maintained in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk).
-The runtime binary depends on those crates through normal Cargo dependencies.
+Kapsl is a multi-model inference server written in Rust. It is a layer on top of inference backends like vLLM, SGLang, llama.cpp, ONNX Runtime or Transformers, governing, managing and dividing the GPU's memory between them. It also handles the routing of requests to the right model.
 
-The runtime serves an OpenAI-compatible API at `/v1` alongside its native
-`/api` routes, so existing OpenAI clients work by changing only their base URL.
-See [`docs/openai-compatible-api.md`](docs/openai-compatible-api.md).
+## Features
+
+- **On-demand memory.** Models take GPU memory when their requests need it,
+  instead of holding a fixed share, and give back what they no longer use. This
+  covers the KV cache of vLLM, llama.cpp and SGLang
+  ([under some conditions](docs/configuration.md#elastic-sglang-kv-pool)) models,
+  and the working memory of ONNX models (since 0.3.4).
+- **Model priorities.** Give each model a weight. When memory is short, Kapsl
+  first takes back memory that models hold but do not use, then stops idle
+  models, lowest weight first. It never takes memory from a model with a higher
+  weight.
+- **Memory check before loading.** A model that does not fit is refused. The
+  error says how much memory was missing, and the other models keep running.
+- **Idle unloading.** With `--idle-unload-seconds` and `--idle-reload`, Kapsl
+  stops a model after a time without requests and loads it again when the next
+  one arrives.
+- **One API for every model.** Requests name the model they want, and existing
+  OpenAI clients work.
+- **Backends on first use.** Kapsl downloads the backend a model needs and
+  verifies its signature before running it.
+- **Backends in containers.** On Linux with Docker, vLLM, SGLang and
+  Transformers can each run in a container of their own
+  ([`--placement container`](docs/configuration.md#where-a-backend-runs), since
+  0.3.4).
+- **Dashboard and metrics.** A web dashboard and Prometheus metrics are built in.
+
+[Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short)
+has the exact rules, and the
+[GPU memory pool design](docs/design/gpu-memory-pool.md) explains how it works
+inside.
 
 ## Quickstart
 
@@ -18,159 +43,174 @@ kapsl pull qwen3-4b                                      # saves ./qwen3-4b.aimo
 kapsl run ./qwen3-4b.aimod
 ```
 
-`kapsl pull` may open a browser login. The first run downloads and verifies the
-backend the model needs, then serves on `http://127.0.0.1:9095`. In another
-shell:
+On Windows, install with `irm https://downloads.kapsl.net/install.ps1 | iex` in
+PowerShell. `kapsl pull` may open a browser login. The first run downloads and
+verifies the backend the model needs, then serves on `http://127.0.0.1:9095`.
+In another shell:
 
 ```bash
 kapsl chat
 ```
 
-The [CLI quickstart](docs/kapsl-cli-quickstart.md) covers Windows, CUDA, your
-own GGUF models and the OpenAI-compatible API.
+Prefer Docker? See [Docker images](docs/deployment.md#docker-images).
 
-## Backend packs
+To serve your own model, package it first: `kapsl build ./model.gguf --output ./model.aimod`.
+The [CLI quickstart](docs/kapsl-cli-quickstart.md) goes on from here.
 
-Every model runs on a signed backend pack from the verified lazy cache: ONNX
-Runtime and llama.cpp packs (CPU on Linux x86_64 and arm64, macOS arm64 and
-Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
-the managed vLLM, SGLang and Transformers packs. On Linux the runtime and its
-llama.cpp and ONNX Runtime packs need glibc 2.34 and the libstdc++ of GCC 11 or
-newer: Ubuntu 22.04, Debian 12, RHEL, Rocky Linux and AlmaLinux 9, and later
-releases. The ORT CPU pack is built from an exact out-of-tree integrations
-commit. The managed vLLM, SGLang and Transformers packs carry the
-adapters of the exact `kapsl-integrations` commits in
-`.github/vllm-integration.lock`, `.github/sglang-integration.lock` and
-`.github/transformers-integration.lock`. Provider
-fallback remains package-controlled, and TensorRT is selected only when the
-model contract explicitly permits it.
+### Several models on one GPU
 
-For a no-network host, prepare one verified bundle on a connected machine and
-run it directly after transfer:
+On Linux x86_64 with an NVIDIA GPU, install the CUDA build and name every model
+you want to serve:
+
+```bash
+curl -fsSL https://downloads.kapsl.net/install-cuda.sh | sh
+kapsl pull qwen3-4b
+kapsl pull qwen2.5-coder-1.5b-instruct
+kapsl run ./qwen3-4b.aimod ./qwen2.5-coder-1.5b-instruct.aimod
+```
+
+Both answer at the same address, and `model` picks one. Existing OpenAI clients
+work once their base URL is `http://127.0.0.1:9095/v1`:
+
+```bash
+curl http://127.0.0.1:9095/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"qwen3-4b","messages":[{"role":"user","content":"Say hello in five words."}]}'
+```
+
+While they run:
+
+```bash
+kapsl list                              # each model, its backend and its memory
+kapsl add-model --model ./other.aimod   # load one more without a restart
+```
+
+Models get the IDs 0, 1, 2 in the order you name them, and every model starts
+with weight 1. To make the first one more important, give it a higher weight:
+
+```bash
+KAPSL_MODEL_PRIORITY_WEIGHTS=0=10 \
+  kapsl run ./qwen3-4b.aimod ./qwen2.5-coder-1.5b-instruct.aimod
+```
+
+The same address also serves a web dashboard, the native [HTTP API](docs/http-api.md)
+under `/api`, and Prometheus metrics at `/metrics`.
+
+## What it runs, and where
+
+| Backend | Models | Runs on |
+|---------|--------|---------|
+| vLLM | SafeTensors LLMs | NVIDIA GPU, Linux x86_64 |
+| SGLang | SafeTensors LLMs, when you ask for it | NVIDIA GPU, Linux x86_64 |
+| llama.cpp | GGUF: text generation, embedding, rerank, classification | CPU on every platform; NVIDIA GPU on Linux x86_64 for text generation |
+| ONNX Runtime | ONNX | CPU on every platform; NVIDIA GPU (CUDA or TensorRT) on Linux x86_64 |
+| Transformers (since 0.3.4) | SafeTensors embedding, rerank, classification | CPU or one NVIDIA GPU, Linux x86_64 |
+
+The platforms are Linux on x86_64 and arm64, macOS on Apple silicon, and
+Windows on x86_64. Linux needs glibc 2.34 and the libstdc++ of GCC 11 or newer:
+Ubuntu 22.04, Debian 12, RHEL 9 and its rebuilds, or later. On a GPU the only
+other requirement is the NVIDIA driver. It must support CUDA 13.0 for vLLM,
+SGLang and Transformers, and CUDA 12 for the rest.
+
+Good to know before you start:
+
+- macOS and Windows run models on the CPU only.
+- Memory that grows and shrinks covers models on one GPU. SGLang has it
+  [under some conditions](docs/configuration.md#elastic-sglang-kv-pool). ONNX
+  models that generate text or run on TensorRT share a pool that keeps its size
+  while they run.
+
+Backends are signed packs. Kapsl downloads the one a model needs on first use
+and verifies its signature and checksum. For a machine without network access,
+prepare one file on a connected machine:
 
 ```bash
 kapsl bundle model.aimod --output model.kapsl-bundle
-kapsl run model.kapsl-bundle
+kapsl run model.kapsl-bundle   # on the offline machine
 ```
 
-Release engineers can build the same bundle from an already-downloaded,
-signed release directory with `--backend-artifacts-dir`. Kapsl still verifies
-the signed index entry, archive size, SHA-256 digest, and Ed25519 signature;
-the option does not enable `file://` artifacts in ordinary runtime startup.
+[Lazy Backend Packs](docs/backend-packs.md) covers how packs are chosen,
+verified and cached.
 
-See [Lazy Backend Packs](kapsl-runtime/docs/backend-packs.md) for the trust,
-cache, administration, and cross-target bundle model.
+## Documentation
 
-## Repository Layout
+- [CLI user guide](docs/kapsl-cli-user-guide.md): every command and option
+- [Model packaging](docs/model-packaging.md): build `.aimod` packages
+- [OpenAI-compatible API](docs/openai-compatible-api.md) and [HTTP API](docs/http-api.md)
+- [Deployment](docs/deployment.md): installers, Docker images, running as a service
+- [Configuration](docs/configuration.md): flags, environment variables, memory settings
+- [Everything else](docs/index.md)
 
-- `kapsl-runtime/`: main Rust workspace for the runtime binary
-- `kapsl-runtime/crates/kapsl-cli/`: `kapsl` CLI, server orchestration, the gRPC, MCP and native transport adapters, and runtime entry point
-- `kapsl-runtime/crates/kapsl-engine-core/`: the runtime (model lifecycle, memory authority, KV control, serving) that the executable is built on
-- `kapsl-runtime/crates/kapsl-managed-host/`: the managed backends: the host of managed backend packs, and vLLM and SGLang run as supervised child servers
-- `kapsl-runtime/crates/kapsl-docker/`: the `docker` command line, for container packs: their containers and, at install, their images (Linux)
-- `kapsl-runtime/crates/kapsl-backend-host/`: the host of signed backend packs: pack management, the native pack host, the llama.cpp and ONNX pack routes, and offline bundles
-- `kapsl-runtime/crates/kapsl-http/`: the HTTP adapter: REST and OpenAI-compatible API and the embedded dashboard
-- `kapsl-runtime/crates/kapsl-auth/`: API authentication, authorization and access management, used by every protocol adapter
-- `kapsl-runtime/crates/kapsl-mcp/`: optional backend-neutral MCP Streamable HTTP adapter
-- `kapsl-runtime/crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
-- `kapsl-runtime/crates/kapsl-retrieval/`: retrieval: the RAG store that prompts are augmented from, and the extensions whose connectors fill it
-- `kapsl-runtime/crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, the loading spinner, terminal detection
-- `kapsl-runtime/ui/`: embedded web dashboard assets
-- `kapsl-runtime/docs/`: runtime-specific user and API docs
-- `kapsl-runtime/patches/`: active third-party crate patches used only by this workspace
-- `installers/`: source scripts published at the stable and beta installer URLs
-- `docker/`: Dockerfiles for CPU and CUDA images
-- `docs/`: runtime-specific documentation
+## Build from source
 
-## Architecture Boundary
-
-`kapsl-engine` should stay thin around product runtime concerns:
-
-- CLI commands, installer/runtime packaging, and runtime process startup
-- HTTP API, embedded dashboard, auth, metrics, and operational control loops
-- Wiring shared SDK crates into a runnable local inference server
-
-Reusable Rust libraries, client bindings, transports, schedulers, backend abstractions,
-RAG primitives, and Python packaging belong in `kapsl-sdk`.
-
-The [GPU memory pool design](docs/gpu-memory-pool-design.md) describes the
-per-device pool over local, IPC, and VMM backing regions.
-
-The optional MCP adapter is a northbound runtime protocol and remains in this
-repository. It calls the same governed inference service as HTTP and native
-transports and has no dependency on a concrete inference backend. See
-[MCP Server](kapsl-runtime/docs/mcp.md).
-
-## Requirements
-
-- Rust `1.98.0` (pinned by `rust-toolchain.toml`); the runtime workspace MSRV
-  remains Rust `1.92.0`
-- platform build tools for your target OS
-- optional accelerator toolchains depending on which runtime backends you enable
-
-## Local Development
-
-Build the runtime:
+You need the platform's build tools and Rust `1.98.0`, which
+`rust-toolchain.toml` pins. The oldest Rust the workspace supports is `1.92.0`.
 
 ```bash
 cargo build --manifest-path kapsl-runtime/Cargo.toml -p kapsl
-```
-
-Run the runtime:
-
-```bash
 cargo run --manifest-path kapsl-runtime/Cargo.toml -p kapsl -- --help
-```
-
-Run workspace checks:
-
-```bash
 cargo check --manifest-path kapsl-runtime/Cargo.toml --workspace
 ```
 
-When developing `kapsl-engine` and `kapsl-sdk` together, prefer a local Cargo
-override in your own checkout instead of committing local paths to this repo.
+To work on `kapsl-engine` and `kapsl-sdk` together, use a local Cargo override
+in your own checkout and do not commit local paths.
 
-## Release Flow
+## Repository layout
 
-Runtime installers are built by GitHub Actions from:
+This repository holds the `kapsl` command line and the server. Libraries that
+other programs can use (client bindings, transports, schedulers, hardware
+access) live in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk), and
+the adapters of the backend packs in
+[`kapsl-integrations`](https://github.com/kapsl-runtime/kapsl-integrations).
 
-- `.github/workflows/release-runtime-installers.yml`
+The crates, in `kapsl-runtime/crates/`:
 
-Supported outputs:
+| Crate | What it does |
+|-------|--------------|
+| `kapsl-cli` | The `kapsl` command, process startup, and the gRPC, MCP and native transport adapters |
+| `kapsl-engine-core` | The runtime: model lifecycle, memory admission and budgets, KV memory, serving |
+| `kapsl-backend-host` | Signed backend packs: install and verify them, and run those that load into the engine (llama.cpp, ONNX Runtime); offline bundles |
+| `kapsl-managed-host` | Backend packs that run as a program of their own, in a process or a container (vLLM, SGLang, Transformers) |
+| `kapsl-docker` | The `docker` command line, for packs that run in a container (Linux) |
+| `kapsl-http` | The HTTP adapter: REST and OpenAI-compatible API, and the web dashboard |
+| `kapsl-auth` | Authentication and authorization, used by every protocol adapter |
+| `kapsl-mcp` | The optional [MCP server](docs/mcp.md) |
+| `kapsl-packaging` | Building `.aimod` packages; registry login, push and pull |
+| `kapsl-retrieval` | Retrieval-augmented prompts, and the [extensions](https://github.com/kapsl-runtime/kapsl-extensions) that feed them |
+| `kapsl-terminal` | Terminal output: styling, tables, questions, the loading spinner |
 
-- Linux: `.deb`
-- macOS: `.pkg`
-- Windows: `.msi`
+Next to them:
 
-macOS and Windows signing are optional in CI. If the Apple or Windows
-certificate secrets are not configured, the workflow still produces
-unsigned installers instead of failing.
+- `kapsl-runtime/ui/`: the web dashboard
+- `kapsl-runtime/patches/`: patched third-party crates, used only by this workspace
+- `installers/`: the scripts behind `downloads.kapsl.net`
+- `docker/`: Dockerfiles of the CPU and CUDA images, and of the backend images
+- `docs/`: the documentation, with design pages in `docs/design/`
 
-Backend-pack publication is fail-closed and requires both
-`KAPSL_BACKEND_SIGNING_KEY_B64` (a base64-encoded Ed25519 PEM private key) and
-`KAPSL_BACKEND_PUBLIC_KEYS` (one or more raw 32-byte public keys in base64).
-The latter is embedded in every runtime binary; the release job proves the key
-pair matches before it signs or uploads `backend-index.json`.
+## Releasing
 
-Publishing flow:
+For maintainers. `.github/workflows/release-runtime-installers.yml` builds the
+installers (`.deb` for Linux, `.pkg` for macOS, `.msi` for Windows) and uploads
+them to the GitHub release.
 
-1. Publish a beta from the commit to release and run the GPU tests on it by hand; no workflow uses a GPU
-2. Create a version tag such as `v0.1.1`
-3. Push the tag to GitHub
-4. The installer workflow builds platform installers and uploads them to the matching GitHub Release
+1. Publish a beta from the commit to release, and run the GPU tests on it by
+   hand. No workflow uses a GPU.
+2. Tag the commit and push the tag:
 
-Example:
+   ```bash
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
 
-```bash
-git tag v0.1.1
-git push origin v0.1.1
-```
+`workflow_dispatch` runs the workflow without a tag, for tests.
 
-`workflow_dispatch` remains available for manual test runs without creating a release tag.
+macOS and Windows signing is optional: without the certificate secrets the
+workflow builds unsigned installers. Backend packs are never published
+unsigned. They need `KAPSL_BACKEND_SIGNING_KEY_B64` (an Ed25519 PEM private key
+in base64) and `KAPSL_BACKEND_PUBLIC_KEYS` (one or more raw 32-byte public keys
+in base64), which is built into every `kapsl` binary. The release job checks
+that the pair matches before it signs or uploads `backend-index.json`.
 
-## Related Repositories
+## License
 
-- [kapsl-sdk](https://github.com/kapsl-runtime/kapsl-sdk) — shared Rust crates and Python package
-- [kapsl-integrations](https://github.com/kapsl-runtime/kapsl-integrations) — managed backend packs and their adapters
-- [kapsl-benchmarks](https://github.com/kapsl-runtime/kapsl-benchmarks) — benchmarks and inference test harnesses
+[Apache License 2.0](LICENSE)

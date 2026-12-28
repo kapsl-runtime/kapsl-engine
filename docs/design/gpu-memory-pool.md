@@ -2,7 +2,7 @@
 
 This is a design document for people who work on the engine. To run models or
 set GPU memory limits, read
-[GPU memory and shared KV](../kapsl-runtime/docs/configuration.md#gpu-memory-and-shared-kv)
+[GPU memory and shared KV](../configuration.md#gpu-memory-and-shared-kv)
 instead.
 
 Each managed CUDA device has one `GpuDevicePool`
@@ -13,7 +13,7 @@ and `GpuVmmRegion` in
 (the engine pins an exact version in its `Cargo.toml`). Admission and device
 budgets stay with `MemoryAuthority`. Elastic regions grow and shrink with use,
 and give memory back when another model needs it (see
-[Memory release levels](../kapsl-runtime/docs/MEMORY_RELEASE_LEVELS_DESIGN.md)).
+[Memory release levels](memory-release-levels.md)).
 The local arena keeps its size while models use it (see "Open items"). The
 scope is Kapsl-managed CUDA memory.
 
@@ -97,7 +97,7 @@ How each consumer uses the pool:
 | ONNX Runtime, elastic (the default for CUDA models that do not generate text) | Two dedicated VMM regions | One for weights and one for the working memory of runs, per model replica; stay in the process |
 | ONNX Runtime, fixed | Local arena, pinned | Registered allocator callbacks under the existing admission and client-retirement contract |
 | Managed vLLM, fixed | Dedicated IPC region | One per participant, pool and device |
-| Managed vLLM or SGLang, elastic | Dedicated VMM region | The default for vLLM on one GPU, and for SGLang under the conditions in [Elastic SGLang KV pool](../kapsl-runtime/docs/configuration.md#elastic-sglang-kv-pool). Stable virtual range, segments mapped and unmapped behind it; a striped SGLang pool has one region per stripe |
+| Managed vLLM or SGLang, elastic | Dedicated VMM region | The default for vLLM on one GPU, and for SGLang under the conditions in [Elastic SGLang KV pool](../configuration.md#elastic-sglang-kv-pool). Stable virtual range, segments mapped and unmapped behind it; a striped SGLang pool has one region per stripe |
 
 A backend is constructed before load admission (admission uses the plan the
 constructed backend reports). Construction may therefore only bind the
@@ -140,7 +140,7 @@ capacity operation, never part of an ordinary allocation:
 
 Acknowledgements are checked against participant, generation and stage. The
 vLLM-specific protocol (async scheduling, draining a busy tail) is in
-[Managed vLLM memory and bridge](../kapsl-runtime/docs/VLLM_MEMORY_AND_BRIDGE_PLAN.md#live-resize).
+[Managed vLLM memory and bridge](vllm-memory-and-bridge.md#live-resize).
 
 An elastic pool inside the engine has no workers to wait for, and grows when a
 request needs more than is mapped:
@@ -205,12 +205,12 @@ the KV coordinator.
 
 Four places to start reading:
 
-- [The per-device pool, its regions and leases](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_pool.rs).
+- [The per-device pool, its regions and leases](../../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_pool.rs).
   `GpuDevicePool` in `kapsl-hal` is something else: an alias of
   `GpuArenaRegion`.
-- [Elastic pools inside the engine](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/elastic_kv.rs)
-- [Pools shared with another process](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
-- [The reclaim planner](../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/reclaim.rs)
+- [Elastic pools inside the engine](../../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/elastic_kv.rs)
+- [Pools shared with another process](../../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/gpu_shared_pool.rs)
+- [The reclaim planner](../../kapsl-runtime/crates/kapsl-engine-core/src/runtime/memory/reclaim.rs)
 
 ## Open items
 

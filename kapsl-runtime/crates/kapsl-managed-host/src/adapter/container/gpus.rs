@@ -98,7 +98,7 @@ impl ContainerGpus {
 
 /// CUDA device `id` on PCI bus `bus`, as the engine's inventory lists it.
 #[cfg(test)]
-pub(super) fn cuda_device(id: usize, bus: &str) -> Device {
+pub(in super::super) fn cuda_device(id: usize, bus: &str) -> Device {
     Device {
         id,
         name: "test-gpu".to_string(),

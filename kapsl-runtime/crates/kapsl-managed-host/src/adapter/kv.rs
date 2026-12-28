@@ -14,16 +14,16 @@ use kapsl_engine_core::runtime::kv::{
     ManagedOpaqueKvSnapshot, ProvisionalKvLauncher, ProvisionalKvLauncherPermit,
 };
 use kapsl_engine_core::runtime::memory::LiveResize;
+use kapsl_kv_abi::KvMemoryDomain;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Where the adapters of a host reach the KV control plane, and the
 /// coordinator behind it once the runtime has installed one.
 pub(crate) struct KvLink {
-    /// `unix://<socket>`.
-    control_endpoint: String,
+    control_socket: PathBuf,
     lease_ttl_ms: u64,
     coordinator: RwLock<Option<Arc<ExternalKvCoordinator>>>,
 }
@@ -31,10 +31,16 @@ pub(crate) struct KvLink {
 impl KvLink {
     pub(crate) fn new(control_socket: &Path, lease_ttl_ms: u64) -> Result<Self, String> {
         Ok(Self {
-            control_endpoint: format!("unix://{}", absolute_path(control_socket)?.display()),
+            control_socket: absolute_path(control_socket)?,
             lease_ttl_ms,
             coordinator: RwLock::new(None),
         })
+    }
+
+    /// The socket of the control plane. A backend in a container reaches it
+    /// only when its container has the socket too.
+    pub(crate) fn control_socket(&self) -> &Path {
+        &self.control_socket
     }
 
     /// What an adapter is told at initialize: the part of a KV participant's
@@ -46,15 +52,23 @@ impl KvLink {
     /// with room for `maximum_concurrency` requests when the package names
     /// it. The thresholds are the engine's to act on. `false` turns it off.
     /// Without the field the backend chooses.
+    ///
+    /// `memory_domains` is the memory of the replica's devices, in the order
+    /// of `devices` at initialize and under the engine's device ids. The
+    /// control plane knows no other ids, and an adapter in a container
+    /// numbers its devices from 0. So a participant names its memory as it
+    /// is named here.
     pub(crate) fn connection(
         &self,
         participant_base: &str,
         target_concurrency: usize,
         live_resize: &LiveResize,
+        memory_domains: &[KvMemoryDomain],
     ) -> Value {
         let mut connection = json!({
-            "kapsl_control_endpoint": self.control_endpoint,
+            "kapsl_control_endpoint": format!("unix://{}", self.control_socket.display()),
             "kapsl_participant_id": participant_base,
+            "kapsl_memory_domains": memory_domains,
             "lease_ttl_ms": self.lease_ttl_ms,
             "target_concurrency": target_concurrency,
         });
@@ -290,7 +304,12 @@ mod tests {
             shrink_idle: Duration::from_secs(120),
         };
         for live_resize in [LiveResize::Unset, LiveResize::Off, LiveResize::On(resized)] {
-            let sent = link.connection("kapsl-chat-1-0", 4, &live_resize);
+            let domains = [KvMemoryDomain::Cuda { device_id: 1 }];
+            let sent = link.connection("kapsl-chat-1-0", 4, &live_resize, &domains);
+            assert_eq!(
+                sent["kapsl_memory_domains"],
+                json!([{ "kind": "cuda", "device_id": 1 }])
+            );
             assert_eq!(
                 EngineKvConnection::parse(&sent),
                 Ok(EngineKvConnection {

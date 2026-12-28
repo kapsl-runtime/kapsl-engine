@@ -2686,9 +2686,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-pack-manifest"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "527333178736f6738364c694254c61bdcb52afa32e8a7eb1fb41cc6384ac0238"
+checksum = "e3acf6523b4e3fe24194d4e54e003b52cf1c4397f552c55dda9211a04af64f3a"
 dependencies = [
  "serde",
  "serde_json",

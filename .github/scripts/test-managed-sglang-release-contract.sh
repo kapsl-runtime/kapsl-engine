@@ -140,6 +140,10 @@ require_literal "$packager" 'pack_script="$integrations_dir/integrations/sglang/
 require_literal "$packager" 'CARGO_TARGET_DIR="$adapter_target" cargo build --locked --release -p "$adapter_crate"'
 require_literal "$packager" '.github/scripts/package-managed-adapter-pack.py'
 require_literal "$packager" '--installed-manifest kapsl-sglang-backend.json'
+# The release also ships the pack that runs this one in its container image.
+require_literal "$packager" 'container_archive_name="kapsl-backend-sglang-container-${KAPSL_VERSION}-linux-x86_64.tar.gz"'
+require_literal "$packager" '--container-root "$container_root"'
+require_literal "$packager" '--container-shm-bytes "$container_shm_bytes"'
 require_literal "$packager" 'find python wheels adapter -type f -print0'
 require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$adapter_bin"'
 require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"'

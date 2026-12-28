@@ -97,6 +97,14 @@ pub trait PackHost: Send + Sync {
         Vec::new()
     }
 
+    /// The full ID of each container the host created that may still exist,
+    /// whatever its replica is doing. A container's processes are not below
+    /// the engine in the process tree, so this is how the runtime tells that
+    /// the GPU memory they hold is Kapsl's.
+    fn container_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What each replica of the model could give back from its KV pool, as
     /// `(replica ID, candidate)`.
     fn kv_trim_candidates(&self, _model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
@@ -166,6 +174,7 @@ pub(crate) type RefusedKvGrant = (u32, u32, Vec<(MemoryDomain, usize)>);
 #[derive(Default)]
 pub(crate) struct ScriptedPackHost {
     pub(crate) kv_owners: Vec<(u32, u32, MemoryOwner)>,
+    pub(crate) container_ids: Vec<String>,
     /// `(model ID, replica ID, candidate)`.
     pub(crate) trim_candidates: Vec<(u32, u32, KvTrimCandidate)>,
     /// The KV grants the control plane refused, each handed out once.
@@ -248,6 +257,10 @@ impl PackHost for ScriptedPackHost {
 
     fn external_kv_owners(&self) -> Vec<(u32, u32, MemoryOwner)> {
         self.kv_owners.clone()
+    }
+
+    fn container_ids(&self) -> Vec<String> {
+        self.container_ids.clone()
     }
 
     fn kv_trim_candidates(&self, model_id: u32) -> Vec<(u32, KvTrimCandidate)> {
@@ -374,6 +387,20 @@ mod tests {
         };
         resources.install_pack_host(Arc::new(host)).unwrap();
         assert_eq!(resources.external_kv_owners(), [(7, 0, owner)]);
+    }
+
+    #[test]
+    fn the_runtime_knows_the_containers_of_its_pack_hosts() {
+        let resources = resources();
+        let native = ModeOnly(ExecutionMode::Native);
+        resources.install_pack_host(Arc::new(native)).unwrap();
+        assert!(resources.container_ids().is_empty());
+        let host = ScriptedPackHost {
+            container_ids: vec!["c1".to_string(), "c2".to_string()],
+            ..ScriptedPackHost::default()
+        };
+        resources.install_pack_host(Arc::new(host)).unwrap();
+        assert_eq!(resources.container_ids(), ["c1", "c2"]);
     }
 
     #[test]

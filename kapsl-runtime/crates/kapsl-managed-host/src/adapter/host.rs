@@ -3,7 +3,8 @@
 
 #[cfg(target_os = "linux")]
 use super::container::{
-    engine_directories, model_mounts, remove_leftovers, ContainerGpus, ContainerLauncher, Docker,
+    engine_directories, model_mounts, remove_leftovers, ContainerGpus, ContainerIds,
+    ContainerLauncher, Docker,
 };
 use super::elastic_memory::ElasticPolicy;
 use super::engine::ManagedPackEngine;
@@ -31,7 +32,6 @@ use kapsl_kv_abi::KvMemoryDomain;
 use kapsl_managed_abi::{DeviceAssignment, Initialize};
 use kapsl_pack_manifest::{AcceleratorProfile, AdapterAbi, Container, ExecutionMode, PackManifest};
 use parking_lot::Mutex;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
@@ -94,6 +94,8 @@ struct ContainerHost {
     devices: Vec<Device>,
     /// The engine's state directory, if it has one.
     state_dir: Option<PathBuf>,
+    /// The containers of every replica.
+    ids: ContainerIds,
 }
 
 impl Drop for ManagedPackHost {
@@ -228,6 +230,7 @@ impl ManagedPackHost {
                 docker: Docker::default(),
                 devices: devices.to_vec(),
                 state_dir,
+                ids: ContainerIds::default(),
             },
             replicas: Arc::default(),
             starts: Arc::default(),
@@ -303,11 +306,14 @@ impl ManagedPackHost {
     }
 
     /// Starts the adapter of a replica in the container its pack asks for.
+    /// `kv_control_socket` is the socket of the KV control plane, for a pack
+    /// that takes its KV memory from the engine.
     #[cfg(target_os = "linux")]
     fn container_launcher(
         &self,
         container: &Container,
         replica: &PackReplicaRequest<'_>,
+        kv_control_socket: Option<&Path>,
     ) -> Result<Arc<dyn AdapterLauncher>, String> {
         let gpus = match replica.pack.manifest.accelerator_profile {
             AcceleratorProfile::Cpu => None,
@@ -330,8 +336,10 @@ impl ManagedPackHost {
             pack_root: replica.pack.root.clone(),
             model: model_mounts(replica.model_path, &replica.manifest.model_file),
             gpus,
+            kv_control_socket: kv_control_socket.map(Path::to_path_buf),
             labels,
             notes: self.runtime_root.join(CONTAINER_NOTES),
+            ids: Arc::clone(&self.containers.ids),
         }))
     }
 
@@ -340,6 +348,7 @@ impl ManagedPackHost {
         &self,
         _container: &Container,
         _replica: &PackReplicaRequest<'_>,
+        _kv_control_socket: Option<&Path>,
     ) -> Result<Arc<dyn AdapterLauncher>, String> {
         Err("it runs in a container, which Kapsl supports on Linux only".to_string())
     }
@@ -410,17 +419,21 @@ fn device_assignments(
 }
 
 /// The memory a replica's backend may ask the KV control plane for: that of
-/// the replica's devices.
-fn kv_memory_domains(devices: &[DeviceAssignment]) -> BTreeSet<KvMemoryDomain> {
-    devices
-        .iter()
-        .map(|device| match device.kind.as_str() {
+/// the replica's devices, in their order and each once.
+fn kv_memory_domains(devices: &[DeviceAssignment]) -> Vec<KvMemoryDomain> {
+    let mut domains = Vec::with_capacity(devices.len());
+    for device in devices {
+        let domain = match device.kind.as_str() {
             "cuda" => KvMemoryDomain::Cuda {
                 device_id: device.device_id,
             },
             _ => KvMemoryDomain::Host,
-        })
-        .collect()
+        };
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    domains
 }
 
 #[async_trait::async_trait]
@@ -496,9 +509,11 @@ impl PackHost for ManagedPackHost {
             None
         };
         let launcher = match &manifest.container {
-            Some(container) => self
-                .container_launcher(container, &replica)
-                .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
+            Some(container) => {
+                let kv_control_socket = kv.as_ref().map(|kv| kv.control_socket());
+                self.container_launcher(container, &replica, kv_control_socket)
+                    .map_err(|reason| format!("backend pack {pack}: {reason}"))?
+            }
             None => Arc::clone(&self.launcher),
         };
         private_directory(&self.runtime_root)?;
@@ -530,12 +545,13 @@ impl PackHost for ManagedPackHost {
         };
         // The backend may ask the KV control plane for memory ahead of its
         // registration: under the names of its pack and on its own devices.
+        let kv_domains = kv_memory_domains(&devices);
         let kv_launcher = match &kv {
             Some(kv) => kv
                 .announce(ProvisionalKvLauncher {
                     participant_base: participant_base.clone(),
                     backends: manifest.names().map(str::to_string).collect(),
-                    memory_domains: kv_memory_domains(&devices),
+                    memory_domains: kv_domains.iter().cloned().collect(),
                 })
                 .map_err(|reason| format!("backend pack {pack}: {reason}"))?,
             None => None,
@@ -575,6 +591,7 @@ impl PackHost for ManagedPackHost {
                         &participant_base,
                         replica.target_concurrency,
                         &replica.kv.live_resize,
+                        &kv_domains,
                     )
                 }),
                 elastic_memory: elastic.is_some(),
@@ -665,6 +682,11 @@ impl PackHost for ManagedPackHost {
                 Some((replica.model_id(), replica.replica_id(), owner))
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn container_ids(&self) -> Vec<String> {
+        self.containers.ids.lock().iter().cloned().collect()
     }
 
     /// The KV pools of the model's replicas that can give memory back right

@@ -1,7 +1,7 @@
 # Kapsl CLI User Guide
 
 Reference for every `kapsl` command. For a first run, see the
-[quickstart](./kapsl-cli-quickstart.md).
+[quickstart](kapsl-cli-quickstart.md).
 
 ## Install
 
@@ -109,18 +109,18 @@ The options used most often:
 | `--offline` | off | No network access; backend packs must be cached or come from a bundle |
 | `--serving-backend <B>` | package's | Backend for the models given here, in place of the package's `metadata.serving.backend`: `auto`, or a backend by the ID or an alias of its pack, such as `llama-cpp`, `onnx`, `vllm` or `sglang` (see [Backends and offline bundles](#backends-and-offline-bundles)) |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models, on top of the package's; repeat for more (see [Backends and offline bundles](#backends-and-offline-bundles)) |
-| `--placement <P>` | pack's | Where the backends of the models given here run, in place of the package's `metadata.serving.placement`: `native` (inside the engine), `process` or `container` (see [Where a backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs)) |
+| `--placement <P>` | pack's | Where the backends of the models given here run, in place of the package's `metadata.serving.placement`: `native` (inside the engine), `process` or `container` (see [Where a backend runs](configuration.md#where-a-backend-runs)) |
 | `--transport <MODE>` | `socket` | `socket`, `tcp`, `shm`, `hybrid` or `auto` (see [Transports](#transports)) |
 | `--http-bind <IP>` | `127.0.0.1` | HTTP server address; a non-loopback address needs `KAPSL_ALLOW_INSECURE_HTTP=1` and belongs behind a TLS proxy |
 | `--metrics-port <PORT>` | `9095` | HTTP server port (API, dashboard and metrics) |
 | `--state-dir <DIR>` | | Root for RAG data, extensions and the auth store |
 | `--performance-profile <P>` | `auto` | `auto`, `standard`, `balanced`, `throughput` or `latency`; tunes batching, transport and scheduler together, and explicit flags win |
 | `--fail-fast` | off | Stop when any startup model fails to load |
-| `--max-queue-wait-seconds <S>` | off | Load shedding: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)) |
+| `--max-queue-wait-seconds <S>` | off | Load shedding: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](configuration.md#load-shedding)) |
 | `--idle-unload-seconds <S>`, `--idle-reload` | off | Stop idle models to free memory, and reload them on the next request |
 | `-y`, `--yes` | off | Ask nothing at a terminal; also taken before the command, as in `kapsl --yes run` |
 
-[CLI flags](../kapsl-runtime/docs/configuration.md#cli-flags) lists every
+[CLI flags](configuration.md#cli-flags) lists every
 `kapsl run` option, and the rest of that page covers the environment
 variables, idle unloading and memory reclaim.
 
@@ -143,7 +143,7 @@ kapsl run ./model.aimod --transport tcp --bind 0.0.0.0 --port 9096
 TCP clients send that token, or an API token or key with reader access.
 Loopback TCP needs no token while API authentication is off; once it is on,
 loopback clients need an API token or key too. See
-[Native transports](../kapsl-runtime/docs/authentication.md#native-transports).
+[Native transports](authentication.md#native-transports).
 
 ### Backends and offline bundles
 
@@ -163,7 +163,7 @@ is a signed pack, Kapsl downloads, verifies and caches it on first use:
   x86_64 with CUDA. Embedding, rerank and classification packages are served
   by the Transformers pack (since 0.3.4), on Linux x86_64 with or without a
   GPU. These backends run as supervised child processes (see
-  [Serving backend policy](../kapsl-runtime/docs/configuration.md#serving-backend-policy)).
+  [Serving backend policy](configuration.md#serving-backend-policy)).
 
 The package's `metadata.serving.backend` names the engine when it has one.
 `--serving-backend` on `kapsl run`, `add-model`, `backend-plan` and
@@ -209,7 +209,7 @@ kapsl bundle model.aimod --output model.kapsl-bundle # one file for a host witho
 
 Copy the bundle to the offline host and `kapsl run model.kapsl-bundle`. For a
 plain `.aimod`, `--offline` (or `KAPSL_OFFLINE=1`) forbids network access, so
-its packs must already be cached. [Lazy backend packs](../kapsl-runtime/docs/backend-packs.md)
+its packs must already be cached. [Lazy backend packs](backend-packs.md)
 covers the cache, the trust model, bundles for another target (`--target`)
 and the override variables.
 
@@ -220,7 +220,7 @@ The CUDA build admits a model only when its memory fits; `kapsl add-model` and
 their own that grows and shrinks with use:
 
 - vLLM (on one GPU) and llama.cpp models, for their KV memory; SGLang models
-  too, under [some conditions](../kapsl-runtime/docs/configuration.md#elastic-sglang-kv-pool);
+  too, under [some conditions](configuration.md#elastic-sglang-kv-pool);
 - ONNX models that do not generate text, on the `onnx/cuda12` pack.
 
 ONNX models on TensorRT or that generate text, and llama.cpp and ONNX models
@@ -229,7 +229,7 @@ size while models use it. Pool sizing and limits
 (`KAPSL_GPU_DEVICE_POOL_*`, `CUDA_DEVICE_MEMORY_LIMIT`,
 `KAPSL_GPU_MEMORY_LIMIT_MB`, `KAPSL_PROVIDER_MEMORY_LIMITS`) and the pool
 metrics are described in
-[GPU memory and shared KV](../kapsl-runtime/docs/configuration.md#gpu-memory-and-shared-kv).
+[GPU memory and shared KV](configuration.md#gpu-memory-and-shared-kv).
 
 ## Add a model to a running runtime (`kapsl add-model`)
 
@@ -267,9 +267,9 @@ polls the model until it settles.
 | `--tp-degree <N>` | `1` | Tensor-parallel devices |
 | `--idle-unload-seconds <S>` | runtime's | Idle timeout for these models only; `0` keeps them loaded |
 | `--serving-backend <B>` | package's | Backend for these models: `auto`, or a backend by the ID or an alias of its pack |
-| `--placement <P>` | pack's | Where the backends of these models run: `native`, `process` or `container` (see [Where a backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs)) |
+| `--placement <P>` | pack's | Where the backends of these models run: `native`, `process` or `container` (see [Where a backend runs](configuration.md#where-a-backend-runs)) |
 | `--pack-setting <KEY=VALUE>` | none | One setting of the backend pack that serves these models; repeat for more |
-| `--max-queue-wait-seconds <S>` | package's | Load shedding for these models: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)); `0` turns it off |
+| `--max-queue-wait-seconds <S>` | package's | Load shedding for these models: refuse a request that waits longer than this for its turn, with `503` and `Retry-After` (see [Load shedding](configuration.md#load-shedding)); `0` turns it off |
 | `--timeout-ms <MS>` | `600000` | Request timeout; without `--no-wait` it covers admission and the full load |
 | `--no-wait` | off | Return once the load is queued |
 
@@ -498,13 +498,13 @@ kapsl build ./model.gguf \
 | `--model-type <T>` | `causal-lm`, `embedding`, `seq-classifier`, `seq2seq` or `opaque` |
 | `--task <T>` | `generate`, `embed`, `classify`, `rerank` or `forward` |
 | `--serving-backend <B>` | `auto`, or a backend by the ID or an alias of its pack, stored as `metadata.serving.backend` |
-| `--placement <P>` | Where the backend runs: `native` (inside the engine), `process` or `container`, stored as `metadata.serving.placement` (see [Where a backend runs](../kapsl-runtime/docs/configuration.md#where-a-backend-runs)) |
+| `--placement <P>` | Where the backend runs: `native` (inside the engine), `process` or `container`, stored as `metadata.serving.placement` (see [Where a backend runs](configuration.md#where-a-backend-runs)) |
 | `--version <V>` | Package version (default `1.0.0`) |
 | `--metadata-json <JSON>` | JSON object merged into the package metadata |
 | `--framework <TAG>` | Deprecated combined tag; use `--format`, `--model-type` and `--task` |
 | `-y`, `--yes` | Ask nothing; take the answer each question marks first. Also taken before the command, as in `kapsl --yes build` |
 
-[Model packaging](../kapsl-runtime/docs/model-packaging.md) covers package
+[Model packaging](model-packaging.md) covers package
 contents and the serving backend policy.
 
 ## Push, pull and log in
@@ -569,7 +569,7 @@ curl http://127.0.0.1:9095/api/models -H "Authorization: Bearer $KAPSL_API_TOKEN
 ```
 
 Roles, API keys and scopes are described in
-[Authentication](../kapsl-runtime/docs/authentication.md).
+[Authentication](authentication.md).
 
 ## Extensions
 
@@ -583,7 +583,7 @@ kapsl extension install connector.echo
 (default `30000`) bounds the request; the connection options apply, and a
 writer token is enough. Installing from a local directory, configuring,
 launching, syncing and uninstalling use the HTTP API, described with
-examples in [Extensions & RAG](../kapsl-runtime/docs/extensions.md).
+examples in [Extensions & RAG](extensions.md).
 
 ## Troubleshooting
 

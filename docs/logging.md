@@ -32,23 +32,39 @@ kapsl run model.aimod 2>>kapsl.jsonl
 
 These records are diagnostics, not a durable or tamper-resistant audit store.
 
-## Managed backend output
+## Backend output
 
-The stdout and stderr of managed vLLM and SGLang processes are drained in
-bounded 8 KiB chunks, including unterminated lines, and appended raw to the
-per-model `vllm.log` or `sglang.log` (created owner-only on Unix). To also send
-them to the central log:
+A backend that runs outside the Kapsl process (vLLM, SGLang, Transformers, and
+any pack placed in a process or container of its own) writes its output to
+files, not to the Kapsl log. Each replica has a directory for them,
+`model-<id>-replica-<id>/`, in `<state-dir>/managed-packs/<Kapsl process ID>/`.
+Without `--state-dir` it is in `kapsl-managed-packs-<Kapsl process ID>/` in the
+system's temporary directory.
+
+| File | Contents |
+|------|----------|
+| `adapter.log` | Standard error of the pack's adapter, the program Kapsl starts. A pack that runs no separate server has only this file |
+| `vllm.log` or `sglang.log` | Output of the vLLM or SGLang server that the adapter starts |
+| `kv-planner.log` | vLLM only: output of the KV planner, which runs before the server |
+
+On Unix only the user Kapsl runs as can open them. Kapsl does not rotate or
+delete them. With `info` logging it prints the path of `adapter.log` when it
+starts an adapter.
+
+To also send the adapter's output to the central log:
 
 ```bash
 RUST_LOG=warn,kapsl::backend_output=debug KAPSL_LOG_FORMAT=json kapsl run model.aimod
 ```
 
-Records carry `backend`, `stream`, and `output`. This is raw backend text and
-may contain model inputs or credentials the backend printed, as may debug and
-trace logs of dependencies; enable it only where that is acceptable.
+Records carry `backend`, `stream`, and `output`. The output of the vLLM and
+SGLang servers is never sent there; read it in their files. All of this is raw
+backend text and may contain model inputs or credentials the backend printed,
+as may debug and trace logs of dependencies; enable it only where that is
+acceptable.
 
 ## Request timing
 
 For timing inside the engine and its native backend packs, see
-[Native request diagnosis](../../docs/native-request-profiling.md). It is a
+[Native request diagnosis](development/native-request-profiling.md). It is a
 diagnosis tool for people who work on Kapsl, and is off by default.
