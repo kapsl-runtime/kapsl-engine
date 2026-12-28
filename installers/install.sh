@@ -192,26 +192,49 @@ install_provider_pack() {
     tar -xzf "$pack_tmp" -C "$INSTALL_DIR"
 }
 
-# On Linux, confirm the installed binary's shared libraries resolve; a missing
-# one (typically libgomp.so.1) would otherwise fail at first run.
+# On Linux, confirm the installed binary's shared libraries resolve: a missing
+# or too old one would otherwise fail at first run.
 check_runtime_libs() {
     [ "$(uname -s)" = "Linux" ] || return 0
     missing=""
+    too_old=""
     if command -v ldd >/dev/null 2>&1; then
-        missing="$(LD_LIBRARY_PATH="${INSTALL_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            ldd "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null | awk '/not found/ { print $1 }')"
+        # A library that is absent:  libssl.so.3 => not found
+        # One that is too old:       BINARY: LIBRARY: version `GLIBC_2.34' not found (required by BINARY)
+        unresolved="$(LD_LIBRARY_PATH="${INSTALL_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            ldd "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null | grep 'not found' || true)"
+        missing="$(echo "$unresolved" \
+            | awk '/=> not found/ && !seen[$1]++ { printf "%s%s", sep, $1; sep = " " }')"
+        too_old="$(echo "$unresolved" \
+            | sed -n "s/.*version \`\(.*\)' not found.*/\1/p" \
+            | awk '!seen[$1]++ { printf "%s%s", sep, $1; sep = " " }')"
     elif command -v ldconfig >/dev/null 2>&1 \
         && grep -aFq 'libgomp.so.1' "${INSTALL_DIR}/${BIN_NAME}" \
         && ! ldconfig -p 2>/dev/null | grep -Fq 'libgomp.so.1'; then
         missing="libgomp.so.1"
     fi
-    [ -n "$missing" ] || return 0
+    [ -n "${missing}${too_old}" ] || return 0
 
-    echo "Kapsl was installed to ${INSTALL_DIR}/${BIN_NAME} but cannot run: missing $(echo "$missing" | tr '\n' ' ')" >&2
+    # Old system libraries come first: no package fixes them, so the hints for
+    # missing packages would only mislead.
+    if [ -n "$too_old" ]; then
+        system="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}")" || true
+        echo "Kapsl was installed to ${INSTALL_DIR}/${BIN_NAME} but cannot run: ${system:-this system} is too old (its libraries lack ${too_old})." >&2
+        echo "Kapsl needs Ubuntu 22.04, Debian 12, RHEL 9 or later. Installing packages does not fix this: upgrade the system, or use a newer one." >&2
+        exit 1
+    fi
+
+    echo "Kapsl was installed to ${INSTALL_DIR}/${BIN_NAME} but cannot run: missing ${missing}" >&2
     case "$missing" in
         *libgomp*)
             echo "Kapsl needs libgomp1: run sudo apt-get install -y libgomp1" >&2
             echo "On Fedora/RHEL: run sudo dnf install -y libgomp" >&2
+            ;;
+    esac
+    case "$missing" in
+        *libssl.so.3* | *libcrypto.so.3*)
+            echo "Kapsl needs OpenSSL 3: run sudo apt-get install -y libssl3" >&2
+            echo "On Fedora/RHEL: run sudo dnf install -y openssl-libs" >&2
             ;;
     esac
     exit 1
