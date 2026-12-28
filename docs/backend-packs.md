@@ -31,6 +31,7 @@ Packs are published for Linux x86_64:
 | `transformers/cpu` | SafeTensors embedding, classification and rerank models with PyTorch, on the CPU (since 0.3.4) |
 | `transformers/cu130` | The same models on one CUDA device, with PyTorch's CUDA 13.0 build (since 0.3.4) |
 | `transformers/cpu-container`, `transformers/cu130-container` | The same two in their container image, for a load that asks for `--placement container` (since 0.3.4) |
+| `vllm/cu130-flash-attn-container`, `sglang/cu130-container` | vLLM and SGLang in their container image, for a load that asks for `--placement container` (since 0.3.4) |
 
 Where a backend has several builds, the package's `preferred_provider` and then
 its `fallback_providers` choose among the ones this host can run, in that order:
@@ -69,7 +70,11 @@ How packs run:
   container pack holds only an entrypoint that starts it, its manifest and the
   notices. Installing the pack pulls the image. It needs Docker on Linux, and
   a load gets it when the load or its package asks for a container
-  ([Where a backend runs](configuration.md#where-a-backend-runs)). If Kapsl is
+  ([Where a backend runs](configuration.md#where-a-backend-runs)). vLLM and
+  SGLang take their KV memory from Kapsl in a container as they do in a
+  process: Kapsl mounts its KV control socket into the container, read-only,
+  and the memory arrives over it. Their containers get a `/dev/shm` of 2 GiB,
+  which the pack's manifest names. If Kapsl is
   killed, its containers can go on running. The next start removes those whose
   engine is proven gone. It leaves any other alone and names it in a warning,
   for example when Kapsl itself runs in a container.

@@ -139,22 +139,27 @@ def place_images(templates, records):
     """Name in each container pack's template the image it runs in.
 
     package-managed-adapter-pack.py leaves {"image_record": "<backend>/<profile>"}
-    there, the pack whose image it is. Returns the templates whose image has
-    no record: that image failed to build or to stage, and those packs stay
-    out of the release."""
+    there, the pack whose image it is, and may size the container's /dev/shm
+    next to it ("shm_bytes"), which stays. Returns the templates whose image
+    has no record: that image failed to build or to stage, and those packs
+    stay out of the release."""
     missing = []
     for path in templates:
         template = json.loads(path.read_text(encoding="utf-8"))
         container = template.get("container")
         if container is None:
             continue
-        if not isinstance(container, dict) or set(container) != {"image_record"}:
+        if not isinstance(container, dict) or not (
+            {"image_record"} <= set(container) <= {"image_record", "shm_bytes"}
+        ):
             raise ValueError(f"{path.name} names its container image before the release does")
         image = records.get(container["image_record"])
         if image is None:
             missing.append(path)
             continue
-        template["container"] = image
+        template["container"] = dict(image)
+        if "shm_bytes" in container:
+            template["container"]["shm_bytes"] = container["shm_bytes"]
         path.write_text(json.dumps(template, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return missing
 

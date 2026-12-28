@@ -129,11 +129,13 @@ wait_for_gpu_release() {
 
 "$binary" --version | tee "$out/candidate-version.txt"
 
-# 0. The candidate index names exactly one SGLang pack for its runtime, and the
-#    archive beside it is the one the index signed. The release version comes
-#    from the index: `--version` prints the crate version, which a beta's
-#    release version extends, and the runtime itself refuses an index built for
-#    another release (the bundle step below would fail).
+# 0. The candidate index names exactly one SGLang pack that runs as a process
+#    for its runtime (the pack that runs it in its container image is not what
+#    this check serves), and the archive beside it is the one the index signed.
+#    The release version comes from the index: `--version` prints the crate
+#    version, which a beta's release version extends, and the runtime itself
+#    refuses an index built for another release (the bundle step below would
+#    fail).
 python3 - "$artifacts" "$profile" "$out/candidate-sglang-pack.json" <<'PY'
 import hashlib
 import json
@@ -145,9 +147,14 @@ index = json.loads(pathlib.Path(artifacts, "backend-index.json").read_text(encod
 version = index.get("runtime_version")
 if not isinstance(version, str) or not version:
     raise SystemExit("backend index names no runtime version")
-packs = [pack for pack in index.get("packs", []) if pack.get("backend") == "sglang"]
+packs = [
+    pack for pack in index.get("packs", [])
+    if pack.get("backend") == "sglang" and pack.get("container") is None
+]
 if [pack.get("profile") for pack in packs] != [profile]:
-    raise SystemExit(f"expected one sglang/{profile} pack, found {[p.get('profile') for p in packs]!r}")
+    raise SystemExit(
+        f"expected one sglang/{profile} pack that runs as a process, found {[p.get('profile') for p in packs]!r}"
+    )
 pack = packs[0]
 if pack.get("compatible_kapsl") != f"={version}":
     raise SystemExit(f"SGLang pack targets {pack.get('compatible_kapsl')!r}, not ={version}")

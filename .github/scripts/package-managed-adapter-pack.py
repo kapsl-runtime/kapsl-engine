@@ -19,7 +19,8 @@ from the certified kapsl-integrations checkout and then:
   package-managed-adapter-pack.py --package-script PACKAGE_PY --adapter BIN
       [--profile PROFILE] --kapsl-version V --payload PAYLOAD
       --installed-manifest NAME --template TEMPLATE
-      [--container-root DIR --container-template TEMPLATE]
+      [--container-root DIR --container-template TEMPLATE
+       [--container-shm-bytes BYTES]]
 
 --profile is for a pack that comes in several profiles (the Transformers
 pack: cpu, cu130): it is handed to pack/package.py, which must answer with
@@ -29,10 +30,14 @@ that profile.
 image, profile <profile>-container. The image (docker/backend/Dockerfile)
 holds this pack as bootstrap.sh installs it, at /opt/kapsl/backend, so the
 container pack holds only an entrypoint that starts the image's, its payload
-manifest and the notices. Its template names the image to run as
-{"image_record": "<backend>/<profile>"}: the release puts the image of this
-pack there, by digest, once it is built (release_build_inputs.py), and the
-index generator refuses the pack until then.
+manifest and the notices. The entrypoint tells the adapter the profile of the
+pack that started it (--kapsl-pack-profile), since the engine knows the
+adapter by that one. --container-shm-bytes sizes the container's /dev/shm for
+a backend that shares memory between its own processes. Its template names
+the image to run as {"image_record": "<backend>/<profile>"}: the release puts
+the image of this pack there, by digest, once it is built
+(release_build_inputs.py), and the index generator refuses the pack until
+then.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +62,11 @@ KAPSL_LICENSES = (
 )
 # Where the container image of a pack holds the pack, installed.
 IMAGE_INSTALL_ROOT = "/opt/kapsl/backend"
+# What a launcher puts before the engine's protocol argument to tell an
+# adapter the profile of the pack that started it (kapsl-managed-adapter).
+PACK_PROFILE_ARGUMENT = "--kapsl-pack-profile="
+# An entrypoint or a profile that a shell reads as one plain word.
+SHELL_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]*")
 
 
 class PackError(Exception):
@@ -95,19 +106,25 @@ def installed_bytes(payload: Path, adapter_files: list[Path], extra: list[Path])
     return total + sum(path.stat().st_size for path in [*adapter_files, *extra])
 
 
-def container_pack(manifest: dict, root: Path, payload: Path, out: Path, template_path: Path) -> dict:
+def container_pack(manifest: dict, root: Path, payload: Path, out: Path, template_path: Path,
+                   shm_bytes: int | None = None) -> dict:
     """Lay out the pack that runs `manifest`'s pack in its container image
     and write its template. `root` holds the adapter's pack, `payload` the
     Kapsl notices."""
     entrypoint = manifest["entrypoint"]
     profile = f"{manifest['profile']}-container"
+    # Both go into a shell script as they are.
+    for name, value in (("entrypoint", entrypoint), ("profile", profile)):
+        if not SHELL_SAFE.fullmatch(value):
+            raise PackError(f"the {name} {value!r} cannot go into the container pack's launcher")
     payload_manifest = json.loads((root / PAYLOAD_MANIFEST).read_text(encoding="utf-8"))
     payload_manifest["profile"] = profile
     launcher = (
         "#!/bin/sh\n"
         "# Kapsl runs this in the pack's container image, which holds the pack as\n"
-        "# its bootstrap installs it.\n"
-        f'exec {IMAGE_INSTALL_ROOT}/{entrypoint} "$@"\n'
+        "# its bootstrap installs it. The adapter there names itself by that pack's\n"
+        "# profile unless it is told which pack started it.\n"
+        f'exec {IMAGE_INSTALL_ROOT}/{entrypoint} {PACK_PROFILE_ARGUMENT}{profile} "$@"\n'
     )
     contents = {
         entrypoint: (launcher.encode(), 0o755),
@@ -134,7 +151,10 @@ def container_pack(manifest: dict, root: Path, payload: Path, out: Path, templat
         "installed_bytes": sum(len(data) for data, _ in contents.values()),
         "files": {name: hashlib.sha256(data).hexdigest() for name, (data, _) in sorted(contents.items())},
         "licenses": licenses,
-        "container": {"image_record": f"{manifest['backend']}/{manifest['profile']}"},
+        "container": {
+            "image_record": f"{manifest['backend']}/{manifest['profile']}",
+            **({} if shm_bytes is None else {"shm_bytes": shm_bytes}),
+        },
     }
     template_path.parent.mkdir(parents=True, exist_ok=True)
     template_path.write_text(json.dumps(template, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -156,6 +176,8 @@ def package(args: argparse.Namespace) -> dict:
     if args.container_root is not None:
         if args.container_root.exists() or args.container_template.exists():
             raise PackError(f"refusing to overwrite {args.container_root} or {args.container_template}")
+    if args.container_shm_bytes is not None and (args.container_root is None or args.container_shm_bytes < 1):
+        raise PackError("--container-shm-bytes is a positive size, for the pack of --container-root")
 
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch)
@@ -184,7 +206,8 @@ def package(args: argparse.Namespace) -> dict:
             shutil.copy2(source, target)
             adapter_files.append(target)
         if args.container_root is not None:
-            container = container_pack(manifest, root, payload, args.container_root, args.container_template)
+            container = container_pack(manifest, root, payload, args.container_root, args.container_template,
+                                       args.container_shm_bytes)
             print(f"{container['backend']} {container['profile']}: entrypoint {container['entrypoint']}, "
                   f"runs in the image of {container['container']['image_record']}")
 
@@ -232,6 +255,8 @@ def main() -> int:
     parser.add_argument("--container-root", type=Path,
                         help="where to lay out the pack that runs this one in its container image")
     parser.add_argument("--container-template", type=Path, help="that pack's release manifest template")
+    parser.add_argument("--container-shm-bytes", type=int,
+                        help="the size of that pack's /dev/shm, for a backend that shares memory between its processes")
     args = parser.parse_args()
     try:
         template = package(args)

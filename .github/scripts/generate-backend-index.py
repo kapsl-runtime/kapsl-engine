@@ -403,13 +403,6 @@ def validate_container(template: dict[str, Any], source: pathlib.Path) -> None:
         raise SystemExit(f"{source}: a container pack runs on Linux only")
     if template.get("installer", {"kind": "extract"}).get("kind") != "extract":
         raise SystemExit(f"{source}: a container pack installs by extracting")
-    capabilities = template.get("capabilities")
-    if (isinstance(capabilities, dict) and capabilities.get("kv_participation") is True) or template.get(
-        "kv_mode"
-    ) == "shared_pool":
-        raise SystemExit(
-            f"{source}: a container pack cannot take part in the engine's KV memory yet"
-        )
 
 
 def validate_template(template: dict[str, Any], source: pathlib.Path) -> None:

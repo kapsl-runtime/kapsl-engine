@@ -37,7 +37,7 @@ fn cuda(id: usize, pci: &str) -> Device {
 fn host_with_two_gpus() -> DeviceInfo {
     DeviceInfo {
         cpu_cores: 8,
-        total_memory: 64 * 1024 * 1024 * 1024,
+        total_memory: 64 * 1024 * 1024, // KiB
         os_type: "linux".to_string(),
         os_release: "test".to_string(),
         has_cuda: true,

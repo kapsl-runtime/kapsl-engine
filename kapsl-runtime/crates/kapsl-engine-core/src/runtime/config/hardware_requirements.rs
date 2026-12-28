@@ -16,7 +16,8 @@ pub(crate) fn validate_hardware_requirements(
     device_info: &DeviceInfo,
 ) -> Result<(), String> {
     if let Some(min_mem_mb) = requirements.min_memory_mb {
-        let available_mb = device_info.total_memory / (1024 * 1024);
+        // The probe reports host memory in KiB.
+        let available_mb = device_info.total_memory / 1024;
         if available_mb < min_mem_mb {
             return Err(format!(
                 "Insufficient memory: need {min_mem_mb}MB, have {available_mb}MB"
@@ -143,4 +144,40 @@ fn device_problem<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host with `total_memory` as the probe reports it, in KiB.
+    fn host(total_memory: u64) -> DeviceInfo {
+        DeviceInfo {
+            cpu_cores: 8,
+            total_memory,
+            os_type: "linux".to_string(),
+            os_release: "test".to_string(),
+            has_cuda: false,
+            has_metal: false,
+            has_rocm: false,
+            has_directml: false,
+            devices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn min_memory_mb_is_compared_with_host_memory_in_mib() {
+        let host = host(64 * 1024 * 1024); // 64 GiB
+        let need = |min_memory_mb| HardwareRequirements {
+            min_memory_mb: Some(min_memory_mb),
+            ..HardwareRequirements::default()
+        };
+
+        validate_hardware_requirements(&need(8 * 1024), &host).expect("8 GiB of 64 GiB");
+        validate_hardware_requirements(&need(64 * 1024), &host).expect("all 64 GiB");
+
+        let error = validate_hardware_requirements(&need(64 * 1024 + 1), &host)
+            .expect_err("1 MiB more than the host has");
+        assert_eq!(error, "Insufficient memory: need 65537MB, have 65536MB");
+    }
 }
