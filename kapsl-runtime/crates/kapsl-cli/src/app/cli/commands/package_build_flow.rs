@@ -325,8 +325,7 @@ pub(super) fn guide_build(
         .as_ref()
         .is_some_and(|backend| backend.pack_id().is_some());
     if backend_open || (names_backend && placement_open) {
-        // A build has no --offline: KAPSL_OFFLINE keeps it off the network.
-        let offers = read_offers(|| backends_serving(&contract, false));
+        let offers = read_offers(|| backends_serving(&contract));
         if backend_open {
             let backend = match &offers {
                 Some(offers) => {

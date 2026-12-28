@@ -18,7 +18,7 @@ pub(super) fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// A backend whose packs serve the model, as `backends_serving` offers it.
+/// A backend whose packs serve the model, as the pack host offers it.
 pub(super) fn offer(backend: &str, aliases: &[&str], placements: &[Placement]) -> BackendOffer {
     BackendOffer {
         backend: backend.to_string(),
