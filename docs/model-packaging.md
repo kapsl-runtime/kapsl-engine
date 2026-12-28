@@ -26,7 +26,7 @@ deprecated combined tag. At a terminal, `kapsl build` asks for what these
 options and the context's `metadata.json` leave open, offering only the
 backends with a pack that serves the model and the placements that backend
 runs in; `--yes` asks nothing
-([CLI user guide](../../docs/kapsl-cli-user-guide.md#build-packages-kapsl-build)).
+([CLI user guide](kapsl-cli-user-guide.md#build-packages-kapsl-build)).
 A running server builds packages with `POST /api/engine/package`
 ([HTTP API](http-api.md#package-management)).
 

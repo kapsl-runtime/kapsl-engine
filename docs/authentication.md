@@ -100,7 +100,7 @@ pipeline; see [Logging](logging.md).
 ## Choosing the latency-critical queue
 
 Requests go to a latency-critical or a throughput scheduler queue (see
-[Request priority](../../docs/openai-compatible-api.md#request-priority)). Any
+[Request priority](openai-compatible-api.md#request-priority)). Any
 client may choose the throughput queue (`metadata.priority: 1`,
 `X-Kapsl-Priority: throughput`). Asking for the latency-critical queue
 (`metadata.priority: 0`, `X-Kapsl-Priority: latency`, native priority `0`)

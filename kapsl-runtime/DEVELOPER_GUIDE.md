@@ -1158,7 +1158,7 @@ RUST_LOG=debug cargo run -p kapsl -- --model model.aimod
 
 ---
 
-Native adapter changes must pass the [host allocator regression tests](docs/native-host-tests.md),
+Native adapter changes must pass the [host allocator regression tests](../docs/development/native-host-tests.md),
 which load a test adapter through the production ABI with a fake device pool.
 
 **Document Version**: 1.0  

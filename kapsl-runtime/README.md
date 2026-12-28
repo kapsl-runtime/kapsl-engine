@@ -3,6 +3,7 @@
 The Rust workspace for the `kapsl` runtime binary.
 
 For full runtime documentation, see `FULL_DOCUMENTATION.md`.
+User guides and API pages are in [`docs/`](../docs/index.md).
 
 ## Prerequisites
 
@@ -24,7 +25,6 @@ For full runtime documentation, see `FULL_DOCUMENTATION.md`.
 - `crates/kapsl-packaging/`: packaging: building `.aimod` packages, registry login, push and pull
 - `crates/kapsl-retrieval/`: retrieval: the RAG store that prompts are augmented from, and the extensions whose connectors fill it
 - `crates/kapsl-terminal/`: terminal presentation for the command line: ANSI styling, loading spinner, terminal detection
-- `docs/`: runtime API and operations docs
 - `ui/`: embedded web dashboard assets
 - `patches/`: active third-party patches used by this workspace
 

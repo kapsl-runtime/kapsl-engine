@@ -24,7 +24,7 @@ export OPENAI_API_KEY=unused   # or your Kapsl API token, if auth is enabled
 These routes need the same reader access as `/api/models/:id/infer`. With API
 authentication on, send the token as `Authorization: Bearer <token>`, which is
 what OpenAI clients do with `OPENAI_API_KEY`. See
-[Authentication](../kapsl-runtime/docs/authentication.md).
+[Authentication](authentication.md).
 
 ## Quick check
 
@@ -75,7 +75,7 @@ matches, the error lists the models that are loaded. A model stopped for being
 idle is reloaded first when `--idle-reload` is on; if its memory is in use the
 request fails with `503` and a `Retry-After` header. A model with a maximum
 queue wait answers a request that cannot start in time the same way (see
-[Load shedding](../kapsl-runtime/docs/configuration.md#load-shedding)).
+[Load shedding](configuration.md#load-shedding)).
 
 ## Request priority
 
@@ -90,7 +90,7 @@ rejected with `400`. Any client may ask for `throughput`. `latency` counts
 only for a client whose credential may raise its priority: an admin role
 token, an API key with admin access or the `priority:latency` scope, or a
 loopback client while API authentication is off (see
-[Authentication](../kapsl-runtime/docs/authentication.md#choosing-the-latency-critical-queue)).
+[Authentication](authentication.md#choosing-the-latency-critical-queue)).
 For other clients, and without the header, the runtime decides, in this
 order:
 
@@ -141,7 +141,7 @@ the pack's adapter with `model` set to the served name (`n` above 1 is still
 rejected). The server behind the adapter applies the model's own chat
 template, counts tokens and decides which other parameters it honors, so the
 parameter notes above and the limitations below apply to the other backends.
-See [vLLM](../kapsl-runtime/docs/configuration.md#vllm).
+See [vLLM](configuration.md#vllm).
 
 ## Responses
 

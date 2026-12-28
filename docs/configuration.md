@@ -6,7 +6,7 @@ Where both exist, the flag wins. `kapsl` without a subcommand is the same as
 `kapsl run --help` lists every flag. At a terminal, `kapsl run` with no model
 asks which to start, then the serving backend, placement and HTTP port that
 its flags and the package leave open; see the
-[CLI user guide](../../docs/kapsl-cli-user-guide.md#run-models-kapsl-run).
+[CLI user guide](kapsl-cli-user-guide.md#run-models-kapsl-run).
 
 ## CLI flags
 
@@ -376,12 +376,13 @@ when that is not enough.
   and `GET /api/models` reports `stopped_for_pressure: true`.
 
 Kapsl sees other processes only with `KAPSL_COTENANCY_GUARD=1` (see
-[FULL_DOCUMENTATION.md](../FULL_DOCUMENTATION.md)); without it only Kapsl's own
-use above 92% starts a release, and Kapsl says so at startup. With the guard, a
-foreign process lowers the budget by the GPU memory it holds. Kapsl's own
-backend processes (pack adapters and the servers they start, such as vLLM
-and its workers) do not count as foreign. Memory freed on a pooled GPU helps
-other processes only once every model on that GPU has stopped (see [Memory that is freed](#memory-that-is-freed)).
+[FULL_DOCUMENTATION.md](../kapsl-runtime/FULL_DOCUMENTATION.md)); without it
+only Kapsl's own use above 92% starts a release, and Kapsl says so at startup.
+With the guard, a foreign process lowers the budget by the GPU memory it holds.
+Kapsl's own backend processes (pack adapters and the servers they start, such
+as vLLM and its workers) do not count as foreign. Memory freed on a pooled GPU
+helps other processes only once every model on that GPU has stopped (see
+[Memory that is freed](#memory-that-is-freed)).
 
 #### Seeing what can be released
 

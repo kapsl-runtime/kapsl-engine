@@ -33,7 +33,7 @@ Top-level runtime paths:
 - `kapsl-runtime/crates/kapsl-retrieval`: the RAG store and the extensions whose connectors fill it.
 - `kapsl-runtime/crates/kapsl-terminal`: terminal styling and the loading spinner for the command line.
 - `kapsl-runtime/ui`: web dashboard static files.
-- `kapsl-runtime/docs`: runtime-specific documentation.
+- `docs`: the documentation.
 - `kapsl-runtime/patches`: active third-party patches used by this workspace.
 
 Shared Rust crates live in the separate `kapsl-sdk` repository:
@@ -117,24 +117,24 @@ Key run flags:
 - `--scheduler-queue-size` (default `256`).
 - `--scheduler-max-micro-batch` (default `4`).
 - `--scheduler-queue-delay-ms` (default `2`).
-- `--max-queue-wait-seconds <SECONDS>` (default off): load shedding. A model runs only as many requests at once as its backend serves together, and a request that waits longer than this for its turn is refused with `503` and `Retry-After`. Replaces the package's `metadata.scheduler.max_queue_wait_seconds`; `0` turns it off. See [Load shedding](docs/configuration.md#load-shedding).
+- `--max-queue-wait-seconds <SECONDS>` (default off): load shedding. A model runs only as many requests at once as its backend serves together, and a request that waits longer than this for its turn is refused with `503` and `Retry-After`. Replaces the package's `metadata.scheduler.max_queue_wait_seconds`; `0` turns it off. See [Load shedding](../docs/configuration.md#load-shedding).
 - `--performance-profile <auto|standard|balanced|throughput|latency>` (default `auto`).
 - `--topology` and `--tp-degree` for parallel topology hints.
 - `--state-dir <PATH>`: root directory for runtime state (rag-data, extensions, extensions-config, auth-store.json). Overrides `KAPSL_RAG_STORAGE_ROOT`, `KAPSL_EXTENSIONS_ROOT`, `KAPSL_EXT_CONFIG_ROOT`, and `KAPSL_AUTH_STORE_PATH` when set.
 - `--shm-size-mb <MIB>` (default `256`): size of the shared memory segment when using `shm` or `hybrid` transport. Also read from `KAPSL_SHM_SIZE_MB`.
-- `--idle-unload-seconds <SECONDS>` (default off): stop a model after it has served no inference requests for this long, freeing its memory for other work on the same GPU. The model stays registered as inactive. Also read from `KAPSL_IDLE_UNLOAD_SECONDS`; `0` turns it off. See [Idle model unloading](docs/configuration.md#idle-model-unloading).
+- `--idle-unload-seconds <SECONDS>` (default off): stop a model after it has served no inference requests for this long, freeing its memory for other work on the same GPU. The model stays registered as inactive. Also read from `KAPSL_IDLE_UNLOAD_SECONDS`; `0` turns it off. See [Idle model unloading](../docs/configuration.md#idle-model-unloading).
 - `--idle-unload-model <MODEL_ID>=<SECONDS>` (repeatable): idle timeout for one model, overriding `--idle-unload-seconds`; `0` keeps that model loaded. Also read from `KAPSL_MODEL_IDLE_UNLOAD_SECONDS` as comma-separated entries.
 - `--idle-reload` (default off): load a model that was stopped for being idle again when the next request for it arrives. If its memory is in use, for example by a training job, the request fails with HTTP 503 and can be retried. Also read from `KAPSL_IDLE_RELOAD`.
 - `--fail-fast` (default off): stop the runtime when any model given at startup fails to load. Without it Kapsl serves the models that loaded and lists a failed one as `inactive` in `GET /api/models`, with the reason in `load_error`; it still exits when no model loads. Also read from `KAPSL_FAIL_FAST`.
-- `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](docs/configuration.md#releasing-memory-when-it-is-short).
-- `--preempt-grace-seconds <SECONDS>` (default 30): when a model cannot load for lack of memory and the idle models do not free enough, Kapsl also stops models of a lower priority weight that are serving. Such a model takes no new requests (HTTP 503 with `Retry-After`), its running requests get this long to finish and are then cancelled, and it is loaded again when the memory is free. `0` never stops a model that is serving. Also read from `KAPSL_PREEMPT_GRACE_SECONDS`. See [Stopping a model that is serving](docs/configuration.md#stopping-a-model-that-is-serving).
+- `--reclaim-idle-floor-seconds <SECONDS>` (default 300): when a model cannot load, or a managed vLLM KV cache cannot grow, for lack of memory, Kapsl trims idle KV pools and unloads idle models of a lower priority weight; a model of the same weight is unloaded only once idle this long. `0` allows only lower weights. Also read from `KAPSL_RECLAIM_IDLE_FLOOR_SECONDS`. See [Releasing memory when it is short](../docs/configuration.md#releasing-memory-when-it-is-short).
+- `--preempt-grace-seconds <SECONDS>` (default 30): when a model cannot load for lack of memory and the idle models do not free enough, Kapsl also stops models of a lower priority weight that are serving. Such a model takes no new requests (HTTP 503 with `Retry-After`), its running requests get this long to finish and are then cancelled, and it is loaded again when the memory is free. `0` never stops a model that is serving. Also read from `KAPSL_PREEMPT_GRACE_SECONDS`. See [Stopping a model that is serving](../docs/configuration.md#stopping-a-model-that-is-serving).
 - `--reclaim-on-pressure` (default off): also release memory when a GPU is above 92% of its budget or a process outside Kapsl squeezes it, until use is back at 85%. Only models idle for `--reclaim-idle-floor-seconds` are unloaded; right after a model loads, pressure takes only from models of its weight or lower and stops the new model last. A model stopped for pressure answers 503 with `Retry-After` until Kapsl loads it again. Processes outside Kapsl are seen only with `KAPSL_COTENANCY_GUARD=1`. Also read from `KAPSL_RECLAIM_ON_PRESSURE`.
 
 ONNX Runtime settings are the `onnx` pack's `onnx_tuning` setting: set it in
 the package (`metadata.serving.onnx.onnx_tuning`) or with
 `--pack-setting 'onnx_tuning={...}'`. The `--onnx-*` flags and `KAPSL_ORT_*`
 variables of earlier releases are gone since 0.3.4. See
-[ONNX Runtime settings](docs/configuration.md).
+[ONNX Runtime settings](../docs/configuration.md).
 
 ### 4.2 Queue Overflow Policy
 
@@ -146,7 +146,7 @@ The scheduler uses an internal `WorkQueue` per GPU worker with a fixed capacity 
 | `drop_newest` | The incoming request is immediately rejected with an overload error. |
 | `drop_oldest` | The oldest queued request is evicted (and receives an overload error); the new request is enqueued. |
 
-The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. To refuse requests that wait too long rather than queue them, use `--max-queue-wait-seconds` ([Load shedding](docs/configuration.md#load-shedding)): a refused request gets `503` with `Retry-After`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
+The policy is not yet a CLI flag; it is set programmatically via `Scheduler::with_queue_overflow_policy`. To refuse requests that wait too long rather than queue them, use `--max-queue-wait-seconds` ([Load shedding](../docs/configuration.md#load-shedding)): a refused request gets `503` with `Retry-After`. High-priority (latency-critical) requests always use the high-priority queue; throughput-class requests use the low-priority queue. Only backends that coalesce requests are batched, from either queue; see the developer guide for how a request's priority is decided.
 
 Performance profile tuning (applies only when related flags are not explicitly passed):
 
@@ -680,12 +680,12 @@ session construction. It subtracts known external weights, an unpooled reserve,
 and a separate driver safety band from the lower of the declared ceiling and
 live free VRAM. Planned pooled ONNX weight copies form a hard lower bound. The
 resulting process-lifetime backing allocation is aligned to 2 MiB and is never
-resized. See `docs/configuration.md` for the full formula and failure policy.
-At scrape time, `/metrics` refreshes `kapsl_gpu_device_pool_*` gauges for live
-allocation bytes/count, free bytes/ranges, largest free range, fragmentation,
-and per-owner usage/quota/admission/allocatable bytes. Stale unloaded-owner
-rows are removed; `kapsl_device_memory_pooled_bytes` continues to mean fixed
-backing capacity.
+resized. See [Configuration](../docs/configuration.md) for the full formula and
+failure policy. At scrape time, `/metrics` refreshes `kapsl_gpu_device_pool_*`
+gauges for live allocation bytes/count, free bytes/ranges, largest free range,
+fragmentation, and per-owner usage/quota/admission/allocatable bytes. Stale
+unloaded-owner rows are removed; `kapsl_device_memory_pooled_bytes` continues
+to mean fixed backing capacity.
 
 GPU co-tenancy env vars:
 

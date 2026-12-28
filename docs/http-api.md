@@ -9,7 +9,7 @@ While authentication is disabled, only loopback clients are admitted.
 
 The OpenAI-compatible routes (`/v1/models`, `/v1/chat/completions`,
 `/v1/responses`, `/v1/embeddings`, `/v1/rerank`; reader role) are documented in
-[OpenAI-Compatible API](../../docs/openai-compatible-api.md).
+[OpenAI-Compatible API](openai-compatible-api.md).
 
 ## Routes
 

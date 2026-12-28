@@ -7,7 +7,7 @@ function in `kapsl-engine-core/src/runtime/memory/reclaim.rs`;
 plans, and owns the triggers. Not built: the autoscaler asking the planner,
 the `offload` and `discard` levels, and a rebalancer (see "Open items"). What
 operators see and set is in
-[Releasing memory when it is short](configuration.md#releasing-memory-when-it-is-short).
+[Releasing memory when it is short](../configuration.md#releasing-memory-when-it-is-short).
 
 ## Release levels
 

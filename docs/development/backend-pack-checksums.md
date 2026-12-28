@@ -31,5 +31,5 @@ files, read errors, worker failures and content mismatches fail validation,
 and the tree and symlink checks still run. Verification does not protect
 against a process with write access changing files after they were checked.
 
-[Lazy backend packs](../kapsl-runtime/docs/backend-packs.md#installed-file-verification-diagnostics)
+[Lazy backend packs](../backend-packs.md#installed-file-verification-diagnostics)
 describes per-file timing of this check (`KAPSL_PACK_VERIFICATION_PROFILING=1`).

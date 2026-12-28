@@ -50,5 +50,5 @@ trace logs of dependencies; enable it only where that is acceptable.
 ## Request timing
 
 For timing inside the engine and its native backend packs, see
-[Native request diagnosis](../../docs/native-request-profiling.md). It is a
+[Native request diagnosis](development/native-request-profiling.md). It is a
 diagnosis tool for people who work on Kapsl, and is off by default.
