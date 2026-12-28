@@ -236,6 +236,7 @@ impl Pack {
             pack_root: self.path("pack"),
             model: vec![Mount::same_path(&self.path("model"))],
             gpus: None,
+            kv_control_socket: None,
             labels: vec![("ai.kapsl.model", "7".to_string())],
             notes: self.path("notes"),
         }
@@ -382,9 +383,25 @@ fn the_container_is_locked_down_and_sees_only_its_own_files() {
 }
 
 #[test]
+fn a_backend_that_takes_its_kv_memory_from_the_engine_reaches_the_control_socket() {
+    let pack = Pack::new("exit 0");
+    let socket = pack.path("kv-control.sock");
+    let mut launcher = pack.launcher();
+    launcher.kv_control_socket = Some(socket.clone());
+    assert!(launcher.launch(&pack.spec()).unwrap().adapter.stop());
+
+    // At the path the engine names in `kv_connection`, and not to write to.
+    let arguments = pack.docker.created_with();
+    let mount = Mount::same_path(&socket).argument(true).unwrap();
+    assert!(has(&arguments, "--mount", &mount), "{arguments:?}");
+    let mounts = arguments.iter().filter(|flag| *flag == "--mount").count();
+    assert_eq!(mounts, 4);
+}
+
+#[test]
 fn the_adapter_numbers_the_replicas_gpus_from_zero() {
     let pack = Pack::new("exit 0");
-    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| super::gpus::cuda_device(id, bus));
+    let machine = [(1, "c1"), (3, "02")].map(|(id, bus)| cuda_device(id, bus));
     let mut launcher = pack.launcher();
     launcher.gpus = Some(ContainerGpus::find(&[1, 3], &machine).unwrap());
     let launched = launcher.launch(&pack.spec()).unwrap();
