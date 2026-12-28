@@ -2,18 +2,34 @@
 
 `kapsl-engine` is the runtime repository in the Kapsl split-repo layout.
 
-This repo owns the `kapsl` runtime CLI and local inference server.
+This repo owns the `kapsl` command line and the inference server.
+Shared Rust libraries are maintained in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk).
+The runtime binary depends on those crates through normal Cargo dependencies.
 
 The runtime serves an OpenAI-compatible API at `/v1` alongside its native
 `/api` routes, so existing OpenAI clients work by changing only their base URL.
 See [`docs/openai-compatible-api.md`](docs/openai-compatible-api.md).
 
-Online runs resolve, verify, and cache a required lazy backend automatically:
+## Quickstart
 
 ```bash
-curl -fsSL https://downloads.kapsl.net/install-beta.sh | sh
-kapsl run model.aimod
+curl -fsSL https://downloads.kapsl.net/install.sh | sh   # Linux and macOS
+kapsl pull qwen3-4b                                      # saves ./qwen3-4b.aimod
+kapsl run ./qwen3-4b.aimod
 ```
+
+`kapsl pull` may open a browser login. The first run downloads and verifies the
+backend the model needs, then serves on `http://127.0.0.1:9095`. In another
+shell:
+
+```bash
+kapsl chat
+```
+
+The [CLI quickstart](docs/kapsl-cli-quickstart.md) covers Windows, CUDA, your
+own GGUF models and the OpenAI-compatible API.
+
+## Backend packs
 
 Every model runs on a signed backend pack from the verified lazy cache: ONNX
 Runtime and llama.cpp packs (CPU on Linux x86_64 and arm64, macOS arm64 and
@@ -21,10 +37,8 @@ Windows x86_64; also CUDA 12, and TensorRT 10 for ONNX, on Linux x86_64), and
 the managed vLLM, SGLang and Transformers packs. On Linux the runtime and its
 llama.cpp and ONNX Runtime packs need glibc 2.34 and the libstdc++ of GCC 11 or
 newer: Ubuntu 22.04, Debian 12, RHEL, Rocky Linux and AlmaLinux 9, and later
-releases. Kapsl compiles in neither ONNX Runtime nor
-llama.cpp. The ORT CPU pack is built from an exact out-of-tree integrations
-commit and is distinguished from the legacy accelerator bundles by its signed
-standard-ABI marker. The managed vLLM, SGLang and Transformers packs carry the
+releases. The ORT CPU pack is built from an exact out-of-tree integrations
+commit. The managed vLLM, SGLang and Transformers packs carry the
 adapters of the exact `kapsl-integrations` commits in
 `.github/vllm-integration.lock`, `.github/sglang-integration.lock` and
 `.github/transformers-integration.lock`. Provider
@@ -46,9 +60,6 @@ the option does not enable `file://` artifacts in ordinary runtime startup.
 
 See [Lazy Backend Packs](kapsl-runtime/docs/backend-packs.md) for the trust,
 cache, administration, and cross-target bundle model.
-
-Shared Rust libraries are maintained in [`kapsl-sdk`](https://github.com/kapsl-runtime/kapsl-sdk).
-The runtime binary depends on those crates through normal Cargo dependencies.
 
 ## Repository Layout
 
@@ -161,8 +172,5 @@ git push origin v0.1.1
 ## Related Repositories
 
 - [kapsl-sdk](https://github.com/kapsl-runtime/kapsl-sdk) — shared Rust crates and Python package
-- [kapsl-extensions](https://github.com/kapsl-runtime/kapsl-extensions) — runtime extensions (RAG connectors, prompt transformer)
+- [kapsl-integrations](https://github.com/kapsl-runtime/kapsl-integrations) — managed backend packs and their adapters
 - [kapsl-benchmarks](https://github.com/kapsl-runtime/kapsl-benchmarks) — benchmarks and inference test harnesses
-- [kapsl-lite](https://github.com/kapsl-runtime/kapsl-lite) — lightweight runtime distribution
-- [kapsl-desktop](https://github.com/kapsl-runtime/kapsl-desktop) — desktop application and bundled installer flow
-- [penasys](https://github.com/kapsl-runtime/penasys) — Go backend and Kubernetes deployment assets

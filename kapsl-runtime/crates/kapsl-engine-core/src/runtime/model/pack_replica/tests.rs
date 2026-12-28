@@ -9,6 +9,7 @@ use crate::runtime::model::load_plan::{
 };
 use crate::runtime::model::manager::ModelManager;
 use crate::runtime::model::replica::load_replica;
+use crate::runtime::model::PackageRead;
 use crate::runtime::model::{
     BackendRequest, BackendSelector, BackendTarget, InstalledPack, ModelRuntime, PackCatalog,
     PackRouting, PackSelection,
@@ -296,17 +297,25 @@ impl Engine for RecordingEngine {
 /// model file under the name the manifest gives.
 fn package(dir: &Path, manifest: Value) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let model_file = manifest["model_file"].as_str().unwrap().to_string();
     let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("model-{number}.aimod"));
-    let encoder = flate2::write::GzEncoder::new(
-        std::fs::File::create(&path).unwrap(),
+    write_package(
+        &path,
+        manifest,
+        b"{\"kapsl_fake_model\": 1}",
         flate2::Compression::fast(),
     );
+    path
+}
+
+/// [`package`] at `path`, with `data` as the model file.
+fn write_package(path: &Path, manifest: Value, data: &[u8], compression: flate2::Compression) {
+    let model_file = manifest["model_file"].as_str().unwrap().to_string();
+    let encoder = flate2::write::GzEncoder::new(std::fs::File::create(path).unwrap(), compression);
     let mut builder = tar::Builder::new(encoder);
     for (name, data) in [
         ("metadata.json", serde_json::to_vec(&manifest).unwrap()),
-        (model_file.as_str(), b"{\"kapsl_fake_model\": 1}".to_vec()),
+        (model_file.as_str(), data.to_vec()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_path(name).unwrap();
@@ -322,7 +331,6 @@ fn package(dir: &Path, manifest: Value) -> PathBuf {
         .unwrap()
         .flush()
         .unwrap();
-    path
 }
 
 /// The manifest of a model in the made-up format, with `serving` as its
@@ -1271,6 +1279,30 @@ fn runtime_on(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_model_records_its_unpacked_package_for_its_first_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(0);
+    let catalog = ScriptedCatalog::new(vec![pack("fake-managed", "managed", "cpu", |_| {})]);
+    let (runtime, planner, models) = runtime_on(&device_info, catalog);
+    let model = package(dir.path(), fake_model(json!({ "backend": "fake-managed" })));
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    assert_eq!(plan.package_read(), PackageRead::Unpacked);
+    assert!(models.unpacked_package(MODEL_ID).is_none());
+    let (pool, handles) = runtime.load_prepared_model(plan).await.unwrap();
+    models.install_loaded(MODEL_ID, model.clone(), pool, handles);
+
+    let kept = models.unpacked_package(MODEL_ID);
+    assert!(kept.is_some(), "the load recorded where it unpacked");
+    let wake = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &model, None, kept.as_ref())
+        .unwrap();
+    assert_eq!(wake.package_read(), PackageRead::Reused);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_runtime_knows_the_pack_that_serves_a_model_while_it_is_loaded() {
     let dir = tempfile::tempdir().unwrap();
     let device_info = host(0);
@@ -1481,7 +1513,8 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         elastic(&limited, &embedding, on),
         Some(ElasticDeviceMemory {
             max_runs: 3,
-            policy
+            policy,
+            declared_by_package: false
         })
     );
     // The pack's own default when the settings do not set the number.
@@ -1497,7 +1530,8 @@ fn only_a_governed_cuda_pack_and_a_model_without_kv_get_elastic_device_memory() 
         elastic(&other, &embedding, on),
         Some(ElasticDeviceMemory {
             max_runs: usize::MAX,
-            policy
+            policy,
+            declared_by_package: false
         })
     );
 
@@ -1824,4 +1858,57 @@ fn a_pack_without_the_setting_has_one_run_for_each_core_up_to_its_maximum() {
         Some(cores)
     );
     assert_eq!(runs(Value::Null, nine), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewritten_archive_is_planned_from_a_fresh_unpack() {
+    use crate::runtime::model::PackageRead;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("model.aimod");
+    let manifest = fake_model(json!({ "backend": "fake-managed" }));
+    let none = flate2::Compression::none();
+    write_package(
+        &archive,
+        manifest.clone(),
+        b"{\"kapsl_fake_model\": 1}",
+        none,
+    );
+    let device_info = host(0);
+    let planner = planner(&device_info, Some((two_cpu_packs(), "linux-x86_64-cpu")));
+
+    let first = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &archive, None)
+        .unwrap();
+    assert_eq!(first.package_read(), PackageRead::Unpacked);
+    let kept = first
+        .unpacked_package()
+        .cloned()
+        .expect("the package is kept");
+    drop(first);
+    let again = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &archive, None, Some(&kept))
+        .unwrap();
+    assert_eq!(again.package_read(), PackageRead::Reused);
+    drop(again);
+
+    let modified = std::fs::metadata(&archive).unwrap().modified().unwrap();
+    let length = std::fs::metadata(&archive).unwrap().len();
+    write_package(&archive, manifest, b"{\"kapsl_fake_model\": 2}", none);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let metadata = std::fs::metadata(&archive).unwrap();
+    assert_eq!(
+        (metadata.len(), metadata.modified().unwrap()),
+        (length, modified)
+    );
+
+    let rewritten = planner
+        .prepare_reusing(MODEL_ID, MODEL_ID, 0, &archive, None, Some(&kept))
+        .unwrap();
+    assert_eq!(rewritten.package_read(), PackageRead::Unpacked);
 }

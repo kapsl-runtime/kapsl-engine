@@ -1,8 +1,8 @@
 #[cfg(feature = "gpu-device-pool")]
 use crate::native::allocator::GpuAllocator;
 use crate::native::allocator::{
-    AllocationLedger, DeviceAllocation, DeviceAllocator, ElasticAllocator, HostAllocator,
-    NativeBackendHost,
+    AllocationLedger, DeviceAllocation, DeviceAllocator, ElasticAllocator, FreePolicy,
+    HostAllocator, NativeBackendHost,
 };
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{CancellationToken, MemoryReport};
@@ -20,7 +20,7 @@ use std::ffi::c_void;
 #[cfg(feature = "gpu-device-pool")]
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 type Owner = (u32, u32);
 
@@ -40,7 +40,34 @@ struct FakePoolState {
     fail_sync: bool,
     fail_free: bool,
     panic_allocate: bool,
+    /// The first fence waits for this to open.
+    gate: Option<Arc<Gate>>,
+    /// The next fences fail as if a stream of the context were in capture.
+    capture_for: usize,
 }
+
+/// Holds a fence until a test lets it go.
+#[derive(Default)]
+pub(crate) struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+    }
+
+    pub(crate) fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+const CAPTURE_ERROR: &str = "DriverError(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, \"operation not permitted when stream is capturing\")";
 
 impl FakePool {
     pub(crate) fn host(
@@ -65,6 +92,47 @@ impl FakePool {
             replica,
             true,
         )
+    }
+
+    /// Like [`Self::host`], with frees that wait for a fence in the background.
+    pub(crate) fn host_deferred(
+        self: &Arc<Self>,
+        model: u32,
+        replica: u32,
+        quota: usize,
+    ) -> NativeBackendHost {
+        self.state
+            .lock()
+            .unwrap()
+            .owners
+            .insert((model, replica), quota);
+        NativeBackendHost::with_free_policy(
+            Some(Arc::new(FakeAllocator {
+                pool: Arc::clone(self),
+                owner: (model, replica),
+            })),
+            None,
+            0,
+            model,
+            replica,
+            true,
+            FreePolicy::Deferred,
+        )
+    }
+
+    /// The first fence of the pool does not end until the gate is opened.
+    pub(crate) fn block_first_fence(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        self.state.lock().unwrap().gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    pub(crate) fn capture_for(&self, fences: usize) {
+        self.state.lock().unwrap().capture_for = fences;
+    }
+
+    pub(crate) fn fences_started(&self) -> usize {
+        self.state.lock().unwrap().syncs
     }
 
     pub(crate) fn bytes(&self, owner: Owner) -> usize {
@@ -137,12 +205,20 @@ impl DeviceAllocator for FakeAllocator {
     fn synchronize(&self) -> Result<(), String> {
         let mut state = self.pool.state.lock().unwrap();
         state.syncs += 1;
-        if state.fail_sync {
-            Err("injected synchronization failure".into())
-        } else {
-            state.synchronized = state.live.keys().copied().collect();
-            Ok(())
+        if state.capture_for > 0 {
+            state.capture_for -= 1;
+            return Err(CAPTURE_ERROR.into());
         }
+        if state.fail_sync {
+            return Err("injected synchronization failure".into());
+        }
+        if let Some(gate) = state.gate.take() {
+            drop(state);
+            gate.wait();
+            state = self.pool.state.lock().unwrap();
+        }
+        state.synchronized = state.live.keys().copied().collect();
+        Ok(())
     }
 }
 
@@ -221,6 +297,25 @@ impl ElasticFixture {
             7,
             2,
             true,
+        )
+    }
+
+    pub(crate) fn host_deferred(&self) -> NativeBackendHost {
+        let fences = Arc::clone(&self.fences);
+        NativeBackendHost::with_free_policy(
+            Some(Arc::new(ElasticAllocator {
+                memory: Arc::clone(&self.memory),
+                fence: Box::new(move || {
+                    fences.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }),
+            })),
+            None,
+            0,
+            7,
+            2,
+            true,
+            FreePolicy::Deferred,
         )
     }
 
@@ -955,4 +1050,189 @@ fn native_context_fence_waits_for_nonblocking_backend_stream() {
             std::panic::resume_unwind(panic);
         }
     }
+}
+
+#[test]
+fn a_refused_elastic_start_names_who_turned_elastic_memory_on() {
+    use crate::native::allocator::elastic_refusal;
+    let set = elastic_refusal(true, 0, "onnx", "no room");
+    assert!(
+        set.starts_with("the package turns elastic memory on"),
+        "{set}"
+    );
+    assert!(set.ends_with("but device 0 cannot hold it for the native onnx pack: no room"));
+
+    let default = elastic_refusal(false, 1, "onnx", "no room");
+    assert!(!default.contains("the package turns"), "{default}");
+    assert!(
+        default.contains("on for this model by default"),
+        "{default}"
+    );
+    assert!(default.contains("live_resize: false"), "{default}");
+    assert!(default.ends_with("but device 1 cannot hold it for the native onnx pack: no room"));
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn deferred_host_with_a_live_range(
+    pool: &Arc<FakePool>,
+    quota: usize,
+) -> (NativeBackendHost, KapslDeviceAllocationV1) {
+    let host = pool.host_deferred(7, 2, quota);
+    let call = host.begin_model_call().unwrap();
+    let range = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 1, &[])).unwrap();
+    drop(call);
+    (host, range)
+}
+
+#[test]
+fn a_deferred_free_returns_at_once_and_the_charge_stays_until_a_fence_has_run() {
+    let pool = Arc::new(FakePool::default());
+    let gate = pool.block_first_fence();
+    let (host, range) = deferred_host_with_a_live_range(&pool, 1024);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    // The fence has begun and cannot end. The pack has nothing live, and the
+    // memory is still charged, because it is not back in its pool.
+    wait_until("the fence to begin", || pool.fences_started() == 1);
+    assert_eq!(host.live_allocations(), 0);
+    assert_eq!(pool.bytes((7, 2)), 128);
+    gate.open();
+    wait_until("the release", || pool.bytes((7, 2)) == 0);
+    // A second free of the same allocation is an unknown identity.
+    assert_eq!(free(&host, &range), KAPSL_STATUS_BACKEND_ERROR);
+}
+
+#[test]
+fn allocations_go_on_while_a_fence_waits() {
+    let pool = Arc::new(FakePool::default());
+    let gate = pool.block_first_fence();
+    let (host, range) = deferred_host_with_a_live_range(&pool, 1024);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    wait_until("the fence to begin", || pool.fences_started() == 1);
+    // The ledger lock is not held while the device is waited for.
+    let call = host.begin_model_call().unwrap();
+    let other = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_REPLICA, 2, &[])).unwrap();
+    drop(call);
+    assert_eq!(pool.bytes((7, 2)), 256);
+    assert_eq!(free(&host, &other), KAPSL_STATUS_OK);
+    gate.open();
+    wait_until("both releases", || pool.bytes((7, 2)) == 0);
+}
+
+#[test]
+fn a_memory_shortage_releases_what_is_waiting_for_its_fence() {
+    let pool = Arc::new(FakePool::default());
+    // The worker's fence never ends; the allocation that needs room brings its own.
+    let gate = pool.block_first_fence();
+    let host = pool.host_deferred(7, 2, 1024);
+    let call = host.begin_model_call().unwrap();
+    let mut held = Vec::new();
+    for id in 1..=8 {
+        held.push(allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, id, &[])).unwrap());
+    }
+    assert!(allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 9, &[])).is_err());
+    assert_eq!(free(&host, &held[0]), KAPSL_STATUS_OK);
+    wait_until("the worker's fence to begin", || pool.fences_started() == 1);
+    let again = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 10, &[]));
+    assert!(
+        again.is_ok(),
+        "the quarantine was not drained for the shortage"
+    );
+    assert!(pool.fences_started() >= 2);
+    gate.open();
+    drop(call);
+}
+
+#[test]
+fn reclaim_releases_what_is_waiting_for_its_fence_before_the_pool_is_given_back() {
+    let pool = Arc::new(FakePool::default());
+    let gate = pool.block_first_fence();
+    let (host, range) = deferred_host_with_a_live_range(&pool, 1024);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    wait_until("the fence to begin", || pool.fences_started() == 1);
+    host.stop_allocating();
+    // The worker's fence is still running; reclaim fences for itself.
+    host.reclaim().unwrap();
+    assert_eq!(pool.bytes((7, 2)), 0);
+    gate.open();
+}
+
+#[test]
+fn a_fence_that_meets_a_capture_does_not_reject_the_free() {
+    let pool = Arc::new(FakePool::default());
+    pool.capture_for(3);
+    let (host, range) = deferred_host_with_a_live_range(&pool, 1024);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    wait_until("the release after the capture", || pool.bytes((7, 2)) == 0);
+    assert!(pool.fences_started() >= 4);
+}
+
+#[test]
+fn a_capture_that_persists_keeps_the_memory_held_without_failing_the_pack() {
+    let pool = Arc::new(FakePool::default());
+    pool.capture_for(usize::MAX);
+    let (host, range) = deferred_host_with_a_live_range(&pool, 1024);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    wait_until("the fence to be tried", || pool.fences_started() >= 3);
+    // Nothing went back to the pool, and the pack saw no error.
+    assert_eq!(pool.bytes((7, 2)), 128);
+    assert_eq!(host.live_allocations(), 0);
+    // The capture ends: the memory is released.
+    pool.capture_for(0);
+    wait_until("the release", || pool.bytes((7, 2)) == 0);
+}
+
+#[test]
+fn the_synchronize_callback_is_tried_again_while_a_stream_is_in_capture() {
+    let pool = Arc::new(FakePool::default());
+    let host = pool.host_deferred(7, 2, 1024);
+    let synchronize = host.table.base.base.synchronize_device.unwrap();
+    pool.capture_for(2);
+    unsafe {
+        assert_eq!(
+            synchronize(host.table.base.base.user_data, 0),
+            KAPSL_STATUS_OK
+        );
+    }
+    assert_eq!(pool.fences_started(), 3);
+}
+
+#[test]
+fn elastic_memory_freed_by_a_pack_goes_back_after_a_fence_and_not_before() {
+    let fixture = ElasticFixture::new();
+    let host = fixture.host_deferred();
+    let call = host.begin_model_call().unwrap();
+    let range = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 1, &[])).unwrap();
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    wait_until("a fence for the freed range", || fixture.fences() >= 1);
+    assert_eq!(host.live_allocations(), 0);
+    drop(call);
+    host.stop_allocating();
+    host.reclaim().unwrap();
+}
+
+#[test]
+fn an_immediate_free_waits_for_its_fence_and_is_rejected_by_a_capture() {
+    // What deferred frees remove: the host without them fences inside the free,
+    // so a stream in capture makes the pack's free fail and keeps the range.
+    let pool = Arc::new(FakePool::default());
+    let host = pool.host(7, 2, 1024);
+    let call = host.begin_model_call().unwrap();
+    let range = allocate(&host, &request(KAPSL_ALLOCATION_SCOPE_MODEL, 1, &[])).unwrap();
+    drop(call);
+    pool.capture_for(1);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_BACKEND_ERROR);
+    assert_eq!(host.live_allocations(), 1);
+    assert_eq!(pool.bytes((7, 2)), 128);
+    assert_eq!(free(&host, &range), KAPSL_STATUS_OK);
+    assert_eq!(pool.bytes((7, 2)), 0);
 }

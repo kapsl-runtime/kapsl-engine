@@ -14,6 +14,9 @@ use kapsl_engine_core::runtime::model::request_profile::RequestProfile;
 use kapsl_engine_core::runtime::model::ElasticDeviceMemory;
 use kapsl_engine_core::runtime::resources::RuntimeResources;
 use kapsl_kv_abi::native::{KAPSL_NATIVE_KV_EXTENSION_NAME, KAPSL_NATIVE_KV_VERSION};
+mod deferred;
+
+use deferred::DeferredFrees;
 use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -126,6 +129,17 @@ impl AllocationLedger {
     }
 }
 
+/// What a free does with the memory it gives back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(feature = "gpu-device-pool", test)), allow(dead_code))]
+pub(super) enum FreePolicy {
+    /// Fence the device inside the free, then give the memory back.
+    Immediate,
+    /// Return at once; the memory goes back after one device fence that began
+    /// after the free ([`deferred`]).
+    Deferred,
+}
+
 pub(super) struct GovernedDeviceHost {
     /// Serves `KAPSL_MEMORY_CUDA`; absent for CPU packs.
     device: Option<Arc<dyn DeviceAllocator>>,
@@ -138,6 +152,9 @@ pub(super) struct GovernedDeviceHost {
     require_scoped: bool,
     request_profile: RequestProfile,
     ledger: Mutex<AllocationLedger>,
+    /// The memory frees have given back and a fence has not yet released;
+    /// `None` when frees are immediate or there is no device.
+    deferred: Option<Arc<DeferredFrees>>,
 }
 
 pub(super) struct NativeAllocationCall<'a> {
@@ -199,6 +216,22 @@ pub(super) struct NativeBackendHost {
     kv: Option<NativeKvHost>,
 }
 
+/// Why a model whose device memory is elastic did not start: the package
+/// asked for it, or the engine turns it on where the package says nothing.
+fn elastic_refusal(
+    declared_by_package: bool,
+    device_id: u32,
+    backend: &str,
+    error: &str,
+) -> String {
+    let cause = if declared_by_package {
+        "the package turns elastic memory on (metadata.serving.kv.live_resize)".to_string()
+    } else {
+        "elastic memory is on for this model by default (the package can turn it off with metadata.serving.kv.live_resize: false)".to_string()
+    };
+    format!("{cause}, but device {device_id} cannot hold it for the native {backend} pack: {error}")
+}
+
 impl NativeBackendHost {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -247,9 +280,7 @@ impl NativeBackendHost {
                         policy: elastic.policy,
                     })
                     .map_err(|error| {
-                        format!(
-                            "the package turns elastic memory on (metadata.serving.kv.live_resize), but device {device_id} cannot hold it for the native {backend} pack: {error}"
-                        )
+                        elastic_refusal(elastic.declared_by_package, device_id, backend, &error)
                     })?;
                 Arc::new(ElasticAllocator {
                     memory,
@@ -270,13 +301,17 @@ impl NativeBackendHost {
                     replica_id,
                 })
             };
-            Ok(Self::with_allocator(
+            // A device pack's frees do not wait for the fence: it covers the
+            // whole context, and a pack that frees dozens of ranges per
+            // request would wait for every kernel queued in the process.
+            Ok(Self::with_free_policy(
                 Some(allocator),
                 Some(host_memory),
                 device_id,
                 model_id,
                 replica_id,
                 require_scoped,
+                FreePolicy::Deferred,
             ))
         }
         #[cfg(not(feature = "gpu-device-pool"))]
@@ -294,6 +329,37 @@ impl NativeBackendHost {
         replica_id: u32,
         require_scoped: bool,
     ) -> Self {
+        Self::with_free_policy(
+            device,
+            host_memory,
+            device_id,
+            model_id,
+            replica_id,
+            require_scoped,
+            FreePolicy::Immediate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_free_policy(
+        device: Option<Arc<dyn DeviceAllocator>>,
+        host_memory: Option<Arc<dyn DeviceAllocator>>,
+        device_id: u32,
+        model_id: u32,
+        replica_id: u32,
+        require_scoped: bool,
+        policy: FreePolicy,
+    ) -> Self {
+        let deferred = match (&device, policy) {
+            (Some(device), FreePolicy::Deferred) => {
+                let device = Arc::clone(device);
+                Some(DeferredFrees::new(
+                    format!("device-{device_id}-model-{model_id}-replica-{replica_id}"),
+                    Box::new(move || device.synchronize()),
+                ))
+            }
+            _ => None,
+        };
         Self::from_allocator(Some(Arc::new(GovernedDeviceHost {
             device,
             host_memory,
@@ -303,6 +369,7 @@ impl NativeBackendHost {
             require_scoped,
             request_profile: RequestProfile::new("engine.native.allocator", model_id, replica_id),
             ledger: Mutex::new(AllocationLedger::default()),
+            deferred,
         })))
     }
 
@@ -543,6 +610,10 @@ impl GovernedDeviceHost {
     /// Waits for device work that may still touch governed memory. Host-only
     /// instances have none to wait for.
     fn fence(&self) -> Result<(), String> {
+        if let Some(deferred) = &self.deferred {
+            // Tried again while a stream of the context is in capture.
+            return deferred.fence();
+        }
         self.device
             .as_ref()
             .map_or(Ok(()), |device| device.synchronize())
@@ -755,7 +826,21 @@ impl GovernedDeviceHost {
         let id = NEXT_ALLOCATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "native allocation IDs exhausted")?;
-        let storage = match allocator.allocate(class, bytes, alignment) {
+        let mut allocated = allocator.allocate(class, bytes, alignment);
+        if allocated.is_err() {
+            // Memory that frees have given back and no fence has released yet
+            // is memory this call may need. Release it now, then try again.
+            if let Some(deferred) = self.deferred.as_ref().filter(|d| d.has_pending()) {
+                match deferred.drain() {
+                    Ok(()) => allocated = allocator.allocate(class, bytes, alignment),
+                    Err(error) => log::warn!(
+                        "native allocation on device {} could not release freed memory first: {error}",
+                        self.device_id
+                    ),
+                }
+            }
+        }
+        let storage = match allocated {
             Ok(storage) => storage,
             Err(error) => {
                 if allocator.elastic_bytes().is_some() {
@@ -812,6 +897,28 @@ impl GovernedDeviceHost {
             timing.request_id(allocation.scope.request_ids[0]);
         }
         timing.mark("validate_identity");
+        if let Some(deferred) = &self.deferred {
+            // The range goes back to its pool only after a fence that begins
+            // after this call. The pack is told at once; no lock is held
+            // while the device is waited for.
+            let allocation = ledger
+                .allocations
+                .remove(&returned.allocation_id)
+                .ok_or("device free references an unknown allocation ID")?;
+            drop(ledger);
+            timing.mark("remove_from_ledger");
+            log::debug!(
+                "native governed free deferred id={} device={} class={} bytes={} scope={:?}",
+                returned.allocation_id,
+                self.device_id,
+                allocation.class,
+                returned.granted_bytes,
+                allocation.scope
+            );
+            deferred.defer(allocation.storage);
+            timing.mark("defer_free");
+            return Ok(());
+        }
         // A successful free makes the range immediately reusable by another
         // model. Never rely on an adapter's declaration that it synchronized.
         self.fence()?;
@@ -863,6 +970,13 @@ impl GovernedDeviceHost {
             }
         }
         if failure.is_none() {
+            // Memory freed but still waiting for its fence goes back to its
+            // pool before the pool itself is given back.
+            if let Some(deferred) = &self.deferred {
+                failure = deferred.drain().err();
+            }
+        }
+        if failure.is_none() {
             failure = self
                 .device
                 .as_ref()
@@ -884,6 +998,12 @@ impl Drop for GovernedDeviceHost {
             for (_, allocation) in ledger.allocations.drain() {
                 std::mem::forget(allocation);
             }
+            if let Some(deferred) = &self.deferred {
+                deferred.forget_pending();
+            }
+        }
+        if let Some(deferred) = &self.deferred {
+            deferred.close();
         }
     }
 }

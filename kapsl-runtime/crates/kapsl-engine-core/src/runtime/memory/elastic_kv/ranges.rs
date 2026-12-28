@@ -170,18 +170,24 @@ impl ElasticRangePool {
         }
         let mut state = self.state.lock();
         self.region.check_open(&state.region)?;
-        let base = self.region.base_address();
+        let exhausted = || {
+            format!(
+                "{} is exhausted: {bytes} more bytes exceed its {} bytes",
+                self.region.name(),
+                self.max_bytes
+            )
+        };
+        if bytes > self.max_bytes {
+            return Err(exhausted());
+        }
+        let base = self.region.base_address_mapped(&mut state.region, bytes)?;
         let placed = state
             .list
             .place(base, bytes, alignment)
             .and_then(|offset| Some((offset, offset.checked_add(bytes)?)))
             .filter(|(_, stop)| *stop <= self.max_bytes);
         let Some((offset, stop)) = placed else {
-            return Err(format!(
-                "{} is exhausted: {bytes} more bytes exceed its {} bytes",
-                self.region.name(),
-                self.max_bytes
-            ));
+            return Err(exhausted());
         };
         self.map_to(&mut state, stop)?;
         state.list.take(offset, bytes);
@@ -194,8 +200,10 @@ impl ElasticRangePool {
     /// shrink. The caller has waited for the device's work on it, because
     /// the next allocation may get the same address. Returns its bytes.
     pub(crate) fn free(&self, address: usize) -> Result<usize, String> {
-        address
-            .checked_sub(self.region.base_address())
+        self.region
+            .base_address()
+            .ok()
+            .and_then(|base| address.checked_sub(base))
             .and_then(|offset| self.state.lock().list.give_back(offset))
             .ok_or_else(|| {
                 format!(
