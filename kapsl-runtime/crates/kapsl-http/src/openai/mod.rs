@@ -7,7 +7,7 @@
 //! vLLM may use a typed byte-relay path after those policies have run; other
 //! engines retain the tensor translation path.
 
-use crate::reply::reply_into_response;
+use crate::reply::{idle_reload_status_and_reason, reply_into_response};
 use kapsl_auth::AuthService;
 use kapsl_core::ModelInfo;
 use kapsl_engine_core::runtime::model::{IdleReloadError, ModelManager};
@@ -21,7 +21,7 @@ mod rerank;
 mod responses;
 pub(crate) mod types;
 
-use types::openai_error;
+use types::{openai_error, openai_error_with_code};
 
 /// A client's explicit queue choice on the OpenAI routes: `latency` (or `0`)
 /// asks for the latency-critical queue, `throughput` (or `1`) for the
@@ -104,31 +104,30 @@ async fn ensure_model_loaded(
     inference: &InferenceService,
     model: &ResolvedModel,
 ) -> Result<(), warp::reply::Response> {
-    use warp::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
+    match inference.ensure_loaded(model.id).await {
+        Ok(()) | Err(IdleReloadError::NotLoaded) => Ok(()),
+        Err(error) => Err(model_not_ready(&model.name, &error)),
+    }
+}
 
-    let error = match inference.ensure_loaded(model.id).await {
-        Ok(()) | Err(IdleReloadError::NotLoaded) => return Ok(()),
-        Err(error) => error,
-    };
-    // A model whose memory is in use, or was taken by a model of a higher
-    // priority weight, is temporarily unavailable, not gone.
-    let status = match error {
-        IdleReloadError::MemoryUnavailable { .. } | IdleReloadError::Preempted { .. } => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    let mut response = openai_error(
+/// The answer for a model that is stopped, with the reason the Kapsl routes
+/// give as its `code`.
+fn model_not_ready(model_name: &str, error: &IdleReloadError) -> warp::reply::Response {
+    use warp::http::{header::RETRY_AFTER, HeaderValue};
+
+    let (status, reason) = idle_reload_status_and_reason(error);
+    let mut response = openai_error_with_code(
         status,
-        format!("The model '{}' is not ready: {error}", model.name),
+        format!("The model '{model_name}' is not ready: {error}"),
         "server_error",
+        Some(reason),
     );
     if let Some(seconds) = error.retry_after_seconds() {
         response
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
-    Err(response)
+    response
 }
 
 fn resolve_model_from(served: &[ModelInfo], requested: &str) -> Result<ResolvedModel, String> {
@@ -312,6 +311,25 @@ mod tests {
         assert!(error.contains("x-kapsl-priority"), "{error}");
         assert!(parse_priority_header(Some("2")).is_err());
         assert!(parse_priority_header(Some("")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_model_stopped_for_another_is_refused_with_its_reason() {
+        let error = IdleReloadError::Preempted {
+            message: "model 1 was stopped to make room for model 2".to_string(),
+        };
+        let response = model_not_ready("chat", &error);
+        assert_eq!(
+            response.status(),
+            warp::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(response.headers().contains_key("retry-after"));
+        let body = warp::hyper::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "model_preempted");
+        assert_eq!(body["error"]["type"], "server_error");
     }
 
     fn model(id: u32, name: &str, version: &str) -> ModelInfo {

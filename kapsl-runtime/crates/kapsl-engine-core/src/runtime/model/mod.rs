@@ -297,17 +297,12 @@ impl ModelRuntime {
     /// memory is free again; one stopped for pressure only once loading it
     /// keeps its device under the low watermark. Like a model that starts
     /// with the runtime, each takes idle KV memory only and stops no model.
+    /// None comes back while another load runs ([`Self::may_come_back`]).
     /// Returns the models that loaded.
     pub(crate) async fn reload_preempted_models(self: &Arc<Self>) -> Vec<u32> {
         let mut reloaded = Vec::new();
         for (model_id, preempted) in self.models.preempted_models() {
-            let room = match preempted.stopped_for {
-                StoppedFor::Model(_) => has_room_for(&self.resources, &preempted.held),
-                StoppedFor::Pressure => {
-                    has_room_under_pressure_watermark(&self.resources, &preempted.held)
-                }
-            };
-            if !room {
+            if !self.may_come_back(&preempted) {
                 continue;
             }
             // A start, stop, or removal that is running decides for the
@@ -359,6 +354,23 @@ impl ModelRuntime {
         reloaded
     }
 
+    /// Whether a stopped model may be loaded again now. Its memory looks free
+    /// from the moment it stops, but the load it was stopped for reserves it
+    /// only after it has planned again, which takes a managed backend tens of
+    /// seconds. So while any load runs, free memory may already be meant for
+    /// it.
+    fn may_come_back(&self, preempted: &Preempted) -> bool {
+        if self.models.loads_running() {
+            return false;
+        }
+        match preempted.stopped_for {
+            StoppedFor::Model(_) => has_room_for(&self.resources, &preempted.held),
+            StoppedFor::Pressure => {
+                has_room_under_pressure_watermark(&self.resources, &preempted.held)
+            }
+        }
+    }
+
     /// [`Self::load_model_with_reclaim`] for a load that may take only what
     /// `scope` allows from the loaded models.
     async fn load_model_reclaiming(
@@ -371,6 +383,9 @@ impl ModelRuntime {
         Result<(Arc<ReplicaPool<Scheduler>>, Vec<EngineHandle>), DynError>,
         tokio::task::JoinError,
     > {
+        // The load runs from its first attempt to its last, also while it
+        // waits for another model to stop: no stopped model comes back.
+        let _load = self.models.begin_load(model_id);
         let mut reclaim_rounds = 0usize;
         let mut retried_without_reclaim = false;
         loop {

@@ -379,7 +379,7 @@ serving requests. Kapsl does this last, when the idle KV memory and the idle
 models do not free enough, and only if the load fits afterwards.
 
 - The model takes no new requests. They get HTTP 503 with `Retry-After` and
-  the reason `model_preempted`.
+  the reason `model_preempted` (`error.code` on the OpenAI routes).
 - Requests that run or wait in its queue get `--preempt-grace-seconds`
   (default 30; also `KAPSL_PREEMPT_GRACE_SECONDS`) to finish. What still runs
   then is cancelled: a request fails with HTTP 429 and the same message, and
@@ -389,7 +389,8 @@ models do not free enough, and only if the load fits afterwards.
 - No request loads the stopped model again, also with `--idle-reload`: a
   lower weight cannot take the memory back. Kapsl looks every 15 seconds and
   loads it again once the memory it held is free, for example after the other
-  model is stopped. Starting or stopping it yourself ends that.
+  model is stopped, but not while any model is loading. Starting or stopping
+  it yourself ends that.
 - `kapsl list` shows the model as `draining for N` while its requests finish
   and as `preempted by N` once it is stopped, where N is the model that took
   the memory. `GET /api/models` reports `preempted_by: N` in both states.
