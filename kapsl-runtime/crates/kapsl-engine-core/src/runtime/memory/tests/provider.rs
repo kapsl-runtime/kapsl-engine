@@ -261,6 +261,7 @@ fn provider_domains_participate_in_device_pressure() {
             committed_bytes: 90,
             observed_bytes: 90,
             available_bytes: 10,
+            working_bytes: 0,
         }],
         ..MemorySnapshot::default()
     };

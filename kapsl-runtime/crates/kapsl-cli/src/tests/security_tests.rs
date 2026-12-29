@@ -801,6 +801,7 @@ fn test_evaluate_authority_pressure_state_transitions() {
                 committed_bytes: 0,
                 observed_bytes: host_observed,
                 available_bytes: (10 * 1024usize).saturating_sub(host_observed),
+                working_bytes: 0,
             },
             MemoryDomainSnapshot {
                 domain: MemoryDomain::Cuda { device_id: 0 },
@@ -810,6 +811,7 @@ fn test_evaluate_authority_pressure_state_transitions() {
                 committed_bytes: 0,
                 observed_bytes: cuda_observed,
                 available_bytes: 1000usize.saturating_sub(cuda_observed),
+                working_bytes: 0,
             },
         ],
         foreign_pressure_active: false,

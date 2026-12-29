@@ -3,6 +3,11 @@ use crate::runtime::memory::{MemoryDomain, MemoryDomainSnapshot, MemorySnapshot}
 
 /// One GPU with a budget of 1000 bytes, `used` of them taken.
 fn gpu_memory(used: usize) -> MemorySnapshot {
+    gpu_memory_with_runs(used, 0)
+}
+
+/// [`gpu_memory`], where `working` of the used bytes were taken for runs.
+fn gpu_memory_with_runs(used: usize, working: usize) -> MemorySnapshot {
     MemorySnapshot {
         rows: Vec::new(),
         domains: vec![MemoryDomainSnapshot {
@@ -12,7 +17,8 @@ fn gpu_memory(used: usize) -> MemorySnapshot {
             reserved_bytes: 0,
             committed_bytes: 0,
             observed_bytes: used,
-            available_bytes: 1000 - used,
+            available_bytes: 1000usize.saturating_sub(used),
+            working_bytes: working,
         }],
         foreign_pressure_active: false,
     }
@@ -37,6 +43,22 @@ fn full_gpu_memory_is_an_emergency_however_busy_the_gpu_is() {
             RuntimePressureState::Emergency
         );
     }
+}
+
+#[test]
+fn the_working_memory_of_runs_is_no_shortage() {
+    // An ONNX batch that fills the GPU beside a chat model: the chats must
+    // not be cut to 128 tokens for as long as the batch runs.
+    let config = RuntimePressureConfig::from_env();
+    let state = |used, working| {
+        evaluate_authority_pressure_state(&gpu_memory_with_runs(used, working), 0.0, &config)
+    };
+    assert_eq!(state(990, 400), RuntimePressureState::Normal);
+    // What the models hold for good still counts.
+    assert_eq!(state(990, 100), RuntimePressureState::Conserve);
+    assert_eq!(state(990, 30), RuntimePressureState::Emergency);
+    // Also beyond a budget that another process has squeezed.
+    assert_eq!(state(1300, 300), RuntimePressureState::Emergency);
 }
 
 #[test]

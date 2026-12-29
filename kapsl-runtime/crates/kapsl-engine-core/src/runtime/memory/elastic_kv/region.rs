@@ -139,6 +139,9 @@ impl ElasticRegion {
         let mut lease = memory
             .admit(&spec.plan(floor_bytes))
             .map_err(|error| format!("{noun} {} has no room for its floor: {error}", spec.id))?;
+        if spec.class == MemoryAllocationClass::TransientWorkspace {
+            lease.mark_working_memory();
+        }
         let backing = reserve(&spec.id, spec.virtual_bytes)?;
         let floor = if floor_bytes == 0 {
             Ok(())

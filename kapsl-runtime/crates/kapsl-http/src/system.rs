@@ -499,6 +499,7 @@ mod tests {
                 committed_bytes: 0,
                 observed_bytes: 0,
                 available_bytes: AUTHORITY,
+                working_bytes: 0,
             }],
             foreign_pressure_active: false,
         };
@@ -529,6 +530,7 @@ mod tests {
                     committed_bytes: 3,
                     observed_bytes: 4,
                     available_bytes: 60,
+                    working_bytes: 0,
                 },
                 MemoryDomainSnapshot {
                     domain: MemoryDomain::Cuda { device_id: 0 },
@@ -538,6 +540,7 @@ mod tests {
                     committed_bytes: 30,
                     observed_bytes: 0,
                     available_bytes: 70,
+                    working_bytes: 0,
                 },
             ],
             foreign_pressure_active: true,

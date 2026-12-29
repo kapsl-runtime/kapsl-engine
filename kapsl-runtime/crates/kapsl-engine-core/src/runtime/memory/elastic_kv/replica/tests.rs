@@ -306,10 +306,17 @@ fn reclaim_finds_the_working_memory_and_not_the_weights() {
     assert!(offers.is_empty());
     assert_eq!(replica_id, OWNER.1);
     assert_eq!(offer.bytes, vec![(MemoryDomain::Host, 64 * MIB)]);
+    // The same bytes are the ones that put nothing under pressure.
+    let working = || {
+        let snapshot = fixture.memory.snapshot();
+        snapshot.domain(&MemoryDomain::Host).unwrap().working_bytes
+    };
+    assert_eq!(working(), 64 * MIB);
     let pool = fixture.pools.find(&offer.participant_id).unwrap();
     assert_eq!(pool.trim_to(offer.target_block_count), Ok(0));
     // The weights stay.
     assert_eq!(fixture.replica.mapped_bytes(), 64 * MIB);
+    assert_eq!(working(), 0);
 
     weights.free().unwrap();
     fixture.release().unwrap();

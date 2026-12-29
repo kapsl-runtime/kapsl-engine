@@ -41,8 +41,12 @@ impl ElasticMemoryLease {
         class: MemoryAllocationClass,
         allocation_id: impl Into<String>,
     ) -> Self {
+        let lease = MemoryLease::new(Arc::clone(authority), Vec::new());
+        if class == MemoryAllocationClass::TransientWorkspace {
+            lease.mark_working_memory();
+        }
         Self {
-            lease: MemoryLease::new(Arc::clone(authority), Vec::new()),
+            lease,
             row: MemoryClaim::external(domain, owner, class, allocation_id, 0),
             bytes: 0,
         }
