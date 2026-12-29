@@ -40,13 +40,14 @@ RUN --mount=type=bind,source=backends,target=/tmp/pack/backends,rw \
     mv /opt/kapsl/backend /layers/rest/opt/kapsl/
 
 FROM ${BASE_IMAGE}
-# Triton, which PyTorch and the CUDA backends use, compiles a small launcher
-# with the system C compiler when it first runs a kernel. SGLang builds the
-# allocator of an elastic KV pool with the C++ compiler at every start.
-ARG COMPILERS=0
-RUN if [ "$COMPILERS" = 1 ]; then \
+# The compiler packages the backend needs while it runs. Triton, which PyTorch
+# and the CUDA backends use, compiles a small launcher with the system C
+# compiler when it first runs a kernel. SGLang builds the allocator of an
+# elastic KV pool with the C++ compiler at every start.
+ARG COMPILERS=""
+RUN if [ -n "$COMPILERS" ]; then \
       apt-get update \
-      && apt-get install -y --no-install-recommends gcc g++ libc6-dev \
+      && apt-get install -y --no-install-recommends $COMPILERS libc6-dev \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 COPY --from=install /layers/nvidia/ /
