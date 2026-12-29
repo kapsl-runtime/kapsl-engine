@@ -135,17 +135,15 @@ impl ResolvedRuntimeConfig {
             || tuning.scheduler_max_micro_batch.is_some()
             || tuning.scheduler_queue_delay_ms.is_some()
             || tuning.media_preprocess.is_some()
-            || tuning.rust_log.is_some()
         {
             log::info!(
-                "Applied performance tuning overrides from profile: batch_size={:?}, transport={:?}, scheduler_queue_size={:?}, scheduler_max_micro_batch={:?}, scheduler_queue_delay_ms={:?}, media_preprocess={:?}, rust_log={:?}",
+                "Applied performance tuning overrides from profile: batch_size={:?}, transport={:?}, scheduler_queue_size={:?}, scheduler_max_micro_batch={:?}, scheduler_queue_delay_ms={:?}, media_preprocess={:?}",
                 tuning.batch_size,
                 tuning.transport,
                 tuning.scheduler_queue_size,
                 tuning.scheduler_max_micro_batch,
                 tuning.scheduler_queue_delay_ms,
-                tuning.media_preprocess,
-                tuning.rust_log
+                tuning.media_preprocess
             );
         }
         let idle = &self.idle_unload;
