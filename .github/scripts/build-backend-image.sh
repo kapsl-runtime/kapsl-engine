@@ -37,7 +37,7 @@ case "$backend/$profile" in
   vllm/cu130-flash-attn) module=kapsl_vllm_connector; compilers=gcc ;;
   sglang/cu130) module=kapsl_sglang_adapter; compilers="gcc g++" ;;
   transformers/cu130) module=kapsl_transformers_adapter; compilers=gcc ;;
-  transformers/cpu) module=kapsl_transformers_adapter; compilers="gcc g++ ninja-build" ;;
+  transformers/cpu) module=kapsl_transformers_adapter; compilers="" ;;
   *)
     echo "No backend image for $backend $profile: only managed packs run in a container." >&2
     exit 1
