@@ -43,6 +43,17 @@ cat > "${fake_bin}/nvidia-smi" <<'EOF'
 exit 1
 EOF
 chmod +x "${fake_bin}/nvidia-smi"
+# The fixture runtimes are scripts, which the real ldd rejects. A case sets
+# FIXTURE_LDD to what ldd prints for a runtime that cannot load.
+cat > "${fake_bin}/ldd" <<'EOF'
+#!/bin/sh
+if [ -z "${FIXTURE_LDD:-}" ]; then
+    echo "	not a dynamic executable" >&2
+    exit 1
+fi
+printf '%s\n' "${FIXTURE_LDD}"
+EOF
+chmod +x "${fake_bin}/ldd"
 
 # --- fixture payloads -------------------------------------------------------
 # make_bundle <asset> <marker> <current|legacy-cpu|legacy-cuda> [yes|no]
@@ -457,6 +468,39 @@ expect_status 0
 expect_binary "portable"
 reject_log "CUDA compiled"
 reject_backend_install
+
+echo "case: a system older than the supported ones is named as the cause"
+# What ldd prints for 0.3.4 on Ubuntu 20.04.
+export FIXTURE_LDD="/opt/kapsl: /lib/x86_64-linux-gnu/libc.so.6: version \`GLIBC_2.32' not found (required by /opt/kapsl)
+/opt/kapsl: /lib/x86_64-linux-gnu/libc.so.6: version \`GLIBC_2.34' not found (required by /opt/kapsl)
+	libssl.so.3 => not found
+	libcrypto.so.3 => not found
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000073a2b6cdd000)"
+run_install "old-system" cpu
+expect_status 1
+expect_log "is too old (its libraries lack GLIBC_2.32 GLIBC_2.34)."
+expect_log "Kapsl needs Ubuntu 22.04, Debian 12, RHEL 9 or later."
+reject_log "apt-get install"
+reject_log "/opt/kapsl"
+
+echo "case: missing libraries are listed with the packages that hold them"
+export FIXTURE_LDD="	libssl.so.3 => not found
+	libcrypto.so.3 => not found
+	libgomp.so.1 => not found
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000073a2b6cdd000)"
+run_install "missing-libraries" cpu
+expect_status 1
+expect_log "cannot run: missing libssl.so.3 libcrypto.so.3 libgomp.so.1"
+expect_log "sudo apt-get install -y libssl3"
+expect_log "sudo apt-get install -y libgomp1"
+reject_log "is too old"
+
+echo "case: a runtime whose libraries all resolve installs"
+export FIXTURE_LDD="	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000073a2b6cdd000)"
+run_install "libraries-resolve" cpu
+expect_status 0
+expect_binary "portable"
+unset FIXTURE_LDD
 
 echo "case: a vllm pack that fails verification fails the install"
 export FIXTURE_BACKEND_INSTALL_FAILS=1

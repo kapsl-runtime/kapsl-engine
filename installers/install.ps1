@@ -39,9 +39,13 @@ $RuntimePath = if ($Channel -eq "beta") { "runtime/beta" } else { "runtime" }
 # Detect architecture
 # ---------------------------------------------------------------------------
 function Get-Platform {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    # Not [RuntimeInformation]::OSArchitecture: the PSReadLine 2.0.0 that comes
+    # with Windows has a RuntimeInformation of its own without that property, and
+    # every interactive Windows PowerShell window loads it.
+    # PROCESSOR_ARCHITEW6432 is the system's architecture in a 32-bit process.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     switch ($arch) {
-        "X64"   { return "windows-x86_64" }
+        "AMD64" { return "windows-x86_64" }
         "Arm64" { return "windows-aarch64" }
         default {
             Write-Error "Unsupported architecture: $arch"
