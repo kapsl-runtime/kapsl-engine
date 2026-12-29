@@ -2311,6 +2311,7 @@ version = "0.3.3"
 dependencies = [
  "async-trait",
  "clap",
+ "flate2",
  "futures",
  "kapsl-auth",
  "kapsl-backend-abi",
@@ -2334,6 +2335,7 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "tracing",

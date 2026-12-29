@@ -115,7 +115,8 @@ Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 
 `kapsl run a.aimod b.aimod c.aimod` loads every package before it serves. If
 one fails, for example because it does not fit in GPU memory beside the
-others, Kapsl logs the reason and serves the models that did load.
+others or because its package cannot be read, Kapsl logs the reason and serves
+the models that did load.
 
 A model that was refused for memory gets one more load first, after the
 others have loaded. For that load the loaded models give back the KV memory

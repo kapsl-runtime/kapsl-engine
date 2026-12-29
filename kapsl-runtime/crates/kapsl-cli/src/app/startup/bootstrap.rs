@@ -27,7 +27,7 @@ use kapsl_engine_core::runtime::model::load_plan::{
     count_cpu_startup_replicas, ModelLoadPlan, ModelLoadPlanner,
 };
 use kapsl_engine_core::runtime::model::{
-    spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task,
+    spawn_auto_scaler_task, spawn_idle_unload_task, spawn_memory_reclaim_task, unread_model_info,
     AutoScalerTaskConfig, IdleReloader, IdleUnloadTaskConfig, MemoryReclaimTaskConfig,
     ModelManager, ModelRuntime,
 };
@@ -111,8 +111,13 @@ impl RuntimeBootstrap {
         models.configure_idle_unload(self.config.idle_unload.clone());
         models.configure_reclaim(self.config.reclaim.clone());
         let shared_metrics = kapsl_monitor::metrics::KapslMetrics::new(&registry);
-        let startup_plans =
-            plan_startup_models(&self.config.model_paths, &models, load_planner.as_ref())?;
+        let fail_fast = self.config.startup_fail_fast;
+        let (startup_plans, unplanned) = plan_startup_models(
+            &self.config.model_paths,
+            &models,
+            fail_fast,
+            |model_id, path| plan_startup_model(model_id, path, &load_planner, &self.device_info),
+        )?;
         // Before the memory authority reads how much GPU memory is free.
         let runs_containers = startup_plans
             .iter()
@@ -160,7 +165,6 @@ impl RuntimeBootstrap {
             models.clone(),
             shared_metrics,
         ));
-        let fail_fast = self.config.startup_fail_fast;
         self.config.kv_control.validate(&self.config.transport)?;
         install_pack_hosts(
             &mut self.config,
@@ -192,6 +196,7 @@ impl RuntimeBootstrap {
         );
         load_startup_models(
             startup_plans,
+            unplanned,
             &model_runtime,
             &models,
             &auto_scaler,
@@ -401,19 +406,60 @@ fn log_hardware(device_info: &DeviceInfo) {
     log::info!("Best provider: {}\n", device_info.get_best_provider());
 }
 
-fn plan_startup_models(
+/// The startup models that can be loaded, with their plans, and those that
+/// failed before that.
+type StartupPlans<Plan> = (Vec<(PathBuf, Plan)>, Vec<StartupLoadFailure>);
+
+/// Plan the load of every startup model with `plan`.
+///
+/// A package that cannot be planned, for example because it has no
+/// `metadata.json`, fails alone, as a model that cannot be loaded does. The
+/// error is for a runtime that stops because of it, before anything is
+/// loaded: see [`settle_startup_failures`].
+fn plan_startup_models<Plan>(
     model_paths: &[PathBuf],
-    models: &Arc<ModelManager>,
-    load_planner: &ModelLoadPlanner,
-) -> Result<Vec<(PathBuf, ModelLoadPlan)>, DynError> {
+    models: &ModelManager,
+    fail_fast: bool,
+    plan: impl Fn(u32, &Path) -> Result<Plan, DynError>,
+) -> Result<StartupPlans<Plan>, DynError> {
     log::info!("=== Package Planning ===");
     let mut plans = Vec::with_capacity(model_paths.len());
+    let mut failures = Vec::new();
     for model_path in model_paths {
         let model_id = models.allocate_model_id();
-        let plan = load_planner.prepare(model_id, model_id, 0, model_path, None)?;
-        plans.push((model_path.clone(), plan));
+        match plan(model_id, model_path) {
+            Ok(plan) => plans.push((model_path.clone(), plan)),
+            Err(error) => {
+                failures.push(StartupLoadFailure {
+                    model_id,
+                    model_path: model_path.clone(),
+                    stopped: unread_startup_model(model_id, model_path),
+                    error,
+                });
+                if fail_fast {
+                    break;
+                }
+            }
+        }
     }
-    Ok(plans)
+    if fail_fast || plans.is_empty() {
+        settle_startup_failures(std::mem::take(&mut failures), 0, fail_fast, models)?;
+    }
+    Ok((plans, failures))
+}
+
+fn plan_startup_model(
+    model_id: u32,
+    model_path: &Path,
+    load_planner: &ModelLoadPlanner,
+    #[cfg_attr(not(feature = "gpu-device-pool"), allow(unused_variables))] device_info: &DeviceInfo,
+) -> Result<ModelLoadPlan, DynError> {
+    let plan = load_planner.prepare(model_id, model_id, 0, model_path, None)?;
+    // The device pools are sized for all startup models at once. A model
+    // whose own demand cannot be told must not fail that for the others.
+    #[cfg(feature = "gpu-device-pool")]
+    device_memory_bootstrap_plan(std::iter::once(&plan), device_info)?;
+    Ok(plan)
 }
 
 /// Remove the backend containers that an engine before this one left behind.
@@ -495,6 +541,14 @@ fn stopped_startup_model(plan: &ModelLoadPlan, model_path: &Path) -> ModelInfo {
     info
 }
 
+/// The registry entry of a startup model that has no plan: its file name, no
+/// device, and inactive.
+fn unread_startup_model(model_id: u32, model_path: &Path) -> ModelInfo {
+    let mut info = unread_model_info(model_id, model_path, "none");
+    info.status = ModelStatus::Inactive;
+    info
+}
+
 /// Decide what startup does about the models that did not load.
 ///
 /// One model that does not fit used to stop the runtime, and with it the
@@ -527,7 +581,7 @@ fn settle_startup_failures(
             failure.error
         );
         log::error!(
-            "Serving the {} model(s) that loaded. `{}` is listed as inactive and can be started with POST /api/models/start once it fits. Pass --fail-fast to stop the runtime instead when a startup model fails",
+            "Serving the {} model(s) that loaded. `{}` is listed as inactive and can be started with POST /api/models/start once the cause is fixed. Pass --fail-fast to stop the runtime instead when a startup model fails",
             loaded,
             failure.stopped.name
         );
@@ -541,8 +595,11 @@ fn settle_startup_failures(
     Ok(())
 }
 
+/// Load the planned startup models, and settle what becomes of those that did
+/// not load, the `unplanned` ones included.
 async fn load_startup_models(
     startup_plans: Vec<(PathBuf, ModelLoadPlan)>,
+    unplanned: Vec<StartupLoadFailure>,
     model_runtime: &Arc<ModelRuntime>,
     models: &Arc<ModelManager>,
     auto_scaler: &Arc<RwLock<AutoScaler>>,
@@ -613,7 +670,7 @@ async fn load_startup_models(
     // is idle, so the same model fits a minute later (#485). Now that the
     // loaded models are installed they can be asked for that memory, and
     // each refused model is loaded once more, one after the other.
-    let mut failures = Vec::new();
+    let mut failures = unplanned;
     for failure in refused {
         let StartupLoadFailure {
             model_id,
@@ -644,6 +701,132 @@ async fn load_startup_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kapsl_engine_core::runtime::model::inspect_serving_manifest;
+
+    /// Write `<name>.aimod` in `dir`, with or without its `metadata.json`.
+    fn package(dir: &Path, name: &str, with_metadata: bool) -> PathBuf {
+        let path = dir.join(format!("{name}.aimod"));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::fast(),
+        ));
+        let mut add = |entry: &str, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            archive.append_data(&mut header, entry, bytes).unwrap();
+        };
+        if with_metadata {
+            let manifest = serde_json::json!({
+                "project_name": name,
+                "framework": "onnx",
+                "version": "1.0.0",
+                "created_at": "",
+                "model_file": "model.onnx",
+            });
+            add("metadata.json", manifest.to_string().as_bytes());
+        }
+        add("model.onnx", b"model");
+        archive.into_inner().unwrap().finish().unwrap();
+        path
+    }
+
+    /// Plans a model as far as reading its package goes, which needs no
+    /// backend pack.
+    fn read_package(_: u32, path: &Path) -> Result<String, DynError> {
+        Ok(inspect_serving_manifest(path)?.project_name)
+    }
+
+    #[test]
+    fn a_package_without_metadata_does_not_stop_the_other_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            package(dir.path(), "broken", false),
+            package(dir.path(), "healthy", true),
+            dir.path().join("missing.aimod"),
+        ];
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+
+        let (plans, unplanned) = plan_startup_models(&paths, &models, false, read_package)
+            .expect("the healthy model is still loaded");
+
+        assert_eq!(plans, [(paths[1].clone(), "healthy".to_string())]);
+        let failed: Vec<u32> = unplanned.iter().map(|failure| failure.model_id).collect();
+        assert_eq!(failed, [0, 2]);
+
+        // Once the healthy model has loaded, the others are listed as stopped
+        // with the reason, under the IDs their place on the command line gave
+        // them.
+        settle_startup_failures(unplanned, plans.len(), false, &models).unwrap();
+        let listed = models
+            .registry()
+            .get(0)
+            .expect("the broken model is listed");
+        assert_eq!(listed.name, "broken");
+        assert_eq!(listed.status, ModelStatus::Inactive);
+        assert_eq!(listed.device, "none");
+        let reason = models.load_error(0).expect("the reason is kept");
+        assert!(
+            reason.contains("does not contain metadata.json"),
+            "{reason}"
+        );
+        assert_eq!(models.model_path(0), Some(paths[0].clone()));
+        assert!(models.load_error(2).is_some());
+        assert_eq!(models.allocate_model_id(), 3);
+    }
+
+    #[test]
+    fn startup_stops_before_it_loads_when_no_package_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [package(dir.path(), "broken", false)];
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+
+        let error = plan_startup_models(&paths, &models, false, read_package)
+            .err()
+            .expect("nothing is left to serve");
+
+        assert!(
+            error.to_string().contains("does not contain metadata.json"),
+            "{error}"
+        );
+        assert!(models.registry().list().is_empty());
+    }
+
+    #[test]
+    fn fail_fast_stops_at_the_first_package_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            package(dir.path(), "healthy", true),
+            package(dir.path(), "broken", false),
+            package(dir.path(), "never-read", true),
+        ];
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        let read = std::cell::Cell::new(0);
+
+        let error = plan_startup_models(&paths, &models, true, |model_id, path| {
+            read.set(read.get() + 1);
+            read_package(model_id, path)
+        })
+        .err()
+        .expect("--fail-fast stops the runtime");
+
+        assert!(
+            error.to_string().contains("does not contain metadata.json"),
+            "{error}"
+        );
+        assert_eq!(read.get(), 2);
+    }
+
+    #[test]
+    fn a_runtime_without_startup_models_has_nothing_to_settle() {
+        let models = ModelManager::new(Arc::new(ModelRegistry::new()));
+        for fail_fast in [false, true] {
+            let (plans, unplanned) =
+                plan_startup_models(&[], &models, fail_fast, read_package).unwrap();
+            assert!(plans.is_empty() && unplanned.is_empty());
+        }
+    }
 
     fn failure(model_id: u32, name: &str, error: &str) -> StartupLoadFailure {
         let model_path = PathBuf::from(format!("/models/{name}.aimod"));
