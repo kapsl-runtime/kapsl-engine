@@ -12,7 +12,7 @@ use crate::runtime::resources::Placement;
 use flate2::read::GzDecoder;
 use kapsl_core::loader::Manifest;
 use kapsl_core::model_contract::effective_format;
-use kapsl_core::PackageLoader;
+use kapsl_core::{ModelContract, PackageLoader};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -104,9 +104,39 @@ pub fn validate_package(manifest: &Manifest) -> Result<(), String> {
     if !declares_format && !names_a_backend {
         validate_model_contract(manifest)?;
     }
-    kapsl_core::ModelContract::from_manifest(manifest)
+    ModelContract::from_manifest(manifest)
         .validate()
         .map_err(|error| format!("model `{}`: {error}", manifest.project_name))
+}
+
+/// Write into `manifest` the contract of a GGUF package that declares no
+/// task.
+///
+/// The legacy `framework: gguf` alone means text generation: the engine reads
+/// it so ([`ModelContract::from_manifest`]) and chooses the backend pack for
+/// it. The pack reads the manifest itself, and takes a GGUF model without a
+/// task for one that embeds or classifies. With the axes written down both
+/// read the same. A model file without a package and a package built without
+/// `--task` come this way.
+///
+/// A manifest that declares a task, or has another framework, is left as it
+/// is.
+pub fn declare_gguf_contract(manifest: &mut Manifest) {
+    let declares_task = manifest
+        .task
+        .as_deref()
+        .is_some_and(|task| !task.trim().is_empty());
+    if declares_task || !manifest.framework.trim().eq_ignore_ascii_case("gguf") {
+        return;
+    }
+    let ModelContract {
+        format,
+        model_type,
+        task,
+    } = ModelContract::from_manifest(manifest);
+    manifest.format = Some(format);
+    manifest.model_type = Some(model_type);
+    manifest.task = Some(task);
 }
 
 /// Merge the backend `kapsl build --serving-backend` names into an arbitrary
@@ -393,6 +423,53 @@ mod tests {
         set_policy(&mut pytorch, "auto");
         let error = validate_package(&pytorch).unwrap_err();
         assert!(error.contains("unsupported framework `pytorch`"), "{error}");
+    }
+
+    #[test]
+    fn a_gguf_manifest_without_a_task_is_given_the_contract_it_is_read_as() {
+        let axes = |manifest: &Manifest| {
+            [
+                manifest.format.clone(),
+                manifest.model_type.clone(),
+                manifest.task.clone(),
+            ]
+        };
+        let declared = |framework: &str, model_type: Option<&str>, task: Option<&str>| {
+            let mut manifest = manifest("gguf", "", "");
+            manifest.framework = framework.to_string();
+            manifest.format = None;
+            manifest.model_type = model_type.map(str::to_string);
+            manifest.task = task.map(str::to_string);
+            let before = (axes(&manifest), ModelContract::from_manifest(&manifest));
+            declare_gguf_contract(&mut manifest);
+            // Whatever is written down, the engine reads the same contract.
+            assert_eq!(ModelContract::from_manifest(&manifest), before.1);
+            (before.0, axes(&manifest))
+        };
+        let written = |model_type: &str, task: &str| {
+            ["gguf", model_type, task].map(|axis| Some(axis.to_string()))
+        };
+
+        let generates = written("causal-lm", "generate");
+        assert_eq!(declared("gguf", None, None).1, generates);
+        assert_eq!(declared(" GGUF ", Some(""), Some(" ")).1, generates);
+        // A model type without a task is served for that type's task.
+        assert_eq!(
+            declared("gguf", Some("embedding"), None).1,
+            written("embedding", "embed")
+        );
+
+        // Nothing is added to a declared task, nor to another framework.
+        for (framework, model_type, task) in [
+            ("gguf", None, Some("embed")),
+            ("gguf", Some("seq-classifier"), Some("rerank")),
+            ("onnx", None, None),
+            ("llm", None, None),
+            ("safetensors", None, None),
+        ] {
+            let (before, after) = declared(framework, model_type, task);
+            assert_eq!(after, before, "{framework} {model_type:?} {task:?}");
+        }
     }
 
     #[test]
