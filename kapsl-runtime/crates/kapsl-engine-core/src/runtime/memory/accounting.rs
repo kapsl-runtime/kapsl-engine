@@ -2,7 +2,7 @@
 //! observations behind CUDA admission are.
 
 use crate::runtime::memory::{MemoryDomain, MemoryRowKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,6 +16,9 @@ pub(super) struct MemoryAccountingBytes {
 #[derive(Default)]
 pub(super) struct AuthorityAccounting {
     pub(super) leases: HashMap<u64, HashMap<MemoryRowKey, MemoryAccountingBytes>>,
+    /// The leases of memory that models take for their runs and give back
+    /// ([`MemoryLease::mark_working_memory`](super::MemoryLease::mark_working_memory)).
+    pub(super) working_memory: HashSet<u64>,
     pub(super) observed_domains: HashMap<MemoryDomain, usize>,
     /// Per-process overhead the runtime itself holds on each CUDA device
     /// (context and library workspaces), measured once after CUDA init and

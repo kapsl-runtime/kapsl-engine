@@ -228,8 +228,11 @@ Every two seconds Kapsl compares memory and GPU use with the thresholds below.
 | `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`, `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS` | not set, `128` |
 
 A busy GPU is normal for a server, so utilization alone leads to `emergency`
-only when you set a threshold for it. These limits free no memory; for that,
-see [Under memory pressure](#under-memory-pressure).
+only when you set a threshold for it. The working memory of an
+[elastic ONNX model](#elastic-onnx-memory) does not count towards a GPU's
+budget here: a run that finds no room is refused on its own, and unused working
+memory goes back when another model needs it. These limits free no memory; for
+that, see [Under memory pressure](#under-memory-pressure).
 
 ### Idle model unloading
 

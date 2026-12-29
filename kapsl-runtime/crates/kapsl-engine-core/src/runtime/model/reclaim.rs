@@ -991,6 +991,7 @@ mod tests {
             committed_bytes: 0,
             observed_bytes: budget - available,
             available_bytes: available,
+            working_bytes: 0,
         }
     }
 

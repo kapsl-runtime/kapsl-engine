@@ -217,6 +217,18 @@ impl MemoryLease {
         self.mark_committed();
     }
 
+    /// Say that this lease holds what a model takes for its runs and gives
+    /// back when it is idle. Each run is admitted or refused on its own, so
+    /// these bytes may fill the device without putting it under pressure
+    /// ([`MemoryDomainSnapshot::working_bytes`](super::MemoryDomainSnapshot)).
+    pub(super) fn mark_working_memory(&self) {
+        self.authority
+            .accounting
+            .lock()
+            .working_memory
+            .insert(self.lease_id);
+    }
+
     fn validate_growth_plan(&self, plan: &MemoryPlan) -> Result<(), String> {
         let owners: Vec<_> = self.claims.iter().map(|claim| claim.owner).collect();
         for claim in plan.claims() {
