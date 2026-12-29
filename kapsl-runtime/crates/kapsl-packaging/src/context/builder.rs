@@ -9,7 +9,8 @@ use crate::context::manifest::{parse_context_manifest, ContextManifest};
 use crate::types::PackageKapslResponse;
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::{
-    apply_serving_backend_override, apply_serving_placement_override, BackendRequest,
+    apply_serving_backend_override, apply_serving_placement_override, declare_gguf_contract,
+    BackendRequest,
 };
 use kapsl_engine_core::runtime::resources::Placement;
 use std::collections::HashSet;
@@ -263,7 +264,7 @@ pub fn create_kapsl_package_from_context(
         }
     }
 
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         project_name: project_name.clone(),
         framework: framework.clone(),
         version: version.clone(),
@@ -276,6 +277,7 @@ pub fn create_kapsl_package_from_context(
         hardware_requirements,
         cron_jobs: Vec::new(),
     };
+    declare_gguf_contract(&mut manifest);
     let entries = collect_context_files(
         &context_dir,
         &output_path,

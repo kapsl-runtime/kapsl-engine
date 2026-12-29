@@ -12,8 +12,8 @@ use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveR
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
-    inspect_serving_manifest, package_placement, resolve_package_loader, BackendRequest, PackRoute,
-    PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
+    declare_gguf_contract, inspect_serving_manifest, package_placement, resolve_package_loader,
+    BackendRequest, PackRoute, PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
 };
 use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
@@ -349,6 +349,9 @@ pub(super) fn build_model_load_plan(
         read: package_read,
         unpacked,
     } = resolve_package_loader(&absolute_path, base_model_id, kept)?;
+    // A GGUF model file, or a package from before the build wrote the axes:
+    // the pack is told the contract it is chosen for.
+    declare_gguf_contract(&mut loader.manifest);
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
     // backend, pack download or memory lease. The typed error is not a memory
