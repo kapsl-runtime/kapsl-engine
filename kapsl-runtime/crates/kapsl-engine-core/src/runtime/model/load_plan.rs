@@ -9,12 +9,12 @@ use crate::runtime::config::{
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveResize};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
     declare_gguf_contract, inspect_serving_manifest, package_placement, resolve_package_loader,
     BackendRequest, PackRoute, PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
 };
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::{select_replica_device_ids, stored_model_bytes};
 use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
 use kapsl_core::loader::Manifest;
@@ -679,9 +679,7 @@ fn plan_pack_device_demand(
         // No CUDA device to place on: the load itself says why.
         return Ok(());
     };
-    let model_bytes = std::fs::metadata(&plan.model_file_path)
-        .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
-        .len();
+    let model_bytes = stored_model_bytes(&plan.model_file_path)?;
     let runs = concurrent_runs(pack, &route.settings).unwrap_or(1);
     let bytes = usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes, runs))
         .unwrap_or(usize::MAX);

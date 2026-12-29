@@ -1824,6 +1824,34 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     );
 }
 
+/// The pool has room for the weights an ONNX graph keeps in files beside it,
+/// and not only for the graph.
+#[cfg(feature = "gpu-device-pool")]
+#[test]
+fn the_startup_pool_is_made_for_the_weights_beside_an_onnx_graph() {
+    use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+    use crate::runtime::model::ONNX_WITH_EXTERNAL_DATA;
+
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let catalog = ScriptedCatalog::new(vec![pack("fake-governed", "native", "cuda", |_| {})]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let mut manifest = fake_model(json!({ "backend": "fake-governed" }));
+    manifest["model_file"] = json!("model.onnx");
+    manifest["hardware_requirements"] = json!({ "preferred_provider": "cuda", "strategy": "pool" });
+    let graph = std::fs::read(ONNX_WITH_EXTERNAL_DATA).unwrap();
+    let model = dir.path().join("model.aimod");
+    write_package(&model, manifest, &graph, flate2::Compression::fast());
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let demand = device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
+        .unwrap()
+        .implicit_pool_demand(0, false);
+    assert_eq!(demand, Some((graph.len() + 1536, 0)));
+}
+
 /// A model with elastic device memory needs no device pool: it maps its own.
 /// That is the default where the device can hold elastic pools.
 #[cfg(feature = "gpu-device-pool")]
