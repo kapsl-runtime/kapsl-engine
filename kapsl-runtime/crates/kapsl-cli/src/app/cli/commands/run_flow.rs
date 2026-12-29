@@ -14,7 +14,7 @@
 //! `--serving-backend` and `--placement` apply to every model of the run, so
 //! with several models picked those questions are asked for all of them at
 //! once: only when none of their packages names an answer, and only with the
-//! answers that suit them all.
+//! answers that suit them all. The answers are what runs on this host.
 //!
 //! The plain functions here decide which questions are asked, with which
 //! answers; only [`guide_run`] talks to the terminal.
@@ -25,12 +25,13 @@ use super::guided::{
 use crate::app::cli::Args;
 use crate::app::error::dyn_error_from_message;
 use crate::DynError;
-use kapsl_backend_host::{backends_serving, is_offline_bundle, BackendOffer};
+use kapsl_backend_host::{backends_running, is_offline_bundle, BackendOffer};
 use kapsl_core::ModelContract;
 use kapsl_engine_core::runtime::model::{
-    inspect_serving_manifest, package_backend_request, package_placement, BackendRequest,
+    inspect_serving_manifest, package_backend_request, package_placement, AcceleratorPreference,
+    BackendRequest,
 };
-use kapsl_engine_core::runtime::resources::Placement;
+use kapsl_engine_core::runtime::resources::{probe_usable_devices, Placement};
 use kapsl_terminal::prompt::{self, Choice, PromptError};
 use kapsl_terminal::Ansi;
 use std::path::{Path, PathBuf};
@@ -38,17 +39,23 @@ use std::path::{Path, PathBuf};
 /// What one model of a run says about where it runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RunInput {
-    /// A model package: what it serves, and the backend and placement its
-    /// `metadata.serving` names.
-    Package {
-        contract: ModelContract,
-        backend: Option<BackendRequest>,
-        placement: Option<Placement>,
-    },
+    /// A model package.
+    Package(RunPackage),
     /// An offline bundle, which brings the backend packs it was made for, or
     /// a package whose metadata cannot be read, which the load refuses with
     /// the reason. Nothing is asked about where it runs.
     Fixed,
+}
+
+/// What a model package says about where it runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RunPackage {
+    contract: ModelContract,
+    /// The accelerator builds it asks for.
+    accelerators: AcceleratorPreference,
+    /// The backend and the placement its `metadata.serving` names.
+    backend: Option<BackendRequest>,
+    placement: Option<Placement>,
 }
 
 impl RunInput {
@@ -64,11 +71,12 @@ impl RunInput {
             package_backend_request(&manifest),
             package_placement(&manifest),
         ) {
-            (Ok(backend), Ok(placement)) => Self::Package {
+            (Ok(backend), Ok(placement)) => Self::Package(RunPackage {
                 contract: ModelContract::from_manifest(&manifest),
+                accelerators: AcceleratorPreference::of(&manifest),
                 backend,
                 placement,
-            },
+            }),
             _ => Self::Fixed,
         }
     }
@@ -76,7 +84,7 @@ impl RunInput {
     /// The note beside the model in the model question.
     fn note(&self, path: &Path) -> String {
         match self {
-            Self::Package { contract, .. } => format!(
+            Self::Package(RunPackage { contract, .. }) => format!(
                 "{} {}, {}",
                 contract.format, contract.model_type, contract.task
             ),
@@ -130,26 +138,26 @@ fn open_questions(given: &Given, picked: &[RunInput]) -> Vec<Question> {
         return Vec::new();
     }
     let mut open = vec![Question::Model];
-    let packages: Option<Vec<(&Option<BackendRequest>, &Option<Placement>)>> = picked
+    let packages: Option<Vec<&RunPackage>> = picked
         .iter()
         .map(|input| match input {
-            RunInput::Package {
-                backend, placement, ..
-            } => Some((backend, placement)),
+            RunInput::Package(package) => Some(package),
             RunInput::Fixed => None,
         })
         .collect();
     if let Some(packages) = packages.filter(|packages| !packages.is_empty()) {
-        if given.serving_backend.is_none() && packages.iter().all(|(backend, _)| backend.is_none())
+        if given.serving_backend.is_none()
+            && packages.iter().all(|package| package.backend.is_none())
         {
             open.push(Question::ServingBackend);
         }
-        let under_auto = packages.iter().any(|(backend, _)| {
-            given.serving_backend.as_ref().or(backend.as_ref()) == Some(&BackendRequest::Auto)
+        let under_auto = packages.iter().any(|package| {
+            given.serving_backend.as_ref().or(package.backend.as_ref())
+                == Some(&BackendRequest::Auto)
         });
         if given.placement.is_none()
             && !under_auto
-            && packages.iter().all(|(_, placement)| placement.is_none())
+            && packages.iter().all(|package| package.placement.is_none())
         {
             open.push(Question::Placement);
         }
@@ -205,22 +213,21 @@ pub(crate) fn guide_run(
     let placement_open = open.contains(&Question::Placement);
     if backend_open || placement_open {
         // Both questions are open only when every model is a package.
-        let packages: Vec<(&ModelContract, Option<&BackendRequest>, Option<Placement>)> = inputs
+        let packages: Vec<&RunPackage> = inputs
             .iter()
             .filter_map(|input| match input {
-                RunInput::Package {
-                    contract,
-                    backend,
-                    placement,
-                } => Some((contract, backend.as_ref(), *placement)),
+                RunInput::Package(package) => Some(package),
                 RunInput::Fixed => None,
             })
             .collect();
         let offline = args.offline;
         let offers = read_offers(|| {
+            let devices = probe_usable_devices();
             packages
                 .iter()
-                .map(|(contract, _, _)| backends_serving(contract, offline))
+                .map(|package| {
+                    backends_running(&package.contract, &package.accelerators, &devices, offline)
+                })
                 .collect::<Result<Vec<_>, _>>()
         });
         if let Some(offers) = offers {
@@ -228,8 +235,8 @@ pub(crate) fn guide_run(
                 let placed: Vec<(Vec<BackendOffer>, Option<Placement>)> = offers
                     .iter()
                     .zip(&packages)
-                    .map(|(offers, (_, _, placement))| {
-                        (offers.clone(), given.placement.or(*placement))
+                    .map(|(offers, package)| {
+                        (offers.clone(), given.placement.or(package.placement))
                     })
                     .collect();
                 let choices = backend_choices(&common_offers(&placed), None);
@@ -248,8 +255,8 @@ pub(crate) fn guide_run(
                 let backends: Vec<(Vec<BackendOffer>, Option<BackendRequest>)> = offers
                     .iter()
                     .zip(&packages)
-                    .map(|(offers, (_, backend, _))| {
-                        let backend = args.serving_backend.as_ref().or(*backend);
+                    .map(|(offers, package)| {
+                        let backend = args.serving_backend.as_ref().or(package.backend.as_ref());
                         (offers.clone(), backend.cloned())
                     })
                     .collect();
@@ -453,11 +460,9 @@ fn summary_lines(args: &Args, models: &[PathBuf], inputs: &[RunInput]) -> Vec<St
         .map(|(model, input)| {
             let model = model.to_string_lossy();
             match input {
-                RunInput::Package {
-                    backend, placement, ..
-                } => {
-                    let backend = args.serving_backend.as_ref().or(backend.as_ref());
-                    let placement = args.placement.or(*placement);
+                RunInput::Package(package) => {
+                    let backend = args.serving_backend.as_ref().or(package.backend.as_ref());
+                    let placement = args.placement.or(package.placement);
                     format!("Model    {model} · {}", runs_on(backend, placement))
                 }
                 RunInput::Fixed => format!("Model    {model}"),
@@ -493,15 +498,16 @@ mod tests {
     }
 
     fn package(backend: Option<&str>, placement: Option<Placement>) -> RunInput {
-        RunInput::Package {
+        RunInput::Package(RunPackage {
             contract: ModelContract {
                 format: "gguf".to_string(),
                 model_type: "causal-lm".to_string(),
                 task: "generate".to_string(),
             },
+            accelerators: AcceleratorPreference::default(),
             backend: backend.map(|backend| BackendRequest::parse(backend).unwrap()),
             placement,
-        }
+        })
     }
 
     fn given(arguments: &[&str]) -> Given {

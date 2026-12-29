@@ -31,7 +31,7 @@ mod test_package;
 pub use bundle::*;
 pub use manager::*;
 pub use native::*;
-pub use offers::{backends_serving, BackendOffer};
+pub use offers::{backends_running, backends_serving, BackendOffer};
 pub use selection::*;
 
 /// `KAPSL_LAZY_BACKENDS` (default on) lets a model load install the signed

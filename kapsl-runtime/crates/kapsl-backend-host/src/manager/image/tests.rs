@@ -188,6 +188,16 @@ fn a_host_without_docker_is_told_so_before_the_download() {
 }
 
 #[test]
+fn containers_run_where_docker_answers() {
+    let docker = StandIn::new();
+    let (_root, manager, _, _) = fixture();
+    let manager = with_docker(manager, &docker.program());
+    assert!(manager.docker_answers());
+    let manager = with_docker(manager, &docker.directory.path().join("no-docker"));
+    assert!(!manager.docker_answers());
+}
+
+#[test]
 fn a_pack_without_an_image_never_asks_docker() {
     let docker = StandIn::new();
     let (_root, manager, pack, _) = fixture();

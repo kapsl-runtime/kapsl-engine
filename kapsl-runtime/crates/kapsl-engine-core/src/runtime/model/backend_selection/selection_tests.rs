@@ -491,7 +491,23 @@ fn a_pack_must_run_on_this_host() {
         "automatic backend selection found no backend pack that can serve format=safetensors \
          model_type=causal-lm task=generate on linux-x86_64 (cpu); rejected: alpha/cu12: \
          accelerator profile cuda does not match cpu; alpha/cu13: accelerator profile cuda does \
-         not match cpu; alpha/arm: platform linux-aarch64 does not match linux-x86_64"
+         not match cpu"
+    );
+    // The packs of other platforms are named only when there is none for
+    // this one.
+    assert_eq!(
+        selector(cuda_host())
+            .select(
+                &packs[2..],
+                &causal_lm(),
+                &named("alpha"),
+                BackendSource::LoadRequest
+            )
+            .unwrap_err(),
+        format!(
+            "the load request names backend `alpha`, but none of its packs can serve {SERVES}; \
+             rejected: alpha/arm: platform linux-aarch64 does not match linux-x86_64"
+        )
     );
 
     let old_cuda = BackendTarget {
@@ -901,7 +917,8 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
         );
     }
 
-    // A placement none of the packs runs in is refused, with the reason.
+    // A placement none of the packs runs in is refused, with the ones they
+    // run in.
     let outside = [pack("alpha", "cu12", |_| {})];
     assert_eq!(
         selector(cuda_host())
@@ -913,10 +930,8 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
                 BackendSource::LoadRequest
             )
             .unwrap_err(),
-        format!(
-            "the load request names backend `alpha`, but none of its packs can serve {SERVES}; \
-             rejected: alpha/cu12: runs with placement `process`, not `container`"
-        )
+        "the load request names backend `alpha`, which cannot run in a container on \
+         linux-x86_64 (cuda); set the placement to `process`"
     );
     let inside = [pack("alpha", "cu12-container", in_container)];
     for placement in [Placement::Process, Placement::Native] {
@@ -931,9 +946,10 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
                 )
                 .unwrap_err(),
             format!(
-                "automatic backend selection found no backend pack that can serve {SERVES}; \
-                 rejected: alpha/cu12-container: runs with placement `container`, not `{}`",
-                placement.as_str()
+                "automatic backend selection found no backend pack that can serve \
+                 format=safetensors model_type=causal-lm task=generate {} on linux-x86_64 \
+                 (cuda); set the placement to `container`",
+                placement.described()
             )
         );
     }
@@ -948,6 +964,77 @@ fn a_load_gets_a_pack_of_the_placement_it_asks_for() {
         )
         .unwrap();
     assert_eq!(decision.selected.profile(), "cu12-container");
+}
+
+#[test]
+fn a_refused_placement_names_only_the_ones_that_run_on_this_host() {
+    // A release has the CPU build of a backend for each platform, under one
+    // name. The Linux packs run elsewhere, also in a container.
+    let on = |platform: &str| {
+        let (_, architecture) = platform.rsplit_once('-').unwrap();
+        let (platform, architecture) = (json!(platform), json!(architecture));
+        pack("alpha", "cpu", |manifest| {
+            on_accelerator(manifest, "cpu");
+            manifest["aliases"] = json!(["al.pha"]);
+            manifest["platform"] = platform;
+            manifest["architecture"] = architecture;
+        })
+    };
+    let packs = [
+        on("linux-x86_64"),
+        on("linux-aarch64"),
+        on("macos-aarch64"),
+        on("windows-x86_64"),
+        pack("alpha", "cu12", |_| {}),
+        pack("alpha", "cu12-container", in_container),
+    ];
+    let windows = selector(BackendTarget::from_triple("windows-x86_64-cpu").unwrap());
+    let refusal = |placement, contract: &ModelContract| {
+        windows
+            .placing(placement)
+            .select(
+                &packs,
+                contract,
+                &named("al.pha"),
+                BackendSource::LoadRequest,
+            )
+            .unwrap_err()
+    };
+    assert_eq!(
+        refusal(Some(Placement::Container), &causal_lm()),
+        "the load request names backend `al.pha`, which cannot run in a container on \
+         windows-x86_64 (cpu); set the placement to `process`"
+    );
+    // A model the backend does not serve is refused once, not for each
+    // platform, whatever placement the load asks for.
+    for placement in [None, Some(Placement::Container)] {
+        assert_eq!(
+            refusal(placement, &contract("gguf", "causal-lm", "generate")),
+            "the load request names backend `al.pha`, but none of its packs can serve \
+             format=gguf model_type=causal-lm task=generate on windows-x86_64 (cpu); rejected: \
+             alpha/cpu: does not serve format `gguf`"
+        );
+    }
+
+    // A load on a CUDA host does not land on the CPU build of a backend with
+    // a CUDA build, so where that one runs is no answer.
+    let packs = [
+        pack("alpha", "cpu", |manifest| on_accelerator(manifest, "cpu")),
+        pack("alpha", "cu12-container", in_container),
+    ];
+    assert_eq!(
+        selector(cuda_host())
+            .placing(Some(Placement::Native))
+            .select(
+                &packs,
+                &causal_lm(),
+                &named("alpha"),
+                BackendSource::Package
+            )
+            .unwrap_err(),
+        "the package names backend `alpha`, which cannot run inside the engine on linux-x86_64 \
+         (cuda); set the placement to `container`"
+    );
 }
 
 #[test]

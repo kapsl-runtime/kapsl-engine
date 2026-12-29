@@ -1,15 +1,18 @@
 //! The backends a model can be packaged or run with, as the guided
 //! `kapsl build` and `kapsl run` offer them: each backend of the signed index
-//! with a pack that serves the model's format, model type and task on some
-//! host, and the placements its packs run in.
+//! with a pack that serves the model's format, model type and task, and the
+//! placements its packs run in. A build offers what runs on some host, since
+//! the package may go to another one; a run offers what runs on this host.
 
-use crate::manager::{BackendManager, SignedPackCatalog};
+use crate::manager::{host_install_target, BackendManager, SignedPackCatalog};
 use kapsl_core::ModelContract;
 use kapsl_engine_core::runtime::model::{
-    current_platform, BackendAccelerator, BackendSelector, BackendTarget, PackCatalog,
+    current_platform, AcceleratorPreference, BackendAccelerator, BackendRequest, BackendSelector,
+    BackendSource, BackendTarget, PackCatalog,
 };
 use kapsl_engine_core::runtime::resources::{pack_placements, Placement};
 use kapsl_engine_core::DynError;
+use kapsl_hal::device::DeviceInfo;
 use kapsl_pack_manifest::PackManifest;
 
 /// A backend that serves a model, and where its packs can run.
@@ -34,13 +37,9 @@ impl BackendOffer {
 /// The backends of this release's signed index with a pack that serves
 /// `contract` on some host, sorted by id. The index is read as
 /// `kapsl backend-plan` reads it: fetched when there is no fresh copy, and
-/// only the cached copy when Kapsl is offline (`offline`, as
-/// `kapsl run --offline` is, or `KAPSL_OFFLINE`).
-pub fn backends_serving(
-    contract: &ModelContract,
-    offline: bool,
-) -> Result<Vec<BackendOffer>, DynError> {
-    let manager = BackendManager::from_env(offline)?;
+/// only the cached copy when Kapsl is offline (`KAPSL_OFFLINE`).
+pub fn backends_serving(contract: &ModelContract) -> Result<Vec<BackendOffer>, DynError> {
+    let manager = BackendManager::from_env(false)?;
     let packs = SignedPackCatalog::new(manager.clone()).candidates()?;
     // Only what a pack serves is compared, so any host will do.
     let any_host = BackendTarget {
@@ -54,6 +53,68 @@ pub fn backends_serving(
     Ok(offers(packs.iter().filter(|pack| {
         selector.any_pack_serves([*pack], contract)
     })))
+}
+
+/// The backends that serve `contract` on this host, whose devices are
+/// `device_info`, for a package that asks for the accelerator builds of
+/// `accelerators`: those a load would get a pack of, each with the
+/// placements it could ask for. No container is offered when Docker does not
+/// answer. The index is read as the load reads it; `offline` is
+/// `kapsl run --offline`.
+pub fn backends_running(
+    contract: &ModelContract,
+    accelerators: &AcceleratorPreference,
+    device_info: &DeviceInfo,
+    offline: bool,
+) -> Result<Vec<BackendOffer>, DynError> {
+    let manager = BackendManager::from_env(crate::installed_packs_only(offline))?;
+    let packs = SignedPackCatalog::new(manager.clone()).candidates()?;
+    let (host, _) = host_install_target(device_info);
+    let selector =
+        BackendSelector::new(host, manager.runtime_version())?.preferring(accelerators.clone());
+    let mut offers = offers_here(&selector, &packs, contract);
+    let in_container = |offer: &BackendOffer| offer.placements.contains(&Placement::Container);
+    if offers.iter().any(in_container) && !manager.docker_answers() {
+        keep_placements(&mut offers, |_, placement| {
+            placement != Placement::Container
+        });
+    }
+    Ok(offers)
+}
+
+/// The offers of the `packs` that serve `contract`, kept to the placements
+/// in which `selector` finds the backend a pack, as it does for a load that
+/// names both.
+fn offers_here(
+    selector: &BackendSelector,
+    packs: &[PackManifest],
+    contract: &ModelContract,
+) -> Vec<BackendOffer> {
+    let mut offers = offers(
+        packs
+            .iter()
+            .filter(|pack| selector.any_pack_serves([*pack], contract)),
+    );
+    keep_placements(&mut offers, |backend, placement| {
+        let request = BackendRequest::Pack(backend.to_string());
+        selector
+            .placing(Some(placement))
+            .select(packs, contract, &request, BackendSource::LoadRequest)
+            .is_ok()
+    });
+    offers
+}
+
+/// Keep the placements of each offer that `keep` accepts for its backend,
+/// and the offers that have one left.
+fn keep_placements(offers: &mut Vec<BackendOffer>, keep: impl Fn(&str, Placement) -> bool) {
+    offers.retain_mut(|offer| {
+        let backend = &offer.backend;
+        offer
+            .placements
+            .retain(|placement| keep(backend, *placement));
+        !offer.placements.is_empty()
+    });
 }
 
 /// One offer for each backend of `packs`, sorted by backend id.
@@ -191,5 +252,88 @@ mod tests {
         assert!(offered[1].is_named("fake_native"));
         assert!(offered[1].is_named("fake-native"));
         assert!(!offered[1].is_named("fake-managed"));
+    }
+
+    #[test]
+    fn a_run_is_offered_only_what_a_load_on_this_host_gets() {
+        let windows = |manifest: &mut Value| manifest["platform"] = json!("windows-x86_64");
+        let cuda = |manifest: &mut Value| {
+            manifest["profile"] = json!("cuda");
+            manifest["accelerator_profile"] = json!("cuda");
+            manifest["accelerator_requirements"] = json!({ "kind": "cuda" });
+        };
+        let in_image = |manifest: &mut Value| {
+            manifest["profile"] = json!("image");
+            manifest["container"] = json!({
+                "image": format!("registry.example.com/fake@sha256:{}", "4".repeat(64)),
+                "image_bytes": 1
+            });
+        };
+        let packs = [
+            pack("library", "native", |_| {}),
+            pack("library", "native", windows),
+            pack("program", "managed", |_| {}),
+            pack("program", "managed", in_image),
+            pack("server", "managed", cuda),
+        ];
+        let generation = ModelContract {
+            format: "gguf".to_string(),
+            model_type: "causal-lm".to_string(),
+            task: "generate".to_string(),
+        };
+        let on = |host: &str, accelerators: AcceleratorPreference| {
+            let host = BackendTarget::from_triple(host).unwrap();
+            let selector = BackendSelector::new(host, "0.3.4")
+                .unwrap()
+                .preferring(accelerators);
+            offers_here(&selector, &packs, &generation)
+                .into_iter()
+                .map(|offer| (offer.backend, offer.placements))
+                .collect::<Vec<_>>()
+        };
+        let any = AcceleratorPreference::default;
+        let library = (
+            "library".to_string(),
+            vec![Placement::Native, Placement::Process],
+        );
+        let program = (
+            "program".to_string(),
+            vec![Placement::Process, Placement::Container],
+        );
+        let server = ("server".to_string(), vec![Placement::Process]);
+
+        // Windows has a pack of the library only.
+        assert_eq!(on("windows-x86_64-cpu", any()), [library.clone()]);
+        // The server needs a CUDA device.
+        assert_eq!(
+            on("linux-x86_64-cpu", any()),
+            [library.clone(), program.clone()]
+        );
+        assert_eq!(
+            on("linux-x86_64-cuda", any()),
+            [library.clone(), program.clone(), server]
+        );
+        // A package that asks for the CPU gets no CUDA pack.
+        let cpu = AcceleratorPreference::new([kapsl_pack_manifest::AcceleratorProfile::Cpu]);
+        assert_eq!(on("linux-x86_64-cuda", cpu), [library, program]);
+        // Nothing runs where no pack is made for.
+        assert!(on("linux-aarch64-cpu", any()).is_empty());
+    }
+
+    #[test]
+    fn an_offer_goes_with_its_last_placement() {
+        let offer = |backend: &str, placements: &[Placement]| BackendOffer {
+            backend: backend.to_string(),
+            aliases: Vec::new(),
+            placements: placements.to_vec(),
+        };
+        let mut offers = vec![
+            offer("both", &[Placement::Process, Placement::Container]),
+            offer("image-only", &[Placement::Container]),
+        ];
+        keep_placements(&mut offers, |_, placement| {
+            placement != Placement::Container
+        });
+        assert_eq!(offers, [offer("both", &[Placement::Process])]);
     }
 }
