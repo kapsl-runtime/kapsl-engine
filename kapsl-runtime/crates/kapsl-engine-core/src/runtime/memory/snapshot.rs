@@ -34,6 +34,9 @@ pub struct MemoryDomainSnapshot {
     pub committed_bytes: usize,
     pub observed_bytes: usize,
     pub available_bytes: usize,
+    /// The part of the used bytes that models took for their runs and give
+    /// back: the working memory of elastic pools.
+    pub working_bytes: usize,
 }
 
 impl MemoryDomainSnapshot {
@@ -104,6 +107,12 @@ impl MemorySnapshot {
     /// Highest pressure ratio across accelerator/provider domains. CUDA and
     /// accounting-only providers use identical pressure semantics once a
     /// provider budget is known.
+    ///
+    /// Working memory does not count. A run that finds no room is refused on
+    /// its own, and what no run needs is given back when another model asks
+    /// for it, so a device filled by it is in use and not short of memory.
+    /// Counting it would limit every other model whenever one runs a large
+    /// batch.
     pub(crate) fn max_device_ratio(&self) -> Option<f64> {
         self.domains
             .iter()
@@ -115,8 +124,10 @@ impl MemorySnapshot {
             })
             .filter(|item| item.budget_bytes > 0)
             .map(|item| {
-                item.budget_bytes.saturating_sub(item.available_bytes) as f64
-                    / item.budget_bytes as f64
+                let used = item
+                    .used_bytes()
+                    .max(item.budget_bytes.saturating_sub(item.available_bytes));
+                used.saturating_sub(item.working_bytes) as f64 / item.budget_bytes as f64
             })
             .reduce(f64::max)
     }

@@ -7,7 +7,7 @@
 //! the log). A later load of the same model reads the cached files instead,
 //! as long as the archive is unchanged and the files are still there.
 
-use kapsl_core::PackageLoader;
+use kapsl_core::{OnnxModelBytes, PackageLoader};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -23,6 +23,34 @@ pub fn looks_like_model_file_path(path: &Path) -> bool {
         "onnx" | "gguf" | "safetensors" | "pt" | "pth" | "pb"
     )
 }
+
+/// The bytes of the model in `model_file` as its files store it, for the
+/// engine's own estimates of its memory.
+///
+/// An ONNX graph may keep its weights in files beside it. The `.onnx` file is
+/// then about a megabyte, whatever the size of the model, so the weights are
+/// counted from the shapes in the graph. None of them are read for it.
+pub(crate) fn stored_model_bytes(model_file: &Path) -> Result<u64, String> {
+    let is_onnx = model_file
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"));
+    if is_onnx {
+        return OnnxModelBytes::read(model_file)
+            .map(|bytes| bytes.stored() as u64)
+            .map_err(|error| error.to_string());
+    }
+    fs::metadata(model_file)
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("stat model {}: {error}", model_file.display()))
+}
+
+/// An ONNX graph with its 1,536 bytes of weights in a file beside it: a copy
+/// of the fixture kapsl-core tests [`OnnxModelBytes`] with.
+#[cfg(test)]
+pub(crate) const ONNX_WITH_EXTERNAL_DATA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/onnx-external-data/matmul.onnx"
+);
 
 /// How a load got its model files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +652,34 @@ mod tests {
         }
         let mean = started.elapsed() / 100;
         println!("stamp: first {first:?}, mean of 100 {mean:?}");
+    }
+
+    #[test]
+    fn the_weights_beside_an_onnx_graph_count_as_the_model() {
+        let graph = Path::new(ONNX_WITH_EXTERNAL_DATA);
+        let size = |path: &Path| fs::metadata(path).unwrap().len();
+        let weights = size(&graph.with_extension("onnx_data"));
+        assert_eq!(weights, 1536);
+        assert_eq!(stored_model_bytes(graph).unwrap(), size(graph) + weights);
+
+        // The extension is what tells, in any case.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = |name: &str| {
+            let path = dir.path().join(name);
+            fs::copy(graph, &path).unwrap();
+            stored_model_bytes(&path).unwrap()
+        };
+        assert_eq!(copy("model.ONNX"), size(graph) + weights);
+        assert_eq!(copy("model.gguf"), size(graph));
+    }
+
+    #[test]
+    fn a_model_file_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["gone.onnx", "gone.gguf"] {
+            let error = stored_model_bytes(&dir.path().join(name)).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
     }
 
     #[test]

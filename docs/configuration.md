@@ -58,7 +58,8 @@ sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
 `--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
 object. A setting the package leaves out takes the pack's default; the pack
 keeps one session per logical core, at most four, unless `peak_concurrency_hint`
-says otherwise.
+says otherwise. A model that generates text is loaded once, whatever the
+setting.
 
 The `--onnx-*` flags, `--onnx-model-tuning`, the `KAPSL_ORT_*` variables and
 `KAPSL_MODEL_PEAK_CONCURRENCY` of earlier releases are gone since 0.3.4. Kapsl warns at startup when one of the
@@ -115,7 +116,8 @@ Backend-pack variables (`KAPSL_BACKEND_CACHE_DIR`, `KAPSL_OFFLINE`,
 
 `kapsl run a.aimod b.aimod c.aimod` loads every package before it serves. If
 one fails, for example because it does not fit in GPU memory beside the
-others, Kapsl logs the reason and serves the models that did load.
+others or because its package cannot be read, Kapsl logs the reason and serves
+the models that did load.
 
 A model that was refused for memory gets one more load first, after the
 others have loaded. For that load the loaded models give back the KV memory
@@ -228,8 +230,11 @@ Every two seconds Kapsl compares memory and GPU use with the thresholds below.
 | `KAPSL_SERVER_PRESSURE_CONSERVE_MAX_NEW_TOKENS`, `KAPSL_SERVER_PRESSURE_EMERGENCY_MAX_NEW_TOKENS` | not set, `128` |
 
 A busy GPU is normal for a server, so utilization alone leads to `emergency`
-only when you set a threshold for it. These limits free no memory; for that,
-see [Under memory pressure](#under-memory-pressure).
+only when you set a threshold for it. The working memory of an
+[elastic ONNX model](#elastic-onnx-memory) does not count towards a GPU's
+budget here: a run that finds no room is refused on its own, and unused working
+memory goes back when another model needs it. These limits free no memory; for
+that, see [Under memory pressure](#under-memory-pressure).
 
 ### Idle model unloading
 
@@ -379,7 +384,7 @@ serving requests. Kapsl does this last, when the idle KV memory and the idle
 models do not free enough, and only if the load fits afterwards.
 
 - The model takes no new requests. They get HTTP 503 with `Retry-After` and
-  the reason `model_preempted`.
+  the reason `model_preempted` (`error.code` on the OpenAI routes).
 - Requests that run or wait in its queue get `--preempt-grace-seconds`
   (default 30; also `KAPSL_PREEMPT_GRACE_SECONDS`) to finish. What still runs
   then is cancelled: a request fails with HTTP 429 and the same message, and
@@ -389,7 +394,8 @@ models do not free enough, and only if the load fits afterwards.
 - No request loads the stopped model again, also with `--idle-reload`: a
   lower weight cannot take the memory back. Kapsl looks every 15 seconds and
   loads it again once the memory it held is free, for example after the other
-  model is stopped. Starting or stopping it yourself ends that.
+  model is stopped, but not while any model is loading. Starting or stopping
+  it yourself ends that.
 - `kapsl list` shows the model as `draining for N` while its requests finish
   and as `preempted by N` once it is stopped, where N is the model that took
   the memory. `GET /api/models` reports `preempted_by: N` in both states.
@@ -744,7 +750,9 @@ so stopping the adapter stops vLLM too. Anything else fails closed; Kapsl never 
 Kapsl restarts the adapter within bounds and stops it when the model is
 unloaded or Kapsl exits. The vLLM endpoint is not exposed. The pack needs a
 Linux CUDA host. `KAPSL_VLLM_PYTHON`, which the adapter reads, points it at
-your own certified environment instead.
+your own certified environment instead. That environment needs a C compiler
+(`gcc`) on the host: Triton, which vLLM uses, compiles its launcher on first
+use. The pack brings the launcher compiled.
 
 Package settings live under `metadata.serving.vllm` (or `--pack-setting`); the
 pack's settings schema checks them, and unknown keys are refused:

@@ -8,8 +8,8 @@ use futures::StreamExt;
 use kapsl_auth::{now_unix_seconds, ApiCaller, AuthService};
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineError, InferenceRequest, OpenAiWireEndpoint, OpenAiWireFormat,
-    OpenAiWireHeader, OpenAiWireMetadata, OpenAiWireRequest, OpenAiWireResponse,
-    OpenAiWireResponseHead, OpenAiWireStreamResponse,
+    OpenAiWireHeader, OpenAiWireHeaderName, OpenAiWireMetadata, OpenAiWireRequest,
+    OpenAiWireResponse, OpenAiWireResponseHead, OpenAiWireStream, OpenAiWireStreamResponse,
 };
 use kapsl_engine_core::runtime::model::ModelManager;
 use kapsl_engine_core::runtime::serving::{AdmittedPriority, InferenceService, RequestLoad};
@@ -541,14 +541,67 @@ fn wire_buffered_response(response: OpenAiWireResponse) -> Result<warp::reply::R
 fn wire_stream_response(
     response: OpenAiWireStreamResponse,
 ) -> Result<warp::reply::Response, String> {
-    let body = response.body.map(|item| {
-        item.map(warp::hyper::body::Bytes::from).map_err(|error| {
-            std::io::Error::other(format!("OpenAI wire response stream failed: {error}"))
-        })
+    let is_sse = response.head.headers.iter().any(|header| {
+        header.name == OpenAiWireHeaderName::ContentType
+            && header.value.starts_with(b"text/event-stream")
     });
+    let body = wire_stream_body(response.body, is_sse);
     wire_response_builder(&response.head)?
         .body(warp::hyper::Body::wrap_stream(body))
         .map_err(|error| format!("Failed to build OpenAI wire stream response: {error}"))
+}
+
+/// The body of a backend's own stream, as it came. The status line has gone
+/// out by the time it fails, so an SSE client is told in band, as on the
+/// backends whose events are written here. A failure in the middle of an event
+/// breaks the connection instead: the client would read the error as a part of
+/// that event.
+fn wire_stream_body(
+    body: OpenAiWireStream,
+    is_sse: bool,
+) -> impl futures::Stream<Item = std::io::Result<warp::hyper::body::Bytes>> {
+    futures::stream::unfold(
+        Some((body, SseBoundary::default())),
+        move |state| async move {
+            let (mut body, mut boundary) = state?;
+            match body.next().await? {
+                Ok(bytes) => {
+                    boundary.read(&bytes);
+                    Some((Ok(bytes.into()), Some((body, boundary))))
+                }
+                Err(error) if is_sse && boundary.between_events() => {
+                    let end = format!("{}data: [DONE]\n\n", stream_error_event(&error.to_string()));
+                    Some((Ok(end.into()), None))
+                }
+                Err(error) => Some((
+                    Err(std::io::Error::other(format!(
+                        "OpenAI wire response stream failed: {error}"
+                    ))),
+                    None,
+                )),
+            }
+        },
+    )
+}
+
+/// Whether what was read of an SSE stream ends between two events. A blank
+/// line ends an event, and it may arrive in pieces.
+#[derive(Default)]
+struct SseBoundary {
+    /// The last bytes read, as many as the longest blank line has.
+    tail: Vec<u8>,
+}
+
+impl SseBoundary {
+    fn read(&mut self, bytes: &[u8]) {
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(4)..]);
+        self.tail.drain(..self.tail.len().saturating_sub(4));
+    }
+
+    fn between_events(&self) -> bool {
+        self.tail.is_empty() || self.tail.ends_with(b"\n\n") || self.tail.ends_with(b"\r\n\r\n")
+    }
 }
 
 struct StreamChatArgs {
@@ -899,6 +952,58 @@ mod tests {
         assert_eq!(response.headers()["retry-after"], "3");
         let body = warp::hyper::body::to_bytes(response.into_body()).await;
         assert_eq!(body.unwrap().as_ref(), br#"{"error":{"message":"busy"}}"#);
+    }
+
+    /// What a client reads of a backend stream that sends `parts` and fails.
+    async fn read_failed_stream(content_type: &str, parts: &[&str]) -> Result<String, String> {
+        let mut items: Vec<Result<Vec<u8>, EngineError>> = parts
+            .iter()
+            .map(|part| Ok(part.as_bytes().to_vec()))
+            .collect();
+        items.push(Err(EngineError::cancelled("the model was stopped")));
+        let response = wire_stream_response(OpenAiWireStreamResponse {
+            head: OpenAiWireResponseHead::new(
+                200,
+                vec![
+                    OpenAiWireHeader::new(OpenAiWireHeaderName::ContentType, content_type).unwrap(),
+                ],
+            )
+            .unwrap(),
+            body: Box::pin(futures::stream::iter(items)),
+        })
+        .unwrap();
+        warp::hyper::body::to_bytes(response.into_body())
+            .await
+            .map(|body| String::from_utf8(body.to_vec()).unwrap())
+            .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_backend_stream_that_fails_between_events_ends_with_an_error_event() {
+        for parts in [
+            &[][..],
+            &["data: {\"a\":1}\n\n"],
+            // The blank line in two pieces, and with carriage returns.
+            &["data: {\"a\":1}\n", "\n"],
+            &["data: {\"a\":1}\r\n\r", "\n"],
+        ] {
+            let body = read_failed_stream("text/event-stream; charset=utf-8", parts)
+                .await
+                .expect("the stream ends by itself");
+            let sent = parts.concat();
+            let end = body.strip_prefix(sent.as_str()).expect("what was sent");
+            assert!(end.starts_with("data: {\"error\":{"), "{end}");
+            assert!(end.contains("the model was stopped"), "{end}");
+            assert!(end.ends_with("}\n\ndata: [DONE]\n\n"), "{end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_stream_that_fails_inside_an_event_breaks_the_connection() {
+        let inside = read_failed_stream("text/event-stream", &["data: {\"a\":"]).await;
+        assert!(inside.is_err(), "{inside:?}");
+        let not_sse = read_failed_stream("application/json", &["{}\n\n"]).await;
+        assert!(not_sse.is_err(), "{not_sse:?}");
     }
 
     #[test]

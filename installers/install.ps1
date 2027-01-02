@@ -39,9 +39,13 @@ $RuntimePath = if ($Channel -eq "beta") { "runtime/beta" } else { "runtime" }
 # Detect architecture
 # ---------------------------------------------------------------------------
 function Get-Platform {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    # Not [RuntimeInformation]::OSArchitecture: the PSReadLine 2.0.0 that comes
+    # with Windows has a RuntimeInformation of its own without that property, and
+    # every interactive Windows PowerShell window loads it.
+    # PROCESSOR_ARCHITEW6432 is the system's architecture in a 32-bit process.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     switch ($arch) {
-        "X64"   { return "windows-x86_64" }
+        "AMD64" { return "windows-x86_64" }
         "Arm64" { return "windows-aarch64" }
         default {
             Write-Error "Unsupported architecture: $arch"
@@ -241,6 +245,10 @@ if ($Accelerator -ne "cpu") {
     Write-Host "Installed accelerator profile: $Accelerator"
 }
 if (-not $BuiltInEngines) {
-    Write-Host "GGUF and ONNX models: signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use."
+    if ($Prefetch.Count -eq 0) {
+        Write-Host "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
+    } else {
+        Write-Host "Kapsl downloads any other backend pack the first time a model needs it."
+    }
 }
 Write-Host "Run 'kapsl --help' to get started."

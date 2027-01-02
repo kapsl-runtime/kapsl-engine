@@ -102,10 +102,6 @@ pub(crate) fn apply_performance_profile(
                 args.scheduler_queue_delay_ms = 6;
                 tuning.scheduler_queue_delay_ms = Some(args.scheduler_queue_delay_ms);
             }
-            if std::env::var_os("RUST_LOG").is_none() {
-                std::env::set_var("RUST_LOG", "warn");
-                tuning.rust_log = Some("warn".to_string());
-            }
         }
         PerformanceProfile::Latency => {
             if !batch_explicit {

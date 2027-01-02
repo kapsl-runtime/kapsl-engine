@@ -1,4 +1,5 @@
 use crate::runtime::memory::{MemoryAdmissionFailure, MemoryDomain, MemoryOwner};
+use crate::runtime::model::stored_model_bytes;
 use crate::runtime::resources::RuntimeResources;
 use crate::DynError;
 use kapsl_engine_api::{EngineError, EngineHandle};
@@ -111,9 +112,7 @@ struct EstimatedModelMemory {
 }
 
 fn estimated_model_memory(model_path: &Path) -> Result<EstimatedModelMemory, String> {
-    let serialized = std::fs::metadata(model_path)
-        .map_err(|error| format!("stat model {}: {error}", model_path.display()))?
-        .len() as usize;
+    let serialized = usize::try_from(stored_model_bytes(model_path)?).unwrap_or(usize::MAX);
     // Account for decoded/aligned weights and a bounded execution workspace.
     Ok(EstimatedModelMemory {
         session_bytes: serialized.saturating_mul(5).saturating_div(4),

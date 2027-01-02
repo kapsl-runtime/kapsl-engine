@@ -30,6 +30,10 @@ runs in; `--yes` asks nothing
 A running server builds packages with `POST /api/engine/package`
 ([HTTP API](http-api.md#package-management)).
 
+A GGUF model built without `--model-type` and `--task` is packaged for text
+generation. For a GGUF embedding, rerank or classification model, name the
+task, for example `--task embed`.
+
 | Format | Extension | Notes |
 |--------|-----------|-------|
 | ONNX | `.onnx` | Widest backend support |

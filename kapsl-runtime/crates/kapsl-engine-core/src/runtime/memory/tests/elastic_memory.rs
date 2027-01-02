@@ -67,6 +67,33 @@ fn memory_is_reserved_before_it_is_used_and_free_once_it_is_released() {
 }
 
 #[test]
+fn only_the_memory_taken_for_runs_counts_as_working_memory() {
+    let authority = host_authority();
+    let working = || {
+        let snapshot = authority.snapshot();
+        snapshot.domain(&MemoryDomain::Host).unwrap().working_bytes
+    };
+    let mut batches = batch_workspace(&authority);
+    let mut kv = ElasticMemoryLease::new(
+        &authority,
+        OWNER,
+        MemoryDomain::Host,
+        MemoryAllocationClass::KvCache,
+        "kv-pool",
+    );
+    batches.reserve(3 * MIB).unwrap();
+    kv.reserve(2 * MIB).unwrap();
+    assert_eq!(working(), 3 * MIB);
+
+    batches.confirm();
+    batches.release(MIB).unwrap();
+    assert_eq!(working(), 2 * MIB);
+
+    drop(batches);
+    assert_eq!(working(), 0);
+}
+
+#[test]
 fn a_lease_for_a_row_of_the_backends_plan_is_charged_as_that_row() {
     let authority = host_authority();
     let mut lease = ElasticMemoryLease::for_allocation(

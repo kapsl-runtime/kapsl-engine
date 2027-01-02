@@ -80,7 +80,7 @@ At a terminal, `kapsl run` with no model asks which to start, one question at
 a time, as `kapsl build` does: a `.aimod` package or `.kapsl-bundle` in the
 current directory, all of them, or none, to add models later with
 `kapsl add-model`. For the packages picked it then asks the serving backend
-(`auto` or a backend with a signed pack that serves the model) when the
+(`auto` or a backend with a signed pack that serves the model here) when the
 package does not name one, where it runs when the backend runs in more than
 one place, and the HTTP port. An option answers before the package's
 `metadata.serving`; a question either answers, or with only one answer, is

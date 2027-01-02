@@ -388,6 +388,56 @@ fn refusal(planner: &ModelLoadPlanner, model: &Path, options: Option<&ModelLoadO
 }
 
 #[test]
+fn a_gguf_model_without_axes_reaches_its_pack_with_the_contract_it_was_chosen_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs = ScriptedCatalog::new(vec![
+        pack("fake-gguf", "native", "cpu", |manifest| {
+            manifest["formats"] = json!(["gguf"]);
+            manifest["model_types"] = json!(["causal-lm", "embedding"]);
+            manifest["tasks"] = json!(["generate", "embed"]);
+        }),
+        pack("fake-onnx", "native", "cpu", |manifest| {
+            manifest["formats"] = json!(["onnx"]);
+            manifest["model_types"] = json!(["causal-lm", "opaque"]);
+            manifest["tasks"] = json!(["generate", "forward"]);
+        }),
+    ]);
+    let planner = planner(&host(0), Some((packs, "linux-x86_64-cpu")));
+    let planned = |model: &Path| {
+        let plan = planner.prepare(MODEL_ID, MODEL_ID, 0, model, None).unwrap();
+        let manifest = plan.manifest();
+        [&manifest.format, &manifest.model_type, &manifest.task].map(Clone::clone)
+    };
+    let legacy = |framework: &str, model_file: &str| {
+        package(
+            dir.path(),
+            json!({
+                "project_name": "legacy",
+                "framework": framework,
+                "version": "1.0.0",
+                "created_at": "2026-12-28",
+                "model_file": model_file,
+                "format": null,
+                "model_type": null,
+                "task": null,
+            }),
+        )
+    };
+    let generates = ["gguf", "causal-lm", "generate"].map(|axis| Some(axis.to_string()));
+
+    assert_eq!(planned(&legacy("gguf", "model.gguf")), generates);
+    let model_file = dir.path().join("model.gguf");
+    std::fs::write(&model_file, b"gguf").unwrap();
+    assert_eq!(planned(&model_file), generates);
+
+    // An ONNX package is passed on as it was built.
+    for framework in ["onnx", "llm"] {
+        let axes = planned(&legacy(framework, "model.onnx"));
+        assert_eq!(axes, [None, None, None], "{framework}");
+    }
+}
+
+#[test]
 fn a_model_is_planned_on_the_pack_that_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let model = package(
@@ -857,9 +907,8 @@ fn a_pack_in_a_container_image_runs_in_it() {
     assert_eq!(
         refusal(&planner, &on_image, Some(&asking(Placement::Process))),
         "Backend selection rejected model 7 replica 0: the package names backend `fake-image`, \
-         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
-         on linux-x86_64 (cpu); rejected: fake-image/cpu: runs with placement `container`, not \
-         `process`"
+         which cannot run in a process of its own on linux-x86_64 (cpu); set the placement to \
+         `container`"
     );
 
     // A pack that brings its program without an image runs in a process.
@@ -871,9 +920,8 @@ fn a_pack_in_a_container_image_runs_in_it() {
     assert_eq!(
         refusal(&planner, &on_program, Some(&asking(Placement::Container))),
         "Backend selection rejected model 7 replica 0: the package names backend \
-         `fake-managed`, but none of its packs can serve format=kapsl-fake model_type=fake-echo \
-         task=generate on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement \
-         `process`, not `container`"
+         `fake-managed`, which cannot run in a container on linux-x86_64 (cpu); set the \
+         placement to `process`"
     );
 }
 
@@ -976,9 +1024,8 @@ async fn a_replica_runs_where_its_load_asks() {
             .await
             .unwrap_err(),
         "Backend selection rejected model 7 replica 0: the package names backend `fake-managed`, \
-         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
-         on linux-x86_64 (cpu); rejected: fake-managed/cpu: runs with placement `process`, not \
-         `native`"
+         which cannot run inside the engine on linux-x86_64 (cpu); set the placement to \
+         `process`"
     );
 
     // A pack that names no container image does not run in a container.
@@ -992,9 +1039,8 @@ async fn a_replica_runs_where_its_load_asks() {
         .await
         .unwrap_err(),
         "Backend selection rejected model 7 replica 0: the package names backend `fake-native`, \
-         but none of its packs can serve format=kapsl-fake model_type=fake-echo task=generate \
-         on linux-x86_64 (cpu); rejected: fake-native/cpu: runs with placement `native` or \
-         `process`, not `container`"
+         which cannot run in a container on linux-x86_64 (cpu); set the placement to `native` \
+         or `process`"
     );
 
     // A placement the engine does not know is refused with the ones it knows.
@@ -1734,6 +1780,8 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     });
     let catalog = ScriptedCatalog::new(vec![
         pack("fake-per-run", "native", "cuda", |manifest| {
+            manifest["model_types"] = json!(["fake-echo", "causal-lm"]);
+            manifest["tasks"] = json!(["generate", "embed"]);
             manifest["memory"] = estimate.clone();
             manifest["memory"]["per_run"] = json!(true);
             manifest["concurrent_runs"] =
@@ -1741,13 +1789,16 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
             manifest["settings_schema"] = schema.clone();
         }),
         pack("fake-governed", "native", "cuda", |manifest| {
+            manifest["tasks"] = json!(["embed"]);
             manifest["memory"] = estimate.clone();
             manifest["settings_schema"] = schema.clone();
         }),
     ]);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
-    let demand = |serving: Value| {
+    let demand = |model_type: &str, task: Option<&str>, serving: Value| {
         let mut manifest = fake_model(serving);
+        manifest["model_type"] = json!(model_type);
+        manifest["task"] = json!(task);
         manifest["hardware_requirements"] =
             json!({ "preferred_provider": "cuda", "strategy": "pool" });
         let model = package(dir.path(), manifest);
@@ -1763,19 +1814,55 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     let four_runs = json!({ "tuning": { "sessions": 4 } });
 
     // The pack's default when the settings set no number, four when they do.
+    let embed = |serving: Value| demand("fake-echo", Some("embed"), serving);
+    let with_four_runs = || json!({ "backend": "fake-per-run", "fake-per-run": four_runs });
     assert_eq!(
-        demand(json!({ "backend": "fake-per-run" })),
+        embed(json!({ "backend": "fake-per-run" })),
         Some((1000 + per_run, 0))
     );
-    assert_eq!(
-        demand(json!({ "backend": "fake-per-run", "fake-per-run": four_runs.clone() })),
-        Some((1000 + 4 * per_run, 0))
-    );
+    assert_eq!(embed(with_four_runs()), Some((1000 + 4 * per_run, 0)));
+    // A model that generates text is loaded once, also when its package
+    // names no task and the model type tells.
+    for (model_type, task) in [("fake-echo", Some("generate")), ("causal-lm", None)] {
+        assert_eq!(
+            demand(model_type, task, with_four_runs()),
+            Some((1000 + per_run, 0)),
+            "{model_type} {task:?}"
+        );
+    }
     // A pack that declares no runs is planned once, whatever its settings say.
     assert_eq!(
-        demand(json!({ "backend": "fake-governed", "fake-governed": four_runs })),
+        embed(json!({ "backend": "fake-governed", "fake-governed": four_runs })),
         Some((1000 + per_run, 0))
     );
+}
+
+/// The pool has room for the weights an ONNX graph keeps in files beside it,
+/// and not only for the graph.
+#[cfg(feature = "gpu-device-pool")]
+#[test]
+fn the_startup_pool_is_made_for_the_weights_beside_an_onnx_graph() {
+    use crate::runtime::model::load_plan::device_memory_bootstrap_plan;
+    use crate::runtime::model::ONNX_WITH_EXTERNAL_DATA;
+
+    let dir = tempfile::tempdir().unwrap();
+    let device_info = host(1);
+    let catalog = ScriptedCatalog::new(vec![pack("fake-governed", "native", "cuda", |_| {})]);
+    let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
+    let mut manifest = fake_model(json!({ "backend": "fake-governed" }));
+    manifest["model_file"] = json!("model.onnx");
+    manifest["hardware_requirements"] = json!({ "preferred_provider": "cuda", "strategy": "pool" });
+    let graph = std::fs::read(ONNX_WITH_EXTERNAL_DATA).unwrap();
+    let model = dir.path().join("model.aimod");
+    write_package(&model, manifest, &graph, flate2::Compression::fast());
+
+    let plan = planner
+        .prepare(MODEL_ID, MODEL_ID, 0, &model, None)
+        .unwrap();
+    let demand = device_memory_bootstrap_plan(std::iter::once(&plan), &device_info)
+        .unwrap()
+        .implicit_pool_demand(0, false);
+    assert_eq!(demand, Some((graph.len() + 1536, 0)));
 }
 
 /// A model with elastic device memory needs no device pool: it maps its own.

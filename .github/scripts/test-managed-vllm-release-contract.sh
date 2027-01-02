@@ -69,6 +69,8 @@ require_literal "$packager" 'container_archive_name="kapsl-backend-vllm-containe
 require_literal "$packager" '--container-root "$container_root"'
 require_literal "$packager" '--container-shm-bytes "$container_shm_bytes"'
 require_literal "$packager" 'find python wheels adapter -type f -print0'
+# Triton's launcher comes compiled: the host may have no C compiler.
+require_literal "$packager" '"$bootstrap_python" -B .github/scripts/add-triton-launcher.py'
 require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$adapter_bin"'
 require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"'
 require_literal "$packager" 'python3 .github/scripts/check-linux-abi-ceiling.py --wheels "$payload/wheels"'

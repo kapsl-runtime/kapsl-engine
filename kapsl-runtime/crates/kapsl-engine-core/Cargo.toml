@@ -32,7 +32,7 @@ gpu-device-pool = [
 ]
 
 [dependencies]
-kapsl-core = "=0.5.1"
+kapsl-core = "=0.5.2"
 # Pack manifests of backend contract v1, which backend selection reads.
 kapsl-pack-manifest = "=0.3.1"
 kapsl-hal = "=0.4.1"

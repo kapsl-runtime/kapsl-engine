@@ -25,6 +25,12 @@ impl BackendManager {
         }
         imp::ensure(self, pack, container).map_err(failed)
     }
+
+    /// Whether a container pack can run here: this host is Linux, and its
+    /// Docker answers.
+    pub(crate) fn docker_answers(&self) -> bool {
+        imp::docker_answers(self)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -79,6 +85,13 @@ mod imp {
         }
     }
 
+    pub(super) fn docker_answers(manager: &BackendManager) -> bool {
+        Docker::at(&manager.config.docker)
+            .root_dir()
+            .map_err(|reason| log::debug!("no containers here: {reason}"))
+            .is_ok()
+    }
+
     /// The free space where Docker keeps its images. Docker's folder may be
     /// one this user cannot look into; then Docker says when it runs out.
     fn free_space(docker: &Docker) -> Option<(PathBuf, u64)> {
@@ -112,6 +125,10 @@ mod imp {
         _container: &Container,
     ) -> Result<(), String> {
         Err("Kapsl runs container packs only on Linux".to_string())
+    }
+
+    pub(super) fn docker_answers(_manager: &BackendManager) -> bool {
+        false
     }
 }
 
