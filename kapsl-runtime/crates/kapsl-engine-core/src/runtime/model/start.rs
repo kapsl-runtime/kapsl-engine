@@ -7,7 +7,7 @@ use crate::runtime::model::load_plan::ModelLoadOptions;
 use crate::runtime::model::{BackendRequest, ModelRuntime, SettingOverride};
 use crate::runtime::resources::Placement;
 use kapsl_core::{ModelInfo, ModelStatus};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -166,6 +166,24 @@ impl StartingModel {
     }
 }
 
+/// The registry entry of a model whose package was not read, or cannot be:
+/// it goes by the file name of `package`.
+pub fn unread_model_info(model_id: u32, package: &Path, device: &str) -> ModelInfo {
+    let name = package
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("unknown");
+    ModelInfo::new(
+        model_id,
+        name.to_string(),
+        "unknown".to_string(),
+        "unknown".to_string(),
+        device.to_string(),
+        "basic".to_string(),
+        crate::paths::display_path(package),
+    )
+}
+
 impl ModelRuntime {
     /// Start a model: list it as starting and load it in a task of its own.
     ///
@@ -263,22 +281,9 @@ impl ModelRuntime {
             }
         };
 
-        let name = absolute_path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let mut listed = ModelInfo::new(
-            model_id,
-            name,
-            "unknown".to_string(),
-            "unknown".to_string(),
-            // The load selects the provider. Do not claim that the detected
-            // fastest device is it while the model is still starting.
-            "pending".to_string(),
-            "basic".to_string(),
-            crate::paths::display_path(&absolute_path),
-        );
+        // The load selects the provider. Do not claim that the detected
+        // fastest device is it while the model is still starting.
+        let mut listed = unread_model_info(model_id, &absolute_path, "pending");
         listed.status = ModelStatus::Starting;
         // A model that is listed already keeps its status through the update.
         if registry.get(model_id).is_some() {
