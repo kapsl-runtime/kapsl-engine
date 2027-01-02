@@ -62,5 +62,8 @@ kapsl-engine-core = { path = "../kapsl-engine-core", features = ["test-util"] }
 # which it drives with warp's test requests.
 kapsl-http = { path = "../kapsl-http", features = ["test-util"] }
 warp = "0.3"
+# The startup tests write packages by hand, broken ones too.
+flate2 = "1.0"
+tar = "0.4"
 # Manifest metadata is YAML; only the tests build it by hand here.
 yaml_serde = "0.10"
