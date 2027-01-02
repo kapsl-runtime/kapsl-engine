@@ -750,7 +750,9 @@ so stopping the adapter stops vLLM too. Anything else fails closed; Kapsl never 
 Kapsl restarts the adapter within bounds and stops it when the model is
 unloaded or Kapsl exits. The vLLM endpoint is not exposed. The pack needs a
 Linux CUDA host. `KAPSL_VLLM_PYTHON`, which the adapter reads, points it at
-your own certified environment instead.
+your own certified environment instead. That environment needs a C compiler
+(`gcc`) on the host: Triton, which vLLM uses, compiles its launcher on first
+use. The pack brings the launcher compiled.
 
 Package settings live under `metadata.serving.vllm` (or `--pack-setting`); the
 pack's settings schema checks them, and unknown keys are refused:

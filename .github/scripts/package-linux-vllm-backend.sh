@@ -152,6 +152,11 @@ for required_glob in \
     exit 1
   fi
 done
+# vLLM runs Triton kernels, and Triton compiles its launcher with the host's C
+# compiler unless the pack brings it. A host with only the NVIDIA driver has no
+# compiler (#655).
+triton_wheels=("$payload/wheels/triton-"*.whl)
+"$bootstrap_python" -B .github/scripts/add-triton-launcher.py "${triton_wheels[@]}"
 # The host that starts the pack runs this Python and installs these wheels
 # with its own pip, and it may be older than this build host (#574).
 python3 .github/scripts/check-linux-abi-ceiling.py "$payload/python"
