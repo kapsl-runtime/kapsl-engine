@@ -31,12 +31,13 @@ repository="${KAPSL_BACKEND_IMAGE_REPOSITORY:-ghcr.io/kapsl-runtime/kapsl-backen
 staging="${KAPSL_BACKEND_IMAGE_STAGING_REPOSITORY:-$repository-staging}"
 
 # The module each pack's bootstrap.sh imports to check its own install, and
-# whether the image needs a C compiler for Triton.
+# the compiler packages the image needs: CUDA backends build small pieces of
+# code when they start (docker/backend/Dockerfile).
 case "$backend/$profile" in
-  vllm/cu130-flash-attn) module=kapsl_vllm_connector; c_compiler=1 ;;
-  sglang/cu130) module=kapsl_sglang_adapter; c_compiler=1 ;;
-  transformers/cu130) module=kapsl_transformers_adapter; c_compiler=1 ;;
-  transformers/cpu) module=kapsl_transformers_adapter; c_compiler=0 ;;
+  vllm/cu130-flash-attn) module=kapsl_vllm_connector; compilers=gcc ;;
+  sglang/cu130) module=kapsl_sglang_adapter; compilers="gcc g++" ;;
+  transformers/cu130) module=kapsl_transformers_adapter; compilers=gcc ;;
+  transformers/cpu) module=kapsl_transformers_adapter; compilers="" ;;
   *)
     echo "No backend image for $backend $profile: only managed packs run in a container." >&2
     exit 1
@@ -61,7 +62,7 @@ trap cleanup EXIT INT TERM
 tar -xzf "$archive" -C "$context" ./backends
 docker build \
   --file "$dockerfile" \
-  --build-arg "C_COMPILER=$c_compiler" \
+  --build-arg "COMPILERS=$compilers" \
   --build-arg "KAPSL_VERSION=$KAPSL_VERSION" \
   --build-arg "KAPSL_REVISION=${GITHUB_SHA:-}" \
   --build-arg "KAPSL_BACKEND=$backend" \
@@ -75,9 +76,10 @@ rm -rf "$context"
 # runs in the image starts the image's install of this pack, which names the
 # pack it was installed from.
 user="$(id -u):$(id -g)"
-docker run --rm --init --network none --cap-drop ALL \
-  --security-opt no-new-privileges --user "$user" \
-  --env HOME=/tmp --env NVIDIA_VISIBLE_DEVICES=void \
+as_the_engine=(docker run --rm --init --network none --cap-drop ALL
+  --security-opt no-new-privileges --user "$user"
+  --env HOME=/tmp --env NVIDIA_VISIBLE_DEVICES=void)
+"${as_the_engine[@]}" \
   --env KAPSL_BACKEND="$backend" --env KAPSL_PROFILE="$profile" \
   --entrypoint /bin/sh "$tag" -c '
     set -eu
@@ -90,6 +92,34 @@ docker run --rm --init --network none --cap-drop ALL \
     python3 -m pip check
     PYTHONPATH=/opt/kapsl/backend/lib python3 -c "import sys, torch, '"$module"'; print(sys.version.split()[0], torch.__version__)"
   '
+if [ -n "$compilers" ]; then
+  # A C program, as Triton compiles one.
+  "${as_the_engine[@]}" --entrypoint /bin/sh "$tag" -c '
+    echo "int main(void) { return 0; }" > /tmp/launcher.c
+    cc -o /tmp/launcher /tmp/launcher.c && /tmp/launcher
+  '
+fi
+if [[ "$compilers" == *g++* ]]; then
+  # A C++ library through PyTorch, as SGLang builds the allocator of an elastic
+  # KV pool (sglang/srt/utils/cuda_vmm_utils.py). PyTorch builds it with the
+  # pack's ninja.
+  "${as_the_engine[@]}" --interactive --entrypoint python3 "$tag" - <<'PY'
+import ctypes
+
+import torch.utils.cpp_extension
+
+torch.utils.cpp_extension.load_inline(
+    name="allocator",
+    cpp_sources='#include <mutex>\nextern "C" int answer(void) { return 42; }',
+    with_cuda=False,
+    is_python_module=False,
+    build_directory="/tmp",
+    no_implicit_headers=True,
+)
+assert ctypes.CDLL("/tmp/allocator.so").answer() == 42
+print("the image builds a C++ library")
+PY
+fi
 
 image_bytes="$(docker image inspect --format '{{.Size}}' "$tag")"
 image=null

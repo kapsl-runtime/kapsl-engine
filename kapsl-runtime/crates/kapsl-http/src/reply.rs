@@ -71,16 +71,16 @@ pub(crate) fn with_retry_after(
     response
 }
 
-/// HTTP status and JSON body for a request whose idle-unloaded model could
-/// not be reloaded, or whose model is stopped for one of a higher priority
+/// HTTP status and reason for a request whose idle-unloaded model could not
+/// be reloaded, or whose model is stopped for one of a higher priority
 /// weight. Memory that is in use is a temporary condition, so both are 503
 /// with a retry hint rather than the 429 used for request shedding.
-pub(crate) fn idle_reload_error_reply(
+pub(crate) fn idle_reload_status_and_reason(
     error: &IdleReloadError,
-) -> (warp::http::StatusCode, serde_json::Value) {
+) -> (warp::http::StatusCode, &'static str) {
     use warp::http::StatusCode;
 
-    let (status, reason) = match error {
+    match error {
         IdleReloadError::NotLoaded => (StatusCode::SERVICE_UNAVAILABLE, "model_not_loaded"),
         IdleReloadError::MemoryUnavailable { .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -88,7 +88,14 @@ pub(crate) fn idle_reload_error_reply(
         ),
         IdleReloadError::Failed { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "idle_reload_failed"),
         IdleReloadError::Preempted { .. } => (StatusCode::SERVICE_UNAVAILABLE, "model_preempted"),
-    };
+    }
+}
+
+/// [`idle_reload_status_and_reason`] with the JSON body of the Kapsl routes.
+pub(crate) fn idle_reload_error_reply(
+    error: &IdleReloadError,
+) -> (warp::http::StatusCode, serde_json::Value) {
+    let (status, reason) = idle_reload_status_and_reason(error);
     let mut body = serde_json::json!({ "error": error.to_string(), "reason": reason });
     if let Some(seconds) = error.retry_after_seconds() {
         body["retry_after_seconds"] = seconds.into();

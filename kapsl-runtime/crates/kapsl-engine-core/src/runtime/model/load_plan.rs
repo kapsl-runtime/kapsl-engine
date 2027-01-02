@@ -9,15 +9,17 @@ use crate::runtime::config::{
 };
 #[cfg(feature = "gpu-device-pool")]
 use crate::runtime::memory::{pack_quota_is_set, DeviceMemoryBootstrapPlan, LiveResize};
-#[cfg(feature = "gpu-device-pool")]
-use crate::runtime::model::select_replica_device_ids;
 use crate::runtime::model::{
-    inspect_serving_manifest, package_placement, resolve_package_loader, BackendRequest, PackRoute,
-    PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
+    declare_gguf_contract, inspect_serving_manifest, package_placement, resolve_package_loader,
+    BackendRequest, PackRoute, PackRouteRefusal, PackRouting, PackSettings, SettingOverride,
 };
+#[cfg(feature = "gpu-device-pool")]
+use crate::runtime::model::{select_replica_device_ids, stored_model_bytes};
 use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
 use kapsl_core::loader::Manifest;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_core::model_contract::effective_task;
 use kapsl_core::PackageLoader;
 use kapsl_hal::device::DeviceInfo;
 #[cfg(feature = "gpu-device-pool")]
@@ -349,6 +351,9 @@ pub(super) fn build_model_load_plan(
         read: package_read,
         unpacked,
     } = resolve_package_loader(&absolute_path, base_model_id, kept)?;
+    // A GGUF model file, or a package from before the build wrote the axes:
+    // the pack is told the contract it is chosen for.
+    declare_gguf_contract(&mut loader.manifest);
     // Deny a request for a CUDA device this process cannot use (hidden by
     // `CUDA_VISIBLE_DEVICES`, or not matched to a CUDA ordinal) here, before any
     // backend, pack download or memory lease. The typed error is not a memory
@@ -676,10 +681,14 @@ fn plan_pack_device_demand(
         // No CUDA device to place on: the load itself says why.
         return Ok(());
     };
-    let model_bytes = std::fs::metadata(&plan.model_file_path)
-        .map_err(|error| format!("stat model {}: {error}", plan.model_file_path.display()))?
-        .len();
-    let runs = concurrent_runs(pack, &route.settings).unwrap_or(1);
+    let model_bytes = stored_model_bytes(&plan.model_file_path)?;
+    // A model that generates text is loaded once, and that one copy serves
+    // all its requests. The runs a pack declares are those of other tasks.
+    let runs = if effective_task(&plan.loader.manifest) == "generate" {
+        1
+    } else {
+        concurrent_runs(pack, &route.settings).unwrap_or(1)
+    };
     let bytes = usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes, runs))
         .unwrap_or(usize::MAX);
     let fixed =

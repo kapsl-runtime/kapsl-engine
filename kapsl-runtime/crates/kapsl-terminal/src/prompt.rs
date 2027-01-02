@@ -270,10 +270,17 @@ fn input_line(ansi: &Ansi, question: &str, default: &str, typed: &str) -> String
     )
 }
 
+/// The marks of a question that was answered and of one that was cancelled,
+/// as a finished spinner has them. Their heavy forms, U+2714 and U+2716, are
+/// emoji: Windows Terminal draws those over the space that follows, and in
+/// colors of its own.
+const ANSWERED: &str = "✓";
+const CANCELLED: &str = "✗";
+
 fn answered_line(ansi: &Ansi, question: &str, answer: &str) -> String {
     format!(
         "{} {} {} {}",
-        ansi.green("✔"),
+        ansi.green(ANSWERED),
         ansi.bold(question),
         ansi.dim("·"),
         ansi.teal(answer)
@@ -281,7 +288,7 @@ fn answered_line(ansi: &Ansi, question: &str, answer: &str) -> String {
 }
 
 fn cancelled_line(ansi: &Ansi, question: &str) -> String {
-    format!("{} {}", ansi.red("✖"), ansi.bold(question))
+    format!("{} {}", ansi.red(CANCELLED), ansi.bold(question))
 }
 
 #[cfg(test)]
@@ -350,8 +357,8 @@ mod tests {
         assert_eq!(input_line(&ansi, "Output", "", "x"), "? Output › x");
         assert_eq!(
             answered_line(&ansi, "Project name", "qwen"),
-            "✔ Project name · qwen"
+            "✓ Project name · qwen"
         );
-        assert_eq!(cancelled_line(&ansi, "Project name"), "✖ Project name");
+        assert_eq!(cancelled_line(&ansi, "Project name"), "✗ Project name");
     }
 }

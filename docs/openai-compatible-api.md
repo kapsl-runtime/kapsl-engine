@@ -73,9 +73,12 @@ The `model` field accepts, in order:
 Replicas share a name with their primary; the primary is chosen. If nothing
 matches, the error lists the models that are loaded. A model stopped for being
 idle is reloaded first when `--idle-reload` is on; if its memory is in use the
-request fails with `503` and a `Retry-After` header. A model with a maximum
-queue wait answers a request that cannot start in time the same way (see
-[Load shedding](configuration.md#load-shedding)).
+request fails with `503` and a `Retry-After` header. A model that was stopped
+to make room for another one answers the same way, with `model_preempted` in
+`error.code` (see
+[Stopping a model that is serving](configuration.md#stopping-a-model-that-is-serving)).
+A model with a maximum queue wait also answers a request that cannot start in
+time with `503` (see [Load shedding](configuration.md#load-shedding)).
 
 ## Request priority
 

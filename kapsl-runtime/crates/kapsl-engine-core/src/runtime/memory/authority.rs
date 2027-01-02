@@ -469,7 +469,9 @@ impl MemoryAuthority {
     }
 
     pub(super) fn unregister_lease_locked(&self, lease_id: u64) {
-        self.accounting.lock().leases.remove(&lease_id);
+        let mut accounting = self.accounting.lock();
+        accounting.leases.remove(&lease_id);
+        accounting.working_memory.remove(&lease_id);
     }
 
     #[cfg(any(test, feature = "gpu-device-pool"))]

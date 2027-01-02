@@ -454,6 +454,29 @@ mod tests {
         )
     }
 
+    /// The memory of a stopped model is free from its stop on, but the load
+    /// it was stopped for reserves it only later.
+    #[tokio::test]
+    async fn a_preempted_model_does_not_come_back_while_a_load_runs() {
+        let (models, resources, room) = host_fixture();
+        install_host_model(&models, &resources, 1, 1, room / 2);
+        let runtime = runtime_for(&models, &resources);
+        let load = models.begin_load(9);
+        let failure = refused_load(9, 5, room * 3 / 4);
+        assert_eq!(
+            reclaim_for_admission(&failure, &models, &resources).await,
+            AdmissionReclaim::Released
+        );
+
+        let preempted = models.preempted_models().remove(0).1;
+        assert!(has_room_for(&resources, &preempted.held));
+        assert!(!runtime.may_come_back(&preempted), "the load still runs");
+
+        // The load failed, so nobody needs the memory any more.
+        drop(load);
+        assert!(runtime.may_come_back(&preempted));
+    }
+
     /// Stopping a model that gave up its memory keeps it down: the runtime
     /// no longer loads it again once there is room.
     #[tokio::test]

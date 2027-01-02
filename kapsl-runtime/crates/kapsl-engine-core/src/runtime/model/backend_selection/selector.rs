@@ -48,6 +48,9 @@ enum Rejection {
     Model(String),
     /// The pack serves the model, but not on this host or engine version.
     Host(String),
+    /// The pack serves the model here in these placements, and the load asks
+    /// for another.
+    Placement(Vec<Placement>),
 }
 
 /// Chooses the backend pack of a load for one host and one engine version.
@@ -166,13 +169,12 @@ impl BackendSelector {
         let mut compatible = Vec::new();
         let mut rejected = Vec::new();
         for (pack, rejection) in checked {
+            let left_to_accelerator = self.on_accelerator()
+                && built_for_cpu(pack)
+                && !self.accelerators.names(AcceleratorProfile::Cpu)
+                && accelerated.contains(pack.backend.as_str());
             match rejection {
-                Some(rejection) => rejected.push((pack, rejection)),
-                None if self.on_accelerator()
-                    && built_for_cpu(pack)
-                    && !self.accelerators.names(AcceleratorProfile::Cpu)
-                    && accelerated.contains(pack.backend.as_str()) =>
-                {
+                None | Some(Rejection::Placement(_)) if left_to_accelerator => {
                     rejected.push((
                         pack,
                         Rejection::Host(format!(
@@ -182,26 +184,16 @@ impl BackendSelector {
                         )),
                     ));
                 }
+                Some(rejection) => rejected.push((pack, rejection)),
                 None => compatible.push(pack),
             }
         }
         compatible.sort_by(|left, right| self.rank(left, right));
 
-        let on = format!(
-            "{contract} on {} ({})",
-            self.target.platform,
-            self.target.accelerator.as_str()
-        );
         let Some(&selected) = compatible.first() else {
-            let found = match request {
-                BackendRequest::Auto => " found no backend pack that can serve",
-                BackendRequest::Pack(_) => ", but none of its packs can serve",
-            };
-            return Err(format!(
-                "{asked}{found} {on}{}",
-                rejected_packs(&rejected, request)
-            ));
+            return Err(self.refusal(&rejected, contract, request, &asked));
         };
+        let on = format!("{contract} on {}", self.host());
 
         let level: Vec<String> = compatible
             .iter()
@@ -296,12 +288,101 @@ impl BackendSelector {
                 manifest: selected.clone(),
             }),
             None => Err(format!(
-                "backend `{id}` has no pack for {} ({}){}",
-                self.target.platform,
-                self.target.accelerator.as_str(),
-                rejected_packs(&rejected, &BackendRequest::Pack(id.to_string()))
+                "backend `{id}` has no pack for {}{}",
+                self.host(),
+                rejected_note(&self.reasons(&rejected, true))
             )),
         }
+    }
+
+    /// The host, as a message names it.
+    fn host(&self) -> String {
+        format!(
+            "{} ({})",
+            self.target.platform,
+            self.target.accelerator.as_str()
+        )
+    }
+
+    /// Why none of the packs in `rejected` serves `contract`. When only the
+    /// placement the load asks for keeps a pack from it, this says which
+    /// placements to ask for instead.
+    fn refusal(
+        &self,
+        rejected: &[(&PackManifest, Rejection)],
+        contract: &ModelContract,
+        request: &BackendRequest,
+        asked: &str,
+    ) -> String {
+        let named = request.pack_id().is_some();
+        let host = self.host();
+        let runs_in: Vec<Placement> = Placement::ALL
+            .into_iter()
+            .filter(|placement| {
+                rejected.iter().any(|(_, rejection)| {
+                    matches!(rejection, Rejection::Placement(placements)
+                        if placements.contains(placement))
+                })
+            })
+            .collect();
+        if let Some(placement) = self.placement.filter(|_| !runs_in.is_empty()) {
+            let place = placement.described();
+            let refused = if named {
+                format!(", which cannot run {place} on {host}")
+            } else {
+                format!(" found no backend pack that can serve {contract} {place} on {host}")
+            };
+            // A pack that does run in that placement has another reason.
+            let others = rejected
+                .iter()
+                .filter(|(pack, _)| pack_placements(pack).contains(&placement));
+            return format!(
+                "{asked}{refused}; set the placement to {}{}",
+                listed(&runs_in),
+                rejected_note(&self.reasons(others, named))
+            );
+        }
+        let reasons = self.reasons(rejected, named);
+        if named {
+            format!(
+                "{asked}, but none of its packs can serve {contract} on {host}{}",
+                rejected_note(&reasons)
+            )
+        } else {
+            let note = if reasons.is_empty() {
+                "; no backend pack serves this model".to_string()
+            } else {
+                rejected_note(&reasons)
+            };
+            format!("{asked} found no backend pack that can serve {contract} on {host}{note}")
+        }
+    }
+
+    /// The reasons of the rejected packs worth naming. A load that names no
+    /// backend (`named`) hears only of the packs that serve the model but not
+    /// here: the rest never were candidates. A release has a build of most
+    /// packs for each platform under the same name, so the packs of other
+    /// platforms are left out when one for this platform is named.
+    fn reasons<'a>(
+        &self,
+        rejected: impl IntoIterator<Item = &'a (&'a PackManifest, Rejection)>,
+        named: bool,
+    ) -> Vec<String> {
+        let reasons: Vec<(&PackManifest, &String)> = rejected
+            .into_iter()
+            .filter_map(|(pack, rejection)| match rejection {
+                Rejection::Host(reason) => Some((*pack, reason)),
+                Rejection::Model(reason) if named => Some((*pack, reason)),
+                Rejection::Model(_) | Rejection::Placement(_) => None,
+            })
+            .collect();
+        let for_this_platform = |pack: &PackManifest| pack.platform == self.target.platform;
+        let any_here = reasons.iter().any(|(pack, _)| for_this_platform(pack));
+        reasons
+            .into_iter()
+            .filter(|(pack, _)| !any_here || for_this_platform(pack))
+            .map(|(pack, reason)| format!("{}: {reason}", identity(pack)))
+            .collect()
     }
 
     /// Whether one of `packs` serves `contract` on some host and engine
@@ -344,16 +425,6 @@ impl BackendSelector {
 
     /// Why `pack` cannot run here, whatever it serves. `None` when it can.
     fn host_rejection(&self, pack: &PackManifest) -> Option<Rejection> {
-        if let Some(placement) = self.placement {
-            let placements = pack_placements(pack);
-            if !placements.contains(&placement) {
-                return Some(Rejection::Host(format!(
-                    "runs with placement {}, not `{}`",
-                    listed(&placements),
-                    placement.as_str()
-                )));
-            }
-        }
         let profile = pack.accelerator_profile;
         if profile == AcceleratorProfile::Tensorrt && !self.accelerators.names(profile) {
             return Some(Rejection::Host(
@@ -403,18 +474,25 @@ impl BackendSelector {
             return Some(Rejection::Host(reason));
         }
         match VersionReq::parse(&pack.compatible_kapsl) {
-            Err(error) => Some(Rejection::Host(format!(
-                "invalid compatible_kapsl requirement `{}`: {error}",
-                pack.compatible_kapsl
-            ))),
+            Err(error) => {
+                return Some(Rejection::Host(format!(
+                    "invalid compatible_kapsl requirement `{}`: {error}",
+                    pack.compatible_kapsl
+                )));
+            }
             Ok(requirement) if !requirement.matches(&self.runtime_version) => {
-                Some(Rejection::Host(format!(
+                return Some(Rejection::Host(format!(
                     "requires Kapsl `{}`, runtime is {}",
                     pack.compatible_kapsl, self.runtime_version
-                )))
+                )));
             }
-            Ok(_) => None,
+            Ok(_) => {}
         }
+        // The placement comes last: a pack refused for it alone runs on this
+        // host in the placements the refusal names.
+        let placement = self.placement?;
+        let placements = pack_placements(pack);
+        (!placements.contains(&placement)).then_some(Rejection::Placement(placements))
     }
 
     /// Whether the target has an accelerator.
@@ -502,24 +580,10 @@ fn known_backends(packs: &[&PackManifest]) -> String {
     }
 }
 
-/// The rejected packs worth naming. Under `auto` those are the packs that
-/// serve the model but not here: the rest never were candidates.
-fn rejected_packs(rejected: &[(&PackManifest, Rejection)], request: &BackendRequest) -> String {
-    let named = request.pack_id().is_some();
-    let reasons: Vec<String> = rejected
-        .iter()
-        .filter_map(|(pack, rejection)| match rejection {
-            Rejection::Host(reason) => Some(format!("{}: {reason}", identity(pack))),
-            Rejection::Model(reason) if named => Some(format!("{}: {reason}", identity(pack))),
-            Rejection::Model(_) => None,
-        })
-        .collect();
+/// `reasons` as the end of a refusal. Nothing when there are none.
+fn rejected_note(reasons: &[String]) -> String {
     if reasons.is_empty() {
-        if named {
-            String::new()
-        } else {
-            "; no backend pack serves this model".to_string()
-        }
+        String::new()
     } else {
         format!("; rejected: {}", reasons.join("; "))
     }

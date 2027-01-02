@@ -18,6 +18,17 @@ fn device_info() -> DeviceInfo {
     }
 }
 
+/// The estimate stands in for a device the backend reports no weights on, so
+/// it has to hold the weights an ONNX graph keeps in another file.
+#[test]
+fn the_estimate_of_an_onnx_model_holds_the_weights_beside_its_graph() {
+    let graph = std::path::Path::new(crate::runtime::model::ONNX_WITH_EXTERNAL_DATA);
+    let stored = std::fs::metadata(graph).unwrap().len() as usize + 1536;
+    let estimate = super::estimated_model_memory(graph).unwrap();
+    assert_eq!(estimate.session_bytes, stored * 5 / 4);
+    assert_eq!(estimate.workspace_bytes, 256 * MIB);
+}
+
 #[test]
 fn queue_waits_reach_the_models_histogram() {
     let registry = std::sync::Arc::new(prometheus::Registry::new());

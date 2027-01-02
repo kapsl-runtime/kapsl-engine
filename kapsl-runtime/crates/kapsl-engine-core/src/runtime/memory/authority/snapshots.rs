@@ -109,6 +109,13 @@ impl MemoryAuthority {
                 .entry(domain.clone())
                 .or_insert_with(|| self.budget_for_domain(domain));
         }
+        let mut working_by_domain = HashMap::<MemoryDomain, usize>::new();
+        for lease in &accounting.working_memory {
+            for (key, value) in accounting.leases.get(lease).into_iter().flatten() {
+                let bytes = working_by_domain.entry(key.domain.clone()).or_default();
+                *bytes = bytes.saturating_add(value.reserved.max(value.committed));
+            }
+        }
         let mut domain_rows = Vec::with_capacity(domains.len());
         for (domain, budget_bytes) in domains {
             let (planned, reserved, committed, attributed_observed) = snapshot_rows
@@ -145,6 +152,7 @@ impl MemoryAuthority {
             };
             let observed = sampled_observed.max(attributed_observed);
             let used = reserved.max(committed).max(observed);
+            let working_bytes = working_by_domain.get(&domain).copied().unwrap_or(0);
             domain_rows.push(MemoryDomainSnapshot {
                 domain,
                 budget_bytes,
@@ -153,6 +161,7 @@ impl MemoryAuthority {
                 committed_bytes: committed,
                 observed_bytes: observed,
                 available_bytes: budget_bytes.saturating_sub(used),
+                working_bytes,
             });
         }
         domain_rows.sort_by_key(|row| row.domain.to_string());

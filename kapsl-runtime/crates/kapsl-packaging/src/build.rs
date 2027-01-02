@@ -3,7 +3,7 @@ use crate::context::{infer_format_from_model_path, resolve_axis_triple, AxisOver
 use crate::types::{PackageKapslRequest, PackageKapslResponse};
 use kapsl_core::loader::Manifest;
 use kapsl_engine_core::runtime::model::{
-    apply_serving_backend_override, apply_serving_placement_override,
+    apply_serving_backend_override, apply_serving_placement_override, declare_gguf_contract,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,7 +92,8 @@ pub fn create_kapsl_package(request: &PackageKapslRequest) -> Result<PackageKaps
 
     // Orthogonal model axes (format / model_type / task). Populated from CLI
     // overrides; left None otherwise so the loader infers them from
-    // `framework`. See kapsl_core::ModelContract.
+    // `framework`, except for GGUF (`declare_gguf_contract` below). See
+    // kapsl_core::ModelContract.
     let mut format_axis: Option<String> = None;
     let mut model_type_axis: Option<String> = None;
     let mut task_axis: Option<String> = None;
@@ -147,7 +148,7 @@ pub fn create_kapsl_package(request: &PackageKapslRequest) -> Result<PackageKaps
         None => None,
     };
 
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         project_name: project_name.clone(),
         framework: framework.clone(),
         version: version.clone(),
@@ -160,6 +161,7 @@ pub fn create_kapsl_package(request: &PackageKapslRequest) -> Result<PackageKaps
         hardware_requirements,
         cron_jobs: Vec::new(),
     };
+    declare_gguf_contract(&mut manifest);
     write_package_archive(PackageArchivePlan {
         output_path,
         manifest,

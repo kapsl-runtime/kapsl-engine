@@ -98,7 +98,7 @@ foreach ($provider in @("cuda12", "tensorrt10")) {
 
 # --- harness ----------------------------------------------------------------
 function Invoke-Install {
-    param([string]$Name, [string[]]$Arguments = @(), [hashtable]$Environment = @{})
+    param([string]$Name, [string[]]$Arguments = @(), [hashtable]$Environment = @{}, [switch]$WindowsPowerShellWindow)
     $script:InstallDir = Join-Path $TestRoot "install-$Name"
     $script:LogFile = Join-Path $TestRoot "log-$Name.txt"
     Remove-Item $script:InstallDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -113,7 +113,13 @@ function Invoke-Install {
         [Environment]::SetEnvironmentVariable($key, $variables[$key])
     }
     try {
-        & $Shell -NoProfile -NonInteractive -File $Installer @Arguments *> $script:LogFile
+        if ($WindowsPowerShellWindow) {
+            # The published command, in Windows PowerShell with the PSReadLine
+            # that an interactive window loads.
+            & powershell.exe -NoProfile -NonInteractive -Command "Import-Module PSReadLine; Get-Content -Raw '$Installer' | Invoke-Expression" *> $script:LogFile
+        } else {
+            & $Shell -NoProfile -NonInteractive -File $Installer @Arguments *> $script:LogFile
+        }
         $script:Status = $LASTEXITCODE
     } finally {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
@@ -168,6 +174,11 @@ function Assert-Log {
     if (-not $output.Contains($Text)) { Fail "expected output containing '$Text'" }
 }
 
+function Assert-NotLog {
+    param([string]$Text)
+    if ((Get-Content -Raw $script:LogFile).Contains($Text)) { Fail "unexpected output containing '$Text'" }
+}
+
 function Assert-BackendInstall {
     param([string]$Line)
     $log = Join-Path $script:InstallDir "backend-install.log"
@@ -201,11 +212,19 @@ try {
     Assert-Binary "current"
     Assert-OnlyKapsl
     Assert-NoBackendInstall
-    Assert-Log "signed llama.cpp and ONNX Runtime CPU packs, verified and installed on first use"
+    Assert-Log "No backends were installed. Kapsl downloads the llama.cpp or ONNX Runtime pack the first time you run a GGUF or ONNX model."
+
+    Write-Host "case: the published command works in a Windows PowerShell window"
+    Invoke-Install "windows-powershell" -WindowsPowerShellWindow
+    Assert-Status 0
+    Assert-Binary "current"
+    Assert-OnlyKapsl
 
     Write-Host "case: llama-cpp and onnx prefetch goes through kapsl backend install"
     Invoke-Install "prefetch-packs" -Arguments @("-PrefetchBackends", "llama-cpp,onnx")
     Assert-Status 0
+    Assert-Log "Kapsl downloads any other backend pack the first time a model needs it."
+    Assert-NotLog "No backends were installed"
     Assert-BackendInstall "backend install llama-cpp --target $Platform-cpu"
     Assert-BackendInstall "backend install onnx --target $Platform-cpu"
 

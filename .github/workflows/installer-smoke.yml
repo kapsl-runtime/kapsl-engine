@@ -68,6 +68,8 @@ on:
       - "kapsl-runtime/crates/kapsl-backend-host/src/manager/**"
       - ".github/scripts/bootstrap-vllm-backend.sh"
       - ".github/scripts/package-linux-vllm-backend.sh"
+      - ".github/scripts/add-triton-launcher.py"
+      - ".github/scripts/kapsl_triton_launcher.py"
       - ".github/scripts/verify-vllm-integration-checkout.sh"
       - ".github/scripts/test-verify-vllm-integration-checkout.sh"
       - ".github/vllm-integration.lock"
@@ -297,6 +299,8 @@ jobs:
           python3 -m py_compile .github/scripts/smoke-pack-placement.py
           python3 -m py_compile .github/scripts/test_smoke_pack_placement.py
           python3 -m py_compile .github/scripts/package-managed-adapter-pack.py
+          python3 -m py_compile .github/scripts/add-triton-launcher.py
+          python3 -m py_compile .github/scripts/kapsl_triton_launcher.py
           python3 -m py_compile .github/scripts/backend_neutrality.py
           python3 -m py_compile .github/scripts/import-signed-backend-release.py
           python3 -m py_compile .github/scripts/test_import_signed_backend_release.py

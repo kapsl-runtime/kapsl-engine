@@ -8,7 +8,7 @@ events all go through the same filter and formatter to stderr.
 | Setting | Values |
 |---------|--------|
 | `KAPSL_LOG_FORMAT` | `text` (default) or `json` (one JSON object per event). In JSON mode the startup banner and progress spinners are logged as events instead of terminal text |
-| `RUST_LOG` | Levels and targets (default `warn`) |
+| `RUST_LOG` | Levels and targets (default `warn`). When it is set, a text line also names the target of its event, for example `kapsl_engine_core::runtime::model`. JSON records always have `target` |
 
 Invalid values fail startup. Use your process supervisor or log collector for
 retention and rotation.

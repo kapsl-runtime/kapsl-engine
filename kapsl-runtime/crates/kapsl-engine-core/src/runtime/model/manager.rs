@@ -199,7 +199,8 @@ struct Loads {
 }
 
 /// A model load that is running. Dropping it ends the load; [`Self::loaded`]
-/// ends it as the newest load.
+/// ends it as the newest load. A load that may be tried again holds one for
+/// all its attempts, and each attempt one of its own.
 pub(crate) struct LoadRunning<'a> {
     models: &'a ModelManager,
     model_id: u32,

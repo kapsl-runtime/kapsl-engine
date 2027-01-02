@@ -45,6 +45,88 @@ fn test_file_build_infers_safetensors_instead_of_pytorch_or_onnx() {
     assert_eq!(effective_format(&manifest), "safetensors");
 }
 
+/// The `format`, `model_type` and `task` a package was written with.
+fn written_axes(package: &Path) -> [Option<String>; 3] {
+    let manifest = inspect_serving_manifest(package).expect("packaged manifest");
+    [manifest.format, manifest.model_type, manifest.task]
+}
+
+fn axes(format: &str, model_type: &str, task: &str) -> [Option<String>; 3] {
+    [format, model_type, task].map(|axis| Some(axis.to_string()))
+}
+
+#[test]
+fn test_file_build_without_options_writes_the_axes_of_a_gguf_model_only() {
+    let temp_dir = TempDirGuard::new("kapsl-build-bare-file").expect("temp dir");
+    let build = |file: &str, framework: Option<&str>| {
+        let model_path = temp_dir.path().join(file);
+        let output_path = temp_dir.path().join(format!("{file}.aimod"));
+        fs::write(&model_path, b"dummy model").expect("model file");
+        let request = PackageKapslRequest {
+            framework: framework.map(str::to_string),
+            ..file_build_request(&model_path, &output_path)
+        };
+        create_kapsl_package(&request).expect("package");
+        written_axes(&output_path)
+    };
+
+    // The pack that serves a GGUF model reads its task from the manifest.
+    let generates = axes("gguf", "causal-lm", "generate");
+    assert_eq!(build("bare.gguf", None), generates);
+    assert_eq!(build("named.gguf", Some("gguf")), generates);
+
+    // The others are written as before, with the framework alone.
+    assert_eq!(build("bare.onnx", None), [None, None, None]);
+    assert_eq!(build("llm.onnx", Some("llm")), [None, None, None]);
+    assert_eq!(build("bare.safetensors", None), [None, None, None]);
+}
+
+#[test]
+fn test_context_build_writes_the_axes_a_gguf_context_leaves_open() {
+    let temp_dir = TempDirGuard::new("kapsl-build-bare-context").expect("temp dir");
+    let context_dir = temp_dir.path();
+    fs::write(context_dir.join("model.gguf"), b"dummy model").expect("model file");
+    let metadata_path = context_dir.join("metadata.json");
+    let build = || {
+        let response = create_kapsl_package_from_context(ContextPackageRequest::new(context_dir))
+            .expect("context package");
+        written_axes(Path::new(&response.kapsl_path))
+    };
+    let generates = axes("gguf", "causal-lm", "generate");
+
+    // No metadata.json: the one the build leaves behind says it too, so the
+    // next build of the directory is the same.
+    assert_eq!(build(), generates);
+    let left: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).expect("metadata")).expect("json");
+    assert_eq!(left["model_type"], "causal-lm");
+    assert_eq!(left["task"], "generate");
+    assert_eq!(build(), generates);
+
+    // A metadata.json an earlier build left without axes.
+    let with = |fields: &str| {
+        fs::write(
+            &metadata_path,
+            format!(r#"{{"framework": "gguf", "model_file": "model.gguf"{fields}}}"#),
+        )
+        .expect("metadata file");
+        build()
+    };
+    assert_eq!(
+        with(r#", "format": null, "model_type": null, "task": null"#),
+        generates
+    );
+    // What metadata.json declares stands.
+    assert_eq!(
+        with(r#", "model_type": "embedding""#),
+        axes("gguf", "embedding", "embed")
+    );
+    assert_eq!(
+        with(r#", "task": "embed""#),
+        [None, None, Some("embed".to_string())]
+    );
+}
+
 #[test]
 fn test_file_build_rejects_pytorch_weights_before_creating_package() {
     for extension in ["pt", "pth"] {

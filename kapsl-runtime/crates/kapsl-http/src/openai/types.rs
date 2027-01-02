@@ -361,12 +361,23 @@ pub(crate) fn openai_error(
     message: impl Into<String>,
     error_type: &str,
 ) -> warp::reply::Response {
+    openai_error_with_code(status, message, error_type, None)
+}
+
+/// [`openai_error`] with a `code`, which tells a client what happened without
+/// reading the message.
+pub(crate) fn openai_error_with_code(
+    status: warp::http::StatusCode,
+    message: impl Into<String>,
+    error_type: &str,
+    code: Option<&str>,
+) -> warp::reply::Response {
     let body = serde_json::json!({
         "error": {
             "message": message.into(),
             "type": error_type,
             "param": serde_json::Value::Null,
-            "code": serde_json::Value::Null,
+            "code": code,
         }
     });
     reply_into_response(warp::reply::with_status(warp::reply::json(&body), status))
