@@ -20,7 +20,7 @@ gpu-device-pool = [
 
 [dependencies]
 kapsl-engine-core = { path = "../kapsl-engine-core" }
-kapsl-core = "=0.5.1"
+kapsl-core = "=0.5.2"
 # Contract v1 pack manifests, which the pack catalog reads from the signed index.
 kapsl-pack-manifest = "=0.3.1"
 kapsl-hal = "=0.4.1"

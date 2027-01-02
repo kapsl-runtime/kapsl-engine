@@ -14,7 +14,7 @@ publish = false
 test-util = []
 
 [dependencies]
-kapsl-core = "=0.5.1"
+kapsl-core = "=0.5.2"
 kapsl-hal = "=0.4.1"
 kapsl-engine-api = "0.3.3"
 kapsl-scheduler = "0.7.0"

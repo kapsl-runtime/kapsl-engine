@@ -58,7 +58,8 @@ sets it under `metadata.serving.onnx.onnx_tuning`; a load sets it with
 `--pack-setting 'onnx_tuning={"session_buckets":8}'`, which replaces the whole
 object. A setting the package leaves out takes the pack's default; the pack
 keeps one session per logical core, at most four, unless `peak_concurrency_hint`
-says otherwise.
+says otherwise. A model that generates text is loaded once, whatever the
+setting.
 
 The `--onnx-*` flags, `--onnx-model-tuning`, the `KAPSL_ORT_*` variables and
 `KAPSL_MODEL_PEAK_CONCURRENCY` of earlier releases are gone since 0.3.4. Kapsl warns at startup when one of the

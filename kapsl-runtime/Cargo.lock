@@ -2421,9 +2421,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-core"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17887819617f0bacabf209e3424617c7aca392426e52c8ea317536eb7aff0670"
+checksum = "b1814d45d70822c2265f655957adc4835ad00e53e86b0c7808ff398f77f77367"
 dependencies = [
  "flate2",
  "fs2",
