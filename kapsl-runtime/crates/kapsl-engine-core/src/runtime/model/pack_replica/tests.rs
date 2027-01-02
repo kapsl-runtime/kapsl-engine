@@ -1780,6 +1780,8 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     });
     let catalog = ScriptedCatalog::new(vec![
         pack("fake-per-run", "native", "cuda", |manifest| {
+            manifest["model_types"] = json!(["fake-echo", "causal-lm"]);
+            manifest["tasks"] = json!(["generate", "embed"]);
             manifest["memory"] = estimate.clone();
             manifest["memory"]["per_run"] = json!(true);
             manifest["concurrent_runs"] =
@@ -1787,13 +1789,16 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
             manifest["settings_schema"] = schema.clone();
         }),
         pack("fake-governed", "native", "cuda", |manifest| {
+            manifest["tasks"] = json!(["embed"]);
             manifest["memory"] = estimate.clone();
             manifest["settings_schema"] = schema.clone();
         }),
     ]);
     let planner = planner(&device_info, Some((catalog, "linux-x86_64-cuda")));
-    let demand = |serving: Value| {
+    let demand = |model_type: &str, task: Option<&str>, serving: Value| {
         let mut manifest = fake_model(serving);
+        manifest["model_type"] = json!(model_type);
+        manifest["task"] = json!(task);
         manifest["hardware_requirements"] =
             json!({ "preferred_provider": "cuda", "strategy": "pool" });
         let model = package(dir.path(), manifest);
@@ -1809,17 +1814,25 @@ fn the_startup_pool_is_made_for_every_run_a_pack_declares() {
     let four_runs = json!({ "tuning": { "sessions": 4 } });
 
     // The pack's default when the settings set no number, four when they do.
+    let embed = |serving: Value| demand("fake-echo", Some("embed"), serving);
+    let with_four_runs = || json!({ "backend": "fake-per-run", "fake-per-run": four_runs });
     assert_eq!(
-        demand(json!({ "backend": "fake-per-run" })),
+        embed(json!({ "backend": "fake-per-run" })),
         Some((1000 + per_run, 0))
     );
-    assert_eq!(
-        demand(json!({ "backend": "fake-per-run", "fake-per-run": four_runs.clone() })),
-        Some((1000 + 4 * per_run, 0))
-    );
+    assert_eq!(embed(with_four_runs()), Some((1000 + 4 * per_run, 0)));
+    // A model that generates text is loaded once, also when its package
+    // names no task and the model type tells.
+    for (model_type, task) in [("fake-echo", Some("generate")), ("causal-lm", None)] {
+        assert_eq!(
+            demand(model_type, task, with_four_runs()),
+            Some((1000 + per_run, 0)),
+            "{model_type} {task:?}"
+        );
+    }
     // A pack that declares no runs is planned once, whatever its settings say.
     assert_eq!(
-        demand(json!({ "backend": "fake-governed", "fake-governed": four_runs })),
+        embed(json!({ "backend": "fake-governed", "fake-governed": four_runs })),
         Some((1000 + per_run, 0))
     );
 }

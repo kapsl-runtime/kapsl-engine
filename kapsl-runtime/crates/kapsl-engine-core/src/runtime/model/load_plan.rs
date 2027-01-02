@@ -18,6 +18,8 @@ use crate::runtime::model::{select_replica_device_ids, stored_model_bytes};
 use crate::runtime::resources::{library_runs_in_a_process, Placement};
 use crate::DynError;
 use kapsl_core::loader::Manifest;
+#[cfg(feature = "gpu-device-pool")]
+use kapsl_core::model_contract::effective_task;
 use kapsl_core::PackageLoader;
 use kapsl_hal::device::DeviceInfo;
 #[cfg(feature = "gpu-device-pool")]
@@ -680,7 +682,13 @@ fn plan_pack_device_demand(
         return Ok(());
     };
     let model_bytes = stored_model_bytes(&plan.model_file_path)?;
-    let runs = concurrent_runs(pack, &route.settings).unwrap_or(1);
+    // A model that generates text is loaded once, and that one copy serves
+    // all its requests. The runs a pack declares are those of other tasks.
+    let runs = if effective_task(&plan.loader.manifest) == "generate" {
+        1
+    } else {
+        concurrent_runs(pack, &route.settings).unwrap_or(1)
+    };
     let bytes = usize::try_from(pack_device_demand_bytes(&pack.memory, model_bytes, runs))
         .unwrap_or(usize::MAX);
     let fixed =
